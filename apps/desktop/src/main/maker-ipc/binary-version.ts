@@ -32,14 +32,17 @@ import {
   readBinaryVersionOutput,
 } from '../agent-binaries/binary-version-probe.js';
 import { getVendorAsset, vendorAssetMatchesPlatform } from '../agent-binaries/manifest.js';
+import { resolveAntigravityBinaryPath } from '../maker-host/antigravityHostCore.js';
 import { fetchManifest, getPlatformKey, type Manifest } from '../manifestService.js';
 
 import { MAKER_INVOKE } from './channels.js';
 
 const log = createLogger('maker-ipc:binary-version');
 
+export type BinaryVersionAgentKind = AgentBinaryKind | 'antigravity';
+
 export interface AgentBinaryVersionResult {
-  kind: AgentBinaryKind;
+  kind: BinaryVersionAgentKind;
   binaryPath: string | null;
   version: string | null;
   /** Latest version on the active update channel; only filled for `checkLatest`. */
@@ -152,6 +155,48 @@ function isAgentBinaryKind(value: unknown): value is AgentBinaryKind {
   return value === 'claude-code' || value === 'codex' || value === 'pi';
 }
 
+function isBinaryVersionAgentKind(value: unknown): value is BinaryVersionAgentKind {
+  return isAgentBinaryKind(value) || value === 'antigravity';
+}
+
+async function probeAntigravityVersion(): Promise<AgentBinaryVersionResult> {
+  const binaryPath = resolveAntigravityBinaryPath();
+  if (!binaryPath) {
+    return {
+      kind: 'antigravity',
+      binaryPath: null,
+      version: null,
+      latestVersion: null,
+      updateAvailable: false,
+      latestCheckFailed: false,
+      error: 'binary_not_ready',
+    };
+  }
+  try {
+    const version = await readBinaryVersionOutput(binaryPath);
+    return {
+      kind: 'antigravity',
+      binaryPath,
+      version,
+      latestVersion: null,
+      updateAvailable: false,
+      latestCheckFailed: false,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    log.warn(`antigravity --version failed: ${message}`);
+    return {
+      kind: 'antigravity',
+      binaryPath,
+      version: null,
+      latestVersion: null,
+      updateAvailable: false,
+      latestCheckFailed: false,
+      error: message,
+    };
+  }
+}
+
 function resolveBinaryPath(kind: AgentBinaryKind): string | null {
   const ready = getReadyBinaryPath(kind);
   if (ready) return ready;
@@ -171,10 +216,15 @@ export function registerMakerBinaryVersionIpc(): void {
       // update CDN. Device-link reuses this handler with a synthetic event after
       // its own allowlist, so that path keeps the remote version read.
       if (!isDeviceLinkInvoke()) assertTrustedAppRendererEvent(event);
-      if (!isAgentBinaryKind(agentKind)) {
-        throwIpcError('INVALID_PARAMS', 'agentKind required (claude-code | codex | pi)');
+      if (!isBinaryVersionAgentKind(agentKind)) {
+        throwIpcError('INVALID_PARAMS', 'agentKind required (claude-code | codex | pi | antigravity)');
       }
       const { checkLatest } = parseOptions(rawOptions);
+
+      // Antigravity (`agy`) is an external user-installed CLI, never distributed via Cindy's CDN manifest.
+      if (agentKind === 'antigravity') {
+        return probeAntigravityVersion();
+      }
 
       // The plain call never waits on the network, so About shows the local
       // version immediately even offline; the online comparison is a second call.

@@ -69,7 +69,7 @@ export function availableModelInterfaces(
   const bindings: ModelInterfaceBinding[] = match?.route.interfaces ?? profiles
     .filter(profile => profileMatches(profile, presetId, modelId, baseUrl))
     .map(profile => ({ profileId: profile.id }));
-  const order = match?.route.preferredInterfaces?.[agent];
+  const order = agent === 'antigravity' ? undefined : match?.route.preferredInterfaces?.[agent];
   const candidates = bindings.flatMap(binding => {
     const profile = profiles.find(p => p.id === binding.profileId);
     if (!profile || binding.retired || !profileMatches(profile, presetId, modelId, baseUrl, !!match?.route.interfaces) ||
@@ -84,7 +84,7 @@ export function availableModelInterfaces(
         ...(profile.requestPath ? { requestPath: profile.requestPath } : {}) },
       defaults: mergeModelMetadata(match?.route.defaults, profile.defaults, binding.defaults),
       compatibility: binding.compatibility ?? profile.compatibility ?? [],
-      preferred: order ? order.includes(profile.id) : !!profile.defaultFor?.includes(agent),
+      preferred: order ? order.includes(profile.id) : (agent !== 'antigravity' && !!profile.defaultFor?.includes(agent)),
       ...(match?.entry.nativeApis !== undefined ? { nativeApis: match.entry.nativeApis } : {}),
     }];
   });
@@ -96,7 +96,7 @@ export function availableModelInterfaces(
 
 export function providerInterfaceDefaultRoute(presetId: string, agent: AgentKind, baseUrl: string, registry: ModelRegistry = bundledRegistry) {
   const profile = (registry.interfaceProfiles ?? []).find(p => p.providerId === presetId &&
-    !p.retired && !p.modelIds && p.defaultFor?.includes(agent) &&
+    !p.retired && !p.modelIds && agent !== 'antigravity' && p.defaultFor?.includes(agent) &&
     [...p.inputBaseUrls, p.baseUrl].some(input => clean(input) === clean(baseUrl)));
   const wireProtocol = profile && providerWireProtocolForApi(profile.api);
   return profile && wireProtocol ? { baseUrl: profile.baseUrl, wireProtocol } : undefined;

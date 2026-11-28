@@ -17,6 +17,11 @@ const { readCustomProviderHeadersForMutation, removeCustomProviderHeaders, store
 
 
 
+/**
+ * Intentionally 3-way: custom HTTP providers only support `claude-code`, `codex`, and `pi`
+ * (aligned with `custom-provider-store.ts`). Builtin local stdio agents such as `antigravity`
+ * (`agy acp`) do not have custom HTTP provider runtimes or encrypted HTTP header secrets.
+ */
 const CUSTOM_PROVIDER_RUNTIME_AGENTS: readonly AgentKind[] = [
   'claude-code',
   'codex',

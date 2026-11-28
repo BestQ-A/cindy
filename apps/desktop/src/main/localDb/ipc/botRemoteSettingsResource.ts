@@ -131,7 +131,7 @@ export function createBotRemoteSettingsResource(deps: BotRemoteSettingsDeps) {
       form('memory', [{ id: 'memory', kind: 'toggle', label: copy.memoryEnabled }, { id: 'userContext', kind: 'multiline', label: copy.userContext }], { memory: settings.memory, userContext: settings.userContext }),
       form('permissions', [{ id: 'permissions', kind: 'select', label: copy.permissions, options: ['ask', 'auto', 'trusted'].map(value => ({ value, label: copy[value as 'ask' | 'auto' | 'trusted'] })) }], { permissions: settings.permissions }),
       form('models', [{ id: 'followsDefault', label: copy.followsDefault, kind: 'toggle' }, { id: 'modelChain', label: copy.models, kind: 'multiline' }],
-        { followsDefault: settings.followsDefault, modelChain: serializeModelRoutes(settings.modelChain) }),
+        { followsDefault: settings.followsDefault, modelChain: serializeModelRoutes(settings.modelChain as Parameters<typeof serializeModelRoutes>[0]) }),
       ...(settings.projectMode ? [] : [{ id: 'connections', primitive: 'markdown' as const, fallbackMarkdown: [...settings.skills, ...settings.connections, ...settings.toolsets].join('\n') }]),
       // The teammate project's automations (`settings:<id>/automations`), as on the desktop settings page.
       ...(settings.projectMode ? [{ id: 'automations', primitive: 'list', fallbackMarkdown: '',
@@ -226,7 +226,7 @@ export function createBotRemoteSettingsResource(deps: BotRemoteSettingsDeps) {
         let value: unknown;
         try { value = JSON.parse(string('modelChain')); } catch { throwIpcError('INVALID_PARAMS', 'Invalid model chain'); }
         chain = normalizeBotModelChain(value);
-        if (!Array.isArray(value) || !chain.length || chain.length !== value.length || value.some(route => !['claude', 'codex', 'pi'].includes(route?.harness))) throwIpcError('INVALID_PARAMS', 'Invalid model chain');
+        if (!Array.isArray(value) || !chain.length || chain.length !== value.length || value.some(route => !['claude', 'codex', 'pi', 'antigravity'].includes(route?.harness))) throwIpcError('INVALID_PARAMS', 'Invalid model chain');
       }
       // The retired task model fields (`taskFollowsPrimary`, `taskModel`) of an older controller are
       // accepted and ignored; sent alone they change nothing and are refused as an empty change.

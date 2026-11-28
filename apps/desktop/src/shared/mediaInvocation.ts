@@ -94,8 +94,8 @@ export interface ResolvedMediaInvocationGuide {
 /** Local execution state, never supplied by the protocol Guide. */
 export type MediaInvocationBinding =
   | { providerId: string; executor: 'gateway' | 'provider-image' }
-  | { providerId: string; executor: 'provider-http'; connectionRevision: string; sourceAgent: 'claude-code' | 'codex' | 'pi'; guideSource: 'custom' | 'official' }
-  | { providerId: string; executor: 'provider-video'; connectionRevision: string; videoProtocol?: ProviderVideoApi; sourceAgent?: 'claude-code' | 'codex' | 'pi' };
+  | { providerId: string; executor: 'provider-http'; connectionRevision: string; sourceAgent: 'claude-code' | 'codex' | 'pi' | 'antigravity'; guideSource: 'custom' | 'official' }
+  | { providerId: string; executor: 'provider-video'; connectionRevision: string; videoProtocol?: ProviderVideoApi; sourceAgent?: 'claude-code' | 'codex' | 'pi' | 'antigravity' };
 
 /** Persisted operation snapshot plus the independently selected local binding. */
 export type PreparedMediaInvocationGuide = Omit<MediaInvocationGuide, 'operations'> &
@@ -609,7 +609,7 @@ export function parsePreparedMediaInvocationGuide(
   if (binding.videoProtocol !== undefined && !isProviderVideoApi(binding.videoProtocol)) {
     return fail('guide.binding.videoProtocol must be supported');
   }
-  if (binding.sourceAgent !== undefined && !['claude-code', 'codex', 'pi'].includes(binding.sourceAgent as string))
+  if (binding.sourceAgent !== undefined && !['claude-code', 'codex', 'pi', 'antigravity'].includes(binding.sourceAgent as string))
     return fail('guide.binding.sourceAgent must be supported');
   if (binding.executor === 'provider-http' &&
       (binding.sourceAgent === undefined || !['custom', 'official'].includes(binding.guideSource as string)))

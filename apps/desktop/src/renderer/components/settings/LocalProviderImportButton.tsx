@@ -257,7 +257,9 @@ export function LocalProviderImportButton({ onImported }: { onImported: (ids: st
                             ? 'Claude Code'
                             : e.agent === 'codex'
                               ? 'Codex'
-                              : 'Pi'}{' '}
+                              : e.agent === 'antigravity'
+                                ? 'Antigravity'
+                                : 'Pi'}{' '}
                           · {e.baseUrl || t('settings.providers.import.local.missingUrl')}
                         </p>
                       ))}

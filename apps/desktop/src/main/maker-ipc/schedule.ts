@@ -545,6 +545,7 @@ export function registerScheduleHandlers(getMaker?: () => Maker | null): void {
     const requestedAgentKind: AgentKind | undefined = body.agentKind === 'codex'
       || body.agentKind === 'claude-code'
       || body.agentKind === 'pi'
+      || body.agentKind === 'antigravity'
       ? body.agentKind
       : undefined;
     const targetSessionId = typeof body.targetSessionId === 'string' && body.targetSessionId.trim()

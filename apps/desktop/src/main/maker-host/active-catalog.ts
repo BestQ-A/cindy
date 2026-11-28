@@ -234,7 +234,7 @@ export interface XdGatewayModelInfo {
   /**
    * 新对话默认种子的 agent 标记(服务端 /models 下发的 newSessionDefault)。
    */
-  newSessionDefault?: ('claude-code' | 'codex' | 'pi')[];
+  newSessionDefault?: ('claude-code' | 'codex' | 'pi' | 'antigravity')[];
   /** 展示图标 id(AI Gateway 设定;缺省 / 未知值渲染层回落来源供应商标)。 */
   icon?: string;
   modalities?: { input: string[]; output: string[] };
@@ -282,6 +282,12 @@ let xdCodexAnthropicBridgeModelIds = new Set<string>();
  * 不补入 SDK 没返回的型号(2026-09-27 起)。
  */
 let anthropicModels: CatalogModel[] = [];
+
+/**
+ * Google Antigravity (`agy acp`) 动态发现模型快照。
+ * 由 `maker-host/antigravity-host.ts` 从磁盘缓存加载或实时 ACP 探测写入。
+ */
+let discoveredAntigravity: CatalogModel[] = [];
 
 /**
  * 用户本地目录 override(model-catalog-override-store 读入的已清洗快照)。
@@ -698,9 +704,9 @@ function modelRegistryMetaFields(
   agent: AgentKind,
   modelId: string,
 ): RegistryMetaFields | undefined {
-  // 模型 registry 的路由与 perAgent 覆盖只按 claude-code / codex 建键;Pi 是动态 BYOM,
+  // 模型 registry 的路由与 perAgent 覆盖只按 claude-code / codex 建键;Pi / Antigravity
   // 无 registry per-agent 覆盖,按 agent 无关处理(取条目基线元数据)。
-  const registryAgent = agent === 'pi' ? undefined : agent;
+  const registryAgent = agent === 'pi' || agent === 'antigravity' ? undefined : agent;
   const catalog = base ?? BUNDLED_CATALOG;
   const matched = findModelRegistryRoute(catalog.modelRegistry, providerId, modelId, registryAgent);
   if (!matched) return undefined;
@@ -988,9 +994,14 @@ function materializeXaiAccountModels(
     const registry = modelRegistryMetaFields('xai', agent, entry.id);
     // The server catalog may predate a client-known variant. Its bundled visibility
     // remains a sparse fallback; explicit server and later user choices still win.
-    const bundledEntry = findModelRegistryRoute(BUNDLED_CATALOG.modelRegistry, 'xai', entry.id,
-      agent === 'pi' ? undefined : agent)?.entry;
-    const bundledDefaultEnabled = (agent === 'pi' ? undefined : bundledEntry?.perAgent?.[agent]?.defaultEnabled)
+    const xaiRegistryAgent = agent === 'pi' || agent === 'antigravity' ? undefined : agent;
+    const bundledEntry = findModelRegistryRoute(
+      BUNDLED_CATALOG.modelRegistry,
+      'xai',
+      entry.id,
+      xaiRegistryAgent,
+    )?.entry;
+    const bundledDefaultEnabled = (xaiRegistryAgent ? bundledEntry?.perAgent?.[xaiRegistryAgent]?.defaultEnabled : undefined)
       ?? bundledEntry?.defaultEnabled;
     const { efforts, defaultEffort } = resolveXaiAccountCapabilities(
       entry,
@@ -1527,6 +1538,15 @@ function computeMerged(codexModels: readonly CatalogModel[] = discoveredCodex, c
         },
       };
     }
+    if (providerCatalogId(p) === 'antigravity') {
+      return {
+        ...p,
+        models: {
+          ...p.models,
+          antigravity: [...discoveredAntigravity],
+        },
+      };
+    }
     return p;
   });
 
@@ -1597,7 +1617,9 @@ function computeMerged(codexModels: readonly CatalogModel[] = discoveredCodex, c
             ? 'anthropic-messages'
             : agent === 'codex'
               ? 'openai-responses'
-              : piApi;
+              : agent === 'pi'
+                ? piApi
+                : undefined;
         const outboundApi = agent === 'pi' ? piApi : (ov.wireProtocol ?? harnessApi);
         const compatible = Boolean(
           outboundApi && harnessApi &&
@@ -1790,7 +1812,7 @@ function computeMerged(codexModels: readonly CatalogModel[] = discoveredCodex, c
               b.modelRegistry,
               metadataProviderId,
               model.id,
-              agent === 'pi' ? undefined : (agent as RootAgentKind),
+              agent === 'pi' || agent === 'antigravity' ? undefined : (agent as RootAgentKind),
             )?.entry.modelRef ??
             (provider.id === MANAGED_OLLAMA_PROVIDER_ID
               ? effectiveLocalModels?.models.find((local) =>
@@ -1936,7 +1958,7 @@ function computeMerged(codexModels: readonly CatalogModel[] = discoveredCodex, c
           ? model.id.replace(/^chatgpt\//, '') : model.id;
         const matched = findModelRegistryRoute(
           b.modelRegistry, metadataProviderId, rootId,
-          agent === 'pi' ? undefined : agent as RootAgentKind,
+          agent === 'pi' || agent === 'antigravity' ? undefined : agent as RootAgentKind,
         );
         const identity = matched?.entry.modelRef ?? findBaseModel(b.modelRegistry, rootId)?.id;
         // Known public identities take precedence, including other vendors using
@@ -1956,8 +1978,13 @@ function computeMerged(codexModels: readonly CatalogModel[] = discoveredCodex, c
         // separate from public model capacity. Other OpenAI connections retain
         // the daily fallback. Pi follows the subscription Codex budget; route
         // defaults and baseModels may contain capacity rather than a working budget.
-        const declaredWindow = isOpenAiSubscriptionProvider(provider)
-          ? matched?.entry.perAgent?.[agent === 'pi' ? 'codex' : agent as RootAgentKind]?.contextWindow
+        const openAiPerAgentKey = agent === 'pi'
+          ? 'codex'
+          : agent === 'antigravity'
+            ? null
+            : (agent as RootAgentKind);
+        const declaredWindow = isOpenAiSubscriptionProvider(provider) && openAiPerAgentKey
+          ? matched?.entry.perAgent?.[openAiPerAgentKey]?.contextWindow
           : undefined;
         const contextWindow = Math.min(model.contextWindow, declaredWindow ?? 272_000);
         if (contextWindow === model.contextWindow) return model;
@@ -2501,4 +2528,23 @@ export function setActiveCatalogChangedListener(
 export function setAnthropicDiscoveredModels(models: CatalogModel[]): void {
   anthropicModels = [...models];
   markChanged();
+}
+
+/**
+ * 注入 Google Antigravity (`agy acp`) 动态发现模型列表。
+ * 变更后立即失效合并缓存并通知目录监听器刷新能力与视图。
+ */
+export function setDiscoveredAntigravityModels(models: CatalogModel[]): void {
+  discoveredAntigravity = [...models];
+  markChanged();
+}
+
+export function clearAntigravityDiscoveredModels(): void {
+  if (discoveredAntigravity.length === 0) return;
+  discoveredAntigravity = [];
+  markChanged();
+}
+
+export function hasAntigravityDiscoveredModels(): boolean {
+  return discoveredAntigravity.length > 0;
 }

@@ -242,7 +242,7 @@ function sanitizeEntry(raw: unknown): ModelCatalogOverrideEntry | null {
       if (
         !Array.isArray(v) ||
         v.length === 0 ||
-        v.some((a) => a !== 'claude-code' && a !== 'codex' && a !== 'pi') ||
+        v.some((a) => a !== 'claude-code' && a !== 'codex' && a !== 'pi' && a !== 'antigravity') ||
         new Set(v).size !== v.length
       )
         return null;
@@ -255,7 +255,7 @@ function sanitizeEntry(raw: unknown): ModelCatalogOverrideEntry | null {
       if (!isPlainObject(v)) return null;
       const perAgent: ModelCatalogOverrideEntry['perAgent'] = {};
       for (const [agent, fields] of Object.entries(v)) {
-        if (agent !== 'claude-code' && agent !== 'codex' && agent !== 'pi') return null;
+        if (agent !== 'claude-code' && agent !== 'codex' && agent !== 'pi' && agent !== 'antigravity') return null;
         const sanitized = sanitizeFields(fields, 'perAgent');
         if (!sanitized) return null;
         perAgent[agent] = sanitized;
@@ -419,7 +419,7 @@ function entryMembershipAgents(
   const policy = MODEL_PLANE_POLICIES.get(providerId);
   if (!policy) return [];
   return (
-    entry.agents?.filter((agent): agent is RootAgentKind => agent !== 'pi') ?? [
+    entry.agents?.filter((agent): agent is RootAgentKind => agent !== 'pi' && agent !== 'antigravity') ?? [
       ...new Set([...policy.roots, ...policy.membershipGatedBridges]),
     ]
   );
@@ -620,7 +620,7 @@ export function hasLocalContextWindowOverride(
     const entry = overrides[section][`${encodeURIComponent(providerId)}:${modelId}`];
     return (
       entry &&
-      (section === 'patches' || agent === 'pi'
+      (section === 'patches' || agent === 'pi' || agent === 'antigravity'
         ? (!entry.agents || entry.agents.includes(agent))
         : entryMembershipAgents(entry, policyProviderId).includes(agent)) &&
       effectiveFields(entry, agent).contextWindow !== undefined

@@ -573,7 +573,7 @@ export function ScheduleFormDialog({
     ?? (selectedTemplate?.providerId?.trim() ? selectedTemplate.agentKind : undefined);
   const preferredDefaultAgent = selectedTemplate?.agentKind ?? form.agentKind;
   const defaultAgents = useMemo(() => (requiredDefaultAgent ? [requiredDefaultAgent]
-    : [preferredDefaultAgent, ...(['claude-code', 'codex', 'pi'] as const).filter((agent) => agent !== preferredDefaultAgent)])
+    : [preferredDefaultAgent, ...(['claude-code', 'codex', 'pi', 'antigravity'] as const).filter((agent) => agent !== preferredDefaultAgent)])
     .filter((agent) => !agentsLoaded || availableVendors.has(agent === 'claude-code' ? 'cc' : agent)),
   [requiredDefaultAgent, preferredDefaultAgent, agentsLoaded, availableVendors]);
   const claudeDefaultCaps = useAgentCapabilities(resolvesImplicitDefault && form.agentKind !== 'claude-code'
@@ -582,8 +582,10 @@ export function ScheduleFormDialog({
     && defaultAgents.includes('codex') ? 'codex' : null);
   const piDefaultCaps = useAgentCapabilities(resolvesImplicitDefault && form.agentKind !== 'pi'
     && defaultAgents.includes('pi') ? 'pi' : null);
+  const antigravityDefaultCaps = useAgentCapabilities(resolvesImplicitDefault && form.agentKind !== 'antigravity'
+    && defaultAgents.includes('antigravity') ? 'antigravity' : null);
   const defaultCapabilitiesLoading = resolvesImplicitDefault && (caps.loading
-    || claudeDefaultCaps.loading || codexDefaultCaps.loading || piDefaultCaps.loading);
+    || claudeDefaultCaps.loading || codexDefaultCaps.loading || piDefaultCaps.loading || antigravityDefaultCaps.loading);
 
   useEffect(() => {
     if (!resolvesImplicitDefault || defaultCapabilitiesLoading || providersLoading || (!agentsLoaded && agentsLoading)) return;
@@ -597,7 +599,8 @@ export function ScheduleFormDialog({
       // Keep catalog validation and let the host enforce runtime availability.
       const capability = agent === form.agentKind ? caps.capabilities
         : agent === 'claude-code' ? claudeDefaultCaps.capabilities
-          : agent === 'codex' ? codexDefaultCaps.capabilities : piDefaultCaps.capabilities;
+          : agent === 'codex' ? codexDefaultCaps.capabilities
+            : agent === 'antigravity' ? antigravityDefaultCaps.capabilities : piDefaultCaps.capabilities;
       // Filter before resolving history AND recommendation fallback; rejecting
       // only the first result would strand a usable second model in the catalog.
       const candidates = providers.map((provider) => ({ ...provider,
@@ -618,7 +621,7 @@ export function ScheduleFormDialog({
     if (form.effort) setField('effort', '');
   }, [resolvesImplicitDefault, defaultCapabilitiesLoading, defaultAgents, selectedTemplate, initialValues,
     providersLoading, agentsLoaded, agentsLoading, providers, modelVisibilityVersion,
-    caps.capabilities, claudeDefaultCaps.capabilities, codexDefaultCaps.capabilities, piDefaultCaps.capabilities,
+    caps.capabilities, claudeDefaultCaps.capabilities, codexDefaultCaps.capabilities, piDefaultCaps.capabilities, antigravityDefaultCaps.capabilities,
     form.agentKind, form.model, form.providerId, form.effort, setField]);
 
   const modelUnavailable = !isScriptMode && modelCatalogReady && (

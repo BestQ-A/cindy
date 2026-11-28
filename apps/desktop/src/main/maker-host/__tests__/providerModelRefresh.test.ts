@@ -16,6 +16,7 @@ function deps(
     refreshOpenAiMedia: vi.fn(async () => true),
     refreshXai: vi.fn(async () => true),
     refreshXaiMedia: vi.fn(async () => true),
+    refreshAntigravity: vi.fn(async () => true),
     ...overrides,
   };
 }
@@ -26,6 +27,7 @@ describe('refreshBuiltinProviderModels', () => {
     ['anthropic', 'refreshAnthropic'],
     ['openai', 'refreshOpenAi'],
     ['xai', 'refreshXai'],
+    ['antigravity', 'refreshAntigravity'],
   ] as const)('dispatches %s to its existing refresh source', async (providerId, method) => {
     const d = deps();
     await refreshBuiltinProviderModels(providerId, d);

@@ -124,3 +124,26 @@ export function createPiModelResolvers(ports: EngineModelResolverPorts): PiModel
     },
   };
 }
+
+export type AntigravityModelResolvers = Required<Pick<AgentDeps, 'resolveModelContextLimit' | 'resolveModelCompactionPct'>>;
+
+/** Antigravity resolves against the active catalog with the plain route resolver. */
+export function createAntigravityModelResolvers(
+  ports: EngineModelResolverPorts,
+): AntigravityModelResolvers {
+  const { getCatalog, resolveContextProviderId } = ports;
+  return {
+    resolveModelContextLimit: (providerId, modelId) => {
+      const catalog = getCatalog();
+      const source = resolveContextProviderId(catalog, 'antigravity', providerId, modelId);
+      return source
+        ? readModelContextLimit('antigravity', source, modelId)
+          ?? resolveModelDefaultContextWindow(catalog, 'antigravity', source, modelId)
+        : null;
+    },
+    resolveModelCompactionPct: (providerId, modelId) => {
+      const source = resolveContextProviderId(getCatalog(), 'antigravity', providerId, modelId);
+      return resolveModelCompactionPct(getCatalog(), 'antigravity', source, modelId);
+    },
+  };
+}

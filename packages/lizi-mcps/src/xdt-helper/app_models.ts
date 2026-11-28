@@ -40,7 +40,7 @@ export const providerConnectionChange = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('setModels'), providerId: id, agent, models: z.array(connectionModel).max(2000), interruptCodex }),
   z.strictObject({ action: z.literal('test'), providerId: id, agent }),
 ]);
-const target = z.strictObject({ providerId: id, agent: z.enum(['claude-code', 'codex', 'pi']), modelId: id });
+const target = z.strictObject({ providerId: id, agent: z.enum(['claude-code', 'codex', 'pi', 'antigravity']), modelId: id });
 const guideEvidence = z.strictObject({ kind: z.enum(['documentation', 'curl', 'prompt']) });
 export const mediaGuideChange = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('get'), source: z.enum(['auto', 'official']).optional() }),

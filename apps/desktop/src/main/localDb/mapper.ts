@@ -58,6 +58,7 @@ import type {
 // 子路径只加载这一份无依赖的格式校验，不引入引擎。
 import { normalizeScheduleWebhookSource, type ScheduleWebhookSource } from '@cindy/maker-scheduler/webhook-formats';
 import { normalizeSessionSource } from '../../shared/sessionSource.js';
+import type { DbAgentKind } from '../../shared/agentKindConversion.js';
 import type { SessionSource } from '../../shared/sessionSource.js';
 import { normalizeWorkingDirForStorage } from '../../shared/workingDir.js';
 import { isSyntheticTriggerText } from '../../shared/interruptedTurn.js';
@@ -103,10 +104,23 @@ type ProjectAutomationConsentInsert = typeof projectAutomationConsents.$inferIns
 type ScheduleRunRow = typeof scheduleRuns.$inferSelect;
 type ScheduleRunInsert = typeof scheduleRuns.$inferInsert;
 
-type SessionRuntimeFields = Pick<Session, 'id' | 'agentKind' | 'model' | 'providerId' | 'effort' | 'fastMode'> & {
+type SessionRuntimeFields = Omit<
+  Pick<Session, 'id' | 'agentKind' | 'model' | 'providerId' | 'effort' | 'fastMode'>,
+  'agentKind'
+> & {
+  agentKind: DbAgentKind;
   scheduledModelBaseline?: string | null;
 };
-type SessionRuntimeProjector = (session: SessionRuntimeFields) => Partial<Session>;
+type SessionRuntimeProjector = (
+  session: SessionRuntimeFields,
+) => Partial<
+  Omit<Session, 'agentKind' | 'runtimeBaseline' | 'runtimeEffective' | 'runtimePending'>
+> & {
+  agentKind?: DbAgentKind;
+  runtimeBaseline?: unknown;
+  runtimeEffective?: unknown;
+  runtimePending?: unknown;
+};
 let sessionRuntimeProjector: SessionRuntimeProjector | null = null;
 
 export function setSessionRuntimeProjector(projector: SessionRuntimeProjector | null): void {
@@ -115,7 +129,7 @@ export function setSessionRuntimeProjector(projector: SessionRuntimeProjector | 
 
 /** Full reads and committed route patches must publish the same runtime snapshot. */
 export function projectSessionRuntimeFields(session: SessionRuntimeFields): Partial<Session> {
-  return sessionRuntimeProjector?.(session) ?? {};
+  return (sessionRuntimeProjector?.(session) ?? {}) as Partial<Session>;
 }
 
 /**
@@ -391,7 +405,7 @@ export function messageToCamel(row: MessageRow): Message {
     content: projectMcpAppHistory(content, agentMeta?.mcpApp === true),
     toolUseId: row.toolUseId,
     agentMeta,
-    agentKind: (row.agentKind as 'cc' | 'codex' | 'pi' | null) ?? null,
+    agentKind: ((row.agentKind as DbAgentKind | null) ?? null) as Message['agentKind'],
     createdAt: new Date(row.createdAt).toISOString(),
   };
 }
@@ -426,7 +440,7 @@ export function sessionCreateToRow(
         permissionMode?: string;
         fastMode?: boolean | 'ultrafast';
         planModeEnabled?: boolean;
-        agentKind?: AgentKind;
+        agentKind?: DbAgentKind;
         orcaRole?: OrcaRole | null;
         parentSessionId?: string | null;
         forkedAtMessageId?: string | null;
@@ -573,7 +587,7 @@ export function messageCreateToRow(
     content: unknown;
     toolUseId?: string;
     agentMeta?: AgentMeta | null;
-    agentKind?: 'cc' | 'codex' | 'pi' | null;
+    agentKind?: 'cc' | 'codex' | 'pi' | 'antigravity' | null;
     createdAt?: number;
   },
   now: number,

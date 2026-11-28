@@ -263,4 +263,23 @@ describe('auxiliary model settings IPC helpers', () => {
       modelId: 'old-model',
     });
   });
+
+  it('labels persisted antigravity catalog pins as Antigravity instead of Claude Code', () => {
+    const antigravityPin = 'cat:antigravity:antigravity:gemini-3-pro';
+    const options = buildAuxiliaryModelOptions({
+      settings: { models: [antigravityPin] },
+      catalog: catalog(),
+      overrides: { disabledModels: {}, disabledProviders: {} },
+      hasCredential: () => true,
+    });
+
+    expect(options.find((option) => option.id === antigravityPin)).toMatchObject({
+      available: false,
+      providerId: 'antigravity',
+      agentKind: 'antigravity',
+      modelId: 'gemini-3-pro',
+      agentSuffix: 'Antigravity',
+      label: 'Antigravity · gemini-3-pro · antigravity',
+    });
+  });
 });

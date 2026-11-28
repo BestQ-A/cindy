@@ -63,6 +63,15 @@ describe('portable teammate editors', () => {
     await f.send(await f.resource('create'), input);
     expect(f.deps.create).toHaveBeenCalledWith(expect.objectContaining({ capabilities: { modelChainOverride: [route] } }));
     expect(f.deps.update).not.toHaveBeenCalled();
+    const antigravityRoute = { harness: 'antigravity', model: 'gemini-3-pro', providerId: 'antigravity', effort: 'high', fastMode: false };
+    await f.send(await f.resource('create'), {
+      ...input,
+      requestId: 'antigravity-intent-1234',
+      modelChain: JSON.stringify([antigravityRoute]),
+    });
+    expect(f.deps.create).toHaveBeenLastCalledWith(
+      expect.objectContaining({ capabilities: { modelChainOverride: [antigravityRoute] } }),
+    );
     await expect(f.send(await f.resource('create'), { ...input, modelChain: '[]' })).rejects.toThrow();
     await expect(f.send(await f.resource('create'), { ...input, modelChain: JSON.stringify([route, route]) })).rejects.toThrow();
   });

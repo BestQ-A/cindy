@@ -383,7 +383,9 @@ export function ProviderImportDialog({ importId, onClose, onDone }: ProviderImpo
                       ? 'Claude Code'
                       : runtime.agent === 'codex'
                         ? 'Codex'
-                        : 'Pi'}{' '}
+                        : runtime.agent === 'antigravity'
+                          ? 'Antigravity'
+                          : 'Pi'}{' '}
                     · {runtime.protocol}
                   </div>
                   <div className="break-all text-[var(--text-secondary)]">{runtime.baseUrl}</div>
@@ -582,7 +584,7 @@ export function ProviderImportBatchDialog({ importIds, onClose, onDone }: {
             {(row.preview.action === 'replace-key' || row.preview.action === 'update') && <p>{t('settings.providers.import.keyOnly')}</p>}
             {row.preview.kind === 'builtin' && <p>{t('settings.providers.import.keyIncluded')}</p>}
             {row.preview.runtimes.map(runtime => <div key={runtime.agent} className="break-words text-[var(--text-secondary)]">
-              <p>{runtime.agent === 'claude-code' ? 'Claude Code' : runtime.agent === 'codex' ? 'Codex' : 'Pi'} · {runtime.protocol} · {runtime.willFetchModels ? t('settings.providers.import.fetchAfterConfirm') : t('settings.providers.import.modelCount', { count: runtime.modelCount })}</p>
+              <p>{runtime.agent === 'claude-code' ? 'Claude Code' : runtime.agent === 'codex' ? 'Codex' : runtime.agent === 'antigravity' ? 'Antigravity' : 'Pi'} · {runtime.protocol} · {runtime.willFetchModels ? t('settings.providers.import.fetchAfterConfirm') : t('settings.providers.import.modelCount', { count: runtime.modelCount })}</p>
               <p className="break-all">{runtime.baseUrl}</p>
               {runtime.modelsUrl && <p className="break-all">{runtime.modelsUrl}</p>}
               {runtime.hasApiKey && <p>{t('settings.providers.import.keyIncluded')}</p>}

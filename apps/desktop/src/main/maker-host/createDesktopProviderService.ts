@@ -110,6 +110,11 @@ import {
   loadXaiModelsFromDiskCache,
   refreshXaiModelsFromHttp,
 } from './model-discovery/xai.js';
+import {
+  clearAntigravityHostState,
+  hasAntigravityConnection,
+  loadAntigravityModelsFromDiskCache,
+} from './antigravity-host.js';
 import { createProviderService, type ProviderService } from './provider-service.js';
 import { copyProviderDisableOverrides, readModelDisableOverrides, setProviderDisabled } from './model-disable-store.js';
 import { listCustomProvidersWithSecureHeaders } from './custom-provider-header-secrets.js';
@@ -317,6 +322,7 @@ function handleProviderSecretsCleared(): void {
   clearDiscoveredProviderModels();
   clearXaiDiscoveredModels();
   clearXaiMediaModels();
+  clearAntigravityHostState();
   notifyOpenAiMediaCredentialChanged();
 }
 
@@ -419,6 +425,7 @@ export function ensureActiveCatalogLoaded(): Promise<Catalog> {
         // xAI 账号成员同样先恢复当前 owner 的成功 LKG，再后台读官方账号清单。
         // 无 LKG / 刷新失败时 active-catalog 才继续使用 server Catalog → bundled 救急。
         await loadXaiModelsFromDiskCache();
+        await loadAntigravityModelsFromDiskCache();
         void refreshXaiModelsFromHttp();
         void refreshOpenAiMediaModels();
         activeLoaded = true;
@@ -1036,6 +1043,7 @@ export function getDesktopProviderService(options: { allowSideEffects?: boolean 
       // only reflects a Cindy OAuth binding (or the explicit legacy migration above);
       // reading the provider list must never auto-claim an arbitrary local token.
       xai: () => hasGrokOAuthLogin(),
+      antigravity: (opts) => hasAntigravityConnection(opts),
     },
     // 通用 OAuth 供应商（目录 auth.oauth 描述符驱动）：连接态 = 本机凭证 blob 是否存在。
     genericOAuthConnected: (providerId) => hasGenericOAuthLogin(storedCustomProviderId(providerId)),

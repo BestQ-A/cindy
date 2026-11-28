@@ -307,7 +307,7 @@ export function createRemoteBotSettingsTarget(input: RemoteBotSettingsInput) {
     useHiddenVendors() {
       const { availableVendors, loaded } = useAvailableAgents(deviceId);
       return useMemo<MakerVendor[]>(
-        () => (loaded ? (['cc', 'codex', 'pi'] as const).filter((item) => !availableVendors.has(item)) : []),
+        () => (loaded ? (['cc', 'codex', 'pi', 'antigravity'] as const).filter((item) => !availableVendors.has(item)) : []),
         [loaded, availableVendors],
       );
     },

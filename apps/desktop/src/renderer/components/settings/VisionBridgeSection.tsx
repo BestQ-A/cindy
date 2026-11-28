@@ -167,7 +167,7 @@ export function VisionBridgeSection() {
   const targetRows = useMemo<TargetRow[]>(() => {
     const seen = new Set<string>();
     const rows: TargetRow[] = [];
-    for (const agent of ['claude-code', 'codex', 'pi'] as const) {
+    for (const agent of ['claude-code', 'codex', 'pi', 'antigravity'] as const) {
       for (const m of deriveModelsFromProviders(providers, agent, { admissionFiltered: true })) {
         if (seen.has(m.id)) continue;
         seen.add(m.id);

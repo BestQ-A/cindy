@@ -136,7 +136,7 @@ import type { IpcHandlerRegistry } from './ipcHandlerRegistry.js';
 
 const log = createLogger('maker-ipc:provider');
 
-const VALID_AGENTS: readonly string[] = ['claude-code', 'codex', 'pi'];
+const VALID_AGENTS: readonly string[] = ['claude-code', 'codex', 'pi', 'antigravity'];
 const VALID_ADHOC_AUTH_METHODS: readonly string[] = ['apiKey', 'oauth', 'none'];
 const PROVIDER_OAUTH_OWNER_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 type RuntimeKeys = Partial<Record<AgentKind, string>>;
@@ -278,9 +278,10 @@ function oauthDescriptorSignature(config: CustomProviderConfig | null): string |
       });
 }
 
+/** Intentionally 3-way: OAuth custom providers only support the HTTP custom-provider runtimes. */
 function oauthRuntimeEndpointSignature(config: CustomProviderConfig | null): string | null {
   if (config?.auth?.method !== 'oauth') return null;
-  return JSON.stringify((['claude-code', 'codex', 'pi'] as const).map((agent) => {
+  return JSON.stringify(CUSTOM_PROVIDER_RUNTIME_AGENTS.map((agent) => {
     const runtime = config.runtimes?.[agent];
     return { agent, baseUrl: runtime?.baseUrl ?? null, modelsUrl: runtime?.modelsUrl ?? null };
   }));

@@ -105,7 +105,7 @@ const LOCAL_WORKER_MODEL_MEMORY = {
 
 export interface CreateWorkerForm {
   role: string;
-  agent: 'claude-code' | 'codex' | 'pi';
+  agent: 'claude-code' | 'codex' | 'pi' | 'antigravity';
   model: string;
   effort?: Effort;
   fast?: boolean | 'ultrafast';
@@ -231,7 +231,7 @@ export function CreateWorkerPopover({
     memory: 'host' | 'controller' | 'none';
   } | null>(null);
   const [remoteRolesRequest, setRemoteRolesRequest] = useState(0);
-  const [agent, setAgent] = useState<'claude-code' | 'codex' | 'pi'>('codex');
+  const [agent, setAgent] = useState<'claude-code' | 'codex' | 'pi' | 'antigravity'>('codex');
   const [model, setModel] = useState(DEFAULT_WORKER_CREATION_PREFS.codex.model);
   const [modelPickerOpenRequest, setModelPickerOpenRequest] = useState(0);
   const modelPickerRequestSequence = useRef(0);
@@ -281,6 +281,7 @@ export function CreateWorkerPopover({
   const ccCaps = useAgentCapabilities('claude-code', catalogDeviceId);
   const codexCaps = useAgentCapabilities('codex', catalogDeviceId);
   const piCaps = useAgentCapabilities('pi', catalogDeviceId);
+  const antigravityCaps = useAgentCapabilities('antigravity', catalogDeviceId);
   const pickerAgents = useModelPickerAgents(agent, catalogDeviceId);
   const localProviders = useProviders();
   const remoteProviders = useDeviceProviders(catalogDeviceId);
@@ -298,7 +299,14 @@ export function CreateWorkerPopover({
   const providersError = deviceId ? remoteProviders.error : null;
   const visibilityVersion = useModelVisibilityVersion();
   useAgentDeviceModelMemoryVersion();
-  const activeCapabilitiesState = agent === 'codex' ? codexCaps : agent === 'pi' ? piCaps : ccCaps;
+  const activeCapabilitiesState =
+    agent === 'codex'
+      ? codexCaps
+      : agent === 'pi'
+        ? piCaps
+        : agent === 'antigravity'
+          ? antigravityCaps
+          : ccCaps;
   const activeCaps = activeCapabilitiesState.capabilities;
   // 协同的执行端是任务所在电脑：Worker 权限与「能否给 Worker 选 Agent 位置」按它的能力判，
   // 不跟着模型目录换到 Agent 所在电脑。这两位是整台电脑的协议位，用那台一定注册的 Claude Code
@@ -650,7 +658,7 @@ export function CreateWorkerPopover({
 
   const vendorKey = agentKindToVendor(agent);
   const updateAgent = useCallback(
-    (nextAgent: 'claude-code' | 'codex' | 'pi') => {
+    (nextAgent: 'claude-code' | 'codex' | 'pi' | 'antigravity') => {
       if (nextAgent === agent) return;
       modelSelectionChosenRef.current = true;
       restoredModelSelectionRef.current = false;
@@ -1088,20 +1096,29 @@ export function CreateWorkerPopover({
       };
       if (memoryHome === 'controller') rememberHere();
       else {
+        const remoteAgent = agent === 'antigravity' ? null : agent;
+        const remoteRememberedModel =
+          rememberedModel && rememberedModel.agent !== 'antigravity'
+            ? { ...rememberedModel, agent: rememberedModel.agent }
+            : undefined;
         const mutation: OrcaWorkerRolesMutation = {
           kind: 'remember',
           role: activeRole,
           ...(rememberedTask !== undefined && rememberedTask.trim() !== '' ? { task: rememberedTask } : {}),
           ...(rememberedPermission ? { permission: rememberedPermission } : {}),
-          ...(rememberedModel ? { model: rememberedModel } : {}),
-          choice: {
-            agent,
-            // 逐 Agent 的模型只在它属于那台电脑自己的目录时记：Agent 就在那台电脑上，也没选运行设备。
-            ...(agentDeviceId === null && !executionDevice
-              ? { agentModel: { model, effort, fast, providerId: submitProviderId } }
-              : {}),
-            ...(rememberedModel ? { route: rememberedModel } : {}),
-          },
+          ...(remoteRememberedModel ? { model: remoteRememberedModel } : {}),
+          ...(remoteAgent !== null
+            ? {
+                choice: {
+                  agent: remoteAgent,
+                  // 逐 Agent 的模型只在它属于那台电脑自己的目录时记：Agent 就在那台电脑上，也没选运行设备。
+                  ...(agentDeviceId === null && !executionDevice
+                    ? { agentModel: { model, effort, fast, providerId: submitProviderId } }
+                    : {}),
+                  ...(remoteRememberedModel ? { route: remoteRememberedModel } : {}),
+                },
+              }
+            : {}),
         };
         void Promise.resolve()
           .then(() => window.electronAPI.deviceLink.invoke(leadDeviceId, ORCA_WORKER_ROLES_APPLY, [mutation]))
@@ -1369,7 +1386,17 @@ export function CreateWorkerPopover({
               value={vendorKey}
               width={220}
               ariaLabel={t('orca.createWorker.agentLabel')}
-              onChange={(next) => updateAgent(next === 'codex' ? 'codex' : next === 'pi' ? 'pi' : 'claude-code')}
+              onChange={(next) =>
+                updateAgent(
+                  next === 'codex'
+                    ? 'codex'
+                    : next === 'pi'
+                      ? 'pi'
+                      : next === 'antigravity'
+                        ? 'antigravity'
+                        : 'claude-code',
+                )
+              }
             />
           </div>
         )}
@@ -1494,7 +1521,14 @@ export function CreateWorkerPopover({
         {noAvailableLocalModels ? (
           <p className="-mt-2 mb-4 text-12 leading-snug text-[var(--error-fg)]" role="status">
             {t('orca.createWorker.noAvailableModels', {
-              agent: agent === 'codex' ? 'Codex' : agent === 'pi' ? 'Pi' : 'Claude Code',
+              agent:
+                agent === 'codex'
+                  ? 'Codex'
+                  : agent === 'pi'
+                    ? 'Pi'
+                    : agent === 'antigravity'
+                      ? 'Antigravity'
+                      : 'Claude Code',
             })}
           </p>
         ) : savedModelUnavailable ? (

@@ -55,6 +55,7 @@ import { readSessionExtraDirsFromDb, readSessionWritableDirsFromDb } from '../..
 import { createProviderGroupStore } from '../../desktop/src/main/provider-group/storeCore.js';
 import { createProviderGroupBindings } from '../../desktop/src/main/provider-group/bindings.js';
 import { AGENT_BINARY_LAYOUT, readCachedBinaryStatus } from '../../desktop/src/main/agent-binaries/binaryStatus.js';
+import { resolveAntigravityBinaryPath } from '../../desktop/src/main/maker-host/antigravityHostCore.js';
 import { openOwnerDatabase, OwnerDatabaseError } from '../../desktop/src/main/localDb/startupCore.js';
 import { discoverHostOwner, ownerDatabasePath, resolveHostDataDir, resolveHostRegion, resolveHostAppDataDir } from './profile-path.mjs';
 import { acquireHostRuntimeLease, acquireHostServiceLease, type HostRuntimeLease } from './runtime-lock.js';
@@ -264,7 +265,8 @@ interface RuntimeState {
 const runtime: RuntimeState = { state: 'uninitialized', owner: null, storage: 'unopened' };
 
 /** Resolved dev checkout binary for one harness, or null when absent. */
-function harnessBinaryPath(kind: 'claude-code' | 'codex' | 'pi'): string | null {
+function harnessBinaryPath(kind: 'claude-code' | 'codex' | 'pi' | 'antigravity'): string | null {
+  if (kind === 'antigravity') return resolveAntigravityBinaryPath();
   const layout = kind === 'claude-code'
     ? { dir: 'claude-code-bin', file: AGENT_BINARY_LAYOUT['claude-code'].binaryName }
     : kind === 'codex'
@@ -280,11 +282,14 @@ function harnessBinaryPath(kind: 'claude-code' | 'codex' | 'pi'): string | null 
 }
 
 /** Dev checkout binaries, in the same order the Desktop dev lookup uses. */
-const HARNESS_KINDS = ['claude-code', 'codex', 'pi'] as const;
+const HARNESS_KINDS = ['claude-code', 'codex', 'pi', 'antigravity'] as const;
 const platformKey = `${process.platform}-${process.arch}`;
 
 function harnessStatus(): Record<string, boolean> {
   return Object.fromEntries(HARNESS_KINDS.map((kind) => {
+    if (kind === 'antigravity') {
+      return [kind, Boolean(resolveAntigravityBinaryPath())];
+    }
     const layout = kind === 'claude-code'
       ? { dir: 'claude-code-bin', file: AGENT_BINARY_LAYOUT['claude-code'].binaryName }
       : kind === 'codex'
@@ -713,7 +718,8 @@ async function ensureRuntime(ownerId: string): Promise<void> {
   const claudeBinary = harnessBinaryPath('claude-code');
   const codexBinary = harnessBinaryPath('codex');
   const piBinary = harnessBinaryPath('pi');
-  if (claudeBinary || codexBinary || piBinary) {
+  const antigravityBinary = harnessBinaryPath('antigravity');
+  if (claudeBinary || codexBinary || piBinary || antigravityBinary) {
     const gateway = modelAccess!.gateway;
     // Memory uses the same owner-scoped store Desktop reads, so a task started
     // here sees the same memories as a task started there.
@@ -764,6 +770,8 @@ async function ensureRuntime(ownerId: string): Promise<void> {
       binaryPath: claudeBinary,
       codexBinaryPath: codexBinary ?? undefined,
       piBinaryPath: piBinary ?? undefined,
+      antigravityBinaryPath: antigravityBinary,
+      clientVersion: layout.version,
       storage: sessionStorage,
       gateway,
       makerMemory,
@@ -846,7 +854,13 @@ const readSessionForRun = async (sessionId: string) => {
   if (!row || row.status !== 'active') throw new Error('session is not active');
   const [botLink] = await db.drizzle.select({ botId: botSessionLinks.botId })
     .from(botSessionLinks).where(eq(botSessionLinks.sessionId, sessionId)).limit(1);
-  const agentKind = row.agentKind === 'codex' ? 'codex' : row.agentKind === 'pi' ? 'pi' : 'claude-code';
+  const agentKind = row.agentKind === 'codex'
+    ? 'codex'
+    : row.agentKind === 'pi'
+      ? 'pi'
+      : row.agentKind === 'antigravity'
+        ? 'antigravity'
+        : 'claude-code';
   return {
     id: row.id,
     status: row.status, source: row.source, botId: botLink?.botId ?? null,
@@ -863,7 +877,7 @@ const readSessionForRun = async (sessionId: string) => {
 };
 /** Web client cross-engine switches: registered as an intent, applied on next enqueue. */
 const pendingAgentSwitches = new Map<string, {
-  targetAgentKind: 'claude-code' | 'codex' | 'pi';
+  targetAgentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity';
   model: string;
   providerId: string | null;
   effort?: string;
@@ -871,7 +885,7 @@ const pendingAgentSwitches = new Map<string, {
 }>();
 
 function projectAgentSwitchIntent(intent: {
-  targetAgentKind: 'claude-code' | 'codex' | 'pi';
+  targetAgentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity';
   model: string;
   providerId: string | null;
   effort?: string;
@@ -1159,13 +1173,30 @@ const serverDeps = {
     user: accountUser,
   }),
   getAuthState: async () => { await startup; return projectAuthState(); },
-  agentAuthState: async (kind: 'claude-code' | 'codex' | 'pi') => {
-    if (!HARNESS_KINDS.includes(kind)) throw new Error('Invalid agent kind');
-    if (!agentGraph?.instances[kind]) return { authenticated: false, errorReason: 'runtime_unavailable' };
+  agentAuthState: async (kind: 'claude-code' | 'codex' | 'pi' | 'antigravity') => {
+    if (kind !== 'claude-code' && kind !== 'codex' && kind !== 'pi' && kind !== 'antigravity') {
+      throw new Error('Invalid agent kind');
+    }
+    if (!agentGraph?.instances[kind]) {
+      if (kind === 'antigravity') {
+        const binaryPath = resolveAntigravityBinaryPath();
+        return { authenticated: false, errorReason: binaryPath ? 'runtime_unavailable' : 'binary_missing' };
+      }
+      return { authenticated: false, errorReason: 'runtime_unavailable' };
+    }
     return agentGraph.maker.getAgentAuthState(kind);
   },
-  agentStatus: async (kind: 'claude-code' | 'codex' | 'pi') => {
-    if (!HARNESS_KINDS.includes(kind)) throw new Error('Invalid agent kind');
+  agentStatus: async (kind: 'claude-code' | 'codex' | 'pi' | 'antigravity') => {
+    if (kind !== 'claude-code' && kind !== 'codex' && kind !== 'pi' && kind !== 'antigravity') {
+      throw new Error('Invalid agent kind');
+    }
+    if (agentGraph?.instances[kind]) {
+      return agentGraph.maker.getAgentStatus(kind);
+    }
+    if (kind === 'antigravity') {
+      const binaryPath = resolveAntigravityBinaryPath();
+      return { binaryReady: Boolean(binaryPath), binaryPath, authReady: false };
+    }
     return agentGraph?.maker.getAgentStatus(kind) ?? { binaryReady: false, binaryPath: null, authReady: false };
   },
   agentAuthInvoke: (channel: string, args: unknown[], caller: string) => {
@@ -1310,7 +1341,13 @@ const serverDeps = {
     if (!rows[0]) throw new Error('session not found');
     if (!model) throw new Error('model is required');
     const intent = {
-      targetAgentKind: targetAgentKind === 'codex' ? 'codex' : targetAgentKind === 'pi' ? 'pi' : 'claude-code',
+      targetAgentKind: targetAgentKind === 'codex'
+        ? 'codex'
+        : targetAgentKind === 'pi'
+          ? 'pi'
+          : targetAgentKind === 'antigravity'
+            ? 'antigravity'
+            : 'claude-code',
       model,
       providerId: providerId ?? null,
       ...(typeof effort === 'string' && effort ? { effort } : {}),
@@ -1470,14 +1507,26 @@ const serverDeps = {
   interactions,
   agentCommands: async (input: { agentKind?: string }) => {
     const rawKind = String(input.agentKind ?? '');
-    const kind = rawKind === 'codex' ? 'codex' : rawKind === 'pi' ? 'pi' : 'claude-code';
+    const kind = rawKind === 'codex'
+      ? 'codex'
+      : rawKind === 'pi'
+        ? 'pi'
+        : rawKind === 'antigravity'
+          ? 'antigravity'
+          : 'claude-code';
     const agent = agentGraph?.instances?.[kind];
     if (!agent) return { success: false, error: `Agent '${kind}' is not registered` };
     return { success: true, commands: agent.listAgentCommands() };
   },
   agentSkills: async (input: { agentKind?: string; workingDir?: string; sessionId?: string }) => {
     const rawKind = String(input.agentKind ?? '');
-    const kind = rawKind === 'codex' ? 'codex' : rawKind === 'pi' ? 'pi' : 'claude-code';
+    const kind = rawKind === 'codex'
+      ? 'codex'
+      : rawKind === 'pi'
+        ? 'pi'
+        : rawKind === 'antigravity'
+          ? 'antigravity'
+          : 'claude-code';
     const agent = agentGraph?.instances?.[kind];
     if (!agent) return { success: false, error: `Agent '${kind}' is not registered` };
     const stored = input.sessionId ? await sessionStorage?.get(input.sessionId) : null;
@@ -1488,7 +1537,13 @@ const serverDeps = {
     return { success: true, skills: result.skills ?? [] };
   },
   capabilities: async (agentKind: string) => {
-    const kind = agentKind === 'codex' ? 'codex' : agentKind === 'pi' ? 'pi' : 'claude-code';
+    const kind = agentKind === 'codex'
+      ? 'codex'
+      : agentKind === 'pi'
+        ? 'pi'
+        : agentKind === 'antigravity'
+          ? 'antigravity'
+          : 'claude-code';
     const baseCaps = agentGraph?.capabilitiesByAgent?.[kind];
     if (!baseCaps) throw new Error(`Agent '${kind}' is not registered`);
     const providerSnapshot = await listProviders({ gateway: currentGateway(), ownerId: runtime.owner });

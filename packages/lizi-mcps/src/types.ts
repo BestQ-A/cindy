@@ -2,7 +2,6 @@ import type {
   BrowserControlResult,
   BrowserControlRuntime,
 } from '@cindy/browser-control-runtime';
-import type { AgentKind } from '@cindy/maker-core';
 
 import type { Recipe, SiteGuide } from './browser/recipe-loader.js';
 
@@ -376,7 +375,7 @@ export interface SchedulerHookScriptService {
     /** 任务显式选择的供应商；由 MCP 从目标 schedule 透传。 */
     providerId?: string;
     /** 任务使用的 agent runtime；由 MCP 从目标 schedule 透传。 */
-    agentKind?: AgentKind;
+    agentKind?: ControlWorkerAgent;
     /** 任务显式选择的模型；由 MCP 从目标 schedule 透传。 */
     model?: string;
   }): Promise<{
@@ -641,7 +640,7 @@ export type ControlResult<T extends object = object, E extends string = never> =
  * adding a new vendor (e.g. 'gemini') without updating this union will cause
  * LLM tool calls to fail zod enum validation.
  */
-export type ControlWorkerAgent = 'claude-code' | 'codex' | 'pi';
+export type ControlWorkerAgent = 'claude-code' | 'codex' | 'pi' | 'antigravity';
 
 export interface ResolvedBrowserScreenshot {
   buffer: Buffer;

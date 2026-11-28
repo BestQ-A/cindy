@@ -1345,7 +1345,7 @@ function pickVisionAgent(provider: Provider, modelId: string): AgentKind | null 
       return agent;
     }
   }
-  const preferred: AgentKind[] = ['claude-code', 'codex', 'pi'];
+  const preferred: AgentKind[] = ['claude-code', 'codex', 'pi', 'antigravity'];
   for (const agent of preferred) {
     if (provider.agents.includes(agent) && provider.routing[agent]) return agent;
   }

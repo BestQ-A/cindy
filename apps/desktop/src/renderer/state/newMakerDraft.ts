@@ -105,7 +105,7 @@ export interface CollabWorkerConfig {
 
 export interface CollabDraft {
   enabled: boolean;
-  worker: 'cc' | 'codex' | 'pi';
+  worker: 'cc' | 'codex' | 'pi' | 'antigravity';
   workerConfig?: CollabWorkerConfig;
 }
 
@@ -233,6 +233,16 @@ function defaultVendorPrefs(vendor: MakerVendor): VendorPrefs {
       providerId: null,
     };
   }
+  if (vendor === 'antigravity') {
+    return {
+      model: getDefaultModelForVendor('antigravity').id,
+      effort: 'high',
+      permissionMode: 'auto',
+      permissionModeCustomized: false,
+      planMode: false,
+      providerId: null,
+    };
+  }
   if (vendor === 'codex') {
     return {
       model: getDefaultModelForVendor('codex').id,
@@ -283,6 +293,7 @@ function makeDefault(): NewMakerDraft {
       pi: defaultVendorPrefs('pi'),
       orca: defaultVendorPrefs('orca'),
       codex: defaultVendorPrefs('codex'),
+      antigravity: defaultVendorPrefs('antigravity'),
     },
     modelChosenByVendor: {},
     defaultTupleCustomized: false,
@@ -359,7 +370,13 @@ function sanitize(raw: unknown): NewMakerDraft {
   // collab 校验: 老版本无此字段 → 默认 OFF + codex worker。
   const collabRaw = (r as { collab?: Partial<CollabDraft> }).collab;
   const collabWorker: CollabDraft['worker'] =
-    collabRaw?.worker === 'cc' ? 'cc' : collabRaw?.worker === 'pi' ? 'pi' : 'codex';
+    collabRaw?.worker === 'cc'
+      ? 'cc'
+      : collabRaw?.worker === 'pi'
+        ? 'pi'
+        : collabRaw?.worker === 'antigravity'
+          ? 'antigravity'
+          : 'codex';
   // remote 项目的协同 codex / cc draft 均放行:worker 创建已继承 remoteHostId
   // (在同一台远端主机 spawn,见 OrcaLeadSessionSnapshot.remoteHostId),两端
   // 远端 MCP 注入均已落地 (codex daemon config + cc per-query http 注入)。
@@ -427,7 +444,7 @@ function sanitize(raw: unknown): NewMakerDraft {
       ? (r.modelChosenByVendor as Record<string, unknown>)
       : {};
   const modelChosenByVendor: Partial<Record<MakerVendor, boolean>> = {};
-  for (const v of ['cc', 'orca', 'codex', 'pi'] as const) {
+  for (const v of ['cc', 'orca', 'codex', 'pi', 'antigravity'] as const) {
     if (modelChosenRaw[v] === true) modelChosenByVendor[v] = true;
   }
   // 老版本没有独立的组合标记：显式选过模型/来源/思考深度/Fast 都是足够强的
@@ -458,7 +475,7 @@ function sanitize(raw: unknown): NewMakerDraft {
   const legacyCcModel =
     legacyCcModelCandidate &&
     (r.defaultTupleCustomized === undefined || !isKnownProductTuple('cc', legacyCcPrefs));
-  const legacySourceSelection = (['cc', 'orca', 'codex', 'pi'] as const).some((slotVendor) => {
+  const legacySourceSelection = (['cc', 'orca', 'codex', 'pi', 'antigravity'] as const).some((slotVendor) => {
     const prefs = lastByVendorRaw[slotVendor];
     if (
       !prefs ||
@@ -524,6 +541,7 @@ function sanitize(raw: unknown): NewMakerDraft {
       pi: sanitizeVendorPrefs(lastByVendorRaw.pi, 'pi'),
       orca: sanitizeVendorPrefs(lastByVendorRaw.orca, 'orca'),
       codex: sanitizeVendorPrefs(lastByVendorRaw.codex, 'codex'),
+      antigravity: sanitizeVendorPrefs(lastByVendorRaw.antigravity, 'antigravity'),
     },
     modelChosenByVendor,
     defaultTupleCustomized,
@@ -896,7 +914,7 @@ export function setNewChatDefaultPermissionMode(mode: PermissionMode | null): vo
   if (mode !== null && mode !== 'auto' && mode !== 'bypassPermissions') return;
   rebaseStoredDefaultTuplePreference();
   const lastByVendor = { ...currentDraft.lastByVendor };
-  for (const vendor of ['cc', 'pi', 'codex', 'orca'] as const) {
+  for (const vendor of ['cc', 'pi', 'codex', 'antigravity', 'orca'] as const) {
     if (!lastByVendor[vendor].permissionModeCustomized) {
       lastByVendor[vendor] = { ...lastByVendor[vendor], permissionMode: mode ?? 'auto', permissionModeCustomized: false };
     }
@@ -1081,7 +1099,7 @@ export function fallbackUnavailableVendor(availableVendors: ReadonlySet<MakerVen
   rebaseStoredDefaultTuplePreference();
   const currentVendor = currentDraft.vendor;
   if (availableVendors.has(currentVendor)) return false;
-  const fallback = (['cc', 'codex', 'pi'] as const).find((vendor) =>
+  const fallback = (['cc', 'codex', 'pi', 'antigravity'] as const).find((vendor) =>
     availableVendors.has(vendor),
   );
   if (!fallback) return false;
@@ -1090,7 +1108,7 @@ export function fallbackUnavailableVendor(availableVendors: ReadonlySet<MakerVen
 }
 
 export interface SuggestedDefaultTuple {
-  vendor: Extract<MakerVendor, 'cc' | 'codex' | 'pi'>;
+  vendor: Extract<MakerVendor, 'cc' | 'codex' | 'pi' | 'antigravity'>;
   providerId: string;
   model: string;
   effort?: Effort | null;

@@ -43,7 +43,7 @@ beforeEach(() => {
   });
 });
 
-describe('local-db:conversations:search — agentKind=pi', () => {
+describe('local-db:conversations:search — agentKind=pi & antigravity', () => {
   it('accepts filters.agentKind pi so remote Pi search is not rejected', async () => {
     await handler()(null, {
       query: 'needle',
@@ -53,6 +53,19 @@ describe('local-db:conversations:search — agentKind=pi', () => {
     expect(h.searchConversations).toHaveBeenCalledWith(
       expect.objectContaining({
         filters: expect.objectContaining({ agentKind: 'pi' }),
+      }),
+    );
+  });
+
+  it('accepts filters.agentKind antigravity so Antigravity search is not rejected', async () => {
+    await handler()(null, {
+      query: 'needle',
+      filters: { agentKind: 'antigravity' },
+    });
+
+    expect(h.searchConversations).toHaveBeenCalledWith(
+      expect.objectContaining({
+        filters: expect.objectContaining({ agentKind: 'antigravity' }),
       }),
     );
   });

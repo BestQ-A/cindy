@@ -9,7 +9,7 @@
  */
 import type { Maker } from '@cindy/maker-core';
 import { eq } from 'drizzle-orm';
-import { dbToMakerAgentKind } from '../../shared/agentKindConversion.js';
+import { dbToMakerAgentKind, type DbAgentKind } from '../../shared/agentKindConversion.js';
 import { getDbClient } from '../localDb/client/current.js';
 import { sessions } from '../localDb/schema.js';
 import { getSessionProvider } from '../maker-host/session-provider-store.js';
@@ -20,7 +20,7 @@ import { captureSessionRuntimeControlOwnerEpoch } from './sessionRuntimeControl.
 export interface PendingCredentialSwitchAccessPorts {
   pendingCredentialSwitchHolder: PendingCredentialSwitchService | null;
   agentInputCoordinatorHolder: Pick<AgentInputCoordinator, 'wakeSession'> | null;
-  getSessionDbAgentKind: (sessionId: string) => 'cc' | 'codex' | 'pi' | null;
+  getSessionDbAgentKind: (sessionId: string) => DbAgentKind | null;
   getMaker: () => Maker;
 }
 

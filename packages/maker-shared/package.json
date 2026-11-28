@@ -16,6 +16,7 @@
     "./agent-task": "./src/agentTask.ts",
     "./bot-template-preset": "./src/botTemplatePreset.ts",
     "./branding": "./src/branding.ts",
+    "./buddy-reporting": "./src/buddyReporting.ts",
     "./teammate-project": "./src/teammateProject.ts",
     "./classical-reply": "./src/classicalReply.ts",
     "./brand-identity": "./src/brandIdentity.ts",

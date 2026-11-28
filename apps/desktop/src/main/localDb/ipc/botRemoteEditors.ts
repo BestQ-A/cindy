@@ -131,7 +131,7 @@ export function createBotRemoteEditors(deps: BotRemoteEditorDeps, bind: ReturnTy
         { id: 'avatarImageBase64', label: editorCopy.avatar, kind: 'text', required: true },
       ], { name: '', avatarImageBase64: '' });
       // Metadata keeps older generic form renderers from displaying raw model JSON.
-      const block = { ...panel.block, data: { ...panel.block.data, creationModelChain: serializeModelRoutes(modelChain.slice(0, 1)) } };
+      const block = { ...panel.block, data: { ...panel.block.data, creationModelChain: serializeModelRoutes(modelChain.slice(0, 1) as Parameters<typeof serializeModelRoutes>[0]) } };
       return bind(context, { ref: ref(id), revision: '1', display: { title: editorCopy.create }, links: [], blocks: [block], actions: [panel.action] }, async () => '1', async request => {
         const input = request.input ?? {}; keys(input, ['name', 'avatarImageBase64', 'requestId', 'modelChain']);
         const requestId = string(input.requestId, 80);
@@ -146,7 +146,7 @@ export function createBotRemoteEditors(deps: BotRemoteEditorDeps, bind: ReturnTy
           let value: unknown;
           try { value = JSON.parse(string(input.modelChain, 4000)); } catch { fail(); }
           const chain = normalizeBotModelChain(value);
-          if (!Array.isArray(value) || value.length !== 1 || chain.length !== 1 || !['claude', 'codex', 'pi'].includes(value[0]?.harness)) fail();
+          if (!Array.isArray(value) || value.length !== 1 || chain.length !== 1 || !['claude', 'codex', 'pi', 'antigravity'].includes(value[0]?.harness)) fail();
           capabilities = { modelChainOverride: chain };
         }
         await deps.create({ id: botId, name, avatarImageBase64, locale, ...(capabilities ? { capabilities } : {}) });

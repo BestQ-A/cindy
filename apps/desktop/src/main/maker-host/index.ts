@@ -74,6 +74,7 @@ import {
   getLocalCatalogOverridesSnapshot,
   setActiveCatalogChangedListener,
   setDiscoveredCodexModels,
+  hasAntigravityDiscoveredModels,
   hasCodexApiModelCapabilities,
   setCodexApiModelCapabilities,
 } from './active-catalog.js';
@@ -240,6 +241,12 @@ import {
   readNativeCodexCatalog, findCodexCatalogModel, nativeCodexFallbackModel, patchCodexModelMaxContextWindow,
 } from './codex-custom-context-catalog.js';
 import { buildPiAgent } from './pi-host.js';
+import {
+  buildAntigravityAgent,
+  refreshAntigravityModels,
+  resolveAntigravityBinaryPath,
+  setAntigravityConnectionChangedListener,
+} from './antigravity-host.js';
 import {
   captureLocalPiPackageRuntimeInvalidationSnapshot,
   settleLocalPiPackageRuntimeSnapshot,
@@ -574,6 +581,16 @@ setNativeProviderClaimListener(() => {
     refreshSelectableModelsAndBroadcast({});
   } catch (error) {
     desktopMakerLogger.warn('native provider claim broadcast failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+});
+
+setAntigravityConnectionChangedListener(() => {
+  try {
+    refreshSelectableModelsAndBroadcast({ providerId: 'antigravity' });
+  } catch (error) {
+    desktopMakerLogger.warn('antigravity connection change broadcast failed', {
       error: error instanceof Error ? error.message : String(error),
     });
   }
@@ -2228,6 +2245,7 @@ export function getMaker(): Maker {
       cindyMakeProvider,
     ];
     _mcpProviders.pi = piMcpProviders;
+    _mcpProviders.antigravity = piMcpProviders;
     // 用户自定义 MCP:三个 agent 都必须注册其实际持有的数组引用，再统一做初始 refresh。
     // localDb onReady 可能在 Maker 构造前就已触发（此时 registry 无数组，refresh 空跑）；
     // 在此补一次 refresh；DB 尚未就绪时显式延后，由 onReady 的账号路由屏障补齐。
@@ -2492,6 +2510,25 @@ export function getMaker(): Maker {
     });
     const piAgent = buildPiAgentForDesktop();
     if (piAgent) makerAgents.pi = withSubscriptionAccounts(piAgent);
+
+    const buildAntigravityAgentForDesktop = () =>
+      buildAntigravityAgent({
+        logger: desktopMakerLogger,
+        turnChangeCapture: {
+          beforeKnownFileWrite: captureKnownFileBefore,
+          noteOpaqueWrite: noteOpaqueTurnChange,
+        },
+        registerLocalAgentProcess: ({ pid, kind, role, sessionId }) =>
+          registerAgentProcess(pid, kind, role, sessionId),
+        reviewAutoPermissionAction,
+        capabilityAdditions: {
+          availableModels: deriveAvailableModels(getDesktopSelectableCatalog(), 'antigravity'),
+        },
+        mcpProviders: piMcpProviders,
+        makerMemory: makerMemoryManager,
+      });
+    const antigravityAgent = buildAntigravityAgentForDesktop();
+    if (antigravityAgent) makerAgents.antigravity = antigravityAgent;
 
     setVisionGatewayKeyReader(readClaudeApiKey);
     _visionBridgeInstance = createVisionBridge({
@@ -3025,6 +3062,13 @@ export function getMaker(): Maker {
         ...(account ? { [NATIVE_SUBSCRIPTION_ACCOUNT]: account } : {}) }),
     );
     requestAnthropicModelProbe();
+    if (resolveAntigravityBinaryPath() && !hasAntigravityDiscoveredModels()) {
+      void refreshAntigravityModels().catch((error) => {
+        desktopMakerLogger.warn('initial antigravity model discovery failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
   }
   return _maker;
 }

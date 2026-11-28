@@ -1,10 +1,10 @@
 import { BRAND_NAME } from '@cindy/maker-shared/branding';
-import type { AgentKind, Effort, PermissionMode } from '@cindy/maker-core';
+import type { Effort, PermissionMode } from '@cindy/maker-core';
 import type { SessionActivitySnapshot } from '@cindy/maker-shared/session-activity';
 import { z } from 'zod';
 
 import type { XdtHelperToolRegistry } from '../lizi_xdtHelperToolRegistry.js';
-import type { ControlResult, LiziMcpSessionContext } from '../types.js';
+import type { ControlResult, ControlWorkerAgent, LiziMcpSessionContext } from '../types.js';
 import { errorPayload, okPayload } from './_payload.js';
 
 export type SessionQueueControlErrorCode =
@@ -31,7 +31,7 @@ export type SessionSteerErrorCode =
 export type SessionStopErrorCode = 'NOT_FOUND' | 'UNSUPPORTED_CAPABILITY';
 
 export interface SessionRuntimeProfile {
-  agentKind: AgentKind;
+  agentKind: ControlWorkerAgent;
   model: string;
   providerId: string | null;
   effort: Effort | null;
@@ -112,7 +112,7 @@ export interface SessionControlDeps {
     targetSessionId: string;
     expectedGeneration?: number;
     patch: {
-      harness?: AgentKind;
+      harness?: ControlWorkerAgent;
       model?: string;
       providerId?: string | null;
       effort?: Effort;
@@ -436,7 +436,7 @@ export function registerSetSessionRuntimeTool(
       '提供 harness 时必须同时指定 model：完整选择会保存到目标任务，并在下一条消息发送时切换（返回 next_send）；' +
       '省略 harness 保持临时调整语义。不修改全局默认选择。',
     inputShape: {
-      harness: z.enum(['claude-code', 'codex', 'pi']).optional().describe('目标执行引擎；提供时必须同时指定 model。'),
+      harness: z.enum(['claude-code', 'codex', 'pi', 'antigravity']).optional().describe('目标执行引擎；提供时必须同时指定 model。'),
       session_id: z.string().min(1).optional().describe('目标 session id；省略时使用当前任务。'),
       provider_id: z
         .string()

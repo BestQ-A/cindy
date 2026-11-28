@@ -2,9 +2,9 @@ import { normalizeModelRoute, modelRouteLocationKey, type ModelRoute } from '@ci
 
 export const BOT_MODEL_CHAIN_MAX = 5;
 
-export type BotHarness = 'claude' | 'codex' | 'pi';
+export type BotHarness = 'claude' | 'codex' | 'pi' | 'antigravity';
 
-export type BotModelRoute = ModelRoute;
+export type BotModelRoute = Omit<ModelRoute, 'harness'> & { harness: BotHarness };
 
 /** Runtime-control uses the same full route identity as the Bot editor. */
 export function botModelRouteRuntimeKey(
@@ -15,10 +15,24 @@ export function botModelRouteRuntimeKey(
 }
 
 export function normalizeBotHarness(value: unknown): BotHarness {
-  return value === 'codex' || value === 'pi' || value === 'claude' ? value : 'claude';
+  return value === 'codex' || value === 'pi' || value === 'claude' || value === 'antigravity'
+    ? value
+    : 'claude';
 }
 
-export const normalizeBotModelRoute = normalizeModelRoute;
+export function normalizeBotModelRoute(value: unknown): BotModelRoute | null {
+  const normalized = normalizeModelRoute(value);
+  if (!normalized) return null;
+  if (
+    value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    (value as Record<string, unknown>).harness === 'antigravity'
+  ) {
+    return { ...normalized, harness: 'antigravity' };
+  }
+  return normalized;
+}
 
 /**
  * Read the ordered route chain while preserving every legacy single-model Bot.

@@ -81,6 +81,10 @@ function normalizeSettings(raw: unknown): ImDefaultSettings {
         'pi',
         rawAgentOrLegacy(rawAgents, 'pi', agentKind, legacySettings),
       ),
+      antigravity: normalizeAgentSettings(
+        'antigravity',
+        rawAgentOrLegacy(rawAgents, 'antigravity', agentKind, legacySettings),
+      ),
     },
   };
 }
@@ -401,6 +405,7 @@ function cloneSettings(settings: ImDefaultSettings): ImDefaultSettings {
       'claude-code': { ...settings.agents['claude-code'] },
       codex: { ...settings.agents.codex },
       pi: { ...settings.agents.pi },
+      antigravity: { ...settings.agents.antigravity },
     },
   };
 }

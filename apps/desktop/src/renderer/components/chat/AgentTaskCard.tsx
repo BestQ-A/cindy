@@ -80,7 +80,7 @@ interface AgentTaskCardProps {
   sessionId?: string;
   /** Current owning harness. Pi's durable-detail sidebar must never surface
    * after the session has switched to Claude Code or Codex. */
-  sessionAgentKind?: 'cc' | 'codex' | 'pi';
+  sessionAgentKind?: 'cc' | 'codex' | 'pi' | 'antigravity';
 }
 
 function readInputString(input: unknown, keys: string[]): string | undefined {
@@ -353,7 +353,9 @@ export function AgentTaskCard({
         ? t('chat.agentTask.provider.codex')
         : provider === 'pi'
           ? t('chat.agentTask.provider.pi')
-          : t('chat.agentTask.provider.claude');
+          : provider === 'antigravity'
+            ? t('chat.agentTask.provider.antigravity', { defaultValue: 'Antigravity' })
+            : t('chat.agentTask.provider.claude');
 
   // 停止按钮:Claude 后台任务沿用 SDK stopTask；PI 只开放 Cindy durable runner
   // 明确标成 taskType=pi_subagent 的异步任务。普通 PI 前台委派没有 durable 控制面，

@@ -20,7 +20,8 @@ export class AccountPreferenceError extends Error {
   }
 }
 
-async function request(path: string, init: { method: 'GET' | 'POST'; body?: unknown }, retried = false): Promise<unknown> {
+async function request(path: string, init: { method: 'GET' | 'POST'; body?: unknown }, retried = false, assertCurrent: () => void = () => {}): Promise<unknown> {
+  assertCurrent();
   const base = getClientEndpoint('chatApiBaseUrl');
   if (!base) throw new AccountPreferenceError('UNAVAILABLE');
   const token = getAccessToken();
@@ -35,8 +36,13 @@ async function request(path: string, init: { method: 'GET' | 'POST'; body?: unkn
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   // 令牌刚好过期:刷新一次再试,与 Chat Server 客户端一致;刷新失败不登出账号。
-  if (res.status === 401 && !retried && (await refresh().catch(() => false))) return request(path, init, true);
+  assertCurrent();
+  if (res.status === 401 && !retried && (await refresh().catch(() => false))) {
+    assertCurrent();
+    return request(path, init, true, assertCurrent);
+  }
   const body = (await res.json().catch(() => null)) as { error?: { code?: unknown } } | null;
+  assertCurrent();
   if (!res.ok) {
     const code = typeof body?.error?.code === 'string' ? body.error.code : 'FAILED';
     throw new AccountPreferenceError(code, res.status);
@@ -44,9 +50,9 @@ async function request(path: string, init: { method: 'GET' | 'POST'; body?: unkn
   return body;
 }
 
-export async function readAccountPreference(key: string): Promise<{ value: unknown; revision: number }> {
+export async function readAccountPreference(key: string, assertCurrent?: () => void): Promise<{ value: unknown; revision: number }> {
   // `?key=` 只读这一条;旧版服务忽略它、返回全部记录,这里照样按 key 挑出来。
-  const rows = await request(`/preferences?key=${encodeURIComponent(key)}`, { method: 'GET' });
+  const rows = await request(`/preferences?key=${encodeURIComponent(key)}`, { method: 'GET' }, false, assertCurrent);
   const row = Array.isArray(rows)
     ? (rows as Array<{ key?: unknown; value?: unknown; revision?: unknown }>).find((item) => item?.key === key)
     : undefined;
@@ -57,16 +63,16 @@ export async function readAccountPreference(key: string): Promise<{ value: unkno
  * 读出当前值交给 `update`,写回它返回的新值;返回 `undefined` 表示不用改。
  * 别的设备同时写入时(REVISION_CONFLICT)按新值重来,最多几次。
  */
-export async function updateAccountPreference(key: string, update: (value: unknown) => unknown): Promise<void> {
+export async function updateAccountPreference(key: string, update: (value: unknown) => unknown, assertCurrent?: () => void): Promise<void> {
   for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt += 1) {
-    const { value, revision } = await readAccountPreference(key);
+    const { value, revision } = await readAccountPreference(key, assertCurrent);
     const next = update(value);
     if (next === undefined) return;
     try {
       await request('/preferences', {
         method: 'POST',
         body: { operationId: `relay.${randomUUID()}`, key, expectedRevision: revision, value: next },
-      });
+      }, false, assertCurrent);
       return;
     } catch (error) {
       if (error instanceof AccountPreferenceError && error.code === 'REVISION_CONFLICT') continue;

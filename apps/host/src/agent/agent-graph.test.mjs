@@ -383,3 +383,59 @@ test('with the loopback proxy, Claude and Pi use its endpoint and Pi registers i
   assert.equal(graph.pi.deps.runtimeConfig.endpoint, endpoint);
   assert.equal(graph.pi.deps.registerPiProxySession, registerPiProxySession);
 });
+
+test('createHostAgentGraph registers AntigravityAgent when agy is present and omits it cleanly when absent', { timeout: TEST_TIMEOUT_MS }, async t => {
+  t = lifoCleanup(t);
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-host-agent-graph-agy-'));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  configureHostOwner({ userDataDir: profile, ownerId: 'agent-graph-antigravity' });
+  const mcp = createHostMcpRuntime({ appServerIds: () => [], getRemoteMcpBridgeToken: () => null });
+  t.after(() => mcp.close());
+  const providerConfig = {
+    grok: { hasGrokOAuthLogin: () => false, grokAccountIdentity: () => null },
+    list: async () => [],
+    readKey: () => null,
+    oauth: { readCachedGenericOAuthAccessToken: () => null },
+    codexAccounts: { setCodexAccountRetirement: () => {}, isCodexAccountProvider: () => false },
+  };
+
+  const absent = createHostAgentGraph({
+    userDataDir: profile,
+    harnessRoot: fixtureHarnessRoot(profile),
+    gateway: null,
+    antigravityBinaryPath: null,
+    mcpRuntime: mcp,
+    mcpProviders: [],
+    storage: {},
+    providerConfig,
+  });
+  assert.equal(absent.antigravity, null);
+  assert.equal(absent.instances.antigravity, undefined);
+  assert.equal(absent.agents.includes('antigravity'), false);
+
+  const fakeAgy = path.join(profile, process.platform === 'win32' ? 'agy.exe' : 'agy');
+  fs.writeFileSync(fakeAgy, '');
+  const prevEnv = process.env.CINDY_ANTIGRAVITY_BIN;
+  process.env.CINDY_ANTIGRAVITY_BIN = fakeAgy;
+  t.after(() => {
+    if (prevEnv === undefined) delete process.env.CINDY_ANTIGRAVITY_BIN;
+    else process.env.CINDY_ANTIGRAVITY_BIN = prevEnv;
+  });
+
+  const present = createHostAgentGraph({
+    userDataDir: profile,
+    harnessRoot: fixtureHarnessRoot(profile),
+    gateway: null,
+    mcpRuntime: mcp,
+    mcpProviders: [],
+    storage: {},
+    providerConfig,
+  });
+  assert.ok(present.antigravity, 'AntigravityAgent assembled via resolveAntigravityBinaryPath()');
+  assert.equal(present.instances.antigravity, present.antigravity);
+  assert.equal(present.agents.includes('antigravity'), true);
+  assert.equal(present.antigravity.deps.binaryPath, fakeAgy);
+  assert.equal(typeof present.antigravity.deps.resolveModelContextLimit, 'function');
+  assert.equal(typeof present.antigravity.deps.resolveModelCompactionPct, 'function');
+  assert.equal(present.antigravity.deps.runtimeConfig.userDataPath, profile);
+});

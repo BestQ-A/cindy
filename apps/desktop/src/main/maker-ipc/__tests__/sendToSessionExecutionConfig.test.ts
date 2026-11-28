@@ -86,6 +86,7 @@ const providerRouting = (
         'pi-model': { efforts: ['low', 'high', 'max'], defaultEffort: 'high' },
       },
     }],
+    antigravity: [],
   },
   resolveDefaultProviderIdForModel: (agent: AgentKind) => defaults[agent] ?? (
     agent === 'claude-code' ? 'anthropic' : agent === 'codex' ? 'openai' : 'xd'
@@ -285,7 +286,7 @@ describe('resolveSendToSessionExecutionConfig', () => {
     const undeclared = { id: 'custom/step-5-preview', efforts: [], defaultEffort: null, effortsUnknown: true };
     const routing: OrcaWorkerProviderRoutingContext = {
       availability: {
-        codex: [], pi: [],
+        codex: [], pi: [], antigravity: [],
         'claude-code': [{
           id: 'custom-anthropic',
           name: 'Custom Anthropic Messages',
@@ -371,6 +372,7 @@ describe('resolveSendToSessionExecutionConfig', () => {
             },
           }],
           pi: [],
+          antigravity: [],
         },
         resolveDefaultProviderIdForModel: () => 'xd',
       },
@@ -471,6 +473,7 @@ describe('resolveSendToSessionCreateRoute', () => {
         }],
         codex: [],
         pi: [],
+        antigravity: [],
       },
       resolveDefaultProviderIdForModel: () => 'device-b-anthropic',
     },

@@ -45,8 +45,26 @@ import { MAKER_INVOKE } from './channels.js';
 
 const log = createLogger('maker-ipc/auxiliary-model-settings');
 
+function auxiliaryAgentLabel(agentKind: AuxiliaryModelOption['agentKind']): string {
+  switch (agentKind) {
+    case 'codex':
+      return 'Codex';
+    case 'pi':
+      return 'Pi';
+    case 'antigravity':
+      return 'Antigravity';
+    default:
+      return 'Claude Code';
+  }
+}
+
 function toWireOption(option: TextOneshotPinOption, available: boolean): AuxiliaryModelOption {
-  if (option.agentKind !== 'codex' && option.agentKind !== 'claude-code' && option.agentKind !== 'pi') {
+  if (
+    option.agentKind !== 'codex'
+    && option.agentKind !== 'claude-code'
+    && option.agentKind !== 'pi'
+    && option.agentKind !== 'antigravity'
+  ) {
     throw new Error(`unsupported auxiliary model agent: ${option.agentKind}`);
   }
   return {
@@ -126,9 +144,10 @@ export function buildAuxiliaryModelOptions(args: {
     }
     const decoded = decodeCatalogModelPin(pin);
     if (!decoded) continue;
+    const agentLabel = auxiliaryAgentLabel(decoded.agentKind);
     result.push({
       id: pin,
-      label: `${decoded.agentKind === 'codex' ? 'Codex' : decoded.agentKind === 'pi' ? 'Pi' : 'Claude Code'} · ${decoded.model} · ${decoded.providerId}`,
+      label: `${agentLabel} · ${decoded.model} · ${decoded.providerId}`,
       group: decoded.providerId,
       providerId: decoded.providerId,
       agentKind: decoded.agentKind,
@@ -136,7 +155,7 @@ export function buildAuxiliaryModelOptions(args: {
       modelName: decoded.model,
       budget: false,
       subscription: false,
-      agentSuffix: decoded.agentKind === 'codex' ? 'Codex' : decoded.agentKind === 'pi' ? 'Pi' : 'Claude Code',
+      agentSuffix: agentLabel,
       available: false,
     });
   }

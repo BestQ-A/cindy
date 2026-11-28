@@ -171,10 +171,20 @@ describe("bundled catalog validity (dynamic-first contract)", () => {
       "xai",
       "xd",
       "gemini",
+      "antigravity",
     ]);
     expect(BUNDLED_CATALOG.providers.every((p) => p.source === "builtin")).toBe(
       true,
     );
+    expect(provider("antigravity")).toMatchObject({
+      id: "antigravity",
+      name: "Google Antigravity",
+      source: "builtin",
+      agents: ["antigravity"],
+      auth: { method: "oauth" },
+      access: { kind: "subscription", product: "Google Antigravity" },
+      models: { antigravity: [] },
+    });
   });
 
   it("dynamic providers keep Claude/Codex empty while Pi ships its independent native baseline", () => {

@@ -627,7 +627,7 @@ export async function handleMedia(
     capability?: CindyMediaCapability;
     url?: string;
     provider_id?: string;
-    source_agent?: 'claude-code' | 'codex' | 'pi';
+    source_agent?: 'claude-code' | 'codex' | 'pi' | 'antigravity';
     guide_source?: 'auto' | 'official';
     model_id?: string;
     invocation_id?: string;
@@ -1518,7 +1518,7 @@ export function createCindyGhostsMcpServer(
         .max(128)
         .optional()
         .describe("prepare 时可选；插件或 list_models 返回 provider_id 时必须原样传入，以区分同名模型的执行来源"),
-      source_agent: z.enum(['claude-code', 'codex', 'pi']).optional().describe('prepare 时指定实际连接；同名多连接时从 source_agents 中明确选择，不能按当前 Harness 猜密钥'),
+      source_agent: z.enum(['claude-code', 'codex', 'pi', 'antigravity']).optional().describe('prepare 时指定实际连接；同名多连接时从 source_agents 中明确选择，不能按当前 Harness 猜密钥'),
       guide_source: z.enum(['auto', 'official']).optional().describe('prepare 缺省自定义优先；official 只改用官方 Guide，不改变供应商和实际连接，仍走当前权限'),
       url: z
         .string()

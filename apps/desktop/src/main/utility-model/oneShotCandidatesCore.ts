@@ -2120,17 +2120,18 @@ function utilityRequestPlan(input: {
   /** Some coding-specialized models reject their wire's reasoning field. */
   supportsReasoning?: boolean;
 }): Pick<Parameters<typeof requestProviderHttpText>[0], 'steps' | 'memoryKey' | 'compat'> {
-  const harness: CompatibilityHarness = input.agentKind;
+  const harness: CompatibilityHarness | null =
+    input.agentKind === 'antigravity' ? null : input.agentKind;
   let mode: UtilityReasoningMode;
   if (input.disableReasoning) {
     const declaration: UtilityReasoningDeclaration =
       input.supportsReasoning === false
-      || compatMarksNoReasoning({
+      || (harness !== null && compatMarksNoReasoning({
         wire: input.wire,
         harness,
         upstreamBase: input.upstreamBase,
         model: input.model,
-      })
+      }))
         ? { kind: 'no-reasoning' }
         : utilityReasoningDeclaration(input.catalogModel);
     mode = { kind: 'ladder', declaration };
@@ -2161,11 +2162,19 @@ function utilityRequestPlan(input: {
         ownerScope: activeOwnerScopeKey(),
       })
       : undefined,
-    compat: {
-      harness,
-      upstreamBase: input.upstreamBase,
-      chatOffViaCompat: compatHasReasoningOff({ harness, upstreamBase: input.upstreamBase, model: input.model }),
-    },
+    ...(harness
+      ? {
+          compat: {
+            harness,
+            upstreamBase: input.upstreamBase,
+            chatOffViaCompat: compatHasReasoningOff({
+              harness,
+              upstreamBase: input.upstreamBase,
+              model: input.model,
+            }),
+          },
+        }
+      : {}),
   };
 }
 

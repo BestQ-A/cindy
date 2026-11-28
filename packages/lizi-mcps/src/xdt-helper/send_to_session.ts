@@ -261,7 +261,7 @@ export function registerSendToSessionTool(
         "仅 create：字符串选择目标电脑 list_projects 中已有的可见项目；null 明确不绑项目。本机省略时继承来源归属；来源不绑项目或远程创建时，按目标 working_dir 匹配已有项目，否则不绑项目。隐藏、未登记或归属不明确时拒绝。jump 忽略。",
       ),
       agent_kind: z
-        .enum(["claude-code", "codex", "pi"])
+        .enum(["claude-code", "codex", "pi", "antigravity"])
         .optional()
         .describe(
           "仅 create 模式可选:目标 Agent/harness。本机缺省继承 dispatcher，远程采用目标默认；jump 模式忽略。",

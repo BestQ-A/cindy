@@ -24,7 +24,7 @@ export class MobileTaskSettings {
     const { workingDir: _privatePath, ...config } = this.deps.read(id);
     return {
       revision: this.revision(id, installRevision),
-      config,
+      config: config as PluginTaskPreferences['config'],
       permissionModes: [...PLUGIN_TASK_PERMISSION_MODES],
       defaultPermissionMode: 'ask',
       // Controllers list other computers and shares only when this Host saves the location.

@@ -160,7 +160,10 @@ import {
 } from '@/features/provider-share/providerShareStore';
 
 import { localCliDisplayName, type LocalCliDetection } from '../../../shared/localCliDetect';
-import { isBuiltinRefreshableProviderId } from '../../../shared/providerModelRefresh';
+import {
+  isBuiltinRefreshableProviderId,
+  type BuiltinRefreshableProviderId,
+} from '../../../shared/providerModelRefresh';
 import { SettingsPageHeader } from '@/components/ui/settings-rows';
 import { LocalProviderImportButton } from './LocalProviderImportButton';
 import { providerGroupDeviceCount } from '../../../shared/providerGroup';
@@ -746,7 +749,9 @@ function DetailHeader({
               ? 'Claude Code'
               : provider.agents[0] === 'pi'
                 ? 'Pi'
-                : 'Codex',
+                : provider.agents[0] === 'antigravity'
+                  ? 'Antigravity'
+                  : 'Codex',
         })
       : null;
 
@@ -2802,6 +2807,7 @@ export function ProvidersSection() {
         const openaiHasImageCap = p.id === 'openai' && (p.imageModels?.length ?? 0) > 0;
         if (
           p.id === 'xd' ||
+          p.id === 'antigravity' ||
           p.connected ||
           // A provider created for subscription accounts stays listed while signed out, so its
           // accounts can be signed in again or the provider deleted (2026-11-13).
@@ -3041,7 +3047,10 @@ export function ProvidersSection() {
     const model = searchParams.get('model')?.trim() || null;
     const agentParam = searchParams.get('agent');
     const agent =
-      agentParam === 'claude-code' || agentParam === 'codex' || agentParam === 'pi'
+      agentParam === 'claude-code' ||
+      agentParam === 'codex' ||
+      agentParam === 'pi' ||
+      agentParam === 'antigravity'
         ? agentParam
         : undefined;
     const importId = searchParams.get('import');
@@ -3231,10 +3240,16 @@ export function ProvidersSection() {
     [beginProviderRefresh, confirmProviderChange, finishProviderRefresh, refetch, t],
   );
 
-  /** 内置四家复用 main 已有的 provider-specific 真源刷新，不在 Renderer 复制网络逻辑。 */
+  const isRefreshableBuiltinProvider = useCallback(
+    (id: string): id is BuiltinRefreshableProviderId | 'antigravity' =>
+      isBuiltinRefreshableProviderId(id) || id === 'antigravity',
+    [],
+  );
+
+  /** 内置供应商复用 main 已有的 provider-specific 真源刷新，不在 Renderer 复制网络逻辑。 */
   const handleRefreshBuiltinModels = useCallback(
     async (p: ProviderView) => {
-      if (!isBuiltinRefreshableProviderId(p.id) || !beginProviderRefresh(p.id)) return;
+      if (!isRefreshableBuiltinProvider(p.id) || !beginProviderRefresh(p.id)) return;
       try {
         await window.electronAPI.maker.refreshBuiltinProviderModels(p.id);
         toast.success(t('settings.providers.models.refreshDone'));
@@ -3253,7 +3268,7 @@ export function ProvidersSection() {
         finishProviderRefresh(p.id);
       }
     },
-    [beginProviderRefresh, finishProviderRefresh, refetch, t],
+    [beginProviderRefresh, finishProviderRefresh, isRefreshableBuiltinProvider, refetch, t],
   );
 
   /**
@@ -3314,6 +3329,11 @@ export function ProvidersSection() {
           icon={providerIcon(p, 18)}
           title={p.name}
           subtitle={providerSubtitleForDisplay(p, '')}
+          status={
+            p.connected
+              ? { kind: 'connected' }
+              : { kind: 'neutral', label: t('settings.providers.pill.disconnected') }
+          }
           provider={p}
         />
       );
@@ -3695,7 +3715,7 @@ export function ProvidersSection() {
                     !selectedBorrowedModels &&
                     (providerHasModels(effectiveSelected) ||
                       isCustomRoutedProvider(effectiveSelected) ||
-                      (isBuiltinRefreshableProviderId(effectiveSelected.id) &&
+                      (isRefreshableBuiltinProvider(effectiveSelected.id) &&
                         !effectiveSelected.modelDiscoveryFailure) ||
                       isManagedLocalProvider(effectiveSelected.id)) && (
                       <>
@@ -3737,7 +3757,7 @@ export function ProvidersSection() {
                           }
                           compactWhenEmpty={isManagedLocalProvider(effectiveSelected.id)}
                           compact={isManagedLocalProvider(effectiveSelected.id)}
-                          {...(isBuiltinRefreshableProviderId(effectiveSelected.id)
+                          {...(isRefreshableBuiltinProvider(effectiveSelected.id)
                             ? {
                                 onRefresh: () => void handleRefreshBuiltinModels(effectiveSelected),
                                 refreshing: refreshingProviderId === effectiveSelected.id,
@@ -3760,7 +3780,7 @@ export function ProvidersSection() {
                     !isCustomRoutedProvider(effectiveSelected) &&
                     !isManagedLocalProvider(effectiveSelected.id) &&
                     (Boolean(effectiveSelected.modelDiscoveryFailure) ||
-                      !isBuiltinRefreshableProviderId(effectiveSelected.id)) && (
+                      !isRefreshableBuiltinProvider(effectiveSelected.id)) && (
                       <div className="flex flex-1 flex-col items-center justify-center gap-3 px-8 text-center text-13">
                         {/* 已连接却无模型(如 Codex 刚登录、models_cache 未生成;或网关清单拉取失败)
                         不能沿用未连接的「授权后…」文案——那对已连接供应商自相矛盾。

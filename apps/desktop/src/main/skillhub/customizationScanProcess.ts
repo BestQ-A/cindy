@@ -27,14 +27,17 @@ parentPort?.once('message', async ({ data: request }) => {
     return;
   }
   if (request.kind !== 'scan') return;
-  const scanners = {
-    'claude-code': scanClaudeCustomizations,
-    codex: scanCodexCustomizations,
-    pi: scanPiCustomizations,
-  };
-  if (!Object.hasOwn(scanners, request.engine)) return;
+  const scanner =
+    request.engine === 'claude-code'
+      ? scanClaudeCustomizations
+      : request.engine === 'codex'
+        ? scanCodexCustomizations
+        : request.engine === 'pi'
+          ? scanPiCustomizations
+          : null;
+  if (!scanner) return;
   try {
-    const result = await scanners[request.engine](request.options);
+    const result = await scanner(request.options);
     parentPort.postMessage({ kind: 'result', id: request.id, result });
   } catch {
     parentPort.postMessage({

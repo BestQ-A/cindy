@@ -22,6 +22,7 @@ import {
   type OrcaRemoteWorkerModelsResult,
 } from '@cindy/device-link';
 
+import { dbToMakerAgentKind, type MakerAgentKindWire } from '../../shared/agentKindConversion.js';
 import type { OrcaRemoteLead } from '../../shared/orcaRemoteWorker.js';
 import type { IpcHandlerRegistry } from './ipcHandlerRegistry.js';
 import type { OpenedSessionRow, openSession } from '../localDb/sessionOpening.js';
@@ -70,7 +71,10 @@ export function createOrcaRemoteWorkerSessionOpener(deps: {
       await deps.bootstrapSession(opened, assertCurrent);
     });
     deps.broadcastSessionCreated(row.id);
-    const agentKind = row.agentKind === 'cc' ? 'claude-code' : (row.agentKind as 'codex' | 'pi');
+    const agentKind = dbToMakerAgentKind(row.agentKind);
+    if (agentKind === 'antigravity') {
+      fail('UNSUPPORTED_CAPABILITY', 'Google Antigravity runs locally only and is not available on remote worker devices');
+    }
     return { workingDir: row.workingDir ?? '', model: row.model, agentKind, effort: row.effort, fastMode: row.fastMode,
       ...(request.agentDeviceId !== undefined ? { agentDeviceId: row.agentDeviceId ?? null, providerId: row.providerId ?? null } : {}) };
   };
@@ -88,7 +92,7 @@ export interface OrcaRemoteWorkerExistingSession {
   orcaRemoteLead: OrcaRemoteLead | null;
   workingDir: string | null;
   model: string;
-  agentKind: OrcaRemoteWorkerOpenResult['agentKind'];
+  agentKind: MakerAgentKindWire;
   effort?: string;
   fastMode?: boolean | 'ultrafast';
   agentDeviceId?: string | null;
@@ -163,6 +167,9 @@ export function createOrcaRemoteWorkerHost(deps: OrcaRemoteWorkerHostDeps) {
           ) {
             if (existing.status !== 'active') {
               fail('PRECONDITION_FAILED', 'remote worker task is no longer active');
+            }
+            if (existing.agentKind === 'antigravity') {
+              fail('UNSUPPORTED_CAPABILITY', 'Google Antigravity runs locally only and is not available on remote worker devices');
             }
             return {
               sessionId: request.sessionId,

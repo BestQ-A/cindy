@@ -332,6 +332,7 @@ export function nativeDefaultSourceId(rail: ProviderView[], agent: AgentKind | n
   if (rail.length === 0) return null;
   const has = (id: string) => rail.some((p) => p.id === id);
   if (agent === 'codex') return has('openai') ? 'openai' : has('xd') ? 'xd' : rail[0].id;
+  if (agent === 'antigravity') return has('antigravity') ? 'antigravity' : rail[0].id;
   return has('xd') ? 'xd' : rail[0].id;
 }
 

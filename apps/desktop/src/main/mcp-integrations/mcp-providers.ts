@@ -2764,7 +2764,7 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
           }
           await assertCurrent();
           return { ok: true as const, ...await inspectAppDefaultModel() };
-        }),
+        }) as unknown as ReturnType<NonNullable<NonNullable<XdtHelperMcpDeps['appModels']>['models']>>,
         setDefaultModel: ({ callerSessionId, id, effort, fastMode }) => withAccountDataAccess(callerSessionId, async (assertCurrent) => {
           const surface = await resolveHelperSurface(tryGetDbClient()!, callerSessionId);
           if (surface === 'bot' || surface === 'bot-main') {
@@ -2780,9 +2780,9 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
             if (isAppSessionBoundaryPending() || activeOwnerScopeKey() !== owner) throw new Error('OWNER_SCOPE_CHANGED');
           }, fastMode);
           return { ok: true as const, ...result };
-        }),
+        }) as unknown as ReturnType<NonNullable<NonNullable<XdtHelperMcpDeps['appModels']>['setDefaultModel']>>,
       },
-      botCapabilities: deps.botCapabilities,
+      botCapabilities: deps.botCapabilities as XdtHelperMcpDeps['botCapabilities'],
       botSkills: {
         save: async (params) => {
           const saved = botLearningTracker.capture(params.callerSessionId);

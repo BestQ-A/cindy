@@ -28,7 +28,7 @@ function parseChatBody(raw) {
   const prompt = body.prompt;
   if (typeof prompt !== 'string' || prompt.trim() === '') throw new BadRequest('prompt is required');
   if (prompt.length > MAX_PROMPT_CHARS) throw new BadRequest('prompt is too long');
-  if (body.agentKind !== undefined && body.agentKind !== 'claude-code' && body.agentKind !== 'codex' && body.agentKind !== 'pi' && body.agentKind !== 'cc') {
+  if (body.agentKind !== undefined && body.agentKind !== 'claude-code' && body.agentKind !== 'codex' && body.agentKind !== 'pi' && body.agentKind !== 'antigravity' && body.agentKind !== 'cc') {
     throw new BadRequest('unsupported_agent');
   }
   const allowed = new Set(['prompt', 'sessionId', 'clientId', 'workDir', 'model', 'title', 'agentKind']);

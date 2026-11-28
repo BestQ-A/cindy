@@ -11,6 +11,9 @@ export async function resolveRemotePluginTaskRoute(route: PluginTaskRoute, deps:
   assertCurrent(): void;
 }): Promise<PluginTaskRoute> {
   const selection = { ...route };
+  if (selection.agentKind === 'antigravity') {
+    throw new PluginTaskError('ROUTE_UNAVAILABLE', 'Google Antigravity 仅支持在本机运行，不支持远程执行');
+  }
   deps.assertCurrent();
   let providers: ProviderView[];
   try {
@@ -20,7 +23,7 @@ export async function resolveRemotePluginTaskRoute(route: PluginTaskRoute, deps:
     throw new PluginTaskError('ROUTE_UNAVAILABLE', '远程模型来源不可用，请恢复连接或重新选择模型');
   }
   deps.assertCurrent();
-  if (!isPluginModelPickerRouteAvailable(selection, providers, GHOST_REMOTE_AGENT_MODELS)) {
+  if (!isPluginModelPickerRouteAvailable({ ...selection, agentKind: selection.agentKind }, providers, GHOST_REMOTE_AGENT_MODELS)) {
     throw new PluginTaskError('ROUTE_UNAVAILABLE', '所选来源的模型、引擎或配置已不可用，请重新选择');
   }
   return selection;

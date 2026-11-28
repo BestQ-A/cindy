@@ -184,6 +184,10 @@ it('saves the complete model chain and can restore application defaults', async 
   const fresh = await f.get();
   await f.host.invoke(f.context, f.request(actionId(fresh, 'models'), { followsDefault: true }));
   expect(f.deps.update).toHaveBeenLastCalledWith({ id: 'bot-a', acceptSavedModelSelectionVersion: 4, capabilities: { modelChainOverride: null, modelOverride: null } }, 4);
+  const antigravityRoute = { harness: 'antigravity', model: 'gemini-3-pro', providerId: 'antigravity', effort: 'medium', fastMode: false };
+  const third = await f.get();
+  await f.host.invoke(f.context, f.request(actionId(third, 'models'), { followsDefault: false, modelChain: JSON.stringify([antigravityRoute]) }));
+  expect(f.deps.update).toHaveBeenLastCalledWith({ id: 'bot-a', acceptSavedModelSelectionVersion: 5, capabilities: { modelChainOverride: [antigravityRoute], modelOverride: null } }, 5);
 });
 it('rejects invalid, duplicate and oversized model chains without modifying the profile', async () => {
   const f = fixture(); const resource = await f.get();

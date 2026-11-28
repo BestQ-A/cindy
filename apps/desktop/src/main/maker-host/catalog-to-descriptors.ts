@@ -275,12 +275,12 @@ export function refreshCatalogDerivedModels(
   target: ModelCapabilitiesTarget,
   catalog: Catalog,
 ): void {
-  for (const agent of ['claude-code', 'codex', 'pi'] as const) {
+  for (const agent of ['claude-code', 'codex', 'pi', 'antigravity'] as const) {
     let availableModels: ModelDescriptor[];
     try {
       availableModels = target.getCapabilities(agent).availableModels;
     } catch {
-      // pi 是可选 agent(二进制缺失时不注册),getCapabilities 抛错则跳过。
+      // pi / antigravity 是可选 agent(二进制缺失时不注册),getCapabilities 抛错则跳过。
       continue;
     }
     availableModels.splice(0, availableModels.length, ...deriveAvailableModels(catalog, agent));

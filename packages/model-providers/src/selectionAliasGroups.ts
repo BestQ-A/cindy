@@ -71,7 +71,7 @@ function comparisonWindow(model: CatalogModel): number {
     ? 1_000_000 : model.contextWindow;
 }
 
-const AGENTS: readonly AgentKind[] = ['claude-code', 'codex', 'pi'];
+const AGENTS: readonly AgentKind[] = ['claude-code', 'codex', 'pi', 'antigravity'];
 
 function normalizedUrl(value: string): string | undefined {
   try {
@@ -211,7 +211,7 @@ export function selectionAliasGroups(options: {
       for (const model of models) presentIds.add(model.id);
     }
     const engineAvailable = engines.every(({ engine }) => engine === undefined ||
-      (['cc', 'codex', 'pi'] as const).some((candidate) => candidate === engine &&
+      (['cc', 'codex', 'pi', 'antigravity'] as const).some((candidate) => candidate === engine &&
         (members[candidate === 'cc' ? 'claude-code' : candidate]?.length ?? 0) > 0));
     if (compatible && presentIds.size > 1 && !conflictingPreferences(engines) && engineAvailable) {
       groups.push({ providerId: provider.id, keyModelId: proof.preferredModelId, members });
@@ -327,7 +327,7 @@ export function markedSelectionAliasGroups(
       models.forEach((model) => ids.add(model.id));
     }
     const engineAvailable = allPrefs.every(({ engine }) => engine === undefined ||
-      (['cc', 'codex', 'pi'] as const).some((candidate) => candidate === engine &&
+      (['cc', 'codex', 'pi', 'antigravity'] as const).some((candidate) => candidate === engine &&
         (members[candidate === 'cc' ? 'claude-code' : candidate]?.length ?? 0) > 0));
     if (compatible && ids.has(key) && ids.size > 1 && !conflictingPreferences(allPrefs) && engineAvailable) {
       result.push({ providerId: provider.id, keyModelId: key, members });

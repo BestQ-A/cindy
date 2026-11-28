@@ -4,6 +4,7 @@ import { isSubagentParentToolUseId } from '@cindy/maker-shared/message-render';
 import { loadBotReadState, loadAcknowledgedBotReadState, readBotReadPosition } from '../../maker-ipc/botReadStateStore.js';
 import { registerBotReadStateIpc } from '../../maker-ipc/botReadStateIpc.js';
 import { registerBotHierarchyIpc } from '../../maker-ipc/botHierarchyStore.js';
+import { registerBuddyReportingIpc } from '../../maker-ipc/buddyReportingStore.js';
 import { botLinkedProjectAccess } from '../../maker-ipc/botLinkedProjects.js';
 /** Cindy Bots 的 main-side 权威数据边界。
  *
@@ -946,8 +947,14 @@ export async function reconcileBotProfileFolder(
   return derived;
 }
 
-function botSessionAgentKind(config: { harness?: unknown }): 'cc' | 'codex' | 'pi' {
-  return config.harness === 'codex' ? 'codex' : config.harness === 'pi' ? 'pi' : 'cc';
+function botSessionAgentKind(config: { harness?: unknown }): 'cc' | 'codex' | 'pi' | 'antigravity' {
+  return config.harness === 'codex'
+    ? 'codex'
+    : config.harness === 'pi'
+      ? 'pi'
+      : config.harness === 'antigravity'
+        ? 'antigravity'
+        : 'cc';
 }
 
 function defaultBotModelForConfig(config: Record<string, unknown>): string {
@@ -1361,7 +1368,9 @@ async function readProfile(
       fastMode: primaryModelRoute?.fastMode ?? config.fastMode === true,
       harness:
         primaryModelRoute?.harness ??
-        (config.harness === 'codex' || config.harness === 'pi' ? config.harness : 'claude'),
+        (config.harness === 'codex' || config.harness === 'pi' || config.harness === 'antigravity'
+          ? config.harness
+          : 'claude'),
       modelChain,
       modelChainOverride: Array.isArray(config.modelChainOverride)
         ? normalizeBotModelChain(config.modelChainOverride)
@@ -2462,6 +2471,7 @@ export async function searchBotHistory(botId: string, query: string, limit: numb
 export function registerBotIpc(): void {
   registerBotReadStateIpc();
   registerBotHierarchyIpc();
+  registerBuddyReportingIpc();
   ipcMain.handle('local-db:bots:generate-avatar', async (event, token: unknown) => {
     assertTrustedAppRendererEvent(event);
     if (typeof token !== 'string') throwIpcError('INVALID_PARAMS', 'Invalid draft');

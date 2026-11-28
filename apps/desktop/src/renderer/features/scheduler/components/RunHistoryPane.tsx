@@ -96,7 +96,16 @@ export function RunHistoryPane({
   const sessionAgentMap = useMemo(() => {
     const m = new Map<string, AgentKind>();
     for (const sess of allSessions) {
-      m.set(sess.id, sess.agentKind === 'cc' ? 'claude-code' : sess.agentKind === 'pi' ? 'pi' : 'codex');
+      m.set(
+        sess.id,
+        sess.agentKind === 'cc'
+          ? 'claude-code'
+          : sess.agentKind === 'pi'
+            ? 'pi'
+            : sess.agentKind === 'antigravity'
+              ? 'antigravity'
+              : 'codex',
+      );
     }
     return m;
   }, [allSessions]);

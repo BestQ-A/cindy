@@ -239,7 +239,14 @@ export function buildSkillList(input: SkillListProjectionInput): ScanResult {
       if (!engineSet.has(eng)) {
         engineSet.set(eng, {
           engine: eng,
-          label: eng === 'claude-code' ? 'Claude' : eng === 'codex' ? 'Codex' : 'Pi',
+          label:
+            eng === 'claude-code'
+              ? 'Claude'
+              : eng === 'codex'
+                ? 'Codex'
+                : eng === 'antigravity'
+                  ? 'Antigravity'
+                  : 'Pi',
           ...(item.runtimeStatus ? { runtimeStatus: item.runtimeStatus } : {}),
         });
       }

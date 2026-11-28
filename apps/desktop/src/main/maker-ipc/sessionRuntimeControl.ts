@@ -57,16 +57,16 @@ export function projectSessionRuntimeControl(
   const control = getSessionRuntimeControlSnapshot(sessionId);
   const effective = control.effectiveOverride ?? baseline;
   return {
-    agentKind: makerToDbAgentKind(effective.agentKind),
+    agentKind: makerToDbAgentKind(effective.agentKind) as RendererSession['agentKind'],
     model: effective.model,
     providerId: effective.providerId,
     // The legacy wire axis is string-compatible; the profile preserves null.
     effort: effective.effort ?? '',
     fastMode: effective.fastMode,
     runtimeGeneration: control.generation,
-    runtimeBaseline: baseline,
-    runtimeEffective: effective,
-    runtimePending: control.pending,
+    runtimeBaseline: baseline as RendererSession['runtimeBaseline'],
+    runtimeEffective: effective as RendererSession['runtimeEffective'],
+    runtimePending: control.pending as RendererSession['runtimePending'],
     runtimeBaselineRecoveryPending: false,
   };
 }

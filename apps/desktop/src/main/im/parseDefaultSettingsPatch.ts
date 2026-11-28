@@ -55,9 +55,9 @@ export function parseImDefaultSettingsPatch(raw: unknown): ImDefaultSettingsPatc
     }
     const agentInput = input.agents as Record<string, unknown>;
     const agentsPatch: NonNullable<ImDefaultSettingsPatch['agents']> = {};
-    // 三个 harness 必须对称解析；漏掉 pi 会让 IM 设置页切 Pi 后改模型静默丢弃
-    // (store 本身支持 pi，见 defaultSettingsStore / IM_DEFAULT_SETTINGS.agents.pi)。
-    for (const kind of ['claude-code', 'codex', 'pi'] as const) {
+    // 所有 harness 必须对称解析；漏掉任一项会让 IM 设置页切到对应 harness 后改模型静默丢弃
+    // (store 本身支持全部 harness，见 defaultSettingsStore / IM_DEFAULT_SETTINGS.agents)。
+    for (const kind of ['claude-code', 'codex', 'pi', 'antigravity'] as const) {
       if (kind in agentInput) {
         agentsPatch[kind] = parseImDefaultAgentSettings(kind, agentInput[kind]);
       }

@@ -68,6 +68,24 @@ describe('local-db:history:messages', () => {
     });
   });
 
+  it('accepts antigravity agentKind filter in remote history requests', async () => {
+    const getMessages = vi.fn(async () => ({
+      items: [],
+      nextCursor: null,
+      hasMore: false,
+    }));
+    register({
+      sessionExists: vi.fn(async () => true),
+      getMessages,
+    });
+
+    const handler = handlers.get(DL_HISTORY_MESSAGES_CHANNEL);
+    await expect(handler?.({}, { ...request, agentKind: 'antigravity' })).resolves.toMatchObject({ hasMore: false });
+    expect(getMessages).toHaveBeenCalledWith(
+      expect.objectContaining({ agentKind: 'antigravity' }),
+    );
+  });
+
   it('distinguishes an existing empty session from a missing session', async () => {
     const getMessages = vi.fn();
     register({

@@ -1551,7 +1551,8 @@ it('an open plugin selection without a source session follows the auxiliary chai
     hasCindyAiApiKey: () => true,
     readProviderRouting: async () => ({ availability: { 'claude-code': [],
       pi: [{ id: f.route.providerId, name: 'provider', models: ['onpi'] }],
-      codex: [{ id: f.route.providerId, name: 'provider', models: ['next', 'cheap', 'nolow', 'onpi'] }] },
+      codex: [{ id: f.route.providerId, name: 'provider', models: ['next', 'cheap', 'nolow', 'onpi'] }],
+      antigravity: [] },
       resolveDefaultProviderIdForModel: () => f.route.providerId }),
   });
   const source = readFileSync(new URL('../register.ts', import.meta.url), 'utf8');
@@ -1657,7 +1658,7 @@ it.each([
     hasCindyAiApiKey: () => true,
     readProviderRouting: async () => {
       await wait('provider');
-      return { availability: { 'claude-code': [], pi: [],
+      return { availability: { 'claude-code': [], pi: [], antigravity: [],
         codex: [{ id: f.route.providerId, name: 'provider', models: ['model', 'next', 'latest'] }] },
         resolveDefaultProviderIdForModel: () => f.route.providerId };
     },

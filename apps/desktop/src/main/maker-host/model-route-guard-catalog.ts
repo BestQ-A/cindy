@@ -51,7 +51,9 @@ export function tombstoneGuardOptions(
 
 /** 该 agent 的静态原生默认来源偏好(nativeDefaultSourceId 的无 rail 近似)。 */
 export function staticNativeDefaults(agent: AgentKind): readonly string[] {
-  return agent === 'codex' ? ['openai', 'xd'] : ['xd'];
+  if (agent === 'codex') return ['openai', 'xd'];
+  if (agent === 'antigravity') return ['antigravity'];
+  return ['xd'];
 }
 
 /**

@@ -134,6 +134,9 @@ const AGENTS: DialogAgentKind[] = ['claude-code', 'codex', 'pi'];
 
 const VISIBLE_AGENTS: DialogAgentKind[] = AGENTS;
 
+const isDialogAgentKind = (agent: AgentKind | null | undefined): agent is DialogAgentKind =>
+  agent === 'claude-code' || agent === 'codex' || agent === 'pi';
+
 const TAB_META: Record<
   DialogAgentKind,
   { Mark: typeof ClaudeMark; labelKey: string; helpKey: string }
@@ -544,8 +547,8 @@ export function ProviderConnectionDialog({
     if (simpleAdding && !draft) for (const a of AGENTS) fields[a].headers = [];
     if (draft) {
       for (const a of AGENTS) fields[a].apiKey = draft.keys?.[a] ?? (a === draft.agent ? draft.apiKey : '');
-      if (simpleAdding) for (const a of AGENTS) if (!draft.config.runtimes[a]) {
-        const source = fields[draft.agent as DialogAgentKind];
+      if (simpleAdding && isDialogAgentKind(draft.agent)) for (const a of AGENTS) if (!draft.config.runtimes[a]) {
+        const source = fields[draft.agent];
         fields[a] = { ...fields[a], baseUrl: source.baseUrl, apiKey: source.apiKey,
           headers: source.headers, models: source.models };
       }
@@ -554,7 +557,8 @@ export function ProviderConnectionDialog({
   });
   const [activeTab, setActiveTab] = useState<DialogAgentKind>(
     () =>
-      draft?.agent ?? (focusAgent && VISIBLE_AGENTS.includes(focusAgent as DialogAgentKind) ? focusAgent as DialogAgentKind : null) ??
+      (draft && isDialogAgentKind(draft.agent) ? draft.agent : null) ??
+      (isDialogAgentKind(focusAgent) && VISIBLE_AGENTS.includes(focusAgent) ? focusAgent : null) ??
       ((initial && VISIBLE_AGENTS.find((a) => initial.runtimes[a])) || (simpleAdding ? 'pi' : 'claude-code')),
   );
   const [hasKey, setHasKey] = useState<Record<DialogAgentKind, boolean>>({
@@ -630,7 +634,7 @@ export function ProviderConnectionDialog({
     signature: string;
     status: 'loading' | 'success' | 'error';
     count?: number;
-  }>>>(() => draft?.catalog?.ok && draft.catalog.models ? {
+  }>>>(() => draft?.catalog?.ok && draft.catalog.models && isDialogAgentKind(draft.agent) ? {
     [draft.agent]: {
       signature: providerModelFetchRequestSignature(rt[draft.agent], authMode),
       status: 'success',
@@ -1018,7 +1022,7 @@ export function ProviderConnectionDialog({
       // 全部失效——不清空的话陈旧草稿(如 -5)会挂在无关的新行、或挂在被预设清空
       // 的 runtime 上,handleSave 的守卫拦不住"用户已经看不到"的这条草稿,表单
       // 卡死报错却找不到对应输入框(review P1)。
-      const first = configuredPresetAgents(p)[0];
+      const first = configuredPresetAgents(p).find(isDialogAgentKind);
       if (first) setActiveTab(first);
       // 预设整体替换名称/鉴权/全部 runtime:任何既有字段错误的指向(字段值、
       // 行结构、tab)都已失效。程序化赋值不触发输入的 change,须在此显式清除
@@ -1030,7 +1034,7 @@ export function ProviderConnectionDialog({
 
   const [detection, setDetection] = useState<{ signature: string; preset?: ProviderPreset; pending?: boolean; ambiguous?: boolean; code?: string } | null>(null);
   const discoveryCache = useRef(new Map<DialogAgentKind, { signature: string; promise: Promise<DetectionCatalog> }>(
-    draft?.catalog ? [[draft.agent, { signature: `${draft.agent}:${providerModelFetchRequestSignature(rt[draft.agent], authMode)}`,
+    draft?.catalog && isDialogAgentKind(draft.agent) ? [[draft.agent, { signature: `${draft.agent}:${providerModelFetchRequestSignature(rt[draft.agent], authMode)}`,
       promise: Promise.resolve(draft.catalog) }]] : [],
   ));
   const detectionSignature = `${activeTab}:${providerModelFetchRequestSignature(rt[activeTab], authMode)}`;

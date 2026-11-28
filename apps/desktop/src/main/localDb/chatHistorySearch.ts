@@ -54,6 +54,7 @@ import {
   isChatEmbeddingEnabled,
 } from '../embedders/chat-history-embedder';
 import type { SessionSource } from '../../shared/sessionSource.js';
+import type { DbAgentKind } from '../../shared/agentKindConversion.js';
 
 const log = createLogger('chat-history-search');
 
@@ -92,7 +93,8 @@ interface HitMeta {
 
 type SearchSessionStatus = 'active' | 'archived' | 'deleted';
 
-interface SearchChatHistoryEngineArgs extends SearchChatHistoryArgs {
+interface SearchChatHistoryEngineArgs extends Omit<SearchChatHistoryArgs, 'agentKind'> {
+  agentKind: DbAgentKind | null;
   /** Set only by search_chat_history's host invocation, never by UI/learn consumers. */
   historyToolPageBudget?: boolean;
   /** Host-owned remote visibility scope, applied to both retrieval arms before ranking. */

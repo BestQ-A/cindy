@@ -58,7 +58,9 @@ describe('controlled model catalogs', () => {
   // fixtures cannot detect lost runtime rosters or reasoning/context metadata.
   it.each([
     { channel: 'maker:get-capabilities', args: ['pi'], value: { availableModels: [{ id: 'custom', contextWindow: 128000 }], effortLevels: ['high'] } },
-    { channel: 'maker:list-available-agents', args: [], value: ['pi', 'codex'] },
+    { channel: 'maker:get-capabilities', args: ['antigravity'], value: { availableModels: [{ id: 'gemini-3-pro', contextWindow: 1000000 }], effortLevels: ['high'] } },
+    { channel: 'maker:agent:status', args: ['antigravity'], value: { binaryReady: true, binaryPath: '/usr/local/bin/agy', authReady: true } },
+    { channel: 'maker:list-available-agents', args: [], value: ['pi', 'codex', 'antigravity'] },
   ])('preserves the source response for $channel through the renderer and host readers', async ({ channel, args, value }) => {
     const f = fixture();
     f.invoke.mockResolvedValue({ ok: true, result: value });

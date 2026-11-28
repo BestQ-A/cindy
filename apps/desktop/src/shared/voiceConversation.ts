@@ -289,7 +289,7 @@ export function normalizeSpeechModelSelection(value: unknown): SpeechModelSelect
     ((providerId === undefined || providerId === 'xd') &&
       protocol !== undefined &&
       protocol !== 'openai') ||
-    (agent !== undefined && !['claude-code', 'codex', 'pi'].includes(agent)) ||
+    (agent !== undefined && !['claude-code', 'codex', 'pi', 'antigravity'].includes(agent)) ||
     (providerId !== undefined && providerId !== 'xd' && !agent) ||
     ((providerId === undefined || providerId === 'xd') && agent !== undefined)
   )

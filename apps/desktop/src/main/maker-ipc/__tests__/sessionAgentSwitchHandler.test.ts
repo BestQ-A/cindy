@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  agentEngineLabel,
   applyPendingAgentSwitchIfIdle,
   applySetModelThenCancelAgentSwitchIntent,
   createPendingAgentSwitchRegistry,
@@ -2625,5 +2626,14 @@ describe('relocateForFreshStart (opening a task elsewhere when its own computer 
     await expect(relocateForFreshStart(noModel.deps, { sessionId: 's1', agentDeviceId: 'studio', providerId: 'xd' }))
       .rejects.toBeTruthy();
     expect(noModel.deps.applyAgentSwitchToDb).not.toHaveBeenCalled();
+  });
+});
+
+describe('agentEngineLabel', () => {
+  it('maps every DB agent kind including antigravity to its display label', () => {
+    expect(agentEngineLabel('cc')).toBe('Claude Code');
+    expect(agentEngineLabel('codex')).toBe('Codex');
+    expect(agentEngineLabel('pi')).toBe('Pi');
+    expect(agentEngineLabel('antigravity')).toBe('Antigravity');
   });
 });

@@ -35,7 +35,7 @@ interface PermissionSelectorProps {
   footer?: ReactNode;
   permissionMode: PermissionMode;
   onPermissionModeChange: (mode: PermissionMode) => void;
-  vendorKey?: 'cc' | 'codex' | 'pi';
+  vendorKey?: 'cc' | 'codex' | 'pi' | 'antigravity';
   /** device-link 远程会话所属被控端 id;非空 = 权限档从被控端读(本地会话 undefined,行为不变)。 */
   deviceId?: string;
   /** 禁用 trigger。用于断线远程会话等只读 composer 状态。 */
@@ -85,9 +85,10 @@ const PERMISSION_ICONS: Record<string, typeof Hand> = {
   bypassPermissions: LockOpen,
 };
 
-function vendorKeyToAgentKind(v: 'cc' | 'codex' | 'pi'): AgentKind {
+function vendorKeyToAgentKind(v: 'cc' | 'codex' | 'pi' | 'antigravity'): AgentKind {
   if (v === 'codex') return 'codex';
   if (v === 'pi') return 'pi';
+  if (v === 'antigravity') return 'antigravity';
   return 'claude-code';
 }
 
@@ -128,7 +129,7 @@ export function PermissionSelector({
   allowedModes,
   fallbackModeLabel,
 }: PermissionSelectorProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [open, setOpen] = useState(false);
   const [focusedOptionId, setFocusedOptionId] = useState<string | null>(null);
   const selectedOptionRef = useRef<HTMLButtonElement>(null);
@@ -150,13 +151,27 @@ export function PermissionSelector({
   const TriggerIcon = PERMISSION_ICONS[effectiveMode] ?? Hand;
   const labelOf = (option: PermissionModeDescriptor | undefined, fallbackId: string) => {
     const id = option?.id ?? fallbackId;
-    return t(`newChat.permissionSelector.modes.${agentKind}.${id}.label`, {
+    const key = `newChat.permissionSelector.modes.${agentKind}.${id}.label`;
+    if (agentKind === 'antigravity' && !i18n.exists(key)) {
+      const ccKey = `newChat.permissionSelector.modes.claude-code.${id}.label`;
+      if (i18n.exists(ccKey)) return t(ccKey);
+      const codexKey = `newChat.permissionSelector.modes.codex.${id}.label`;
+      if (i18n.exists(codexKey)) return t(codexKey);
+    }
+    return t(key, {
       defaultValue: option?.displayName ?? fallbackId,
     });
   };
   const descriptionOf = (option: PermissionModeDescriptor | undefined, fallbackId: string) => {
     const id = option?.id ?? fallbackId;
-    return t(`newChat.permissionSelector.modes.${agentKind}.${id}.description`, {
+    const key = `newChat.permissionSelector.modes.${agentKind}.${id}.description`;
+    if (agentKind === 'antigravity' && !i18n.exists(key)) {
+      const ccKey = `newChat.permissionSelector.modes.claude-code.${id}.description`;
+      if (i18n.exists(ccKey)) return t(ccKey);
+      const codexKey = `newChat.permissionSelector.modes.codex.${id}.description`;
+      if (i18n.exists(codexKey)) return t(codexKey);
+    }
+    return t(key, {
       defaultValue: option?.description ?? '',
     });
   };

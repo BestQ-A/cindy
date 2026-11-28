@@ -793,7 +793,7 @@ export function BotsHomeView() {
   const { availableVendors, loaded: availableAgentsLoaded } = useAvailableAgents();
   const hiddenVendors = useMemo<MakerVendor[]>(() => {
     if (!availableAgentsLoaded) return [];
-    return (['cc', 'codex', 'pi'] as const).filter((item) => !availableVendors.has(item));
+    return (['cc', 'codex', 'pi', 'antigravity'] as const).filter((item) => !availableVendors.has(item));
   }, [availableAgentsLoaded, availableVendors]);
   const hasDefaultModel = useSyncExternalStore(
     subscribeBotGlobalModel,

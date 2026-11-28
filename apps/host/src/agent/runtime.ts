@@ -9,11 +9,11 @@ import { CODEX_PROVIDER_OAUTH_PLACEHOLDER_KEY } from '../../../desktop/src/main/
 import os from 'node:os';
 import path from 'node:path';
 import { mkdir, rm } from 'node:fs/promises';
-import { activeOwnerScopeKey, isAppSessionBoundaryPending } from '../../../desktop/src/main/appSessionState.js';
+import { activeOwnerScopeKey, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../../../desktop/src/main/appSessionState.js';
 import { ClaudeCodeAgent } from '@cindy/maker-core/agents/claude-code';
 import { CodexAgent } from '@cindy/maker-core/agents/codex';
-import { Maker, PiAgent } from '@cindy/maker-core';
-import type { AgentDeps, AgentKind, AuthAdapter, AuthAdapterOptions, AuthLoginOptions, AuthState, MakerDeps, MakerMemoryManager } from '@cindy/maker-core';
+import { AntigravityAgent, discoverAntigravityAcpModels, Maker, PiAgent } from '@cindy/maker-core';
+import type { AgentDeps, AgentKind, AgentRuntimeConfig, AuthAdapter, AuthAdapterOptions, AuthLoginOptions, AuthState, MakerDeps, MakerMemoryManager } from '@cindy/maker-core';
 
 import { hasClaudeNativeLogin } from '../../../desktop/src/main/maker-host/claude-native-auth.ts';
 import { createMakerLogger } from '../../../desktop/src/main/maker-host/logger-adapter.js';
@@ -25,7 +25,11 @@ import { createPiAuthAdapter } from '../../../desktop/src/main/maker-host/pi-aut
 import { createPiNativeCompatOverridesStore } from '../../../desktop/src/main/maker-host/piNativeCompatOverridesStoreCore.js';
 import { createMainI18n } from '../../../desktop/src/main/i18n.js';
 import { CLAUDE_ACCOUNT_RETIRED_REASON, subscriptionAccountKind } from '../../../desktop/src/main/maker-host/subscription-account-kind.js';
-import { getActiveCatalog, getLocalCatalogOverridesSnapshot } from '../../../desktop/src/main/maker-host/active-catalog.js';
+import { clearAntigravityDiscoveredModels, getActiveCatalog, getLocalCatalogOverridesSnapshot, setDiscoveredAntigravityModels } from '../../../desktop/src/main/maker-host/active-catalog.js';
+import { createAntigravityDiscoveryController, resolveAntigravityBinaryPath } from '../../../desktop/src/main/maker-host/antigravityHostCore.js';
+import { readMemorySettings } from '../../../desktop/src/main/maker-host/memory-settings-store.js';
+import { toolchainThreadCapEnv } from '../../../desktop/src/main/maker-host/toolchain-thread-cap.js';
+import { inputHandoffTaskShellEnv } from '../../../desktop/src/main/input-handoff/askpass/index.js';
 import { resolvePiCindyGatewayModelApi, resolvePiCindyGatewayModelSpec } from '../../../desktop/src/main/maker-host/piNativeProvidersCore.js';
 import { createHostPiNativeProviders } from './pi-native-providers.js';
 import { spawnHostPiSubagentRunner } from './pi-subagent-runner.js';
@@ -34,7 +38,7 @@ import { deriveAvailableModels, refreshCatalogDerivedModels, resolveModelContext
 import { DESKTOP_CAPABILITY_ROUTING_POLICY } from '../../../desktop/src/main/maker-host/capability-routing.js';
 import { createCodexCapabilityRouting } from '../../../desktop/src/main/maker-host/codexCapabilityRouting.js';
 import { createPluginRegistry } from '../../../desktop/src/main/maker-host/plugins/index.js';
-import { createClaudeModelResolvers, createCodexModelResolvers, createPiModelResolvers } from '../../../desktop/src/main/maker-host/engineModelResolvers.js';
+import { createAntigravityModelResolvers, createClaudeModelResolvers, createCodexModelResolvers, createPiModelResolvers } from '../../../desktop/src/main/maker-host/engineModelResolvers.js';
 import { isNativeProviderAuthBound, bindNativeProviderAuth, unbindNativeProviderAuth } from '../../../desktop/src/main/maker-host/nativeProviderAuthBinding.js';
 
 import { GatewayCodexRestartService } from '../../../desktop/src/main/maker-ipc/gatewayCodexRestart.js';
@@ -86,6 +90,8 @@ export interface HostAgentGraphOptions {
   binaryPath?: string | null;
   codexBinaryPath?: string;
   piBinaryPath?: string;
+  antigravityBinaryPath?: string | null;
+  clientVersion?: string;
   makerMemory?: MakerMemoryManager;
   mcpProviders?: NonNullable<AgentDeps['mcpProviders']>;
   onSessionClose?: (id: string) => unknown;
@@ -791,10 +797,104 @@ export function createHostAgentGraph(options: HostAgentGraphOptions) {
         resolvePiVisionBridgeEnv: visionBridge.resolvePiVisionBridgeEnv,
       })
     : null;
-  const agents = {
+  const resolveHostAntigravityBinaryPath = (): string | null =>
+    options.antigravityBinaryPath === undefined
+      ? resolveAntigravityBinaryPath()
+      : (options.antigravityBinaryPath || null);
+  const antigravityBinaryPath = resolveHostAntigravityBinaryPath();
+  const antigravityDiscovery = createAntigravityDiscoveryController({
+    cacheFilePath: () => ownerScopedUserDataPath('antigravity-models-cache.json'),
+    getScopeKey: activeOwnerScopeKey,
+    resolveBinaryPath: resolveHostAntigravityBinaryPath,
+    discover: ({ binaryPath }) =>
+      discoverAntigravityAcpModels({
+        binaryPath,
+        clientVersion: options.clientVersion ?? hostRuntimeLayout().version,
+        logger: LOGGER.child('antigravity-host'),
+      }),
+    applyModels: setDiscoveredAntigravityModels,
+    clearModels: clearAntigravityDiscoveredModels,
+    log: LOGGER.child('antigravity-host'),
+  });
+  const antigravityAuth = bindAuthOwner({
+    async getState(): Promise<AuthState> {
+      const binaryPath = resolveHostAntigravityBinaryPath();
+      if (!binaryPath) {
+        return { authenticated: false, authSource: 'oauth', errorReason: 'binary_missing' };
+      }
+      let snapshot = antigravityDiscovery.getStateSnapshot();
+      if (!snapshot.checked) {
+        await antigravityDiscovery.refreshModels();
+        snapshot = antigravityDiscovery.getStateSnapshot();
+      }
+      return {
+        authenticated: snapshot.authenticated,
+        authSource: 'oauth',
+        ...(snapshot.tierName ? { identity: snapshot.tierName } : {}),
+        ...(!snapshot.authenticated ? { errorReason: 'not_logged_in' } : {}),
+      };
+    },
+    async triggerLogin(): Promise<AuthState> {
+      const binaryPath = resolveHostAntigravityBinaryPath();
+      if (!binaryPath) {
+        return { authenticated: false, authSource: 'oauth', errorReason: 'binary_missing' };
+      }
+      const authenticated = await antigravityDiscovery.refreshModels();
+      const snapshot = antigravityDiscovery.getStateSnapshot();
+      return {
+        authenticated,
+        authSource: 'oauth',
+        ...(snapshot.tierName ? { identity: snapshot.tierName } : {}),
+        ...(!authenticated ? { errorReason: 'not_logged_in' } : {}),
+      };
+    },
+    async logout(): Promise<void> {
+      antigravityDiscovery.clearState();
+    },
+    async getAuthEnv(): Promise<Record<string, string>> {
+      return {};
+    },
+  });
+  const antigravityModelResolvers = createAntigravityModelResolvers({
+    getCatalog: getActiveCatalog,
+    resolveContextProviderId: resolveModelContextProviderId,
+  });
+  const antigravityRuntimeConfig: AgentRuntimeConfig = {
+    behaviorFlags: (ctx) => (ctx.spawnMode === 'remote' ? {} : toolchainThreadCapEnv()),
+    taskShellEnv: inputHandoffTaskShellEnv,
+    userDataPath: options.userDataDir,
+    get makerMemoryEnabled() {
+      return readMemorySettings().maker;
+    },
+  };
+  const antigravity = antigravityBinaryPath
+    ? new AntigravityAgent({
+        auth: antigravityAuth,
+        runtimeConfig: antigravityRuntimeConfig,
+        get binaryPath(): string {
+          return resolveHostAntigravityBinaryPath() ?? antigravityBinaryPath;
+        },
+        logger: LOGGER,
+        ...antigravityModelResolvers,
+        capabilityAdditions: availableModels('antigravity'),
+        turnChangeCapture: { beforeKnownFileWrite: captureKnownFileBefore, noteOpaqueWrite: noteOpaqueTurnChange },
+        registerLocalAgentProcess: ({ pid, kind, role, sessionId }) =>
+          registerAgentProcess(pid, kind, role, sessionId),
+        reviewAutoPermissionAction: autoReview.reviewAutoPermissionAction,
+        ...(mcpProviders.length > 0 ? { mcpProviders } : {}),
+        ...(options.makerMemory ? { makerMemory: options.makerMemory } : {}),
+      })
+    : null;
+  const agents: {
+    'claude-code'?: ClaudeCodeAgent;
+    codex?: CodexAgent;
+    pi?: PiAgent;
+    antigravity?: AntigravityAgent;
+  } = {
     ...(agent ? { 'claude-code': agent } : {}),
     ...(codex ? { codex } : {}),
     ...(pi ? { pi } : {}),
+    ...(antigravity ? { antigravity } : {}),
   };
   options.providerConfig.codexAccounts.setCodexAccountRetirement(async id => {
     if (id === 'openai') await codex?.disposeLocalHostForCredentialChange('Host OpenAI credentials changed');
@@ -873,7 +973,7 @@ export function createHostAgentGraph(options: HostAgentGraphOptions) {
       startOptions.resolveConfiguredContextWindow(getActiveCatalog(), agentKind as AgentKind, providerId, modelId, budget),
     readSessionBudget: (sessionId: string) => startOptions.readStoredSessionContextWindowBudget(sessionId),
   };
-  return { maker, agent, codex, pi, gatewayRestart, capabilitiesByAgent, instances: agents, autoReview, visionBridge, piPackages,
+  return { maker, agent, codex, pi, antigravity, gatewayRestart, capabilitiesByAgent, instances: agents, autoReview, visionBridge, piPackages,
     contextRecovery, modelWindow,
     refreshModels: () => refreshCatalogDerivedModels(maker, modelContext.getSelectableCatalog()),
     agents: Object.keys(agents) as AgentKind[] };

@@ -1343,6 +1343,7 @@ import {
   setPendingCredentialSwitchReader,
 } from '../maker-host/provider-route.js';
 import { refreshXaiModelsFromHttp } from '../maker-host/model-discovery/xai.js';
+import { refreshAntigravityModels } from '../maker-host/antigravity-host.js';
 import { refreshBuiltinProviderModels, refreshModelsWithCatalog } from '../maker-host/provider-model-refresh.js';
 import {
   configureProviderModelAutoRefresh,
@@ -3376,7 +3377,14 @@ export function stopPiIdleReleaseWatcher(): void {
 }
 
 function requireAgentKind(value: unknown): AgentKind {
-  if (value === 'claude-code' || value === 'codex' || value === 'pi') return value;
+  if (
+    value === 'claude-code' ||
+    value === 'codex' ||
+    value === 'pi' ||
+    value === 'antigravity'
+  ) {
+    return value;
+  }
   throwIpcError('INVALID_PARAMS', 'agentKind required');
 }
 
@@ -7386,8 +7394,13 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       markModelChoice?: unknown;
       taskProviderId?: unknown;
     };
-    if (p.agent !== 'claude-code' && p.agent !== 'codex' && p.agent !== 'pi') {
-      throwIpcError('INVALID_PARAMS', 'agent must be claude-code|codex|pi');
+    if (
+      p.agent !== 'claude-code' &&
+      p.agent !== 'codex' &&
+      p.agent !== 'pi' &&
+      p.agent !== 'antigravity'
+    ) {
+      throwIpcError('INVALID_PARAMS', 'agent must be claude-code|codex|pi|antigravity');
     }
     if (p.providerId !== undefined && typeof p.providerId !== 'string') {
       throwIpcError('INVALID_PARAMS', 'providerId must be string');
@@ -7469,8 +7482,13 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     if (typeof p.sessionId !== 'string' || !p.sessionId) {
       throwIpcError('INVALID_PARAMS', 'sessionId required');
     }
-    if (p.agent !== 'claude-code' && p.agent !== 'codex' && p.agent !== 'pi') {
-      throwIpcError('INVALID_PARAMS', 'agent must be claude-code|codex|pi');
+    if (
+      p.agent !== 'claude-code' &&
+      p.agent !== 'codex' &&
+      p.agent !== 'pi' &&
+      p.agent !== 'antigravity'
+    ) {
+      throwIpcError('INVALID_PARAMS', 'agent must be claude-code|codex|pi|antigravity');
     }
     if (typeof p.providerId !== 'string' || !p.providerId) {
       throwIpcError('INVALID_PARAMS', 'providerId required');
@@ -7509,7 +7527,10 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     if (
       typeof p.sessionId !== 'string' ||
       !p.sessionId ||
-      (p.agent !== 'claude-code' && p.agent !== 'codex' && p.agent !== 'pi') ||
+      (p.agent !== 'claude-code' &&
+        p.agent !== 'codex' &&
+        p.agent !== 'pi' &&
+        p.agent !== 'antigravity') ||
       typeof p.providerId !== 'string' ||
       !p.providerId ||
       typeof p.model !== 'string' ||
@@ -7548,6 +7569,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         refreshOpenAiMedia: refreshOpenAiMediaModels,
         refreshXai: refreshXaiModelsFromHttp,
         refreshXaiMedia: refreshXaiMediaModels,
+        refreshAntigravity: refreshAntigravityModels,
       }),
   });
   options.onProviderModelAutoRefreshConfigured();
@@ -7777,7 +7799,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       // Pass explicit targets so unchanged window sizes still reload the new percentage.
       const affectedTargets = [...targets];
       for (const provider of catalog.providers) {
-        for (const agent of ['claude-code', 'codex', 'pi'] as const) {
+        for (const agent of ['claude-code', 'codex', 'pi', 'antigravity'] as const) {
           for (const model of provider.models[agent] ?? []) {
             const identity = modelCompactionTarget(provider, agent, model.id);
             if (identities.some((entry) => entry.providerId === identity.providerId && entry.modelId === identity.modelId)) {
@@ -10513,7 +10535,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         status: row.status,
         workingDir: row.workingDir,
         model: row.model,
-        agentKind: row.agentKind === 'cc' ? 'claude-code' : (row.agentKind as 'codex' | 'pi'),
+        agentKind: dbToMakerAgentKind(row.agentKind),
         effort: row.effort,
         fastMode: row.fastMode,
         agentDeviceId: row.agentDeviceId,
@@ -10554,9 +10576,12 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         await getDbClient().drizzle.insert(sessions).values(row).run();
       },
       bootstrapSession: async (opened, assertCurrent) => {
-        const agentKind = opened.agentKind === 'codex' || opened.agentKind === 'pi'
-          ? opened.agentKind
-          : 'claude-code';
+        const agentKind =
+          opened.agentKind === 'codex' ||
+          opened.agentKind === 'pi' ||
+          opened.agentKind === 'antigravity'
+            ? opened.agentKind
+            : 'claude-code';
         await bootstrapSession(buildCreateOptsWithStderr({
           id: opened.id,
           agentKind,
@@ -10945,7 +10970,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         ...(additionalWorkingDirs.length > 0 ? { additionalWorkingDirs } : {}),
       };
       return {
-        sourceAgentKind: source.agentKind as 'cc' | 'codex' | 'pi',
+        sourceAgentKind: source.agentKind as 'cc' | 'codex' | 'pi' | 'antigravity',
         prompt: builtPrompt.prompt,
         replyLanguage: builtPrompt.replyLanguage,
         inputSummary: buildReviewInputSummary({
@@ -14408,7 +14433,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         assertCurrent();
         const [row] = await snapshot.client.drizzle.select().from(sessions).where(eq(sessions.id, taskId)).limit(1);
         assertCurrent();
-        if (!row || row.source !== 'plugin' || row.remoteHostId || (row.orcaRole && row.orcaRole !== 'lead') || !['cc', 'codex', 'pi'].includes(row.agentKind)) return null;
+        if (!row || row.source !== 'plugin' || row.remoteHostId || (row.orcaRole && row.orcaRole !== 'lead') || !['cc', 'codex', 'pi', 'antigravity'].includes(row.agentKind)) return null;
         const runtime = await readSessionRuntimeProfiles(taskId);
         assertCurrent();
         // A queued input will execute the accepted next-send route. Keep its
@@ -15619,7 +15644,13 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         agentDeviceId?: unknown;
       };
       const workerAgent: AgentKind =
-        body.workerAgent === 'codex' ? 'codex' : body.workerAgent === 'pi' ? 'pi' : 'claude-code';
+        body.workerAgent === 'codex'
+          ? 'codex'
+          : body.workerAgent === 'pi'
+            ? 'pi'
+            : body.workerAgent === 'antigravity'
+              ? 'antigravity'
+              : 'claude-code';
       const delegateTask = typeof body.delegateTask === 'string' ? body.delegateTask : undefined;
       if (
         body.workerPermissionMode !== undefined &&
@@ -15904,7 +15935,9 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         ? ('codex' as const)
         : b.agent === 'pi'
           ? ('pi' as const)
-          : ('claude-code' as const);
+          : b.agent === 'antigravity'
+            ? ('antigravity' as const)
+            : ('claude-code' as const);
     const model = typeof b.model === 'string' && b.model.length > 0 ? b.model : undefined;
     if (
       b.workerPermissionMode !== undefined &&
@@ -17315,12 +17348,20 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     }
     const chain = await readEffectiveBotModelChain(config);
     const toAgentKind = (harness: string): AgentKind =>
-      harness === 'codex' ? 'codex' : harness === 'pi' ? 'pi' : 'claude-code';
+      harness === 'codex'
+        ? 'codex'
+        : harness === 'pi'
+          ? 'pi'
+          : harness === 'antigravity'
+            ? 'antigravity'
+            : 'claude-code';
     const currentHarness = current.agentKind === 'codex'
       ? 'codex'
       : current.agentKind === 'pi'
         ? 'pi'
-        : 'claude';
+        : current.agentKind === 'antigravity'
+          ? 'antigravity'
+          : 'claude';
     const control = getSessionRuntimeControlSnapshot(controlSessionId);
     const [controlSession] = controlSessionId === sessionId ? [{ remoteHostId: row.remoteHostId }]
       : await getDbClient().drizzle.select({ remoteHostId: sessions.remoteHostId })
@@ -17933,12 +17974,19 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         }
         if (executionDeviceId) {
           if (!orcaRemoteWorkersForHost) throw new Error('[HOST_NOT_READY] Worker service is not ready');
+          if (agent === 'antigravity') {
+            return {
+              ok: false,
+              errorCode: 'UNSUPPORTED_CAPABILITY',
+              message: 'Google Antigravity runs locally only and is not available on remote worker devices',
+            };
+          }
           const result = await orcaRemoteWorkersForHost.readModels(executionDeviceId, {
             ...(agent ? { agent } : {}), agentDeviceId: requestedAgentDeviceId ?? null,
           });
           return { ok: true, ...result };
         }
-        const agents: AgentKind[] = agent ? [agent] : ['codex', 'claude-code', 'pi'];
+        const agents: AgentKind[] = agent ? [agent] : ['codex', 'claude-code', 'pi', 'antigravity'];
         // SSH Lead 的 Worker 在 SSH 主机上运行 Agent，不能放到别的电脑：不列可选位置。
         const sshLead = callerSessionId ? Boolean(await readSessionRemoteHostIdCached(callerSessionId)) : false;
         // 不指定位置时列 Lead 所在位置(Lead 的 Agent 在另一台电脑运行就列那台；Lead 归在供应商组里就列组那一项
@@ -17967,7 +18015,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
             agentDeviceId,
             ...(locations ? { locations } : {}),
             ...Object.fromEntries(agents.map((a) => [
-              a === 'codex' ? 'codex' : a === 'pi' ? 'pi' : 'claude_code',
+              a === 'codex' ? 'codex' : a === 'pi' ? 'pi' : a === 'antigravity' ? 'antigravity' : 'claude_code',
               deviceAvailableModels(views, a),
             ])),
           };
@@ -17984,8 +18032,8 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         > = {};
         for (const a of agents) {
           const caps = maker.getCapabilities(a);
-          // key 必须区分 pi,否则 pi 模型会被塞进 claude_code 键与 CC 模型混淆。
-          const key = a === 'codex' ? 'codex' : a === 'pi' ? 'pi' : 'claude_code';
+          // key 必须区分 pi / antigravity,否则会被塞进 claude_code 键与 CC 模型混淆。
+          const key = a === 'codex' ? 'codex' : a === 'pi' ? 'pi' : a === 'antigravity' ? 'antigravity' : 'claude_code';
           result[key] = localAvailableModels(
             caps.availableModels,
             providerRouting.availability[a] ?? [],
@@ -18043,7 +18091,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       const profiles = await readSessionRuntimeProfiles(sessionId);
       if (!profiles) throw new Error('Task runtime unavailable');
       const route = profiles.pendingMutation?.profile ?? profiles.effective;
-      return { agentKind: route.agentKind === 'claude-code' ? 'cc' : route.agentKind,
+      return { agentKind: (route.agentKind === 'claude-code' ? 'cc' : route.agentKind) as import('../../shared/ghost.js').GhostModelRoute['agentKind'],
         model: route.model, providerId: route.providerId ?? 'xd',
         ...(route.agentDeviceId ? { agentDeviceId: route.agentDeviceId } : {}),
         ...(route.effort ? { effort: route.effort } : {}), fastMode: route.fastMode };
@@ -20529,7 +20577,8 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     if (
       msg.createOpts.agentKind !== 'claude-code' &&
       msg.createOpts.agentKind !== 'codex' &&
-      msg.createOpts.agentKind !== 'pi'
+      msg.createOpts.agentKind !== 'pi' &&
+      msg.createOpts.agentKind !== 'antigravity'
     ) {
       throwIpcError('INVALID_PARAMS', 'queued.createOpts.agentKind invalid');
     }
@@ -22164,7 +22213,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       ? atomicSelection.effort
       : ((runtimeStatus.effort ?? null) as SessionRuntimeProfile['effort']);
     const targetFastMode = atomicSelection?.fastMode ?? runtimeStatus.fastMode;
-    const agentKind = dbToMakerAgentKind(runtimeStatus.agentKind as 'cc' | 'codex' | 'pi');
+    const agentKind = dbToMakerAgentKind(runtimeStatus.agentKind);
     if (internalOptions.source === 'user' && !internalOptions.applyingUserSelectionOnSend) {
       assertRuntimeOwnerCurrent();
       assertSharedTaskCurrent.admit();
@@ -23391,20 +23440,30 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
   // setMemory 后按 result.effective ('immediate' | 'next-session') 决定是否提示
   // "新会话生效"; reset 前必走 confirm dialog (UI 层负责)。
   ipcMain.handle(MAKER_INVOKE.MEMORY_GET, async (_e, agentKind: unknown) => {
-    if (agentKind !== 'claude-code' && agentKind !== 'codex' && agentKind !== 'pi') {
+    if (
+      agentKind !== 'claude-code' &&
+      agentKind !== 'codex' &&
+      agentKind !== 'pi' &&
+      agentKind !== 'antigravity'
+    ) {
       throwIpcError(
         'INVALID_PARAMS',
-        `agentKind required (claude-code | codex | pi), got ${String(agentKind)}`,
+        `agentKind required (claude-code | codex | pi | antigravity), got ${String(agentKind)}`,
       );
     }
     return maker.getAgentMemoryStatus(agentKind);
   });
 
   const updateNativeMemorySetting = async (agentKind: unknown, enabled: unknown) => {
-    if (agentKind !== 'claude-code' && agentKind !== 'codex' && agentKind !== 'pi') {
+    if (
+      agentKind !== 'claude-code' &&
+      agentKind !== 'codex' &&
+      agentKind !== 'pi' &&
+      agentKind !== 'antigravity'
+    ) {
       throwIpcError(
         'INVALID_PARAMS',
-        `agentKind required (claude-code | codex | pi), got ${String(agentKind)}`,
+        `agentKind required (claude-code | codex | pi | antigravity), got ${String(agentKind)}`,
       );
     }
     if (typeof enabled !== 'boolean') {
@@ -23415,15 +23474,17 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     // 持久化用户意图: 重启后 runtime-configs.ts 会从 store 读这个值注入 agent。
     // 写盘失败不阻塞 — 当前 session 已经 setMemory 成功, 只是下次重启会回默认。
     let settingsState = readMemorySettingsState();
-    try {
-      const settingKey = agentKind === 'claude-code' ? 'claudeCode' : agentKind;
-      settingsState = writeMemorySetting(settingKey, enabled);
-    } catch (err) {
-      log.warn('memory:set persistence failed (in-session change still applied)', {
-        agentKind,
-        enabled,
-        error: err instanceof Error ? err.message : String(err),
-      });
+    if (agentKind !== 'antigravity') {
+      try {
+        const settingKey = agentKind === 'claude-code' ? 'claudeCode' : agentKind;
+        settingsState = writeMemorySetting(settingKey, enabled);
+      } catch (err) {
+        log.warn('memory:set persistence failed (in-session change still applied)', {
+          agentKind,
+          enabled,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
     return {
       ...result,
@@ -23435,10 +23496,15 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
   ipcMain.handle(MAKER_INVOKE.MEMORY_SET, async (_e, agentKind: unknown, enabled: unknown) => { return updateNativeMemorySetting(agentKind, enabled); });
 
   ipcMain.handle(MAKER_INVOKE.MEMORY_RESET, async (_e, agentKind: unknown) => {
-    if (agentKind !== 'claude-code' && agentKind !== 'codex' && agentKind !== 'pi') {
+    if (
+      agentKind !== 'claude-code' &&
+      agentKind !== 'codex' &&
+      agentKind !== 'pi' &&
+      agentKind !== 'antigravity'
+    ) {
       throwIpcError(
         'INVALID_PARAMS',
-        `agentKind required (claude-code | codex | pi), got ${String(agentKind)}`,
+        `agentKind required (claude-code | codex | pi | antigravity), got ${String(agentKind)}`,
       );
     }
     log.info('memory:reset', { agentKind });

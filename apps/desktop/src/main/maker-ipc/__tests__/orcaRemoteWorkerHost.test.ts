@@ -204,6 +204,28 @@ describe('orca remote worker host', () => {
     });
     await expect(plain.host.open(request)).rejects.toThrow(/ALREADY_EXISTS/);
 
+    const antigravityPlain = setup({
+      existing: { status: 'active', orcaRemoteLead: null, workingDir: '/x', model: 'gemini-3-pro', agentKind: 'antigravity' },
+    });
+    await expect(antigravityPlain.host.open(request)).rejects.toThrow(/ALREADY_EXISTS/);
+
+    const antigravityOwned = setup({
+      existing: {
+        status: 'active',
+        orcaRemoteLead: {
+          leadDeviceId: 'dev-xdpc',
+          leadDeviceName: 'XD-PC',
+          leadSessionId: request.lead.leadSessionId,
+          leadTitle: request.lead.leadTitle,
+          workerLabel: request.lead.workerLabel,
+        },
+        workingDir: '/x',
+        model: 'gemini-3-pro',
+        agentKind: 'antigravity',
+      },
+    });
+    await expect(antigravityOwned.host.open(request)).rejects.toThrow(/UNSUPPORTED_CAPABILITY/);
+
     const other = setup();
     await other.host.open(request);
     const foreign = createOrcaRemoteWorkerHost({

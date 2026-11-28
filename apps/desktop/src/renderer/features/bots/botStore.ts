@@ -41,7 +41,7 @@ export interface BotCapabilities {
   agentDeviceId?: string | null;
   effort: string;
   fastMode: boolean | 'ultrafast';
-  harness: 'claude' | 'codex' | 'pi';
+  harness: BotHarness;
   /** Ordered, complete runtime routes. The first route is the normal choice. */
   modelChain: BotModelRoute[];
   /** null follows the global Bot default; an array is this Bot's explicit chain. */
@@ -81,7 +81,9 @@ export interface BotModelOverride {
 export type { BotHarness, BotModelRoute };
 export { BOT_MODEL_CHAIN_MAX };
 
-function vendorForHarness(harness: BotCapabilities['harness']): 'cc' | 'codex' | 'pi' {
+function vendorForHarness(
+  harness: BotCapabilities['harness'],
+): 'cc' | 'codex' | 'pi' | 'antigravity' {
   return harness === 'claude' ? 'cc' : harness;
 }
 
@@ -169,7 +171,7 @@ export interface BotSessionProjection {
   profileVersion?: number;
   runtimeSnapshot?: {
     profileVersion: number;
-    agentKind: 'claude-code' | 'codex' | 'pi';
+    agentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity';
     status: 'prepared' | 'applied' | 'degraded' | 'failed';
     preparedAt: number;
     appliedAt?: number;
@@ -293,7 +295,7 @@ function readGlobalModelOverrides(): Partial<Record<BotModelVendor, BotModelOver
     const value = raw ? (JSON.parse(raw) as unknown) : null;
     if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
     const result: Partial<Record<BotModelVendor, BotModelOverride>> = {};
-    for (const vendor of ['cc', 'codex', 'pi'] as const) {
+    for (const vendor of ['cc', 'codex', 'pi', 'antigravity'] as const) {
       const item = (value as Record<string, unknown>)[vendor];
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
       const record = item as Record<string, unknown>;

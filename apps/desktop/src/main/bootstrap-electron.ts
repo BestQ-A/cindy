@@ -824,6 +824,7 @@ import {
   loadXaiModelsFromDiskCache,
   refreshXaiModelsFromHttp,
 } from './maker-host/model-discovery/xai.js';
+import { resolveAntigravityBinaryPath } from './maker-host/antigravityHostCore.js';
 import { notifyOpenAiMediaCredentialChanged } from './maker-host/model-discovery/openai-media.js';
 import { refreshCustomMcpProviders } from './mcp-integrations/custom-mcp-registry.desktop.js';
 import {
@@ -7423,6 +7424,7 @@ const registerIpcHandlers = () => {
         claudeCode: { status: claudeRes.ready ? 'passed' as const : 'failed' as const, path: claudeRes.path },
         codex: { status: codexRes.ready ? 'passed' as const : 'skipped' as const, path: codexRes.path },
         pi: { status: 'skipped' as const },
+        antigravity: { status: 'skipped' as const },
         ripgrep: { status: 'failed' as const, error: message },
         allPassed: false,
         platform,
@@ -7448,6 +7450,12 @@ const registerIpcHandlers = () => {
       );
     }
 
+    // Optional Google Antigravity (`agy`) synchronous binary check (fs.existsSync only; never spawns `agy`).
+    const antigravityPath = resolveAntigravityBinaryPath();
+    const antigravityInfo = antigravityPath
+      ? { status: 'passed' as const, path: antigravityPath }
+      : { status: 'skipped' as const };
+
     // Local runtime discovery has settled; unavailable agents are repaired in the background.
     await registerMakerIpcsAfterSplash();
     startBinaryBackgroundUpdates();
@@ -7456,6 +7464,7 @@ const registerIpcHandlers = () => {
       claudeCode: { status: claudeRes.ready ? 'passed' as const : 'failed' as const, path: claudeRes.path },
       codex: { status: codexRes.ready ? 'passed' as const : 'skipped' as const, path: codexRes.path },
       pi: piInfo,
+      antigravity: antigravityInfo,
       ripgrep: { status: 'passed' as const },
       allPassed: true,
       platform,

@@ -14,6 +14,7 @@ describe('provider branding', () => {
     ['anthropic', 'anthropic'],
     ['openai', 'openai'],
     ['xd', 'cindy'],
+    ['antigravity', 'google'],
   ] as const)('maps built-in provider %s to its official mark', (providerId, logoKind) => {
     expect(resolveProviderLogoKind(providerId)).toBe(logoKind);
   });

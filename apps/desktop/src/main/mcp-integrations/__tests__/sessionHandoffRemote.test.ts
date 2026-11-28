@@ -41,6 +41,15 @@ function setup(outcome: unknown = { ok: true, result: accepted }) {
 }
 
 describe('cross-device send_to_session sender', () => {
+  it('accepts antigravity agentKind in remote handoff responses', async () => {
+    const { send } = setup({ ok: true, result: { ...accepted, agentKind: 'antigravity' } });
+    await expect(send()).resolves.toMatchObject({
+      ok: true,
+      agentKind: 'antigravity',
+      wakeKind: 'queued',
+    });
+  });
+
   // Unit regression: a failed read-only capability probe cannot have created a task,
   // whether returned or thrown. The same IPC error after create stays uncertain.
   it.each(['probe-return', 'probe-throw', 'create-return'] as const)(
