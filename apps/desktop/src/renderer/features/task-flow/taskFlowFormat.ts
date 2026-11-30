@@ -1,5 +1,5 @@
 import { formatDuration } from '@cindy/maker-shared/message-render';
-import type { GoalWorkItemStatus } from '../../../shared/goalBoard';
+import type { GoalStatus, GoalWorkItemStatus } from '../../../shared/goalBoard';
 import type {
   TaskFlowEdgeKind,
   TaskFlowNode,
@@ -187,4 +187,70 @@ export function goalItemStatusLabel(
     blocked: '受阻',
   };
   return safeTaskFlowTr(t, `taskFlow.goalStatus.${status}`, fallbacks[status]);
+}
+
+export function goalStatusLabel(
+  t: (key: string, opts?: Record<string, unknown>) => string,
+  status: GoalStatus,
+): string {
+  const fallbacks: Record<GoalStatus, string> = {
+    active: '推进中',
+    paused: '已暂停',
+    completed: '已交付',
+    archived: '已归档',
+  };
+  return safeTaskFlowTr(t, `taskFlow.goalRecordStatus.${status}`, fallbacks[status]);
+}
+
+export function formatRelativeAge(ms: number | null | undefined, nowMs: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '—';
+  const diff = Math.max(0, nowMs - ms);
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h前`;
+  return `${Math.floor(diff / 86_400_000)}d前`;
+}
+
+export function findLiveNodeForGoalTarget(
+  nodes: readonly TaskFlowNode[],
+  target: { sessionId?: string | null; botId?: string | null; role?: string | null },
+): TaskFlowNode | null {
+  if (nodes.length === 0) return null;
+  if (target.sessionId) {
+    const exactSess = nodes.find(
+      (n) => n.kind === 'session' && n.sessionId === target.sessionId,
+    );
+    if (exactSess) return exactSess;
+    const anyBySess = nodes.find((n) => n.sessionId === target.sessionId);
+    if (anyBySess) return anyBySess;
+  }
+  if (target.botId) {
+    const byBotSession = nodes.find(
+      (n) => n.kind === 'session' && n.botId === target.botId,
+    );
+    if (byBotSession) return byBotSession;
+    const byBotAnchor = nodes.find(
+      (n) => n.kind === 'companion' && n.botId === target.botId,
+    );
+    if (byBotAnchor) return byBotAnchor;
+  }
+  if (target.role) {
+    const roleUpper = target.role.trim().toUpperCase();
+    const matchByRole = nodes.find((n) => {
+      const name = (n.botName ?? n.title ?? '').toUpperCase();
+      return (
+        name === roleUpper ||
+        name.includes(`（${roleUpper}）`) ||
+        name.includes(`(${roleUpper})`)
+      );
+    });
+    if (matchByRole) return matchByRole;
+  }
+  return null;
+}
+
+export function basenameOfPath(rawPath: string): string {
+  const norm = rawPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const idx = norm.lastIndexOf('/');
+  return idx >= 0 ? norm.slice(idx + 1) : norm;
 }

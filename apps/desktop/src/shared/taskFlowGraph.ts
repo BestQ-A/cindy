@@ -69,6 +69,9 @@ export interface TaskFlowNode {
   isCrossDevice?: boolean;
   isPlaceholder?: boolean;
   internalSteps?: TaskFlowInternalStep[];
+  latestActivitySummary?: string;
+  lastErrorSummary?: string;
+  queuedInputCount?: number;
 }
 
 export interface TaskFlowEdge {

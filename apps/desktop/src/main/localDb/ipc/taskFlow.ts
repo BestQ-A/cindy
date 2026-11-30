@@ -1,5 +1,5 @@
 import { ipcMain } from 'electron';
-import { isNull, and, inArray, or, like } from 'drizzle-orm';
+import { eq, gte, isNull, and, inArray, or, like } from 'drizzle-orm';
 import {
   extractSessionPlanSteps,
   type MessageRenderSourceMessageLike,
@@ -24,6 +24,7 @@ import {
 } from '../../../shared/botHierarchy';
 import { tryGetDbClient } from '../client/current';
 import {
+  agentInputQueueSnapshots,
   botDelegations,
   botGroupPlans,
   botGroupPlanSteps,
@@ -35,6 +36,7 @@ import {
   sessions,
   subagentRuns,
 } from '../schema';
+import { isOrcaReportStopSnapshotMarker } from '../agentInputQueueSnapshots';
 import { ownerScopedUserDataPath } from '../../appSessionState';
 import { readBotHierarchyConfig } from '../../maker-ipc/botHierarchyStore';
 import {
@@ -199,6 +201,30 @@ function mapGroupStepStatus(raw: string): TaskFlowNodeStatus {
  * `bot_group_plans`, `orca_teams`/`orca_workers`, `subagent_runs`, `messages`)
  * plus responsibility files and bot folder hierarchy configuration.
  */
+function extractErrorSummary(rawContent: string): string | undefined {
+  const obj = tryJsonParse(rawContent);
+  const msg = readStringField(obj, ['message', 'reason', 'error', 'detail']) ?? rawContent;
+  return sanitizeLabel(msg, '', 140) || undefined;
+}
+
+function summarizeMessageActivity(row: { role: string; content: string }): string | undefined {
+  if (row.role === 'tool_use') {
+    const obj = tryJsonParse(row.content);
+    const toolName = readStringField(obj, ['toolName', 'name']);
+    const input = tryJsonParse(obj?.input ?? obj?.toolInput);
+    const target =
+      readStringField(input, ['Path', 'path', 'file_path', 'CommandLine', 'command', 'description']) ?? '';
+    const rawText = toolName ? (target ? `${toolName}: ${target}` : toolName) : row.content;
+    return sanitizeLabel(rawText, '', 120) || undefined;
+  }
+  if (row.role === 'assistant') {
+    const obj = tryJsonParse(row.content);
+    const txt = readStringField(obj, ['text', 'content', 'message']) ?? row.content;
+    return sanitizeLabel(txt, '', 120) || undefined;
+  }
+  return undefined;
+}
+
 export async function collectLocalTaskFlowSnapshot(
   opts: TaskFlowSnapshotRequest = {},
   deps: TaskFlowCollectorDeps = {},
@@ -338,6 +364,79 @@ export async function collectLocalTaskFlowSnapshot(
     bucket.sort((a, b) => a.createdAt - b.createdAt);
   }
 
+  // Enrich live session telemetry: queue counts + latest errors + recent activity summaries
+  const queueCountBySession = new Map<string, number>();
+  try {
+    const queueRows = await db.select().from(agentInputQueueSnapshots);
+    for (const qRow of queueRows) {
+      if (!qRow?.sessionId || typeof qRow.payload !== 'string') continue;
+      try {
+        const parsed = JSON.parse(qRow.payload) as unknown;
+        if (Array.isArray(parsed)) {
+          const count = parsed.filter((entry) => !isOrcaReportStopSnapshotMarker(entry)).length;
+          if (count > 0) queueCountBySession.set(qRow.sessionId, count);
+        }
+      } catch {
+        // Ignore malformed queue payload
+      }
+    }
+  } catch {
+    // Minimal test DB mocks may omit queue snapshots table
+  }
+
+  const latestErrorBySession = new Map<string, { createdAt: number; summary: string }>();
+  const latestActivityBySession = new Map<string, { createdAt: number; summary: string }>();
+  if (boundedSessionIds.length > 0) {
+    try {
+      const errorRows = await db
+        .select()
+        .from(messages)
+        .where(
+          and(
+            inArray(messages.sessionId, boundedSessionIds),
+            isNull(messages.rewindAt),
+            eq(messages.role, 'error'),
+          ),
+        );
+      for (const row of errorRows) {
+        if (row.role !== 'error') continue;
+        const prev = latestErrorBySession.get(row.sessionId);
+        if (!prev || row.createdAt >= prev.createdAt) {
+          const summary = extractErrorSummary(row.content);
+          if (summary) latestErrorBySession.set(row.sessionId, { createdAt: row.createdAt, summary });
+        }
+      }
+    } catch {
+      // Ignore query failures on stripped mocks
+    }
+
+    const recentSessionIds = boundedSessionIds.slice(0, 45);
+    const activityCutoff = nowMs - 12 * 3_600_000;
+    try {
+      const recentRows = await db
+        .select()
+        .from(messages)
+        .where(
+          and(
+            inArray(messages.sessionId, recentSessionIds),
+            isNull(messages.rewindAt),
+            gte(messages.createdAt, activityCutoff),
+            inArray(messages.role, ['assistant', 'tool_use']),
+          ),
+        );
+      for (const row of recentRows) {
+        if (row.role !== 'assistant' && row.role !== 'tool_use') continue;
+        const prev = latestActivityBySession.get(row.sessionId);
+        if (!prev || row.createdAt >= prev.createdAt) {
+          const summary = summarizeMessageActivity(row);
+          if (summary) latestActivityBySession.set(row.sessionId, { createdAt: row.createdAt, summary });
+        }
+      }
+    } catch {
+      // Ignore query failures on stripped mocks
+    }
+  }
+
   const nodeMap = new Map<string, TaskFlowNode>();
   const edgeMap = new Map<string, TaskFlowEdge>();
   const addEdge = (edge: TaskFlowEdge) => {
@@ -423,7 +522,22 @@ export async function collectLocalTaskFlowSnapshot(
       internalSteps.length > 0 ? Math.round((completedSteps / internalSteps.length) * 100) : undefined;
     const ownerBot = botBySessionId.get(sess.id);
     const folderMeta = ownerBot ? folderByBotId.get(ownerBot.id) : undefined;
-    const derivedStatus = deriveSessionStatus(sess, internalSteps, nowMs);
+    const baseDerivedStatus = deriveSessionStatus(sess, internalSteps, nowMs);
+
+    const latestErr = latestErrorBySession.get(sess.id);
+    const latestAct = latestActivityBySession.get(sess.id);
+    const queuedCount = queueCountBySession.get(sess.id);
+    const hasUnresolvedTerminalError = Boolean(
+      latestErr &&
+        baseDerivedStatus !== 'running' &&
+        latestErr.createdAt >= Math.max(latestAct?.createdAt ?? 0, sess.userSendAt ?? 0) - 2000 &&
+        latestErr.createdAt >= Math.max(sess.lastTurnEndedAt ?? 0, sess.updatedAt, 0) - 5000,
+    );
+    const derivedStatus = hasUnresolvedTerminalError ? 'failed' : baseDerivedStatus;
+    const lastErrorSummary = hasUnresolvedTerminalError ? latestErr!.summary : undefined;
+    const latestActivitySummary =
+      latestAct?.summary ??
+      (sanitizeLabel(sess.listPreview ?? sess.summary, '', 120) || undefined);
 
     const sessNodeId = canonicalizeSessionNodeId(selfDeviceId, sess.id);
     nodeMap.set(sessNodeId, {
@@ -453,13 +567,31 @@ export async function collectLocalTaskFlowSnapshot(
       updatedAtMs: Math.max(sess.lastActivityAt ?? 0, sess.updatedAt),
       ...(sess.agentDeviceId ? { isCrossDevice: true } : {}),
       ...(internalSteps.length > 0 ? { internalSteps } : {}),
+      ...(latestActivitySummary ? { latestActivitySummary } : {}),
+      ...(lastErrorSummary ? { lastErrorSummary } : {}),
+      ...(queuedCount ? { queuedInputCount: queuedCount } : {}),
     });
 
     // If session belongs to a bot and is canonical, elevate/link companion status
     if (ownerBot) {
       const botNodeId = canonicalizeBotNodeId(selfDeviceId, ownerBot.id);
       const botNode = nodeMap.get(botNodeId);
-      if (botNode && derivedStatus === 'running') {
+      if (botNode && ownerBot.canonicalSessionId === sess.id) {
+        if (derivedStatus === 'running') {
+          botNode.status = 'running';
+        } else if (derivedStatus === 'failed' && botNode.status !== 'running') {
+          botNode.status = 'failed';
+        }
+        if (latestActivitySummary && !botNode.latestActivitySummary) {
+          botNode.latestActivitySummary = latestActivitySummary;
+        }
+        if (lastErrorSummary) {
+          botNode.lastErrorSummary = lastErrorSummary;
+        }
+        if (queuedCount) {
+          botNode.queuedInputCount = queuedCount;
+        }
+      } else if (botNode && derivedStatus === 'running') {
         botNode.status = 'running';
       }
       if (ownerBot.canonicalSessionId !== sess.id) {

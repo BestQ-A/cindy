@@ -9,12 +9,14 @@ import {
 } from '../../../shared/taskFlowGraph';
 import { WINDOW_DRAG_STYLE, WINDOW_NO_DRAG_STYLE } from '@/components/layout/windowDrag';
 import { cn } from '@/lib/utils';
+import { GoalItemInspector } from './GoalItemInspector';
 import { TaskFlowDagView } from './TaskFlowDagView';
 import { TaskFlowGanttView } from './TaskFlowGanttView';
 import { TaskFlowGoalBoardView } from './TaskFlowGoalBoardView';
 import { TaskFlowInspector } from './TaskFlowInspector';
 import {
   TASK_FLOW_TIME_WINDOW_MS,
+  findLiveNodeForGoalTarget,
   safeTaskFlowTr,
   type TaskFlowSwimlaneMode,
   type TaskFlowTimeWindow,
@@ -35,6 +37,7 @@ export function TaskFlowPage() {
   const [expandInternalSteps, setExpandInternalSteps] = useState(true);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [selectedGoalItemId, setSelectedGoalItemId] = useState<string | null>(null);
 
   const { snapshot, loading, error, nowMs, refresh } = useTaskFlowSnapshot(includeScheduled);
   const goalBoard = useGoalBoard();
@@ -76,6 +79,30 @@ export function TaskFlowPage() {
   );
 
   const selectedNode = selectedNodeId ? (nodesById.get(selectedNodeId) ?? null) : null;
+
+  const snapshotNodes = snapshot?.nodes ?? [];
+  const selectedGoalItem = useMemo(() => {
+    if (!goalBoard.activeGoal || !selectedGoalItemId) return null;
+    return goalBoard.activeGoal.items.find((item) => item.id === selectedGoalItemId) ?? null;
+  }, [goalBoard.activeGoal, selectedGoalItemId]);
+
+  const selectedGoalItemLiveNode = useMemo(() => {
+    if (!selectedGoalItem) return null;
+    return findLiveNodeForGoalTarget(snapshotNodes, {
+      sessionId: selectedGoalItem.ownerSessionId,
+      botId: selectedGoalItem.ownerBotId,
+      role: selectedGoalItem.ownerRole,
+    });
+  }, [selectedGoalItem, snapshotNodes]);
+
+  const selectedGoalItemReviewerNode = useMemo(() => {
+    if (!selectedGoalItem) return null;
+    return findLiveNodeForGoalTarget(snapshotNodes, {
+      sessionId: selectedGoalItem.reviewerSessionId,
+      botId: selectedGoalItem.reviewerBotId,
+      role: selectedGoalItem.reviewerRole,
+    });
+  }, [selectedGoalItem, snapshotNodes]);
 
   const stats = useMemo(() => {
     const runningNodes = filtered.nodes.filter((n) => n.status === 'running').length;
@@ -334,8 +361,16 @@ export function TaskFlowPage() {
             activeGoal={goalBoard.activeGoal}
             nextActions={goalBoard.nextActions}
             error={goalBoard.error}
-            onSelectGoal={goalBoard.selectGoalId}
+            snapshotNodes={snapshotNodes}
+            nowMs={nowMs}
+            selectedItemId={selectedGoalItemId}
+            onSelectItem={setSelectedGoalItemId}
+            onSelectGoal={(goalId) => {
+              goalBoard.selectGoalId(goalId);
+              setSelectedGoalItemId(null);
+            }}
             onTransitionItem={goalBoard.transitionItem}
+            onSetGoalStatus={goalBoard.setGoalStatus}
           />
         ) : viewMode === 'gantt' ? (
           <TaskFlowGanttView
@@ -365,7 +400,18 @@ export function TaskFlowPage() {
           />
         )}
 
-        {viewMode !== 'goals' && (
+        {viewMode === 'goals' ? (
+          <GoalItemInspector
+            goal={goalBoard.activeGoal}
+            item={selectedGoalItem}
+            liveNode={selectedGoalItemLiveNode}
+            reviewerNode={selectedGoalItemReviewerNode}
+            nowMs={nowMs}
+            onSelectItem={(itemId) => setSelectedGoalItemId(itemId)}
+            onTransitionItem={goalBoard.transitionItem}
+            onClose={() => setSelectedGoalItemId(null)}
+          />
+        ) : (
           <TaskFlowInspector
             node={selectedNode}
             selfDeviceId={snapshot?.selfDeviceId ?? null}

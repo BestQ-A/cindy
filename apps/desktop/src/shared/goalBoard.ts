@@ -8,6 +8,8 @@ export type GoalWorkItemStatus =
   | 'completed'
   | 'blocked';
 
+export type GoalSourceKind = 'manual' | 'workspace_tasks';
+
 export interface GoalWorkItem {
   id: string;
   title: string;
@@ -27,6 +29,10 @@ export interface GoalWorkItem {
   blockerReason?: string;
   reviewVerdict?: 'PASS' | 'FAIL' | null;
   wave?: number;
+  stageLabel?: string;
+  receiptPath?: string;
+  promptPath?: string;
+  liveNote?: string;
   isCriticalPath?: boolean;
   startedAtMs?: number;
   submittedAtMs?: number;
@@ -38,12 +44,16 @@ export interface GoalRecord {
   id: string;
   title: string;
   objective: string;
+  source?: GoalSourceKind;
+  sourceDir?: string;
   projectPath?: string;
   pmRole?: string;
   pmBotId?: string;
   pmSessionId?: string;
   status: GoalStatus;
   exitCriteria: string[];
+  stageLabels?: Record<number, string>;
+  previewPaths?: string[];
   items: GoalWorkItem[];
   createdAtMs: number;
   updatedAtMs: number;
@@ -176,6 +186,21 @@ export function createEmptyGoalBoardConfig(): GoalBoardConfigV1 {
   };
 }
 
+function normalizeStageLabels(raw: unknown): Record<number, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<number, string> = {};
+  let hasAny = false;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const idx = Number(k);
+    if (!Number.isInteger(idx) || idx < 0) continue;
+    const label = cleanOptionalString(v, 100);
+    if (!label) continue;
+    out[idx] = label;
+    hasAny = true;
+  }
+  return hasAny ? out : undefined;
+}
+
 function normalizeWorkItem(raw: unknown, fallbackNowMs: number): GoalWorkItem | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
@@ -190,6 +215,11 @@ function normalizeWorkItem(raw: unknown, fallbackNowMs: number): GoalWorkItem | 
 
   const reviewVerdict: 'PASS' | 'FAIL' | null =
     rec.reviewVerdict === 'PASS' || rec.reviewVerdict === 'FAIL' ? rec.reviewVerdict : null;
+
+  const stageLabel = cleanOptionalString(rec.stageLabel, 100);
+  const receiptPath = cleanOptionalString(rec.receiptPath, 320);
+  const promptPath = cleanOptionalString(rec.promptPath, 320);
+  const liveNote = cleanOptionalString(rec.liveNote, 200);
 
   return {
     id,
@@ -225,6 +255,10 @@ function normalizeWorkItem(raw: unknown, fallbackNowMs: number): GoalWorkItem | 
       ? { blockerReason: cleanOptionalString(rec.blockerReason, SUMMARY_MAX_CHARS) }
       : {}),
     ...(reviewVerdict !== null ? { reviewVerdict } : {}),
+    ...(stageLabel ? { stageLabel } : {}),
+    ...(receiptPath ? { receiptPath } : {}),
+    ...(promptPath ? { promptPath } : {}),
+    ...(liveNote ? { liveNote } : {}),
     ...(finiteMs(rec.startedAtMs) ? { startedAtMs: finiteMs(rec.startedAtMs) } : {}),
     ...(finiteMs(rec.submittedAtMs) ? { submittedAtMs: finiteMs(rec.submittedAtMs) } : {}),
     ...(finiteMs(rec.completedAtMs) ? { completedAtMs: finiteMs(rec.completedAtMs) } : {}),
@@ -255,16 +289,26 @@ export function normalizeGoalRecord(raw: unknown, fallbackNowMs = Date.now()): G
     }
   }
 
+  const source: GoalSourceKind | undefined =
+    rec.source === 'manual' || rec.source === 'workspace_tasks' ? rec.source : undefined;
+  const sourceDir = cleanOptionalString(rec.sourceDir, 320);
+  const stageLabels = normalizeStageLabels(rec.stageLabels);
+  const previewPaths = cleanStringArray(rec.previewPaths);
+
   return recomputeGoalGraph({
     id,
     title,
     objective: cleanOptionalString(rec.objective, 600) ?? title,
+    ...(source ? { source } : {}),
+    ...(sourceDir ? { sourceDir } : {}),
     ...(cleanOptionalString(rec.projectPath, 300) ? { projectPath: cleanOptionalString(rec.projectPath, 300) } : {}),
     ...(cleanOptionalString(rec.pmRole, 80) ? { pmRole: cleanOptionalString(rec.pmRole, 80) } : {}),
     ...(cleanOptionalString(rec.pmBotId, 120) ? { pmBotId: cleanOptionalString(rec.pmBotId, 120) } : {}),
     ...(cleanOptionalString(rec.pmSessionId, 160) ? { pmSessionId: cleanOptionalString(rec.pmSessionId, 160) } : {}),
     status,
     exitCriteria: cleanStringArray(rec.exitCriteria),
+    ...(stageLabels ? { stageLabels } : {}),
+    ...(previewPaths.length > 0 ? { previewPaths } : {}),
     items,
     createdAtMs: finiteMs(rec.createdAtMs) ?? fallbackNowMs,
     updatedAtMs: finiteMs(rec.updatedAtMs) ?? fallbackNowMs,

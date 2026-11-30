@@ -28,12 +28,17 @@ import {
   tapWindowBroadcast,
 } from '../device-link/broadcast-tap.js';
 import { isDeviceLinkInvoke } from '../device-link/invoke-context.js';
+import { tryGetDbClient } from '../localDb/client/current.js';
 import { createLogger } from '../logger.js';
 import {
   createOverrideSettingsFile,
   type OverrideSettingsFile,
 } from '../maker-host/override-settings-file.js';
 import { assertTrustedAppRendererEvent } from '../security/trustedAppRenderer.js';
+import {
+  projectWorkspaceTaskGoals,
+  type BotDirectoryEntry,
+} from './workspaceGoalProjector.js';
 
 const log = createLogger('maker-ipc:goal-board');
 
@@ -191,16 +196,77 @@ function emitGoalBoardChanged(
   }
 }
 
+const GOAL_STATUS_SORT_RANK: Record<GoalStatus, number> = {
+  active: 0,
+  paused: 1,
+  completed: 2,
+  archived: 3,
+};
+
+async function readDirectoryBotsForProjection(): Promise<BotDirectoryEntry[]> {
+  try {
+    const dbClient = tryGetDbClient();
+    if (!dbClient || typeof dbClient.query !== 'function') return [];
+    const rows = await dbClient.query<{
+      id?: string;
+      displayName?: string;
+      canonicalSessionId?: string | null;
+      status?: string;
+    }>(
+      'SELECT id, display_name AS displayName, canonical_session_id AS canonicalSessionId, status FROM bot_profiles',
+    );
+    return rows.filter(
+      (r): r is Required<Pick<BotDirectoryEntry, 'id' | 'displayName'>> & BotDirectoryEntry =>
+        Boolean(r && typeof r.id === 'string' && typeof r.displayName === 'string'),
+    );
+  } catch {
+    return [];
+  }
+}
+
 export function readGoalBoard(): GoalBoardConfigV1 {
   const file = getStoreFile();
   file.invalidateIfChanged();
   return normalizeGoalBoardConfig(file.read());
 }
 
-export function readGoalBoardSnapshot(): GoalBoardSnapshot {
+export async function readGoalBoardSnapshot(): Promise<GoalBoardSnapshot> {
+  const manualConfig = readGoalBoard();
+  const manualGoals: GoalRecord[] = manualConfig.goals.map((g) => ({
+    ...g,
+    source: g.source ?? 'manual',
+  }));
+  const seenIds = new Set(manualGoals.map((g) => g.id));
+
+  let projectedGoals: GoalRecord[] = [];
+  try {
+    const botsRootDir = ownerScopedUserDataPath('bots');
+    const bots = await readDirectoryBotsForProjection();
+    projectedGoals = projectWorkspaceTaskGoals({ botsRootDir, bots }).filter(
+      (g) => !seenIds.has(g.id),
+    );
+  } catch {
+    projectedGoals = [];
+  }
+
+  const mergedGoals = [...manualGoals, ...projectedGoals].sort((a, b) => {
+    const rankDiff = GOAL_STATUS_SORT_RANK[a.status] - GOAL_STATUS_SORT_RANK[b.status];
+    if (rankDiff !== 0) return rankDiff;
+    return b.updatedAtMs - a.updatedAtMs;
+  });
+
+  const latestUpdated = mergedGoals.reduce(
+    (max, g) => Math.max(max, g.updatedAtMs),
+    manualConfig.updatedAtMs,
+  );
+
   return {
     ownerId: getSafeOwnerId(),
-    config: readGoalBoard(),
+    config: {
+      version: 1,
+      updatedAtMs: latestUpdated,
+      goals: mergedGoals,
+    },
   };
 }
 
