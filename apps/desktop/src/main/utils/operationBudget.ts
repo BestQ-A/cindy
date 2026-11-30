@@ -1,22 +1,99 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import fs from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
 import path from 'node:path';
+
+export const GIT_QUARANTINE_COOLDOWN_MS = 30_000;
+
+export interface GitDirectoryQuarantineOptions {
+  pid?: number;
+  now?: number;
+}
+
+export interface GitDirectoryReadinessDeps {
+  now?: number;
+  isPidAlive?: (pid: number) => boolean;
+  hasIndexLock?: (dir: string) => boolean;
+}
+
+interface GitQuarantineEntry {
+  quarantinedAt: number;
+  pid?: number;
+}
 
 // An async-local scope keeps nested Git probes, ownership repair and bootstrap
 // on the same budget. It never affects manual Git operations outside the scope.
 const current = new AsyncLocalStorage<OperationBudget>();
-const uncertainGitDirectories = new Set<string>();
+const uncertainGitDirectories = new Map<string, GitQuarantineEntry>();
 const directoryKey = (dir: string) =>
   process.platform === 'win32' ? path.resolve(dir).toLowerCase() : path.resolve(dir);
 
-export function quarantineGitDirectory(dir: string): void {
-  uncertainGitDirectories.add(directoryKey(dir));
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
 }
 
-export function assertGitDirectoryReady(dir: string): void {
-  if (uncertainGitDirectories.has(directoryKey(dir))) {
-    throw new Error('Git process cleanup unconfirmed; repository writes disabled until restart');
+function lockFilePresent(lockPath: string): boolean {
+  try {
+    fs.statSync(lockPath);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code !== 'ENOENT' && code !== 'ENOTDIR';
   }
+}
+
+function hasGitIndexLockSync(dir: string): boolean {
+  const dotGit = path.join(dir, '.git');
+  try {
+    const stat = fs.statSync(dotGit);
+    if (stat.isDirectory()) {
+      return lockFilePresent(path.join(dotGit, 'index.lock'));
+    }
+    if (stat.isFile()) {
+      const content = fs.readFileSync(dotGit, 'utf8');
+      const match = /^gitdir:\s*(.+)$/im.exec(content);
+      if (match?.[1]) {
+        return lockFilePresent(path.resolve(dir, match[1].trim(), 'index.lock'));
+      }
+      return true;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') return true;
+  }
+  return lockFilePresent(path.join(dir, 'index.lock'));
+}
+
+export function quarantineGitDirectory(dir: string, opts?: GitDirectoryQuarantineOptions): void {
+  uncertainGitDirectories.set(directoryKey(dir), {
+    quarantinedAt: opts?.now ?? Date.now(),
+    pid: opts?.pid,
+  });
+}
+
+export function clearQuarantinedGitDirectories(): void {
+  uncertainGitDirectories.clear();
+}
+
+export function assertGitDirectoryReady(dir: string, deps?: GitDirectoryReadinessDeps): void {
+  const key = directoryKey(dir);
+  const entry = uncertainGitDirectories.get(key);
+  if (!entry) return;
+
+  const now = deps?.now ?? Date.now();
+  const cooldownElapsed = now - entry.quarantinedAt >= GIT_QUARANTINE_COOLDOWN_MS;
+  const pidAlive = entry.pid !== undefined && entry.pid > 0 && (deps?.isPidAlive ?? isProcessAlive)(entry.pid);
+  const indexLocked = (deps?.hasIndexLock ?? hasGitIndexLockSync)(dir);
+  if (cooldownElapsed && !pidAlive && !indexLocked) {
+    uncertainGitDirectories.delete(key);
+    return;
+  }
+  throw new Error('Git process cleanup unconfirmed; repository writes paused pending recovery');
 }
 
 export class OperationBudget {

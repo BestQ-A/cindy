@@ -1141,10 +1141,41 @@ export function extractAntigravityToolCwd(
   return raw ? boundText(raw) : undefined;
 }
 
+export function extractAntigravityMcpCall(
+  toolCall: AcpToolCallUpdatePayload,
+): { serverName: string; toolName: string; rawArguments: unknown } | null {
+  if (!isRecord(toolCall.rawInput) || extractAntigravityToolCommand(toolCall.rawInput, toolCall.rawOutput)) {
+    return null;
+  }
+  const serverName =
+    readNonEmptyString(toolCall.rawInput.ServerName) ??
+    readNonEmptyString(toolCall.rawInput.serverName) ??
+    readNonEmptyString(toolCall.rawInput.server_name);
+  const toolName =
+    readNonEmptyString(toolCall.rawInput.ToolName) ??
+    readNonEmptyString(toolCall.rawInput.toolName) ??
+    readNonEmptyString(toolCall.rawInput.tool_name);
+  if (serverName && toolName) {
+    return {
+      serverName,
+      toolName,
+      rawArguments:
+        toolCall.rawInput.Arguments !== undefined
+          ? toolCall.rawInput.Arguments
+          : toolCall.rawInput.arguments,
+    };
+  }
+  return null;
+}
+
 export function extractAntigravityToolName(toolCall: AcpToolCallUpdatePayload): string {
   const title = typeof toolCall.title === 'string' ? toolCall.title.trim() : '';
   const kind = typeof toolCall.kind === 'string' ? toolCall.kind.trim() : '';
   const command = extractAntigravityToolCommand(toolCall.rawInput, toolCall.rawOutput);
+  const mcpCall = extractAntigravityMcpCall(toolCall);
+  if (mcpCall) {
+    return `mcp__${mcpCall.serverName}__${mcpCall.toolName}`;
+  }
   if (kind === 'execute' || command) {
     return 'bash';
   }
@@ -1161,6 +1192,18 @@ export function extractAntigravityToolName(toolCall: AcpToolCallUpdatePayload): 
 export function normalizeAntigravityToolInput(
   toolCall: AcpToolCallUpdatePayload,
 ): Record<string, unknown> {
+  const mcpCall = extractAntigravityMcpCall(toolCall);
+  if (mcpCall) {
+    const sanitizedArgs = sanitizeAntigravityToolPayload(mcpCall.rawArguments);
+    if (isRecord(sanitizedArgs)) {
+      return { ...sanitizedArgs };
+    }
+    if (sanitizedArgs !== undefined && sanitizedArgs !== null) {
+      return { value: sanitizedArgs };
+    }
+    return {};
+  }
+
   const sanitized = sanitizeAntigravityToolPayload(toolCall.rawInput);
   const input: Record<string, unknown> = isRecord(sanitized)
     ? { ...sanitized }

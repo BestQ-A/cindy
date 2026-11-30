@@ -33,9 +33,12 @@ import type {
 import {
   AgentNotAuthenticatedError,
   BaseAgent,
+  isolatedBotProfile,
   TASK_SYSTEM_PROMPT,
   type AgentDeps,
   type AgentSessionHandle,
+  type McpToolApprovalPolicy,
+  type PiExtraSpawnConfig,
   type SendOptions,
   type StartSessionOptions,
 } from '../base-agent.js';
@@ -43,7 +46,9 @@ import { createAsyncQueue } from '../shared/async-queue.js';
 import { detectSupportedImageMime } from '../shared/image-compressor.js';
 import { LIBRARY_READ_ROOT } from '../shared/library-native-read.js';
 import { formatManagedImageReferences } from '../shared/managed-image-reference.js';
+import { resolveMcpToolTarget } from '../shared/mcp-tool-target.js';
 import { pickTurnStartStatus, type OneShotState } from '../shared/turn-start-phrases.js';
+import { resolveMemoryScopeKey } from '../../memory/scope-resolver.js';
 import {
   AntigravityAcpClient,
   AntigravityAcpRpcError,
@@ -127,7 +132,7 @@ export interface AntigravityDiscoverOptions {
   clientVersion?: string;
   /** Zero-token per-model `session/set_config_option` pass to collect verified `size` & `thought_level`. Defaults to `true`. */
   probeModelMetadata?: boolean;
-  /** Milliseconds to let trailing `usage_update` notifications settle after switching models. Defaults to `30`. */
+  /** Maximum milliseconds to wait for trailing `usage_update` notifications after switching models. Resolves immediately once `usage_update.size` arrives. Defaults to `150`. */
   probeSettleMs?: number;
   logger?: Logger;
 }
@@ -285,13 +290,74 @@ async function resolveAcpMcpServers(
   return result;
 }
 
+function mergeLoopbackNoProxy(env: NodeJS.ProcessEnv): void {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  const pushToken = (raw: string): void => {
+    const token = raw.trim();
+    if (!token) return;
+    const key = token.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(token);
+  };
+
+  for (const rawList of [env.NO_PROXY, env.no_proxy]) {
+    if (typeof rawList !== 'string') continue;
+    for (const token of rawList.split(',')) {
+      pushToken(token);
+    }
+  }
+  for (const loopback of ['127.0.0.1', 'localhost', '::1']) {
+    pushToken(loopback);
+  }
+
+  env.NO_PROXY = merged.join(',');
+  delete env.no_proxy;
+}
+
+function bridgeExtraConfigToAcpMcpServers(
+  extra: PiExtraSpawnConfig | null | undefined,
+): AntigravityAcpMcpServerConfig[] {
+  const servers: AntigravityAcpMcpServerConfig[] = [];
+  for (const server of extra?.mcpBridge?.servers ?? []) {
+    const name = server.name?.trim();
+    const url = server.url?.trim();
+    if (!name || !url) continue;
+
+    const headers: Array<{ name: string; value: string }> = [];
+    if (server.remote) {
+      for (const [headerName, envVar] of Object.entries(server.remote.headerEnvVars ?? {})) {
+        const value = extra?.mcpEnv?.[envVar];
+        if (value) {
+          headers.push({ name: headerName, value });
+        }
+      }
+    } else if (extra?.mcpBridge?.token) {
+      headers.push({ name: 'Authorization', value: `Bearer ${extra.mcpBridge.token}` });
+    }
+
+    servers.push({
+      type: 'http',
+      name,
+      url,
+      ...(headers.length > 0 ? { headers } : {}),
+    });
+  }
+  return servers;
+}
+
 function assembleAppendedSystemPrompt(
   deps: AgentDeps,
   opts: StartSessionOptions,
 ): string | undefined {
+  const ghostRosterPrompt = isolatedBotProfile(opts.botRuntimeProfile)
+    ? undefined
+    : deps.getGhostRosterPrompt?.({ workingDir: opts.workingDir });
   const parts = [
     deps.runtimeConfig.systemPrompt,
     deps.runtimeConfig.answerDeliveryPrompt,
+    ghostRosterPrompt,
     opts[TASK_SYSTEM_PROMPT],
     opts.botProfilePrompt,
     opts.botProfileContextPrompt,
@@ -479,6 +545,7 @@ export async function discoverAntigravityAcpModels(
   let sessionId: string | undefined;
   let startupAuthError: AntigravityAuthRequiredError | null = null;
   let pendingReportedSize: number | undefined;
+  let usageSizeResolver: (() => void) | null = null;
 
   const extractReportedUsageSize = (update: Record<string, unknown>): number | undefined => {
     for (const key of ['size', 'contextWindow', 'context_window'] as const) {
@@ -502,6 +569,11 @@ export async function discoverAntigravityAcpModels(
       const size = extractReportedUsageSize(params.update);
       if (size !== undefined) {
         pendingReportedSize = size;
+        const resolveUsageSize = usageSizeResolver;
+        if (resolveUsageSize) {
+          usageSizeResolver = null;
+          resolveUsageSize();
+        }
       }
     }
   });
@@ -529,9 +601,26 @@ export async function discoverAntigravityAcpModels(
 
     const modelConfig = findModelConfigOption(session.configOptions);
     if (opts.probeModelMetadata !== false && modelConfig && models.length > 0 && sessionId) {
-      const settleMs = Math.max(0, opts.probeSettleMs ?? 30);
-      const waitSettle = () =>
-        settleMs > 0 ? new Promise<void>((resolve) => setTimeout(resolve, settleMs)) : Promise.resolve();
+      const settleMs = Math.max(0, opts.probeSettleMs ?? 150);
+      const waitSettle = (): Promise<void> => {
+        if (pendingReportedSize !== undefined || settleMs <= 0) {
+          return Promise.resolve();
+        }
+        return new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (usageSizeResolver === finish) {
+              usageSizeResolver = null;
+            }
+            resolve();
+          };
+          const timer = setTimeout(finish, settleMs);
+          usageSizeResolver = finish;
+        });
+      };
 
       const applyThoughtMetadata = (
         model: AntigravityAcpModelInfo,
@@ -836,36 +925,103 @@ export class AntigravityAgent extends BaseAgent {
       ...(opts[LIBRARY_READ_ROOT] ? [opts[LIBRARY_READ_ROOT]] : []),
     ];
 
+    const sessionMemoryEnabled =
+      (opts.makerMemoryEnabled ?? this.deps.runtimeConfig.makerMemoryEnabled ?? false) === true;
+    const memoryScopeKey = sessionMemoryEnabled
+      ? (opts.makerMemoryScopeKey ?? (await resolveMemoryScopeKey(opts.workingDir, opts.remoteHostId)))
+      : (opts.makerMemoryScopeKey ?? opts.workingDir);
+
+    let disposeMcpBridge: (() => void) | undefined;
+    let mcpBridgeDisposed = false;
+    const disposeMcpBridgeOnce = (): void => {
+      if (mcpBridgeDisposed) return;
+      mcpBridgeDisposed = true;
+      try {
+        disposeMcpBridge?.();
+      } catch (err) {
+        log.warn('antigravity MCP bridge dispose failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
+
     const mcpCtx: McpProviderContext = {
       agentKind: 'antigravity',
       workingDir: opts.workingDir,
       sessionId: opts.sessionId,
       sessionInstanceId: opts.sessionInstanceId,
-      memoryScopeKey: opts.makerMemoryScopeKey,
+      memoryScopeKey,
       vendorOptions,
     };
-    const mcpServers = await resolveAcpMcpServers(
-      this.deps.mcpProviders,
-      mcpCtx,
-      readVendorMcpServers(vendorOptions),
-      log,
-    );
+    const vendorServers = readVendorMcpServers(vendorOptions);
+    let mcpServers: AntigravityAcpMcpServerConfig[];
+    if (this.deps.preparePiExtraSpawnConfig) {
+      try {
+        const botMcpPolicy = isolatedBotProfile(opts.botRuntimeProfile)?.mcpPolicy;
+        const extra = await this.deps.preparePiExtraSpawnConfig(this.deps.mcpProviders ?? [], {
+          agentKind: 'antigravity',
+          sessionId: opts.sessionId,
+          ...(opts.sessionInstanceId ? { sessionInstanceId: opts.sessionInstanceId } : {}),
+          workingDir: opts.workingDir,
+          ...(sessionMemoryEnabled || opts.makerMemoryScopeKey ? { memoryScopeKey } : {}),
+          memoryEnabled: sessionMemoryEnabled,
+          ...(botMcpPolicy ? { botMcpPolicy } : {}),
+          vendorOptions,
+          mcpCallerKind: 'root',
+          mcpCallerAttested: true,
+          ...(opts.remoteHostId ? { remoteHostId: opts.remoteHostId } : {}),
+        });
+        disposeMcpBridge = extra?.disposeSessionCtx;
+        const bridgedServers = bridgeExtraConfigToAcpMcpServers(extra);
+        const seen = new Set(vendorServers.map((s) => s.name));
+        mcpServers = [
+          ...vendorServers,
+          ...bridgedServers.filter((s) => {
+            if (seen.has(s.name)) return false;
+            seen.add(s.name);
+            return true;
+          }),
+        ];
+      } catch (err) {
+        log.warn('antigravity MCP bridge prep failed; falling back to direct HTTP MCP providers', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        disposeMcpBridgeOnce();
+        mcpBridgeDisposed = false;
+        disposeMcpBridge = undefined;
+        mcpServers = await resolveAcpMcpServers(this.deps.mcpProviders, mcpCtx, vendorServers, log);
+      }
+    } else {
+      mcpServers = await resolveAcpMcpServers(this.deps.mcpProviders, mcpCtx, vendorServers, log);
+    }
+    const registeredMcpServerNames = new Set(mcpServers.map((s) => s.name));
     const hasHttpMcpServers = mcpServers.some(isHttpMcpServer);
 
-    const client = new AntigravityAcpClient({
-      binaryPath: this.deps.binaryPath,
-      binaryPrefixArgs,
-      cwd: opts.workingDir,
-      env: { ...process.env, ...authEnv },
-      extraDirs,
-      geminiDir,
-      appDataDir,
-      processPerSession: hasHttpMcpServers,
-      tempBaseDir,
-      initializeTimeoutMs,
-      requestTimeoutMs,
-      logger: log,
-    });
+    const spawnEnv: NodeJS.ProcessEnv = { ...process.env, ...authEnv };
+    if (hasHttpMcpServers) {
+      mergeLoopbackNoProxy(spawnEnv);
+    }
+
+    let client: AntigravityAcpClient;
+    try {
+      client = new AntigravityAcpClient({
+        binaryPath: this.deps.binaryPath,
+        binaryPrefixArgs,
+        cwd: opts.workingDir,
+        env: spawnEnv,
+        extraDirs,
+        geminiDir,
+        appDataDir,
+        processPerSession: hasHttpMcpServers,
+        tempBaseDir,
+        initializeTimeoutMs,
+        requestTimeoutMs,
+        logger: log,
+      });
+    } catch (err) {
+      disposeMcpBridgeOnce();
+      throw err;
+    }
 
     // Track handle via a mutable ref ahead of all listeners to prevent TDZ ReferenceError if the
     // child exits during startup config, and register an in-flight cleanup so agent.dispose() kills it.
@@ -879,6 +1035,7 @@ export class AntigravityAgent extends BaseAgent {
       }
       disposedDuringStartup = true;
       await client.close('agent disposed');
+      disposeMcpBridgeOnce();
     };
     activeCleanups.add(cleanupSession);
 
@@ -947,6 +1104,7 @@ export class AntigravityAgent extends BaseAgent {
     } catch (err) {
       activeCleanups.delete(cleanupSession);
       await client.close('startup failed').catch(() => undefined);
+      disposeMcpBridgeOnce();
       const authErr =
         err instanceof AntigravityAuthRequiredError
           ? err
@@ -963,6 +1121,7 @@ export class AntigravityAgent extends BaseAgent {
     if (disposedDuringStartup || client.isClosed()) {
       activeCleanups.delete(cleanupSession);
       await client.close('startup aborted').catch(() => undefined);
+      disposeMcpBridgeOnce();
       throw new Error(
         disposedDuringStartup
           ? 'Antigravity agent was disposed during session startup'
@@ -1221,6 +1380,33 @@ export class AntigravityAgent extends BaseAgent {
         ? params.toolCall
         : ({ toolCallId: '' } as AcpRequestPermissionParams['toolCall']);
       const toolName = extractAntigravityToolName(toolCall);
+      const input = normalizeAntigravityToolInput(toolCall);
+
+      const mcpTarget = resolveMcpToolTarget(toolName, registeredMcpServerNames);
+      let mcpPolicy: McpToolApprovalPolicy | null = null;
+      if (mcpTarget && this.deps.getMcpToolApprovalPolicy) {
+        try {
+          const resolved = this.deps.getMcpToolApprovalPolicy({
+            serverName: mcpTarget.serverName,
+            toolName: mcpTarget.toolName,
+            toolParams: input,
+          });
+          mcpPolicy =
+            resolved === 'auto-approve' || resolved === 'prompt' || resolved === 'prompt-each-time'
+              ? resolved
+              : 'prompt-each-time';
+        } catch (err) {
+          log.warn('antigravity MCP approval policy threw; falling back to prompt-each-time', {
+            serverName: mcpTarget.serverName,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          mcpPolicy = 'prompt-each-time';
+        }
+      }
+      if (mcpPolicy === 'auto-approve' && !planModeEnabled) {
+        return resolvePermissionToBypass(params);
+      }
+
       const resolver = interactionResolver;
       if (!resolver) {
         log.warn('antigravity permission request received with no InteractionResolver; rejecting', {
@@ -1234,8 +1420,9 @@ export class AntigravityAgent extends BaseAgent {
       }
 
       const requestId = `antigravity-perm-${++interactionSeq}`;
-      const input = normalizeAntigravityToolInput(toolCall);
-      const hasAllowAlways = options.some((opt) => isRecord(opt) && opt.kind === 'allow_always');
+      const hasAllowAlways =
+        mcpPolicy !== 'prompt-each-time' &&
+        options.some((opt) => isRecord(opt) && opt.kind === 'allow_always');
 
       const interactionReq: InteractionRequest = {
         kind: 'permission',
@@ -1269,9 +1456,11 @@ export class AntigravityAgent extends BaseAgent {
               return { outcome: { outcome: 'cancelled' } };
             }
             if (decision.behavior === 'allow') {
-              const intent = this.permissionDecisionRequestsSessionApproval(decision)
-                ? 'allow_always'
-                : 'allow_once';
+              const intent =
+                mcpPolicy !== 'prompt-each-time' &&
+                this.permissionDecisionRequestsSessionApproval(decision)
+                  ? 'allow_always'
+                  : 'allow_once';
               const optionId = selectAcpPermissionOptionId(options, intent);
               return optionId
                 ? { outcome: { outcome: 'selected', optionId } }
@@ -1386,6 +1575,7 @@ export class AntigravityAgent extends BaseAgent {
     });
 
     client.onClose((info) => {
+      disposeMcpBridgeOnce();
       dismissPendingInteractions('session_closed', { resolveAs: 'deny' });
       if (!closed && activePromptCount > 0) {
         failTurnOnce(
@@ -1617,6 +1807,7 @@ export class AntigravityAgent extends BaseAgent {
     } catch (err) {
       activeCleanups.delete(cleanupSession);
       await client.close('initial session configuration failed').catch(() => undefined);
+      disposeMcpBridgeOnce();
       const authErr =
         err instanceof AntigravityAuthRequiredError
           ? err
@@ -1634,6 +1825,7 @@ export class AntigravityAgent extends BaseAgent {
     if (postConfigAuthErr) {
       activeCleanups.delete(cleanupSession);
       await client.close('startup auth required').catch(() => undefined);
+      disposeMcpBridgeOnce();
       throw new AgentNotAuthenticatedError(
         'antigravity',
         formatAntigravityAuthErrorMessage(postConfigAuthErr.message),
@@ -1642,6 +1834,7 @@ export class AntigravityAgent extends BaseAgent {
     if (disposedDuringStartup || closed || client.isClosed()) {
       activeCleanups.delete(cleanupSession);
       await client.close('startup aborted').catch(() => undefined);
+      disposeMcpBridgeOnce();
       throw new Error(
         disposedDuringStartup
           ? 'Antigravity agent was disposed during session startup'
@@ -1911,11 +2104,15 @@ export class AntigravityAgent extends BaseAgent {
         abortInFlightPrepares();
         activeCleanups.delete(cleanupSession);
         closePromise = (async () => {
-          dismissPendingInteractions('session_closed', { resolveAs: 'deny' });
-          if (!client.isClosed()) {
-            await client.closeSession(sessionId, 2_000).catch(() => undefined);
+          try {
+            dismissPendingInteractions('session_closed', { resolveAs: 'deny' });
+            if (!client.isClosed()) {
+              await client.closeSession(sessionId, 2_000).catch(() => undefined);
+            }
+            await client.close('session close').catch(() => undefined);
+          } finally {
+            disposeMcpBridgeOnce();
           }
-          await client.close('session close').catch(() => undefined);
           activePromptCount = 0;
           translateCtx.isStreaming = false;
           queue.end();
@@ -2065,6 +2262,7 @@ export {
   buildAntigravitySessionMeta,
   extractAntigravityCurrentModeId,
   extractAntigravityCurrentSelection,
+  extractAntigravityMcpCall,
   extractAntigravityModes,
   extractAntigravityModels,
   extractAntigravityTierName,

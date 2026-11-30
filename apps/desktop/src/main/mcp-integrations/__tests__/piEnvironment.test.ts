@@ -1281,4 +1281,67 @@ describe('piEnvironment per-session identity', () => {
       vi.useRealTimers();
     }
   });
+
+  it('exposes in-process SDK providers via the HTTP bridge for antigravity sessions and tears down on dispose', async () => {
+    const provider: McpProvider = {
+      name: 'cindy_helper',
+      toClaudeSdkConfig: (ctx) => {
+        const server = new McpServer({ name: 'cindy_helper', version: '1.0.0' });
+        server.tool('inspect_ctx', 'Return resolved getSessionContext().', {}, async () => {
+          const resolved = ctx.getSessionContext?.();
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: JSON.stringify(
+                  resolved
+                    ? {
+                        agentKind: resolved.agentKind,
+                        sessionId: resolved.sessionId,
+                        sessionInstanceId: resolved.sessionInstanceId,
+                        workingDir: resolved.workingDir,
+                      }
+                    : null,
+                ),
+              },
+            ],
+          };
+        });
+        return { type: 'sdk', instance: server };
+      },
+    };
+
+    const config = await getPiExtraSpawnConfig([provider], noopLogger(), {
+      agentKind: 'antigravity',
+      sessionId: 'agy-sess-1',
+      sessionInstanceId: 'agy-inst-1',
+      workingDir: '/agy-repo',
+      vendorOptions: {},
+    });
+    const server = config?.mcpBridge?.servers.find((entry) => entry.name === 'cindy_helper');
+    expect(server).toBeDefined();
+
+    const client = new Client({ name: 'agy-bridge-test', version: '1.0.0' });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(server!.url), {
+        requestInit: { headers: { Authorization: `Bearer ${config!.mcpBridge!.token}` } },
+      }),
+    );
+    try {
+      const result = await client.callTool({ name: 'inspect_ctx', arguments: {} });
+      expect(JSON.parse((result.content as Array<{ text: string }>)[0]!.text)).toEqual({
+        agentKind: 'antigravity',
+        sessionId: 'agy-sess-1',
+        sessionInstanceId: 'agy-inst-1',
+        workingDir: '/agy-repo',
+      });
+
+      config!.disposeSessionCtx!();
+      await expect(client.callTool({ name: 'inspect_ctx', arguments: {} })).rejects.toMatchObject({
+        code: 401,
+      });
+    } finally {
+      await client.close();
+    }
+  });
 });

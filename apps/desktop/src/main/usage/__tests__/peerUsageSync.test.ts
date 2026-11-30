@@ -242,6 +242,36 @@ describe('usage device rows wire format', () => {
     ]);
   });
 
+  it('retains antigravity model rows during peer usage sanitization', () => {
+    const rows = sanitizeUsageDeviceRows({
+      spendDays: [],
+      modelRows: [
+        {
+          day: '2026-11-30',
+          agentKind: 'antigravity',
+          model: 'gemini-4-neon',
+          money: { amount: 0, currency: 'USD', approximate: false, kind: 'actual-cost' },
+          inputTokens: 150,
+          outputTokens: 30,
+          cacheReadTokens: 20,
+          cacheCreateTokens: 5,
+        },
+      ],
+      sessionRows: [],
+      tasks: [],
+    });
+    expect(rows?.modelRows).toEqual([
+      expect.objectContaining({
+        agentKind: 'antigravity',
+        model: 'gemini-4-neon',
+        inputTokens: 150,
+        outputTokens: 30,
+        cacheReadTokens: 20,
+        cacheCreateTokens: 5,
+      }),
+    ]);
+  });
+
   it('drops a cached peer whose sync time is outside the Date range', async () => {
     const h = harness({
       readCache: async () =>

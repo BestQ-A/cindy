@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import type { MobileAgentKind, MobileMakerTransport } from '@/device-link/mobileMakerTransport';
+import type { MobileMakerTransport, MobileRuntimeAgentKind } from '@/device-link/mobileMakerTransport';
 import type { ComposerDraftSource } from '@/session/composerDraftSource';
 import { composerDocumentQuotes } from '@/session/composerDocument';
 import { usePromptRecommendationPreference } from '@/session/promptRecommendationPreference';
@@ -15,7 +15,7 @@ export function usePromptRecommendation({ ownerId, deviceId, sessionId, agentKin
   ownerId?: string;
   deviceId: string;
   sessionId: string;
-  agentKind: MobileAgentKind | null;
+  agentKind: MobileRuntimeAgentKind | null;
   revision?: number | null;
   running: boolean;
   available?: boolean;

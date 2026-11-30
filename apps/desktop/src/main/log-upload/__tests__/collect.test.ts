@@ -599,7 +599,7 @@ describe('回溯窗口', () => {
   });
 
   it('多次未传崩溃：按最早那次放宽', () => {
-    expect(resolveLookbackDays(NOW, [NOW - DAY_MS, NOW - 7 * DAY_MS, NOW - 3 * DAY_MS])).toBe(8);
+    expect(resolveLookbackDays(NOW, [NOW - DAY_MS, NOW - 6 * DAY_MS, NOW - 3 * DAY_MS])).toBe(7);
   });
 
   it('超出本地保留期时被 clamp（更远的日志已被清理，读它没意义）', () => {

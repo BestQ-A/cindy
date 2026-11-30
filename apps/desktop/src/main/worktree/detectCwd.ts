@@ -47,6 +47,7 @@ async function detectCwdOnce(cwd: string, opts?: DetectCwdOptions): Promise<Dete
   // One Git process returns the same snapshot that previously needed five.
   // Unborn HEADs, older Git versions and newline-containing paths retain the
   // individual-query fallback below rather than changing the IPC contract.
+  let firstProbeCwdMissing = false;
   try {
     const { stdout } = await probeGit(
       ['rev-parse', '--show-toplevel', '--abbrev-ref', 'HEAD', '--git-dir', '--git-common-dir'],
@@ -67,6 +68,9 @@ async function detectCwdOnce(cwd: string, opts?: DetectCwdOptions): Promise<Dete
     }
   } catch (err) {
     if (err instanceof GitExecError && err.timedOut) throw err;
+    if (err instanceof GitExecError && (err.cause?.code === 'ENOENT' || err.cause?.code === 'ENOTDIR')) {
+      firstProbeCwdMissing = true;
+    }
     // Preserve the existing partial results and error classification.
   }
   const out: DetectCwdResp = {
@@ -89,6 +93,10 @@ async function detectCwdOnce(cwd: string, opts?: DetectCwdOptions): Promise<Dete
     out.gitInstalled = false;
     return out;
   }
+
+  // git --version succeeded so git is installed; an ENOENT/ENOTDIR on the cwd
+  // probe above means the working directory itself is missing.
+  if (firstProbeCwdMissing) return out;
 
   // 2. rev-parse --show-toplevel: 拿 repo 根
   try {

@@ -2925,7 +2925,7 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
   gated.push({
     name: 'cindy_imessage',
     isEnabled: ctx => hasImChannelVendorOptions(ctx.vendorOptions, 'imessage')
-      || ((ctx.agentKind === 'codex' || ctx.agentKind === 'pi') && !ctx.workingDir),
+      || ((ctx.agentKind === 'codex' || ctx.agentKind === 'pi' || ctx.agentKind === 'antigravity') && !ctx.workingDir),
     toClaudeSdkConfig: ctx => ({ type: 'sdk', name: 'cindy_imessage',
       instance: createIMessageMcpServer({ getSessionContext: () => resolveLiziMcpSessionContext(ctx) }) }),
   });
@@ -2942,7 +2942,7 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
     name: 'cindy_telegram_bot',
     isEnabled: (ctx) =>
       hasImChannelVendorOptions(ctx.vendorOptions, 'telegram')
-      || ((ctx.agentKind === 'codex' || ctx.agentKind === 'pi') && !ctx.workingDir),
+      || ((ctx.agentKind === 'codex' || ctx.agentKind === 'pi' || ctx.agentKind === 'antigravity') && !ctx.workingDir),
     toClaudeSdkConfig: (ctx) => ({
       type: 'sdk',
       name: 'cindy_telegram_bot',

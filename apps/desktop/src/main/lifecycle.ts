@@ -705,14 +705,18 @@ export function installQuitHandler(timeoutMs = 2000): void {
   // ── Layer 5: 其它子进程死亡 (GPU / utility / shared worker …) —— 只记日志 ──
   // GPU 崩溃 Chromium 会自行重启 GPU 进程,utility 崩溃影响面局部,都不值得
   // 整个 app 退出;但此前这些事件完全无日志,「app 卡死/白屏前发生过什么」
-  // 无从追溯 (issue #758)。clean-exit / killed 是正常回收,降级 info。
+  // 无从追溯 (issue #758)。clean-exit / killed 是正常回收,降级 info;
+  // cindy-schedule-hook exitCode=2 表示 hook 主动返回 decision:"skip",同属正常退出。
   app.on('child-process-gone', (_event, details) => {
     const desc =
       `child-process-gone: type=${details.type} reason=${details.reason} ` +
       `exitCode=${details.exitCode ?? '?'}` +
       (details.name ? ` name=${details.name}` : '') +
       (details.serviceName ? ` serviceName=${details.serviceName}` : '');
-    if (details.reason === 'clean-exit' || details.reason === 'killed') {
+    const isExpectedScheduleHookSkip =
+      (details.name === 'cindy-schedule-hook' || details.serviceName === 'cindy-schedule-hook') &&
+      details.exitCode === 2;
+    if (details.reason === 'clean-exit' || details.reason === 'killed' || isExpectedScheduleHookSkip) {
       log.info(desc);
     } else {
       log.error(desc);

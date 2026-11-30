@@ -67,7 +67,13 @@ export function mobileAgentLabel(agentKind: MobileSessionAgentKind): string {
 }
 
 export function mobileAgentLabelFromUnknown(agentKind: unknown): string {
-  return agentKind === 'codex' ? 'Codex' : agentKind === 'pi' ? 'Pi' : 'Claude Code';
+  return agentKind === 'codex'
+    ? 'Codex'
+    : agentKind === 'pi'
+      ? 'Pi'
+      : agentKind === 'antigravity'
+        ? 'Antigravity'
+        : 'Claude Code';
 }
 
 export function mobileAgentVendor(agentKind: MobileSessionAgentKind): 'cc' | 'codex' | 'pi' {

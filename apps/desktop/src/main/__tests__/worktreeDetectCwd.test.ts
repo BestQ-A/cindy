@@ -215,6 +215,8 @@ describe('detectCwd → isInsideWorktree (I-1 fix)', () => {
       isInsideWorktree: false,
       gitInstalled,
     });
+    // When git is installed, do not issue a second redundant rev-parse on the missing cwd.
+    expect(gitExecMock).toHaveBeenCalledTimes(2);
   });
 
   it('releases all four hung probes after Git timeout and allows queued work and same-path retries', async () => {

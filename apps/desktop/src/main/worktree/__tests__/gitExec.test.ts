@@ -7,7 +7,7 @@
  */
 
 import { EventEmitter } from 'node:events';
-import { OperationBudget } from '../../utils/operationBudget';
+import { clearQuarantinedGitDirectories, GIT_QUARANTINE_COOLDOWN_MS, OperationBudget } from '../../utils/operationBudget';
 import { enqueueGitRepoWrite } from '../../git-snapshot/gitRepoWriteQueue';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   spawn: vi.fn(),
   killProcessTree: vi.fn(),
   withCrossProcessLock: vi.fn(),
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
 vi.mock('node:child_process', () => ({ execFile: mocks.execFile, spawn: mocks.spawn }));
@@ -26,7 +27,7 @@ vi.mock('../../device-link/crossProcessLock', () => ({
   withCrossProcessLock: mocks.withCrossProcessLock,
 }));
 vi.mock('../../logger', () => ({
-  createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
+  createLogger: () => mocks.log,
 }));
 
 import {
@@ -188,6 +189,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  clearQuarantinedGitDirectories();
   setPlatform(realPlatform);
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -280,9 +282,12 @@ describe('gitExec timeoutMs', () => {
     });
   });
 
-  it('quarantines only the affected repository when automatic cleanup cannot be confirmed', async () => {
+  it('quarantines only the affected repository when automatic cleanup cannot be confirmed and recovers after cooldown when process is gone', async () => {
     setPlatform('win32');
     installExecFileMock();
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+    });
     const budget = new OperationBudget(50);
     const pending = budget.run(() => enqueueGitRepoWrite('/uncertain-snapshot', () => gitExec(['status'], '/uncertain-snapshot')));
     probe(pending);
@@ -293,6 +298,28 @@ describe('gitExec timeoutMs', () => {
     expect(write).not.toHaveBeenCalled();
     await enqueueGitRepoWrite('/independent-snapshot', write);
     expect(write).toHaveBeenCalledOnce();
+
+    // After cooldown with tracked process gone and no index.lock, repository writes recover.
+    await vi.advanceTimersByTimeAsync(GIT_QUARANTINE_COOLDOWN_MS);
+    await enqueueGitRepoWrite('/uncertain-snapshot', write);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(killSpy).toHaveBeenCalledWith(4242, 0);
+  });
+
+  it('suppresses exec-file-diagnostic warn when git spawn ENOENT is caused by a missing cwd', async () => {
+    setPlatform('win32');
+    mocks.log.warn.mockClear();
+    mocks.log.debug.mockClear();
+    const state = installExecFileMock();
+    const missingDir = 'Z:\\definitely-missing-cindy-workdir-enoent-check';
+    const pending = gitExec(['rev-parse', '--show-toplevel'], missingDir);
+    state.gitCb!(Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT', syscall: 'spawn' }), '', '');
+    await expect(pending).rejects.toMatchObject({ cause: { code: 'ENOENT' } });
+    expect(mocks.log.warn).not.toHaveBeenCalled();
+    expect(mocks.log.debug).toHaveBeenCalledWith(
+      'gitExec failed on missing working directory',
+      { code: 'ENOENT' },
+    );
   });
   // Regression: manual fetch used to die at 30s even while downloading. Existing
   // tests only cover absolute deadlines. Unit tier: real gitExec, fake child/time.

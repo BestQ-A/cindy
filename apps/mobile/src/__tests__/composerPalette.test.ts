@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  agentKindForSession,
   detectComposerTrigger,
   filterAtResources,
   filterSlashCommands,
@@ -77,5 +78,12 @@ describe('composerPalette', () => {
       'sessionControls.ts',
       'index.ts',
     ]);
+  });
+
+  it('preserves antigravity alongside cc, codex, and pi in agentKindForSession', () => {
+    expect(agentKindForSession({ agentKind: 'cc' })).toBe('claude-code');
+    expect(agentKindForSession({ agentKind: 'codex' })).toBe('codex');
+    expect(agentKindForSession({ agentKind: 'pi' })).toBe('pi');
+    expect(agentKindForSession({ agentKind: 'antigravity' })).toBe('antigravity');
   });
 });

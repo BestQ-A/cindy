@@ -881,8 +881,11 @@ export function createHostAgentGraph(options: HostAgentGraphOptions) {
         registerLocalAgentProcess: ({ pid, kind, role, sessionId }) =>
           registerAgentProcess(pid, kind, role, sessionId),
         reviewAutoPermissionAction: autoReview.reviewAutoPermissionAction,
+        ...options.mcpRuntime.piDeps,
+        getMcpToolApprovalPolicy: getDesktopMcpToolApprovalPolicy,
         ...(mcpProviders.length > 0 ? { mcpProviders } : {}),
         ...(options.makerMemory ? { makerMemory: options.makerMemory } : {}),
+        ...(options.getGhostRosterPrompt ? { getGhostRosterPrompt: options.getGhostRosterPrompt } : {}),
       })
     : null;
   const agents: {

@@ -820,4 +820,64 @@ describe('installQuitHandler', () => {
       snapshot.restore();
     }
   });
+
+  it('downgrades cindy-schedule-hook exitCode=2 child-process-gone to info while keeping other exit codes as error', async () => {
+    const snapshot = snapshotProcessListeners([
+      'SIGINT',
+      'SIGTERM',
+      'exit',
+      'uncaughtException',
+      'unhandledRejection',
+    ]);
+    try {
+      const { installQuitHandler } = await freshLifecycle();
+      installQuitHandler(50);
+      const { app } = await import('electron');
+      const onMock = vi.mocked(app.on);
+      const call = (onMock.mock.calls as unknown as Array<[string, unknown]>).find(
+        ([event]) => event === 'child-process-gone',
+      );
+      expect(call).toBeDefined();
+      const handler = call![1] as (
+        event: unknown,
+        details: { type: string; reason: string; exitCode?: number; name?: string; serviceName?: string },
+      ) => void;
+
+      handler(undefined, {
+        type: 'Utility',
+        reason: 'crashed',
+        exitCode: 2,
+        name: 'cindy-schedule-hook',
+      });
+      expect(mocks.logger.info).toHaveBeenCalledWith(
+        'child-process-gone: type=Utility reason=crashed exitCode=2 name=cindy-schedule-hook',
+      );
+      expect(mocks.logger.error).not.toHaveBeenCalled();
+
+      mocks.logger.info.mockClear();
+      handler(undefined, {
+        type: 'Utility',
+        reason: 'crashed',
+        exitCode: 1,
+        name: 'cindy-schedule-hook',
+      });
+      expect(mocks.logger.error).toHaveBeenCalledWith(
+        'child-process-gone: type=Utility reason=crashed exitCode=1 name=cindy-schedule-hook',
+      );
+      expect(mocks.logger.info).not.toHaveBeenCalled();
+
+      mocks.logger.error.mockClear();
+      handler(undefined, {
+        type: 'Utility',
+        reason: 'crashed',
+        exitCode: 2,
+        name: 'other-utility',
+      });
+      expect(mocks.logger.error).toHaveBeenCalledWith(
+        'child-process-gone: type=Utility reason=crashed exitCode=2 name=other-utility',
+      );
+    } finally {
+      snapshot.restore();
+    }
+  });
 });

@@ -1,5 +1,12 @@
 import type { BotGroupErrorCode, BotGroupFailure } from '../../shared/botGroupChat.js';
 
+const TRANSIENT_WORK_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'REQUEST_TIMEOUT',
+  'ETIMEDOUT',
+  'ECONNABORTED',
+]);
+
 /** Keep diagnostic codes and HTTP status, never exception text, URLs, paths or response bodies. */
 export function chatErrorDiagnostic(error: unknown): { code: string; status?: number } {
   const value = error as { code?: unknown; message?: unknown; status?: unknown; name?: unknown } | null;
@@ -7,6 +14,11 @@ export function chatErrorDiagnostic(error: unknown): { code: string; status?: nu
   const code = typeof candidate === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(candidate)
     ? candidate : value?.name === 'TimeoutError' || value?.name === 'AbortError' ? 'REQUEST_TIMEOUT' : 'UNKNOWN';
   return { code, ...(typeof value?.status === 'number' && Number.isInteger(value.status) ? { status: value.status } : {}) };
+}
+
+/** True for transient socket/timeout failures that should trigger polling exponential backoff. */
+export function isTransientWorkError(error: unknown): boolean {
+  return TRANSIENT_WORK_ERROR_CODES.has(chatErrorDiagnostic(error).code);
 }
 
 /**

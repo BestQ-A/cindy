@@ -81,3 +81,7 @@ export function requestDedicatedAutoReviewCandidateText(...args: Parameters<Inst
 export function toAnthropicApiModelId(...args: Parameters<Instance['toAnthropicApiModelId']>): ReturnType<Instance['toAnthropicApiModelId']> {
   return desktopOneShot.toAnthropicApiModelId(...args);
 }
+
+export function resetProviderRateLimitCooldowns(): void {
+  desktopOneShot.resetProviderRateLimitCooldowns();
+}

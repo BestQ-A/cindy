@@ -88,6 +88,12 @@ const AGENT_LOG_EXT = '.ndjson';
 const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024;
 const KEEP_RECENT_BYTES = 2 * 1024 * 1024;
 
+// 单日单文件大小上限 (默认 50 MiB): 防止单天日志风暴把磁盘写爆 (如 308 MB);
+// 到达上限后轮转到 `<file>.1` 并开新文件 (main 流新文件首行写格式哨兵)。
+export const DEFAULT_MAX_DAILY_LOG_BYTES = 50 * 1024 * 1024;
+const MAX_PENDING_ROTATION_LINES = 2000;
+let maxDailyFileBytes = DEFAULT_MAX_DAILY_LOG_BYTES;
+
 type AgentSource = 'maker' | 'proxy' | 'cc-debug';
 interface AgentLogRecord {
   ts: number;        // epoch ms (UTC 绝对时刻) — 唯一排序基准
@@ -100,18 +106,21 @@ interface AgentLogRecord {
   msg: string;
 }
 
-// 按天 rotate slot: main 与 agent 共用。文件名 = <prefix><YYYY-MM-DD><ext>。
-// dateKey 变了就切文件; 不砍头 (按天 rotate + 保留期清理)。
+// 按天 + 按大小 rotate slot: main 与 agent 共用。文件名 = <prefix><YYYY-MM-DD><ext>。
+// dateKey 变了或文件大小超上限就切文件 (保留期清理)。
 interface DailySlot {
   stream: fs.WriteStream | null;
   dir: string;
   dateKey: string; // 'YYYY-MM-DD' (本地)
   prefix: string;  // 'main-' | 'agent-'
   ext: string;     // '.log' | '.ndjson'
+  bytesWritten: number;
+  rotating: boolean;
+  pendingWrites: string[];
 }
-const mainSlot: DailySlot = { stream: null, dir: '', dateKey: '', prefix: 'main-', ext: '.log' };
+const mainSlot: DailySlot = { stream: null, dir: '', dateKey: '', prefix: 'main-', ext: '.log', bytesWritten: 0, rotating: false, pendingWrites: [] };
 // 无 session 关联的 agent 日志 (启动期 / 全局基础设施) → logs 根的 agent-<date>.ndjson。
-const agentSlot: DailySlot = { stream: null, dir: '', dateKey: '', prefix: 'agent-', ext: AGENT_LOG_EXT };
+const agentSlot: DailySlot = { stream: null, dir: '', dateKey: '', prefix: 'agent-', ext: AGENT_LOG_EXT, bytesWritten: 0, rotating: false, pendingWrites: [] };
 let agentSeq = 0;
 
 // 有 session 关联的 agent 日志 → sessions/<full-id>/<date>.ndjson (per-session 目录, 目录内按天)。
@@ -361,6 +370,8 @@ export interface InitOptions {
   isPackaged?: boolean;
   userDataDir?: string;
   version?: string;
+  /** Per-file byte limit before rotating daily logs to `.1` (default 50 MiB). */
+  maxDailyFileBytes?: number;
 }
 
 function readLevelFromConfigFile(userDataDir: string): LogLevel | undefined {
@@ -389,6 +400,10 @@ export function initLogger(opts?: InitOptions): void {
   if (initialized) return;
   initialized = true;
   appVersion = opts?.version ?? 'unknown';
+  maxDailyFileBytes =
+    typeof opts?.maxDailyFileBytes === 'number' && opts.maxDailyFileBytes > 0
+      ? opts.maxDailyFileBytes
+      : DEFAULT_MAX_DAILY_LOG_BYTES;
 
   isDevMode = opts?.isDev ?? !(opts?.isPackaged ?? true);
   // dev: 仓库内 apps/desktop/logs/ —— vite 把 main 编译到 apps/desktop/.vite/build/,
@@ -534,16 +549,24 @@ function dailyLogPath(slot: DailySlot, dateKey: string): string {
   return path.join(slot.dir, `${slot.prefix}${dateKey}${slot.ext}`);
 }
 
-// 删除文件名日期早于保留窗口的 <prefix>*<ext> (main-*.log / agent-*.ndjson)。
+// 删除文件名日期早于保留窗口的 <prefix>*<ext>(含按大小轮转出的 .1 备份)。
 // 启动 + 每次跨天切文件时调一次。
-async function cleanupOldDailyLogs(dir: string, prefix: string, ext: string): Promise<void> {
+export async function cleanupOldDailyLogs(
+  dir: string,
+  prefix: string,
+  ext: string,
+  nowMs = Date.now(),
+): Promise<void> {
   let files: string[];
   try { files = await fs.promises.readdir(dir); } catch { return; }
-  const cutoff = Date.now() - LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const cutoff = nowMs - LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedExt = ext.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const fileRe = new RegExp(`^${escapedPrefix}(\\d{4}-\\d{2}-\\d{2})${escapedExt}(?:\\.\\d+)?$`);
   for (const f of files) {
-    if (!f.startsWith(prefix) || !f.endsWith(ext)) continue;
-    const dateStr = f.slice(prefix.length, f.length - ext.length);
-    const t = Date.parse(`${dateStr}T00:00:00`);
+    const match = fileRe.exec(f);
+    if (!match) continue;
+    const t = Date.parse(`${match[1]}T00:00:00`);
     if (!Number.isFinite(t) || t >= cutoff) continue;
     try { await fs.promises.unlink(path.join(dir, f)); } catch { /* ignore */ }
   }
@@ -579,21 +602,27 @@ function writeRecordFormatSentinel(slot: DailySlot): void {
   const line =
     `[${localTimestamp(new Date())}] [${LEVEL_TAG.info}] ` +
     `[${RECORD_FORMAT_SENTINEL_SCOPE}] ${RECORD_FORMAT_SENTINEL_MSG}\n`;
-  try { slot.stream.write(line); } catch { /* stream broken — silent */ }
+  try {
+    slot.stream.write(line);
+    slot.bytesWritten += Buffer.byteLength(line);
+  } catch { /* stream broken — silent */ }
 }
 
-// 按天切换: dateKey 变了就关旧 stream、开当天文件, 并触发保留清理。main / agent 共用。
-function ensureDailySlot(slot: DailySlot, now: Date): void {
-  if (!slot.dir) return; // 未 init
-  const key = dateKeyLocal(now);
-  if (key === slot.dateKey && slot.stream) return;
-  if (slot.stream) {
-    try { slot.stream.end(); } catch { /* ignore */ }
-    slot.stream = null;
-  }
-  slot.dateKey = key;
+function openDailySlotStream(slot: DailySlot, key: string, rotateOversizedBeforeOpen: boolean): void {
+  const filePath = dailyLogPath(slot, key);
+  let initialSize = 0;
   try {
-    slot.stream = fs.createWriteStream(dailyLogPath(slot, key), { flags: 'a' });
+    initialSize = fs.statSync(filePath).size;
+    if (rotateOversizedBeforeOpen && initialSize >= maxDailyFileBytes) {
+      fs.renameSync(filePath, `${filePath}.1`);
+      initialSize = 0;
+    }
+  } catch {
+    initialSize = 0;
+  }
+  slot.bytesWritten = initialSize;
+  try {
+    slot.stream = fs.createWriteStream(filePath, { flags: 'a' });
     const stream = slot.stream;
     stream.on('error', () => {
       if (slot.stream === stream) slot.stream = null;
@@ -605,6 +634,66 @@ function ensureDailySlot(slot: DailySlot, now: Date): void {
   // 只有 main 流是纯文本按行解析的, 需要哨兵; agent / session 流是 NDJSON, 记录边界由
   // JSON 行本身保证, 不存在伪造记录头的问题。
   if (slot === mainSlot) writeRecordFormatSentinel(slot);
+}
+
+function rotateDailySlot(slot: DailySlot, isMain: boolean): void {
+  if (slot.rotating || !slot.stream || !slot.dir || !slot.dateKey) return;
+  const oldStream = slot.stream;
+  const key = slot.dateKey;
+  const activePath = dailyLogPath(slot, key);
+  const backupPath = `${activePath}.1`;
+  slot.rotating = true;
+  slot.stream = null;
+  let completed = false;
+  const reopen = () => {
+    if (completed) return;
+    completed = true;
+    try {
+      fs.renameSync(activePath, backupPath);
+    } catch { /* ignore rename failure (e.g. external reader lock on Windows) */ }
+    const pending = slot.pendingWrites.splice(0);
+    if (slot.dir && slot.dateKey === key) {
+      openDailySlotStream(slot, key, false);
+      if (slot.stream) {
+        for (const line of pending) {
+          try {
+            if (isMain) {
+              slot.stream.write(line);
+              slot.bytesWritten += Buffer.byteLength(line);
+            } else if (agentLogWriter.write(slot.stream, line)) {
+              slot.bytesWritten += Buffer.byteLength(line);
+            }
+          } catch { /* stream broken — silent */ }
+        }
+      }
+    }
+    slot.rotating = false;
+  };
+  oldStream.once('close', reopen);
+  oldStream.once('error', reopen);
+  try {
+    oldStream.end(() => {
+      // Mock streams in tests without a real fd may emit 'finish' without 'close'.
+      if (typeof (oldStream as { fd?: unknown }).fd !== 'number') setImmediate(reopen);
+    });
+  } catch {
+    reopen();
+  }
+}
+
+// 按天切换: dateKey 变了就关旧 stream、开当天文件, 并触发保留清理。main / agent 共用。
+function ensureDailySlot(slot: DailySlot, now: Date): void {
+  if (!slot.dir) return; // 未 init
+  const key = dateKeyLocal(now);
+  if (key === slot.dateKey && (slot.stream || slot.rotating)) return;
+  if (slot.stream) {
+    try { slot.stream.end(); } catch { /* ignore */ }
+    slot.stream = null;
+  }
+  slot.rotating = false;
+  slot.pendingWrites.length = 0;
+  slot.dateKey = key;
+  openDailySlotStream(slot, key, true);
   void cleanupOldDailyLogs(slot.dir, slot.prefix, slot.ext);
 }
 
@@ -629,7 +718,7 @@ function sessionAgentSlot(sessionId: string): DailySlot | null {
   }
   const dir = path.join(logRootDir, SESSIONS_DIR, sessionId);
   try { fs.mkdirSync(dir, { recursive: true }); } catch { /* best effort */ }
-  const slot: DailySlot = { stream: null, dir, dateKey: '', prefix: '', ext: AGENT_LOG_EXT };
+  const slot: DailySlot = { stream: null, dir, dateKey: '', prefix: '', ext: AGENT_LOG_EXT, bytesWritten: 0, rotating: false, pendingWrites: [] };
   sessionSlots.set(sessionId, slot);
   return slot;
 }
@@ -657,11 +746,23 @@ async function cleanupOldSessions(rootDir: string): Promise<void> {
   }
 }
 
-// main 纯文本行写入: 按天切 + append。
+// main 纯文本行写入: 按天切 + 按大小轮转 + append。
 function writeMainLine(line: string): void {
   ensureDailySlot(mainSlot, new Date());
+  if (mainSlot.rotating) {
+    if (mainSlot.pendingWrites.length < MAX_PENDING_ROTATION_LINES) {
+      mainSlot.pendingWrites.push(line);
+    }
+    return;
+  }
   if (!mainSlot.stream) return;
-  try { mainSlot.stream.write(line); } catch { /* stream broken — silent */ }
+  try {
+    mainSlot.stream.write(line);
+    mainSlot.bytesWritten += Buffer.byteLength(line);
+    if (mainSlot.bytesWritten >= maxDailyFileBytes) {
+      rotateDailySlot(mainSlot, true);
+    }
+  } catch { /* stream broken — silent */ }
 }
 
 // agent NDJSON 写入点: maker/proxy (经 emit) 与 cc-debug (经 writeCcDebugLine) 都汇到这里。
@@ -684,7 +785,18 @@ function writeAgentRecord(rec: Omit<AgentLogRecord, 'seq'>, retryable = false): 
   const slot = rec.sessionId ? sessionAgentSlot(rec.sessionId) : agentSlot;
   if (!slot) return rejected();
   ensureDailySlot(slot, new Date(rec.ts));
+  if (slot.rotating) {
+    if (slot.pendingWrites.length >= MAX_PENDING_ROTATION_LINES) return rejected();
+    slot.pendingWrites.push(line);
+    agentSeq++;
+    droppedAgentRecords = 0;
+    return true;
+  }
   if (!slot.stream || !agentLogWriter.write(slot.stream, line)) return rejected();
+  slot.bytesWritten += Buffer.byteLength(line);
+  if (slot.bytesWritten >= maxDailyFileBytes) {
+    rotateDailySlot(slot, false);
+  }
   agentSeq++;
   droppedAgentRecords = 0;
   return true;

@@ -1,18 +1,22 @@
 /** Discovery may be batched. Lease acquisition stays an independent operation per actor. */
 export interface WorkActor { id: string; busy: boolean; ready: boolean }
 export interface WorkAvailability { botId: string; pending: boolean; enabled: boolean }
-export interface WorkError { status?: number; retryAt?: number }
+export interface WorkError { status?: number; retryAt?: number; transient?: boolean }
 
 export class WorkRequestDeferred extends Error {
   constructor(readonly retryAt: number) { super('CHAT_WORK_DEFERRED'); }
 }
 
+export const WORK_TRANSIENT_BACKOFF_BASE_MS = 2_000;
+export const WORK_TRANSIENT_BACKOFF_MAX_MS = 60_000;
+
 /** Account/endpoint-wide admission. Observed restrictions take effect immediately. */
 export function createWorkRequestGate(errorInfo: (error: unknown) => WorkError) {
-  let until = 0, holds = 0;
+  let rateLimitUntil = 0, transientUntil = 0, transientFailures = 0, holds = 0;
+  const observedTransientErrors = new WeakSet<object>();
   // A refresh is an in-flight auth barrier, not a failed request. Keep a finite
   // wake deadline while held; the regular tick resumes promptly after release.
-  const deadline = () => holds ? Math.max(until, Date.now() + 60_000) : until;
+  const deadline = () => Math.max(rateLimitUntil, transientUntil, holds ? Date.now() + 60_000 : 0);
   return {
     get until() { return deadline(); },
     hold() {
@@ -22,8 +26,24 @@ export function createWorkRequestGate(errorInfo: (error: unknown) => WorkError) 
     },
     observe(error: unknown) {
       const info = errorInfo(error);
-      if (info.status === 401 || info.status === 429)
-        until = Math.max(until, Date.now() + 60_000, info.retryAt ?? 0);
+      if (info.status === 401 || info.status === 429) {
+        rateLimitUntil = Math.max(rateLimitUntil, Date.now() + 60_000, info.retryAt ?? 0);
+      } else if (info.transient) {
+        if (error && typeof error === 'object') {
+          if (observedTransientErrors.has(error)) return;
+          observedTransientErrors.add(error);
+        }
+        transientFailures += 1;
+        const backoffMs = Math.min(
+          WORK_TRANSIENT_BACKOFF_MAX_MS,
+          WORK_TRANSIENT_BACKOFF_BASE_MS * 2 ** Math.min(transientFailures - 1, 5),
+        );
+        transientUntil = Math.max(transientUntil, Date.now() + backoffMs);
+      }
+    },
+    observeSuccess() {
+      transientFailures = 0;
+      transientUntil = 0;
     },
     check() { const at = deadline(); if (Date.now() < at) throw new WorkRequestDeferred(at); },
   };
@@ -78,15 +98,20 @@ export function createChatWorkPolling<E>(deps: {
     value.next = Date.now() + Math.min(2_000 * 2 ** (value.misses - 1), provenEmpty && deps.longIdle() ? 60_000 : 15_000) + Math.random() * 1000;
     if (provenEmpty) deps.empty(id);
   }
-  function failed(id: string, error: unknown, phase: 'probe' | 'claim' | 'scan') {
-    deps.gate.observe(error);
+  function failed(
+    id: string,
+    error: unknown,
+    phase: 'probe' | 'claim' | 'scan',
+    opts: { observeGate?: boolean; notify?: boolean } = {},
+  ) {
+    if (opts.observeGate !== false) deps.gate.observe(error);
     const value = state(id);
     if (error instanceof WorkRequestDeferred) return;
     const count = phase === 'probe' ? ++value.probeFailures : ++value.actionFailures;
     const after = Date.now() + Math.min(60_000, 2_000 * 2 ** Math.min(count - 1, 5));
     if (phase === 'probe') value.probeAfter = after;
     else value.actionAfter = after;
-    deps.failed(error, phase);
+    if (opts.notify !== false) deps.failed(error, phase);
   }
   function act(actor: WorkActor) {
     if (!current() || acting.has(actor.id) || Date.now() < deps.gate.until) return;
@@ -97,9 +122,11 @@ export function createChatWorkPolling<E>(deps: {
       deps.gate.check();
       if (actor.busy) {
         await deps.scan(actor.id);
+        deps.gate.observeSuccess?.();
         if (current() && value.revision === revision) value.next = Date.now() + 2_000;
       } else {
         const execution = await deps.claim(actor.id);
+        deps.gate.observeSuccess?.();
         if (!current()) return;
         if (execution) {
           value.misses = 0; value.next = 0;
@@ -116,6 +143,7 @@ export function createChatWorkPolling<E>(deps: {
     void (async () => {
       deps.gate.check();
       const items = await deps.probe(ids);
+      deps.gate.observeSuccess?.();
       if (!current()) return;
       for (const item of items) {
         const actor = deps.actors().find(actor => actor.id === item.botId);
@@ -131,7 +159,15 @@ export function createChatWorkPolling<E>(deps: {
       // A missing read-only endpoint has no ambiguous mutations. Legacy claims
       // can proceed after the adapter disables probing.
       if (!deps.canProbe()) return;
-      for (const id of ids) if (state(id).revision === revisions.get(id) && !acting.has(id)) failed(id, error, 'probe');
+      deps.gate.observe(error);
+      if (error instanceof WorkRequestDeferred) return;
+      let notified = false;
+      for (const id of ids) {
+        if (state(id).revision === revisions.get(id) && !acting.has(id)) {
+          failed(id, error, 'probe', { observeGate: false, notify: !notified });
+          notified = true;
+        }
+      }
     }).finally(() => { probes--; ids.forEach(id => probing.delete(id)); schedule(); });
   }
   function pump() {

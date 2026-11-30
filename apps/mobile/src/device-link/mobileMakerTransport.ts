@@ -109,7 +109,7 @@ export interface SendOptions {
 }
 
 export interface CreateSessionOptions {
-  agentKind: "claude-code" | "codex" | "pi";
+  agentKind: MobileRuntimeAgentKind;
   /**
    * 控制端预生成的 sessionId(新建会话乐观管线用):被控端 readCreateSessionOpts
    * 自手机远控首版(2026-06-21)起透传 body.id,maker-core createSession 对
@@ -142,6 +142,7 @@ export interface CreateSessionResult {
 }
 
 export type MobileAgentKind = "claude-code" | "codex" | "pi";
+export type MobileRuntimeAgentKind = MobileAgentKind | "antigravity";
 
 /**
  * 订阅家族 → 被控端余量快照 channel。ChatGPT 走 Codex 自有控制面
@@ -495,19 +496,19 @@ export interface MobileMakerTransport {
   /** 在被控端生成当前任务完成后的输入框推荐提示词。 */
   predictNextPrompt(request: {
     sessionId: string;
-    agentKind: MobileAgentKind;
+    agentKind: MobileRuntimeAgentKind;
     turnGen: number;
     completionRevision: number;
     cacheOnly?: boolean;
   }): Promise<{ prompt: string | null }>;
   createSession(opts: CreateSessionOptions): Promise<CreateSessionResult>;
-  getCapabilities(agentKind: MobileAgentKind): Promise<unknown>;
+  getCapabilities(agentKind: MobileRuntimeAgentKind): Promise<unknown>;
   /**
    * 被控端 runtime 已注册的 agent 集合(maker:list-available-agents,在 REMOTE_INVOKE_ALLOWLIST 内)。
    * 新建会话入口据此过滤:Pi 二进制缺失时被控端 agent map 无 pi,但模型目录仍投影 Pi,不过滤
    * 会让用户建出最终 requireAgent 报 not-registered 的会话(codex review P2)。
    */
-  listAvailableAgents(): Promise<MobileAgentKind[]>;
+  listAvailableAgents(): Promise<MobileRuntimeAgentKind[]>;
   getSessionTree(sessionId: string): Promise<unknown | null>;
   navigateSessionTree(
     sessionId: string,
@@ -716,7 +717,7 @@ export interface MobileMakerTransport {
     ): Promise<{ discarded: true; branchDeleted?: boolean }>;
   };
   listAgentCommands(
-    agentKind: MobileAgentKind,
+    agentKind: MobileRuntimeAgentKind,
     opts?: { sessionId?: string },
   ): Promise<MobileAgentCommandListResult>;
   /** 被控端 desktop 自有 slash 命令清单(palette 展示;移动端只放行可执行子集)。 */
@@ -727,11 +728,11 @@ export interface MobileMakerTransport {
    */
   learnStart(req: MobileLearnStartRequest): Promise<{ runId: string }>;
   listAgentSkills(
-    agentKind: MobileAgentKind,
+    agentKind: MobileRuntimeAgentKind,
     opts: { workingDir?: string; forceReload?: boolean; sessionId?: string },
   ): Promise<MobileAgentSkillListResult>;
   scanAtResources(
-    agentKind: MobileAgentKind,
+    agentKind: MobileRuntimeAgentKind,
     opts: { workingDir: string; cap?: number; query?: string },
   ): Promise<MobileAtResourceScanResult>;
   fetchRemoteMedia(

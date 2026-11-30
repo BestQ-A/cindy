@@ -2730,6 +2730,99 @@ describe('usage through the production event pipeline', () => {
     },
   );
 
+  it('records Antigravity subscription token usage into daily_model_usage, session tokens, and message metadata even at $0 cost', async () => {
+    const h = harness();
+    h.deps.readSessionModelForUsage.mockResolvedValue('gemini-4-neon');
+    effects.fn('consumeLastAssistantPersistId').mockReturnValue('assistant-row');
+    h.emit(event('status', { isRunning: true }, { source: 'antigravity' }));
+    h.emit(
+      event(
+        'done',
+        {
+          reason: 'end_turn',
+          usage: {
+            inputTokens: 120,
+            outputTokens: 35,
+            cacheReadTokens: 40,
+            cacheCreationTokens: 15,
+          },
+        },
+        { source: 'antigravity' },
+      ),
+    );
+    await microtasks();
+    expect(effects.fn('recordSessionTurnTokens')).toHaveBeenCalledExactlyOnceWith('task', 210);
+    expect(effects.fn('recordModelTurnUsage')).toHaveBeenCalledExactlyOnceWith({
+      agentKind: 'antigravity',
+      model: 'gemini-4-neon',
+      sessionId: 'task',
+      inputTokensDelta: 120,
+      outputTokensDelta: 35,
+      cacheReadTokensDelta: 40,
+      cacheCreateTokensDelta: 15,
+    });
+    expect(effects.fn('rebroadcastTodaySpend')).toHaveBeenCalledOnce();
+    expect(effects.fn('recordTurnUsageOnMessage')).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: 'task',
+        clientId: 'assistant-row',
+        turnUsageDetails: expect.objectContaining({
+          model: 'gemini-4-neon',
+          inputTokens: 120,
+          outputTokens: 35,
+          cacheReadTokens: 40,
+          cacheCreateTokens: 15,
+          totalTokens: 210,
+          billingSource: 'subscription',
+        }),
+      }),
+    );
+    expect(effects.fn('recordTurnSpend')).not.toHaveBeenCalled();
+    expect(h.deps.turnModelPromiseBySession.size).toBe(0);
+    expect(h.deps.turnUsageContextBySession.size).toBe(0);
+    await h.dispose();
+  });
+
+  it('records Antigravity usage on terminal error once without double-counting paired done', async () => {
+    const h = harness();
+    h.deps.readSessionModelForUsage.mockResolvedValue('gemini-4-carbon');
+    effects.fn('consumeLastAssistantPersistId').mockReturnValue('assistant-row');
+    h.emit(event('status', { isRunning: true }, { source: 'antigravity' }));
+    h.emit(
+      event(
+        'error',
+        {
+          message: 'rate limit',
+          isTerminal: true,
+          usage: {
+            inputTokens: 50,
+            outputTokens: 10,
+            cacheReadTokens: 5,
+            cacheCreationTokens: 0,
+          },
+        },
+        { source: 'antigravity', sessionTurnGeneration: 1 },
+      ),
+    );
+    h.emit(
+      event('done', { reason: 'error' }, { source: 'antigravity', sessionTurnGeneration: 1 }),
+    );
+    await microtasks();
+    expect(effects.fn('recordSessionTurnTokens')).toHaveBeenCalledExactlyOnceWith('task', 65);
+    expect(effects.fn('recordModelTurnUsage')).toHaveBeenCalledExactlyOnceWith({
+      agentKind: 'antigravity',
+      model: 'gemini-4-carbon',
+      sessionId: 'task',
+      inputTokensDelta: 50,
+      outputTokensDelta: 10,
+      cacheReadTokensDelta: 5,
+      cacheCreateTokensDelta: 0,
+    });
+    expect(h.deps.turnModelPromiseBySession.size).toBe(0);
+    expect(h.deps.turnUsageContextBySession.size).toBe(0);
+    await h.dispose();
+  });
+
   it('keeps accepted old-turn accounting after replacement and does not block delivery on model lookup', async () => {
     const h = harness(),
       replacement = harness(),

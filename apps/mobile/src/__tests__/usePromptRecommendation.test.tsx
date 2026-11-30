@@ -2,6 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { agentKindForSession } from '@/session/composerPalette';
 import { usePromptRecommendation } from '@/session/usePromptRecommendation';
 import { createComposerDraftSource } from '@/session/composerDraftSource';
 import { textComposerDocument } from '@/session/composerDocument';
@@ -601,4 +602,17 @@ it('retains a prediction arriving during editing without dispatching it twice', 
   expect(request).toHaveBeenCalledTimes(1);
   await act(async () => resolve({ prompt: 'Still relevant' }));
   expect(value.prompt).toBe('Still relevant');
+});
+
+it('forwards antigravity agentKind from agentKindForSession without falling back to claude-code', async () => {
+  const agentKind = agentKindForSession({ agentKind: 'antigravity' });
+  expect(agentKind).toBe('antigravity');
+  await render({ agentKind, running: true });
+  await render({ agentKind, running: false, revision: 25 });
+  await advance();
+  expect(request).toHaveBeenCalledWith(expect.objectContaining({
+    agentKind: 'antigravity',
+    completionRevision: 25,
+    cacheOnly: false,
+  }));
 });

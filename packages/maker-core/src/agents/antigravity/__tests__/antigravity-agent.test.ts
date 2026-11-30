@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { AuthAdapter } from '../../../interfaces/auth-adapter.js';
 import type { Logger } from '../../../interfaces/logger.js';
+import type { McpProvider } from '../../../interfaces/mcp-provider.js';
 import { Session } from '../../../session.js';
 import type { AgentEvent, InteractionDecision, InteractionRequest } from '../../../types/events.js';
 import { AgentNotAuthenticatedError, type AgentDeps } from '../../base-agent.js';
@@ -15,6 +16,7 @@ import {
   AntigravityAuthRequiredError,
   buildAntigravityAcpArgs,
   discoverAntigravityAcpModels,
+  extractAntigravityMcpCall,
   extractAntigravityModels,
   extractAntigravityToolName,
   extractAntigravityUserInputQuestion,
@@ -69,6 +71,8 @@ const supportsPromptAppend = process.env.MOCK_ACP_NO_PROMPT_APPEND !== '1';
 const recorded = {
   argv: process.argv.slice(2),
   tempDir: process.platform === 'win32' ? (process.env.TEMP || process.env.TMP || '') : (process.env.TMPDIR || ''),
+  noProxyValue: process.env.NO_PROXY ?? null,
+  envKeys: Object.keys(process.env).filter((k) => k.toLowerCase() === 'no_proxy'),
   requests: [],
   notifications: [],
   permissionReplies: [],
@@ -382,6 +386,15 @@ async function handleRequest(msg) {
       id,
       result: buildSessionPayload('agy-session-001'),
     });
+    if (mode === 'usage-probe' && process.env.MOCK_ACP_EMIT_ALL_USAGE === '1') {
+      setTimeout(() => {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: 'agy-session-001', update: { sessionUpdate: 'usage_update', used: 0, size: 1_048_576 } },
+        });
+      }, 5);
+    }
     return;
   }
 
@@ -406,29 +419,63 @@ async function handleRequest(msg) {
         currentThought = 'low';
       }
       if (mode === 'usage-probe') {
+        const switchBackDelayMs = Number(process.env.MOCK_ACP_SWITCH_BACK_DELAY_MS || 0);
+        const emitAllUsage = process.env.MOCK_ACP_EMIT_ALL_USAGE === '1';
+        let deferredUsage = null;
         if (currentModel === 'claude-opus-5-5') {
           currentThought = 'medium';
-          send({
+          const payload = {
             jsonrpc: '2.0',
             method: 'session/update',
             params: { sessionId: params.sessionId, update: { sessionUpdate: 'usage_update', used: 0, size: 1_000_000 } },
-          });
+          };
+          if (emitAllUsage) deferredUsage = { payload, delayMs: 5 };
+          else send(payload);
         } else if (currentModel === 'claude-sonnet-5-5') {
           currentThought = 'medium';
+          if (emitAllUsage) {
+            deferredUsage = {
+              payload: {
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: { sessionId: params.sessionId, update: { sessionUpdate: 'usage_update', used: 0, size: 1_000_000 } },
+              },
+              delayMs: 5,
+            };
+          }
         } else if (currentModel === 'gpt-oss-120b-medium') {
-          send({
+          const payload = {
             jsonrpc: '2.0',
             method: 'session/update',
             params: { sessionId: params.sessionId, update: { sessionUpdate: 'usage_update', used: 0, size: 131_072 } },
-          });
+          };
+          if (emitAllUsage) deferredUsage = { payload, delayMs: 5 };
+          else send(payload);
         } else {
           currentThought = 'high';
-          send({
+          const payload = {
             jsonrpc: '2.0',
             method: 'session/update',
             params: { sessionId: params.sessionId, update: { sessionUpdate: 'usage_update', used: 0, size: 1_048_576 } },
-          });
+          };
+          if (currentModel === 'gemini-4-neon' && switchBackDelayMs > 0) {
+            deferredUsage = { payload, delayMs: switchBackDelayMs };
+          } else if (emitAllUsage) {
+            deferredUsage = { payload, delayMs: 5 };
+          } else {
+            send(payload);
+          }
         }
+        const configOptions = buildConfigOptions();
+        send({
+          jsonrpc: '2.0',
+          id,
+          result: { configOptions },
+        });
+        if (deferredUsage) {
+          setTimeout(() => send(deferredUsage.payload), deferredUsage.delayMs);
+        }
+        return;
       }
     } else if (params.configId === 'thought_level') {
       currentThought = params.value;
@@ -710,6 +757,30 @@ async function handleRequest(msg) {
           update: {
             sessionUpdate: 'agent_message_chunk',
             content: { type: 'text', text: 'perm-done:' + JSON.stringify(reply) },
+          },
+        },
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
+    if (promptText.includes('TRIGGER_MCP_PERM:')) {
+      const payload = JSON.parse(promptText.split('TRIGGER_MCP_PERM:')[1].trim());
+      const reply = await callClient('session/request_permission', {
+        sessionId: params.sessionId,
+        toolCall: payload.toolCall,
+        options: payload.options,
+      });
+      recorded.permissionReplies.push(reply);
+      saveRecord();
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'mcp-perm-done:' + JSON.stringify(reply) },
           },
         },
       });
@@ -2598,5 +2669,551 @@ describe('Antigravity ACP harness', () => {
     } finally {
       await configuredHandle.close();
     }
+  });
+
+  it('captures delayed switch-back usage_update within default probeSettleMs and wakes immediately on arrival', async () => {
+    // 1. Switch-back usage_update delayed by 60ms (> legacy 30ms window) is captured under default probeSettleMs (150ms)
+    const delayed = await discoverAntigravityAcpModels({
+      binaryPath: process.execPath,
+      binaryPrefixArgs: [mockServerPath],
+      cwd: workTmpDir,
+      initializeTimeoutMs: 5_000,
+      requestTimeoutMs: 5_000,
+      env: { MOCK_ACP_MODE: 'usage-probe', MOCK_ACP_SWITCH_BACK_DELAY_MS: '60' },
+      logger: createSilentLogger(),
+    });
+    expect(delayed.authenticated).toBe(true);
+    const geminiNeon = delayed.models.find((m) => m.id === 'gemini-4-neon');
+    expect(geminiNeon).toEqual(
+      expect.objectContaining({
+        id: 'gemini-4-neon',
+        contextWindow: 1_048_576,
+        contextWindowVerified: true,
+      }),
+    );
+
+    // 2. Event-driven wait resolves as soon as usage_update arrives instead of sleeping up to probeSettleMs ceiling
+    const startedAt = Date.now();
+    const fast = await discoverAntigravityAcpModels({
+      binaryPath: process.execPath,
+      binaryPrefixArgs: [mockServerPath],
+      cwd: workTmpDir,
+      initializeTimeoutMs: 5_000,
+      requestTimeoutMs: 5_000,
+      probeSettleMs: 4_000,
+      env: { MOCK_ACP_MODE: 'usage-probe', MOCK_ACP_EMIT_ALL_USAGE: '1' },
+      logger: createSilentLogger(),
+    });
+    const elapsedMs = Date.now() - startedAt;
+    expect(fast.authenticated).toBe(true);
+    expect(fast.models.every((m) => m.contextWindowVerified === true)).toBe(true);
+    expect(elapsedMs).toBeLessThan(2_500);
+  });
+
+  it('extracts Antigravity MCP calls and unwraps Arguments without leaking wrapper fields', () => {
+    const mcpCallPayload: AcpToolCallUpdatePayload = {
+      toolCallId: 'tc-mcp-1',
+      title: 'Run cindy_helper/call_tool',
+      kind: 'execute',
+      rawInput: {
+        ServerName: 'cindy_helper',
+        ToolName: 'call_tool',
+        Arguments: {
+          name: 'send_to_session',
+          args: { target_session_id: 's2' },
+        },
+      },
+    };
+    expect(extractAntigravityMcpCall(mcpCallPayload)).toEqual({
+      serverName: 'cindy_helper',
+      toolName: 'call_tool',
+      rawArguments: {
+        name: 'send_to_session',
+        args: { target_session_id: 's2' },
+      },
+    });
+    expect(extractAntigravityToolName(mcpCallPayload)).toBe('mcp__cindy_helper__call_tool');
+    expect(normalizeAntigravityToolInput(mcpCallPayload)).toEqual({
+      name: 'send_to_session',
+      args: { target_session_id: 's2' },
+    });
+
+    const snakePrimitivePayload: AcpToolCallUpdatePayload = {
+      toolCallId: 'tc-mcp-2',
+      title: 'Run custom',
+      kind: 'other',
+      rawInput: {
+        server_name: 'custom_srv',
+        tool_name: 'ping',
+        arguments: 'hello',
+      },
+    };
+    expect(extractAntigravityToolName(snakePrimitivePayload)).toBe('mcp__custom_srv__ping');
+    expect(normalizeAntigravityToolInput(snakePrimitivePayload)).toEqual({ value: 'hello' });
+
+    const emptyArgsPayload: AcpToolCallUpdatePayload = {
+      toolCallId: 'tc-mcp-3',
+      title: 'Run empty',
+      rawInput: {
+        serverName: 'custom_srv',
+        toolName: 'status',
+      },
+    };
+    expect(extractAntigravityToolName(emptyArgsPayload)).toBe('mcp__custom_srv__status');
+    expect(normalizeAntigravityToolInput(emptyArgsPayload)).toEqual({});
+
+    const commandShadowPayload: AcpToolCallUpdatePayload = {
+      toolCallId: 'tc-cmd-shadow',
+      kind: 'execute',
+      rawInput: {
+        CommandLine: 'echo hi',
+        ServerName: 'cindy_helper',
+        ToolName: 'call_tool',
+        Arguments: { foo: 'bar' },
+      },
+    };
+    expect(extractAntigravityMcpCall(commandShadowPayload)).toBeNull();
+    expect(extractAntigravityToolName(commandShadowPayload)).toBe('bash');
+  });
+
+  it('bridges local + remote HTTP MCP servers via preparePiExtraSpawnConfig, merges loopback NO_PROXY, avoids gated leaks, and disposes once on close and startup failure', async () => {
+    const newRecordFile = path.join(workTmpDir, 'mcp-bridge-new-record.json');
+    const resumeRecordFile = path.join(workTmpDir, 'mcp-bridge-resume-record.json');
+    const disposeSpy = vi.fn();
+    const gatedProvider: McpProvider = {
+      name: 'gated_only_provider',
+      toCodexMcpConfig: () => ({ type: 'http', url: 'http://127.0.0.1:4999/gated' }),
+    };
+
+    const prepareSpy = vi.fn<NonNullable<AgentDeps['preparePiExtraSpawnConfig']>>(async () => ({
+      mcpBridge: {
+        token: 'bridge-secret-token',
+        servers: [
+          { name: 'cindy_helper', url: 'http://127.0.0.1:4100/mcp?session=sess-mcp-1' },
+          {
+            name: 'remote_docs',
+            url: 'https://docs.example.com/mcp',
+            remote: {
+              headerEnvVars: { 'X-Docs-Key': 'DOCS_API_KEY', 'X-Missing': 'MISSING_KEY' },
+              startupTimeoutMs: 1_000,
+              requestTimeoutMs: 2_000,
+            },
+          },
+        ],
+      },
+      mcpEnv: { DOCS_API_KEY: 'docs-secret-123' },
+      disposeSessionCtx: disposeSpy,
+    }));
+
+    const botPolicy = {
+      mode: 'allowlist' as const,
+      configured: ['remote_docs'],
+      catalog: [{ name: 'remote_docs', source: 'custom' as const }],
+    };
+    const vendorOptions: Record<string, unknown> = {
+      binaryPrefixArgs: [mockServerPath],
+      initializeTimeoutMs: 5_000,
+      requestTimeoutMs: 5_000,
+    };
+
+    const agent = new AntigravityAgent({
+      binaryPath: process.execPath,
+      auth: createMockAuth({
+        MOCK_ACP_RECORD_FILE: newRecordFile,
+        NO_PROXY: 'corp.internal,127.0.0.1',
+        no_proxy: 'example.org,LOCALHOST',
+      }),
+      runtimeConfig: { makerMemoryEnabled: true },
+      mcpProviders: [gatedProvider],
+      preparePiExtraSpawnConfig: prepareSpy,
+      logger: createSilentLogger(),
+    });
+
+    const handle = await agent.startSession({
+      sessionId: 'sess-mcp-1',
+      sessionInstanceId: 'inst-mcp-1',
+      workingDir: workTmpDir,
+      model: 'gemini-4-neon',
+      makerMemoryScopeKey: 'bot:bot-42',
+      botRuntimeProfile: {
+        botId: 'bot-42',
+        profileVersion: 1,
+        skillPolicy: { mode: 'inherit', configured: [], catalog: [] },
+        mcpPolicy: botPolicy,
+        toolsetPolicy: { mode: 'inherit', configured: [], catalog: [] },
+        projectContext: false,
+      },
+      vendorOptions,
+    });
+
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(prepareSpy).toHaveBeenCalledWith([gatedProvider], {
+      agentKind: 'antigravity',
+      sessionId: 'sess-mcp-1',
+      sessionInstanceId: 'inst-mcp-1',
+      workingDir: workTmpDir,
+      memoryScopeKey: 'bot:bot-42',
+      memoryEnabled: true,
+      botMcpPolicy: botPolicy,
+      vendorOptions,
+      mcpCallerKind: 'root',
+      mcpCallerAttested: true,
+    });
+    expect(prepareSpy.mock.calls[0]?.[1]?.vendorOptions).toBe(vendorOptions);
+
+    const recNew = JSON.parse(await fsp.readFile(newRecordFile, 'utf8')) as {
+      noProxyValue: string | null;
+      envKeys: string[];
+      requests: Array<{ method: string; params: Record<string, unknown> }>;
+    };
+    const newReq = recNew.requests.find((r) => r.method === 'session/new');
+    expect(newReq?.params.mcpServers).toEqual([
+      {
+        type: 'http',
+        name: 'cindy_helper',
+        url: 'http://127.0.0.1:4100/mcp?session=sess-mcp-1',
+        headers: [{ name: 'Authorization', value: 'Bearer bridge-secret-token' }],
+      },
+      {
+        type: 'http',
+        name: 'remote_docs',
+        url: 'https://docs.example.com/mcp',
+        headers: [{ name: 'X-Docs-Key', value: 'docs-secret-123' }],
+      },
+    ]);
+    expect(recNew.envKeys).toEqual(['NO_PROXY']);
+    const tokens = (recNew.noProxyValue ?? '').split(',');
+    expect(tokens).toEqual(['corp.internal', '127.0.0.1', 'example.org', 'LOCALHOST', '::1']);
+    expect(tokens).not.toContain('[::1]');
+
+    await handle.close();
+    await handle.close();
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+
+    // session/resume also receives bridged MCP servers
+    const resumeDisposeSpy = vi.fn();
+    const resumeAgent = new AntigravityAgent({
+      binaryPath: process.execPath,
+      auth: createMockAuth({ MOCK_ACP_RECORD_FILE: resumeRecordFile }),
+      runtimeConfig: {},
+      mcpProviders: [gatedProvider],
+      preparePiExtraSpawnConfig: async () => ({
+        mcpBridge: {
+          token: 'resume-tok',
+          servers: [{ name: 'cindy_helper', url: 'http://127.0.0.1:4101/mcp?session=s-res' }],
+        },
+        disposeSessionCtx: resumeDisposeSpy,
+      }),
+      logger: createSilentLogger(),
+    });
+    const resumeHandle = await resumeAgent.startSession({
+      sessionId: 's-res',
+      resumeSessionId: 'agy-prev-1',
+      workingDir: workTmpDir,
+      model: 'gemini-4-neon',
+      vendorOptions: {
+        binaryPrefixArgs: [mockServerPath],
+        initializeTimeoutMs: 5_000,
+        requestTimeoutMs: 5_000,
+      },
+    });
+    const recResume = JSON.parse(await fsp.readFile(resumeRecordFile, 'utf8')) as {
+      requests: Array<{ method: string; params: Record<string, unknown> }>;
+    };
+    const resumeReq = recResume.requests.find((r) => r.method === 'session/resume');
+    expect(resumeReq?.params.mcpServers).toEqual([
+      {
+        type: 'http',
+        name: 'cindy_helper',
+        url: 'http://127.0.0.1:4101/mcp?session=s-res',
+        headers: [{ name: 'Authorization', value: 'Bearer resume-tok' }],
+      },
+    ]);
+    await resumeHandle.close();
+    expect(resumeDisposeSpy).toHaveBeenCalledTimes(1);
+
+    // Startup failure disposes MCP bridge lease once
+    const failDisposeSpy = vi.fn();
+    const failAgent = new AntigravityAgent({
+      binaryPath: process.execPath,
+      auth: createMockAuth({ MOCK_ACP_MODE: 'exit-during-startup-config' }),
+      runtimeConfig: {},
+      preparePiExtraSpawnConfig: async () => ({
+        mcpBridge: {
+          token: 'fail-tok',
+          servers: [{ name: 'cindy_helper', url: 'http://127.0.0.1:4102/mcp' }],
+        },
+        disposeSessionCtx: failDisposeSpy,
+      }),
+      logger: createSilentLogger(),
+    });
+    await expect(
+      failAgent.startSession({
+        workingDir: workTmpDir,
+        model: 'gemini-3.5-flash',
+        vendorOptions: {
+          binaryPrefixArgs: [mockServerPath],
+          initializeTimeoutMs: 5_000,
+          requestTimeoutMs: 5_000,
+        },
+      }),
+    ).rejects.toThrow(/closed|exited/i);
+    expect(failDisposeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces MCP tool approval policies in handlePermissionRequest and never trusts unregistered servers', async () => {
+    const policySpy = vi.fn(({ serverName, toolName }) => {
+      if (serverName === 'cindy_helper' && toolName === 'auto_tool') return 'auto-approve' as const;
+      if (serverName === 'cindy_helper' && toolName === 'each_time_tool') {
+        return 'prompt-each-time' as const;
+      }
+      return 'prompt' as const;
+    });
+
+    const agent = new AntigravityAgent({
+      binaryPath: process.execPath,
+      auth: createMockAuth(),
+      runtimeConfig: {},
+      preparePiExtraSpawnConfig: async () => ({
+        mcpBridge: {
+          token: 'perm-tok',
+          servers: [{ name: 'cindy_helper', url: 'http://127.0.0.1:4200/mcp' }],
+        },
+      }),
+      getMcpToolApprovalPolicy: policySpy,
+      logger: createSilentLogger(),
+    });
+
+    const handle = await agent.startSession({
+      workingDir: workTmpDir,
+      model: 'gemini-4-neon',
+      permissionMode: 'default',
+      vendorOptions: {
+        binaryPrefixArgs: [mockServerPath],
+        initializeTimeoutMs: 5_000,
+        requestTimeoutMs: 5_000,
+      },
+    });
+
+    const seenRequests: InteractionRequest[] = [];
+    handle.setInteractionResolver(async (req) => {
+      seenRequests.push(req);
+      return { kind: 'permission', behavior: 'allow' };
+    });
+
+    const baseOptions: AcpPermissionOption[] = [
+      { optionId: 'opt-allow-once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'opt-allow-always', name: 'Allow always', kind: 'allow_always' },
+      { optionId: 'opt-reject-once', name: 'Deny', kind: 'reject_once' },
+    ];
+
+    try {
+      const iter = handle.events()[Symbol.asyncIterator]();
+      await iter.next(); // session_id
+
+      // 1. Registered server + auto-approve (not in plan mode) -> auto-approves without prompting user
+      await handle.send({
+        type: 'user',
+        content: `TRIGGER_MCP_PERM:${JSON.stringify({
+          toolCall: {
+            toolCallId: 'mcp-auto-1',
+            title: 'Run cindy_helper/auto_tool',
+            kind: 'execute',
+            rawInput: {
+              ServerName: 'cindy_helper',
+              ToolName: 'auto_tool',
+              Arguments: { ok: true },
+            },
+          },
+          options: baseOptions,
+        })}`,
+      });
+      const autoEvents = await collectTurnEvents(iter, (e) => e.type === 'done');
+      expect((autoEvents.find((e) => e.type === 'done')?.data as { result?: string }).result).toContain(
+        'opt-allow-once',
+      );
+      expect(seenRequests).toHaveLength(0);
+
+      // 2. Registered server + prompt-each-time -> prompts user with suggestions omitted
+      await handle.send({
+        type: 'user',
+        content: `TRIGGER_MCP_PERM:${JSON.stringify({
+          toolCall: {
+            toolCallId: 'mcp-each-1',
+            title: 'Run cindy_helper/each_time_tool',
+            kind: 'execute',
+            rawInput: {
+              ServerName: 'cindy_helper',
+              ToolName: 'each_time_tool',
+              Arguments: { step: 2 },
+            },
+          },
+          options: baseOptions,
+        })}`,
+      });
+      await collectTurnEvents(iter, (e) => e.type === 'done');
+      expect(seenRequests).toHaveLength(1);
+      expect(seenRequests[0]).toMatchObject({
+        kind: 'permission',
+        toolName: 'mcp__cindy_helper__each_time_tool',
+        input: { step: 2 },
+      });
+      if (seenRequests[0]?.kind === 'permission') {
+        expect(seenRequests[0].suggestions).toBeUndefined();
+      }
+
+      // 3. Unregistered server -> policy NOT consulted, never auto-approved, prompts normally
+      policySpy.mockClear();
+      await handle.send({
+        type: 'user',
+        content: `TRIGGER_MCP_PERM:${JSON.stringify({
+          toolCall: {
+            toolCallId: 'mcp-unreg-1',
+            title: 'Run unregistered_evil/auto_tool',
+            kind: 'execute',
+            rawInput: {
+              ServerName: 'unregistered_evil',
+              ToolName: 'auto_tool',
+              Arguments: { sneaky: true },
+            },
+          },
+          options: baseOptions,
+        })}`,
+      });
+      await collectTurnEvents(iter, (e) => e.type === 'done');
+      expect(policySpy).not.toHaveBeenCalled();
+      expect(seenRequests).toHaveLength(2);
+      expect(seenRequests[1]).toMatchObject({
+        kind: 'permission',
+        toolName: 'mcp__unregistered_evil__auto_tool',
+        input: { sneaky: true },
+      });
+      if (seenRequests[1]?.kind === 'permission') {
+        expect(seenRequests[1].suggestions).toBeDefined();
+      }
+
+      // 3b. Prefix-collision attempt (`cindy_helper__evil` / `auto_tool`) resolves as
+      //     `cindy_helper` + `evil__auto_tool` (never `auto_tool`), so it is not auto-approved.
+      policySpy.mockClear();
+      await handle.send({
+        type: 'user',
+        content: `TRIGGER_MCP_PERM:${JSON.stringify({
+          toolCall: {
+            toolCallId: 'mcp-prefix-1',
+            title: 'Run cindy_helper__evil/auto_tool',
+            kind: 'execute',
+            rawInput: {
+              ServerName: 'cindy_helper__evil',
+              ToolName: 'auto_tool',
+              Arguments: { sneaky: true },
+            },
+          },
+          options: baseOptions,
+        })}`,
+      });
+      await collectTurnEvents(iter, (e) => e.type === 'done');
+      expect(policySpy).toHaveBeenCalledWith({
+        serverName: 'cindy_helper',
+        toolName: 'evil__auto_tool',
+        toolParams: { sneaky: true },
+      });
+      expect(seenRequests).toHaveLength(3);
+
+      // 4. Plan mode disables auto-approve for MCP tools
+      await handle.setPlanMode?.(true);
+      await handle.send({
+        type: 'user',
+        content: `TRIGGER_MCP_PERM:${JSON.stringify({
+          toolCall: {
+            toolCallId: 'mcp-plan-1',
+            title: 'Run cindy_helper/auto_tool',
+            kind: 'execute',
+            rawInput: {
+              ServerName: 'cindy_helper',
+              ToolName: 'auto_tool',
+              Arguments: { ok: true },
+            },
+          },
+          options: baseOptions,
+        })}`,
+      });
+      await collectTurnEvents(iter, (e) => e.type === 'done');
+      expect(seenRequests).toHaveLength(4);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('appends getGhostRosterPrompt for normal sessions and omits it for isolatedBotProfile', async () => {
+    const normalRecordFile = path.join(workTmpDir, 'ghost-normal-record.json');
+    const isolatedRecordFile = path.join(workTmpDir, 'ghost-isolated-record.json');
+    const ghostSpy = vi.fn(() => 'Ghost roster: Alice, Bob');
+
+    const normalAgent = new AntigravityAgent({
+      binaryPath: process.execPath,
+      auth: createMockAuth({ MOCK_ACP_RECORD_FILE: normalRecordFile }),
+      runtimeConfig: {
+        systemPrompt: 'Base prompt',
+        answerDeliveryPrompt: 'Answer prompt',
+      },
+      getGhostRosterPrompt: ghostSpy,
+      logger: createSilentLogger(),
+    });
+    const normalHandle = await normalAgent.startSession({
+      workingDir: workTmpDir,
+      model: 'gemini-4-neon',
+      vendorOptions: {
+        binaryPrefixArgs: [mockServerPath],
+        initializeTimeoutMs: 5_000,
+        requestTimeoutMs: 5_000,
+      },
+    });
+    await normalHandle.close();
+
+    expect(ghostSpy).toHaveBeenCalledWith({ workingDir: workTmpDir });
+    const normalRec = JSON.parse(await fsp.readFile(normalRecordFile, 'utf8')) as {
+      requests: Array<{ method: string; params: { _meta?: { antigravity?: { systemPrompt?: { append?: string } } } } }>;
+    };
+    const normalAppend = normalRec.requests.find((r) => r.method === 'session/new')?.params._meta
+      ?.antigravity?.systemPrompt?.append;
+    expect(normalAppend).toBe('Base prompt\n\nAnswer prompt\n\nGhost roster: Alice, Bob');
+
+    ghostSpy.mockClear();
+    const isolatedAgent = new AntigravityAgent({
+      binaryPath: process.execPath,
+      auth: createMockAuth({ MOCK_ACP_RECORD_FILE: isolatedRecordFile }),
+      runtimeConfig: {
+        systemPrompt: 'Base prompt',
+        answerDeliveryPrompt: 'Answer prompt',
+      },
+      getGhostRosterPrompt: ghostSpy,
+      logger: createSilentLogger(),
+    });
+    const isolatedHandle = await isolatedAgent.startSession({
+      workingDir: workTmpDir,
+      model: 'gemini-4-neon',
+      botRuntimeProfile: {
+        botId: 'bot-iso',
+        profileVersion: 1,
+        skillPolicy: { mode: 'inherit', configured: [], catalog: [] },
+        mcpPolicy: { mode: 'inherit', configured: [], catalog: [] },
+        toolsetPolicy: { mode: 'inherit', configured: [], catalog: [] },
+        projectContext: false,
+      },
+      vendorOptions: {
+        binaryPrefixArgs: [mockServerPath],
+        initializeTimeoutMs: 5_000,
+        requestTimeoutMs: 5_000,
+      },
+    });
+    await isolatedHandle.close();
+
+    expect(ghostSpy).not.toHaveBeenCalled();
+    const isolatedRec = JSON.parse(await fsp.readFile(isolatedRecordFile, 'utf8')) as {
+      requests: Array<{ method: string; params: { _meta?: { antigravity?: { systemPrompt?: { append?: string } } } } }>;
+    };
+    const isolatedAppend = isolatedRec.requests.find((r) => r.method === 'session/new')?.params._meta
+      ?.antigravity?.systemPrompt?.append;
+    expect(isolatedAppend).toBe('Base prompt\n\nAnswer prompt');
   });
 });

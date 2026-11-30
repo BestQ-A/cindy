@@ -190,7 +190,7 @@ function subscriptionQuote(
 
 function modelRow(
   day: string,
-  agentKind: 'claude-code' | 'codex' | 'pi',
+  agentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity',
   model: string,
   money: RegionalMoney,
   tokens: {
@@ -398,6 +398,49 @@ describe('readUsageHistoryWith', () => {
       agentKind: 'media', model: 'seedance-2.0', money, estimatedMoney: null,
     })]);
     expect(result.modelDaily[0]).toMatchObject({ agentKind: 'media', apiMoney: money, tokens: 0 });
+  });
+
+  it('preserves antigravity token rows at $0 cost without coercing agentKind to claude-code', async () => {
+    const zero = actual(0);
+    const result = await readUsageHistoryWith(makeDeps({
+      getAllSpendDays: async () => [],
+      getModelUsageSince: async () => [
+        modelRow(TODAY, 'antigravity', 'gemini-4-neon', zero, {
+          inputTokens: 200,
+          outputTokens: 40,
+          cacheReadTokens: 30,
+          cacheCreateTokens: 10,
+        }),
+        modelRow(TODAY, 'antigravity', 'gemini-4-carbon', zero, {
+          inputTokens: 100,
+          outputTokens: 20,
+          cacheReadTokens: 0,
+          cacheCreateTokens: 0,
+        }),
+      ],
+    }));
+
+    expect(result.totals.todayTokens).toBe(400);
+    expect(result.models).toEqual([
+      expect.objectContaining({
+        agentKind: 'antigravity',
+        model: 'gemini-4-neon',
+        money: zero,
+        estimatedMoney: null,
+        inputTokens: 200,
+        outputTokens: 40,
+        cacheReadTokens: 30,
+        cacheCreateTokens: 10,
+      }),
+      expect.objectContaining({
+        agentKind: 'antigravity',
+        model: 'gemini-4-carbon',
+        money: zero,
+        estimatedMoney: null,
+        inputTokens: 100,
+        outputTokens: 20,
+      }),
+    ]);
   });
 
   it('supports an all-time request without changing the default 30-day model window', async () => {

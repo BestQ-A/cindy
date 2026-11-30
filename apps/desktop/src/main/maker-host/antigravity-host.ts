@@ -20,7 +20,9 @@ import {
 import { activeOwnerScopeKey, ownerScopedUserDataPath } from '../appSessionState.js';
 import { inputHandoffTaskShellEnv } from '../input-handoff/askpass/index.js';
 import { createLogger } from '../logger.js';
+import { getPiExtraSpawnConfig } from '../mcp-integrations/piEnvironment.desktop.js';
 import { desktopMakerLogger } from './logger-adapter.js';
+import { getDesktopMcpToolApprovalPolicy } from './mcp-tool-approval-policy.js';
 import {
   clearAntigravityDiscoveredModels,
   getActiveCatalog,
@@ -158,6 +160,7 @@ export interface BuildAntigravityAgentOptions {
   capabilityAdditions?: AgentDeps['capabilityAdditions'];
   mcpProviders?: AgentDeps['mcpProviders'];
   makerMemory?: AgentDeps['makerMemory'];
+  getGhostRosterPrompt?: AgentDeps['getGhostRosterPrompt'];
   turnChangeCapture?: AgentDeps['turnChangeCapture'];
   registerLocalAgentProcess?: AgentDeps['registerLocalAgentProcess'];
   reviewAutoPermissionAction?: AgentDeps['reviewAutoPermissionAction'];
@@ -195,9 +198,12 @@ export function buildAntigravityAgent(opts: BuildAntigravityAgentOptions): Antig
     },
     logger: opts.logger,
     ...modelResolvers,
+    preparePiExtraSpawnConfig: (providers, ctx) => getPiExtraSpawnConfig(providers, opts.logger, ctx),
+    getMcpToolApprovalPolicy: getDesktopMcpToolApprovalPolicy,
     ...(opts.capabilityAdditions ? { capabilityAdditions: opts.capabilityAdditions } : {}),
     ...(opts.mcpProviders ? { mcpProviders: opts.mcpProviders } : {}),
     ...(opts.makerMemory ? { makerMemory: opts.makerMemory } : {}),
+    ...(opts.getGhostRosterPrompt ? { getGhostRosterPrompt: opts.getGhostRosterPrompt } : {}),
     ...(opts.turnChangeCapture ? { turnChangeCapture: opts.turnChangeCapture } : {}),
     ...(opts.registerLocalAgentProcess
       ? { registerLocalAgentProcess: opts.registerLocalAgentProcess }

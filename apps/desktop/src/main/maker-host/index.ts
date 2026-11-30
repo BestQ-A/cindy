@@ -2526,6 +2526,7 @@ export function getMaker(): Maker {
         },
         mcpProviders: piMcpProviders,
         makerMemory: makerMemoryManager,
+        getGhostRosterPrompt,
       });
     const antigravityAgent = buildAntigravityAgentForDesktop();
     if (antigravityAgent) makerAgents.antigravity = antigravityAgent;

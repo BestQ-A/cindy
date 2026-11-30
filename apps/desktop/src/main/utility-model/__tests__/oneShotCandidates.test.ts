@@ -135,6 +135,7 @@ import {
   requestDedicatedAutoReviewCandidateText,
   requestExplicitUtilityText,
   requestUtilityText,
+  resetProviderRateLimitCooldowns,
   toAnthropicApiModelId,
 } from '../oneShotCandidates.js';
 import { resetUtilityReasoningMemory } from '../utilityReasoningPlan.js';
@@ -171,6 +172,7 @@ describe('utility one-shot candidates', () => {
     vi.clearAllMocks();
     fetchMock.mockReset();
     resetUtilityReasoningMemory();
+    resetProviderRateLimitCooldowns();
     chainState.source = 'auto';
     chainState.refs = ['codex-gpt-5.4-mini', 'litellm-gpt-5.4-mini'];
     ownerState.key = 'owner-a';
@@ -4823,6 +4825,82 @@ describe('utility one-shot candidates', () => {
       });
 
       expect(bodyOf(0)).toMatchObject({ thinking: { type: 'disabled' }, reasoning_effort: 'minimal' });
+    });
+
+    it('puts a provider into 60s cooldown after HTTP 429 and skips it until cooldown expires', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-11-30T00:00:00Z'));
+      try {
+        activeCatalog.mockReturnValue({
+          providers: [
+            {
+              id: 'xd',
+              name: 'Cindy AI',
+              source: 'builtin',
+              agents: ['codex'],
+              auth: { method: 'apiKey' },
+              routing: { codex: { upstream: GATEWAY, authStrategy: 'api-key-header' } },
+              models: {
+                codex: [
+                  { id: 'deepseek/deepseek-v4-flash', name: 'DS', contextWindow: 100_000 },
+                  { id: 'tencent/hy3', name: 'HY3', contextWindow: 100_000 },
+                ],
+              },
+            },
+            {
+              id: 'backup-gw',
+              name: 'Backup',
+              source: 'user',
+              agents: ['codex'],
+              auth: { method: 'apiKey' },
+              routing: {
+                codex: { upstream: 'https://backup.example/v1', wireProtocol: 'openai-chat', authStrategy: 'api-key-header' },
+              },
+              models: {
+                codex: [{ id: 'backup-mini', name: 'Backup Mini', contextWindow: 100_000 }],
+              },
+            },
+          ],
+        } as never);
+        readKey.mockReturnValue('xd-key');
+        readCustomKey.mockReturnValue('backup-key');
+        chainState.source = 'custom';
+        chainState.refs = [
+          'cat:xd:codex:deepseek/deepseek-v4-flash',
+          'cat:xd:codex:tencent/hy3',
+          'cat:backup-gw:codex:backup-mini',
+        ];
+
+        // First call: xd returns 429 on deepseek -> skips tencent/hy3 on xd -> falls back to backup-gw.
+        fetchMock
+          .mockResolvedValueOnce(rejected(429) as never)
+          .mockResolvedValueOnce(chatOk('from backup') as never);
+        const first = await requestUtilityText(makerMock(false), 'hello');
+        expect(first).toMatchObject({ ok: true, providerId: 'backup-gw', text: 'from backup' });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(urlOf(0)).toContain(GATEWAY);
+        expect(urlOf(1)).toBe('https://backup.example/v1/chat/completions');
+
+        // Second call within 60s: skips both xd models without hitting xd at all.
+        fetchMock.mockClear();
+        fetchMock.mockResolvedValueOnce(chatOk('from backup 2') as never);
+        vi.advanceTimersByTime(30_000);
+        const second = await requestUtilityText(makerMock(false), 'hello 2');
+        expect(second).toMatchObject({ ok: true, providerId: 'backup-gw', text: 'from backup 2' });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(urlOf(0)).toBe('https://backup.example/v1/chat/completions');
+
+        // After 60s cooldown expires, xd is retried and recovers.
+        fetchMock.mockClear();
+        fetchMock.mockResolvedValueOnce(chatOk('xd recovered') as never);
+        vi.advanceTimersByTime(30_000);
+        const third = await requestUtilityText(makerMock(false), 'hello 3');
+        expect(third).toMatchObject({ ok: true, providerId: 'xd', text: 'xd recovered' });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(urlOf(0)).toContain(GATEWAY);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

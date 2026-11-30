@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { createChatWorkPolling, createWorkRequestGate, WorkRequestDeferred, type WorkActor, type WorkAvailability } from '../chatWorkPolling.js';
+import { createChatWorkPolling, createWorkRequestGate, WORK_TRANSIENT_BACKOFF_BASE_MS, WORK_TRANSIENT_BACKOFF_MAX_MS, WorkRequestDeferred, type WorkActor, type WorkAvailability } from '../chatWorkPolling.js';
+import { isTransientWorkError } from '../chatServerErrors.js';
 
 // Invariants of the public scheduler: only discovery batches, no cross-actor
 // promise barrier, stale read protection and one immediately shared gate.
@@ -9,7 +10,10 @@ const deferred = <T>() => {
   return { promise, resolve, reject };
 };
 type Execution = { actor: string };
-const errorInfo = (error: unknown) => error as { status?: number; retryAt?: number };
+  const errorInfo = (error: unknown) => {
+    if (isTransientWorkError(error)) return { transient: true };
+    return error as { status?: number; retryAt?: number };
+  };
 const cleanups: Array<() => void> = [];
 function fixture(count = 2) {
   let active = true, probeEnabled = true, longIdle = true;
@@ -166,4 +170,69 @@ it('drops stale account results and does not schedule more work after disposal',
   await vi.advanceTimersByTimeAsync(60_000);
   expect(f.accept).not.toHaveBeenCalled();
   expect(f.claim).toHaveBeenCalledOnce();
+});
+
+it('applies capped exponential backoff on consecutive ECONNRESET/REQUEST_TIMEOUT failures and resets on success', async () => {
+  const f = fixture(4);
+  const transientErrors = [
+    Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
+    new Error('REQUEST_TIMEOUT'),
+    Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
+    new Error('REQUEST_TIMEOUT'),
+    Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
+    new Error('REQUEST_TIMEOUT'),
+    new Error('REQUEST_TIMEOUT'),
+  ];
+  const expectedDelays = [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000];
+  expect(WORK_TRANSIENT_BACKOFF_BASE_MS).toBe(2_000);
+  expect(WORK_TRANSIENT_BACKOFF_MAX_MS).toBe(60_000);
+
+  let mode: 'fail' | 'ok' = 'fail';
+  let nextError: unknown = transientErrors[0];
+  f.probe.mockImplementation(async (ids) => {
+    if (mode === 'fail') throw nextError;
+    return ids.map(botId => ({ botId, pending: false, enabled: true }));
+  });
+  f.claim.mockImplementation(async () => {
+    if (mode === 'fail') throw nextError;
+    return null;
+  });
+
+  f.poller.tick();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.failed).toHaveBeenCalledTimes(1);
+  expect(f.gate.until - Date.now()).toBe(expectedDelays[0]);
+
+  for (let i = 0; i < transientErrors.length - 1; i++) {
+    const probeCallsBefore = f.probe.mock.calls.length;
+    const claimCallsBefore = f.claim.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(expectedDelays[i]! - 1);
+    expect(f.probe.mock.calls.length).toBe(probeCallsBefore);
+    expect(f.claim.mock.calls.length).toBe(claimCallsBefore);
+    expect(() => f.gate.check()).toThrow(WorkRequestDeferred);
+
+    nextError = transientErrors[i + 1];
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.failed).toHaveBeenCalledTimes(i + 2);
+    expect(f.gate.until - Date.now()).toBe(expectedDelays[i + 1]);
+  }
+
+  // Direct wake must not bypass the transient gate backoff while gated.
+  const callsDuringGate = f.probe.mock.calls.length + f.claim.mock.calls.length;
+  f.poller.wake(['actor-0']);
+  await vi.advanceTimersByTimeAsync(59_999);
+  expect(f.probe.mock.calls.length + f.claim.mock.calls.length).toBe(callsDuringGate);
+  expect(() => f.gate.check()).toThrow(WorkRequestDeferred);
+
+  // A subsequent healthy response after the 60s backoff expires resets the streak.
+  mode = 'ok';
+  await vi.advanceTimersByTimeAsync(1);
+  expect(() => f.gate.check()).not.toThrow();
+
+  mode = 'fail';
+  nextError = new Error('REQUEST_TIMEOUT');
+  f.poller.reset();
+  f.poller.tick();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.gate.until - Date.now()).toBe(2_000);
 });

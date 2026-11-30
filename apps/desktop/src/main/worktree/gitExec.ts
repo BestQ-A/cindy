@@ -13,6 +13,7 @@
  */
 
 import { execFile, spawn, type ChildProcess, type ExecFileOptions } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { assertGitDirectoryReady, currentOperationBudget, quarantineGitDirectory } from '../utils/operationBudget';
@@ -45,6 +46,7 @@ export class GitExecError extends Error {
   readonly timedOut: boolean;
   readonly aborted: boolean;
   readonly cleanupUnconfirmed: boolean;
+  readonly pid?: number;
 
   constructor(opts: {
     args: readonly string[];
@@ -55,6 +57,7 @@ export class GitExecError extends Error {
     timedOut?: boolean;
     aborted?: boolean;
     cleanupUnconfirmed?: boolean;
+    pid?: number;
   }) {
     super(
       `git ${opts.args.join(' ')} failed${
@@ -70,6 +73,7 @@ export class GitExecError extends Error {
     this.timedOut = opts.timedOut ?? false;
     this.aborted = opts.aborted ?? false;
     this.cleanupUnconfirmed = opts.cleanupUnconfirmed ?? false;
+    this.pid = opts.pid;
   }
 }
 
@@ -324,10 +328,29 @@ function execFileOnce(
       detached: process.platform !== 'win32',
       // Windows 下 git 走 cmd shell, 不需要 shell:true(也安全, 用 args 数组传参不走 shell 解析)
     };
+    const isMissingCwdSpawnError = (error: GitExecError): boolean => {
+      if (error.exitCode !== null || !cwd) return false;
+      const code = error.cause?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return false;
+      try {
+        return !fs.statSync(cwd).isDirectory();
+      } catch (statErr) {
+        const statCode = (statErr as NodeJS.ErrnoException).code;
+        return statCode === 'ENOENT' || statCode === 'ENOTDIR';
+      }
+    };
     const rejectWithGitError = (error: GitExecError) =>
       settle(() => {
-        if (error.exitCode === null) diagnostic.fail(error.cause ?? error);
-        else diagnostic.succeed();
+        if (error.exitCode === null) {
+          if (isMissingCwdSpawnError(error)) {
+            diagnostic.succeed();
+            log.debug('gitExec failed on missing working directory', { code: error.cause?.code });
+          } else {
+            diagnostic.fail(error.cause ?? error);
+          }
+        } else {
+          diagnostic.succeed();
+        }
         reject(error);
       });
     const resolveWithResult = (result: GitExecResult) =>
@@ -381,7 +404,7 @@ function execFileOnce(
               // execFile only kills the immediate child on overflow.
               queueMicrotask(() => startTreeCleanup((treeConfirmedGone) => new GitExecError({
                 args, exitCode, stderr: stderrStr, stdout: '', cause: errno,
-                cleanupUnconfirmed: !treeConfirmedGone,
+                cleanupUnconfirmed: !treeConfirmedGone, pid: child.pid,
               })));
               return;
             }
@@ -426,7 +449,7 @@ function execFileOnce(
       });
       startTreeCleanup((treeConfirmedGone) => new GitExecError({
         args, exitCode: null, stderr: failure.stderr, stdout: failure.stdout,
-        cause: failure.cause, cleanupUnconfirmed: !treeConfirmedGone,
+        cause: failure.cause, cleanupUnconfirmed: !treeConfirmedGone, pid: child.pid,
       }));
     };
     child.once('error', handleChildProcessError);
@@ -449,6 +472,7 @@ function execFileOnce(
             stdout: '',
             timedOut: true,
             cleanupUnconfirmed: !gone,
+            pid: child.pid,
             stderr: `no Git progress for ${idleMs}ms; process tree ${gone ? 'terminated' : 'cleanup unconfirmed'}`,
           }));
         }, idleMs);
@@ -623,7 +647,7 @@ function execFileOnce(
     abortListener = () => startTreeCleanup((treeConfirmedGone) => new GitExecError({
       args, exitCode: null, stdout: '',
       stderr: treeConfirmedGone ? 'cancelled; process tree terminated' : 'cancelled; process tree cleanup unconfirmed',
-      aborted: true, cleanupUnconfirmed: !treeConfirmedGone,
+      aborted: true, cleanupUnconfirmed: !treeConfirmedGone, pid: child.pid,
     }));
     if (!settled) {
       opts?.signal?.addEventListener('abort', abortListener, { once: true });
@@ -641,6 +665,7 @@ function execFileOnce(
             stdout: '',
             timedOut: true,
             cleanupUnconfirmed: !treeConfirmedGone,
+            pid: child.pid,
           }),
         );
       }, timeoutMs);
@@ -779,7 +804,7 @@ export async function gitExec(
     return await execute();
   } catch (err) {
     if (!(err instanceof GitExecError)) throw err;
-    if (operation && cwd && err.cleanupUnconfirmed) quarantineGitDirectory(cwd);
+    if (operation && cwd && err.cleanupUnconfirmed) quarantineGitDirectory(cwd, { pid: err.pid });
     // spawn ENOENT(git 未安装) 也走 GitExecError, 这里不该重试
     if (err.cause?.code === 'ENOENT') throw err;
 
@@ -793,7 +818,7 @@ export async function gitExec(
           // 配完 safe.directory 后重试原命令
           return await execute();
         } catch (cause) {
-          if (operation && cwd && cause instanceof GitExecError && cause.cleanupUnconfirmed) quarantineGitDirectory(cwd);
+          if (operation && cwd && cause instanceof GitExecError && cause.cleanupUnconfirmed) quarantineGitDirectory(cwd, { pid: cause.pid });
           // 普通修复失败仍返回原始 dubious-ownership 错误；超时单独向上传递。
           // 但 ensureGlobalSafeDirectory 的真实失败(--get-all 权限/锁冲突/配置损坏,
           // 或拿不到跨进程锁)不能被静默吞掉 —— 先落日志保住诊断信息, 再抛原始错误。

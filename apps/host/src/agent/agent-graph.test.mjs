@@ -437,5 +437,7 @@ test('createHostAgentGraph registers AntigravityAgent when agy is present and om
   assert.equal(present.antigravity.deps.binaryPath, fakeAgy);
   assert.equal(typeof present.antigravity.deps.resolveModelContextLimit, 'function');
   assert.equal(typeof present.antigravity.deps.resolveModelCompactionPct, 'function');
+  assert.equal(typeof present.antigravity.deps.preparePiExtraSpawnConfig, 'function');
+  assert.equal(typeof present.antigravity.deps.getMcpToolApprovalPolicy, 'function');
   assert.equal(present.antigravity.deps.runtimeConfig.userDataPath, profile);
 });

@@ -59,4 +59,29 @@ describe('recordModelTurnUsage', () => {
     await expect(recordModelTurnUsage(delta, 1)).resolves.toBeUndefined();
     expect(mocks.incrementDailySessionUsage).not.toHaveBeenCalled();
   });
+
+  it('records Antigravity token deltas into daily_model_usage even with $0 cost', async () => {
+    const antigravityDelta = {
+      sessionId: 'agy-s1',
+      agentKind: 'antigravity' as const,
+      model: 'gemini-4-neon',
+      inputTokensDelta: 200,
+      outputTokensDelta: 50,
+      cacheReadTokensDelta: 30,
+      cacheCreateTokensDelta: 10,
+    };
+    await recordModelTurnUsage(antigravityDelta, 42);
+    expect(mocks.incrementDailyModelUsage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentKind: 'antigravity',
+        model: 'gemini-4-neon',
+        inputTokensDelta: 200,
+        outputTokensDelta: 50,
+        cacheReadTokensDelta: 30,
+        cacheCreateTokensDelta: 10,
+      }),
+      42,
+    );
+    expect(mocks.incrementDailySessionUsage).toHaveBeenCalledWith('agy-s1', 290, 42);
+  });
 });

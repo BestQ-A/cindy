@@ -23,7 +23,7 @@ import { MIRROR_ATTACHMENT_MAX_BYTES } from '../companion-cloud/mirror.js';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { migrateLocalGroups, type ChatContentBlock } from './chatServerMigration.js';
-import { chatErrorDiagnostic, chatGroupFailure, contentShapes, detailsDiagnostic, missingGroupCode } from './chatServerErrors.js';
+import { chatErrorDiagnostic, chatGroupFailure, contentShapes, detailsDiagnostic, isTransientWorkError, missingGroupCode } from './chatServerErrors.js';
 import { chatInviteShareBase, createChatInviteShare, notifyChatInviteRevoked, resolveChatInviteShare } from './chatInviteShares.js';
 import { createChatMedia } from './chatServerMedia.js';
 import { mergeChatReplyAttachments } from './chatServerReplyAttachments.js';
@@ -423,7 +423,11 @@ function createChatServer(local: BotGroupChatService, deps: BotGroupChatServiceD
   const displayHistory = chatLocalHistory(config.baseUrl, current);
   const sendJournal = chatSendJournal<SavedChatSend>(config.baseUrl, current);
   const executorId = `desktop:${randomUUID()}`;
-  const workError = (error: unknown) => error instanceof ChatResponseError ? { status: error.status, retryAt: error.retryAt } : {};
+  const workError = (error: unknown) => (error instanceof ChatResponseError
+    ? { status: error.status, retryAt: error.retryAt }
+    : isTransientWorkError(error)
+      ? { transient: true }
+      : {});
   const workGate = createWorkRequestGate(workError);
   let actors: Actor[] = [];
   let selfId = '';
@@ -818,6 +822,7 @@ function createChatServer(local: BotGroupChatService, deps: BotGroupChatServiceD
             }
             if (status >= 400) throw new ChatResponseError(code, status, retryAt, value?.error?.details);
             if (successStatus && status !== successStatus) throw new Error('CHAT_RESPONSE_INVALID');
+            if (admit === workGate.check) workGate.observeSuccess();
             resolve(value);
           } catch (error) { reject(error); }
         });

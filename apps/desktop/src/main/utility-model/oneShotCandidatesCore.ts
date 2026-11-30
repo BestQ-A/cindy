@@ -195,6 +195,45 @@ const { readClaudeApiKey, getChatgptBridgeAuth, getChatgptBridgeAuthForDispatch,
 
 const log = createLogger('utility-model:one-shot');
 
+const PROVIDER_RATE_LIMIT_COOLDOWN_MS = 60_000;
+const providerRateLimitUntil = new Map<string, number>();
+
+function rateLimitKey(providerId: string): string {
+  return `${activeOwnerScopeKey()}:${providerId}`;
+}
+
+function isProviderRateLimited(providerId: string): boolean {
+  const key = rateLimitKey(providerId);
+  const until = providerRateLimitUntil.get(key);
+  if (until === undefined) return false;
+  if (Date.now() >= until) {
+    providerRateLimitUntil.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function noteProviderRateLimited(providerId: string): void {
+  const until = Date.now() + PROVIDER_RATE_LIMIT_COOLDOWN_MS;
+  const key = rateLimitKey(providerId);
+  const prev = providerRateLimitUntil.get(key) ?? 0;
+  if (until > prev) {
+    providerRateLimitUntil.set(key, until);
+    log.warn('utility text provider entered 429 rate-limit cooldown', {
+      providerId,
+      cooldownMs: PROVIDER_RATE_LIMIT_COOLDOWN_MS,
+    });
+  }
+}
+
+function clearProviderRateLimit(providerId: string): void {
+  providerRateLimitUntil.delete(rateLimitKey(providerId));
+}
+
+function resetProviderRateLimitCooldowns(): void {
+  providerRateLimitUntil.clear();
+}
+
 const XD_UTILITY_ROUTE_AGENTS: readonly AgentKind[] = ['claude-code', 'codex', 'pi'];
 
 /**
@@ -351,6 +390,15 @@ async function resolveUtilityTextCandidates(
     }
     if (isUtilityRoutePaymentRequired(profile)) {
       log.debug('utility text candidate skipped: paid XD route unavailable', {
+        providerId: routeProviderId,
+        profileId: profile.id,
+        model: profile.model,
+      });
+      attempts.push(skippedAttempt(profile, 'model_unavailable'));
+      continue;
+    }
+    if (isProviderRateLimited(routeProviderId)) {
+      log.debug('utility text candidate skipped: provider in 429 cooldown', {
         providerId: routeProviderId,
         profileId: profile.id,
         model: profile.model,
@@ -578,6 +626,9 @@ async function requestDedicatedAutoReviewCandidateText(
   if (isProviderDisabled(readModelDisableOverrides(), candidate.providerId)) {
     return { ok: false, reason: 'no_candidate', attempts: [skippedAttempt(profile, 'model_unavailable')] };
   }
+  if (isProviderRateLimited(candidate.providerId)) {
+    return { ok: false, reason: 'no_candidate', attempts: [skippedAttempt(profile, 'model_unavailable')] };
+  }
 
   if (candidate.id === 'cindy-gateway') {
     if (!getAppCapabilities().canUseCindyGateway) {
@@ -705,6 +756,11 @@ async function runDefaultProfileCandidates(
       attempts.push(skippedAttempt(candidate.profile, 'model_unavailable'));
       continue;
     }
+    const routeProviderId = utilityProfileRouteProviderId(candidate.profile);
+    if (isProviderRateLimited(routeProviderId)) {
+      attempts.push(skippedAttempt(candidate.profile, 'model_unavailable'));
+      continue;
+    }
     // Profile candidates may spend time awaiting credential discovery before
     // they reach this loop (for example maker.getAgentAuthState for Codex).
     // Re-check the owning workflow immediately before invoking the candidate;
@@ -739,6 +795,7 @@ async function runDefaultProfileCandidates(
     try {
       const text = (await candidate.execute(prompt, candidateOpts)).trim();
       validateUtilityResponse(text, opts);
+      clearProviderRateLimit(routeProviderId);
       return {
         ok: true,
         text,
@@ -748,6 +805,9 @@ async function runDefaultProfileCandidates(
       };
     } catch (error) {
       const failure = classifyExecutionFailure(error);
+      if (failure.reason === 'http_error' && failure.httpStatus === 429) {
+        noteProviderRateLimited(routeProviderId);
+      }
       attempts.push(failedAttempt(candidate, failure));
       log.warn('utility text candidate failed, trying next', {
         providerId: candidate.providerId,
@@ -967,6 +1027,19 @@ async function requestExplicitProviderText(
       attempts: [{
         providerId: provider.id,
         model: requestedModel,
+        transport,
+        status: 'skipped',
+        reason: 'model_unavailable',
+      }],
+    };
+  }
+  if (isProviderRateLimited(provider.id)) {
+    return {
+      ok: false,
+      reason: 'no_candidate',
+      attempts: [{
+        providerId: provider.id,
+        model,
         transport,
         status: 'skipped',
         reason: 'model_unavailable',
@@ -1504,9 +1577,14 @@ async function executeCandidates(
         attempts.push(skippedAttempt(candidate.profile, 'model_unavailable'));
         continue;
       }
+      if (isProviderRateLimited(candidate.providerId)) {
+        attempts.push(skippedAttempt(candidate.profile, 'model_unavailable'));
+        continue;
+      }
     try {
       const text = (await candidate.execute(prompt, opts)).trim();
       validateUtilityResponse(text, opts);
+      clearProviderRateLimit(candidate.providerId);
       log.info('explicit utility text provider succeeded', {
         providerId: candidate.providerId,
         model: candidate.model,
@@ -1515,6 +1593,9 @@ async function executeCandidates(
       return { ok: true, text, providerId: candidate.providerId, model: candidate.model, transport: candidate.transport };
     } catch (error) {
       const failure = classifyExecutionFailure(error);
+      if (failure.reason === 'http_error' && failure.httpStatus === 429) {
+        noteProviderRateLimited(candidate.providerId);
+      }
       attempts.push(failedAttempt(candidate, failure));
       log.warn('explicit utility text provider failed', {
         providerId: candidate.providerId,
@@ -2544,5 +2625,5 @@ function joinProxyPath(baseUrl: string, suffix: string): string {
   return appendProviderPath(baseUrl, suffix);
 }
 
-return { isUtilityRoutePaymentRequired, agentSupportsOneShot, getUtilityTextCandidates, isUtilityRouteDisabled, requestUtilityText, requestExplicitUtilityText, createCustomAutoReviewFallback, requestDedicatedAutoReviewCandidateText, toAnthropicApiModelId };
+return { isUtilityRoutePaymentRequired, agentSupportsOneShot, getUtilityTextCandidates, isUtilityRouteDisabled, requestUtilityText, requestExplicitUtilityText, createCustomAutoReviewFallback, requestDedicatedAutoReviewCandidateText, toAnthropicApiModelId, resetProviderRateLimitCooldowns };
 }

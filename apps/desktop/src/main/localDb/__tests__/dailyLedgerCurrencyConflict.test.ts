@@ -31,7 +31,7 @@ import {
   incrementDailySpend,
   localDayKey,
 } from '../dailySpend';
-import { incrementDailyModelUsage } from '../dailyModelUsage';
+import { getModelUsageSince, incrementDailyModelUsage } from '../dailyModelUsage';
 import { readUsageHistoryWith } from '../../usage/usageHistory';
 import { USD_TO_CNY_FIXED_RATE } from '../../../shared/regionalMoney';
 import {
@@ -295,6 +295,59 @@ describe('daily ledger multi-currency rows', () => {
           cache_read_tokens: 0,
         },
       ]);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it('persists Antigravity subscription token rows into daily_model_usage even with $0 cost', async () => {
+    const harness = createHarness();
+    try {
+      setActiveLedgerCurrency('USD');
+      await incrementDailyModelUsage({
+        agentKind: 'antigravity',
+        model: 'gemini-4-neon',
+        money: null,
+        inputTokensDelta: 300,
+        outputTokensDelta: 80,
+        cacheReadTokensDelta: 50,
+        cacheCreateTokensDelta: 25,
+      });
+      await incrementDailyModelUsage({
+        agentKind: 'antigravity',
+        model: 'gemini-4-carbon',
+        money: null,
+        inputTokensDelta: 100,
+        outputTokensDelta: 20,
+        cacheReadTokensDelta: 10,
+        cacheCreateTokensDelta: 5,
+      });
+
+      const rows = await getModelUsageSince(localDayKey());
+      expect(rows).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            day: localDayKey(),
+            agentKind: 'antigravity',
+            model: 'gemini-4-neon',
+            money: expect.objectContaining({ amount: 0, currency: 'USD' }),
+            inputTokens: 300,
+            outputTokens: 80,
+            cacheReadTokens: 50,
+            cacheCreateTokens: 25,
+          }),
+          expect.objectContaining({
+            day: localDayKey(),
+            agentKind: 'antigravity',
+            model: 'gemini-4-carbon',
+            money: expect.objectContaining({ amount: 0, currency: 'USD' }),
+            inputTokens: 100,
+            outputTokens: 20,
+            cacheReadTokens: 10,
+            cacheCreateTokens: 5,
+          }),
+        ]),
+      );
     } finally {
       harness.close();
     }
