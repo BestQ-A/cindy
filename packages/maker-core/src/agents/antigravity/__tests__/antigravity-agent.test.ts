@@ -22,6 +22,7 @@ import {
   extractAntigravityUserInputQuestion,
   inferAntigravityContextWindow,
   normalizeAntigravityToolInput,
+  prioritizeCindyAcpMcpServers,
   resolveAntigravityUserInputOptionId,
   selectAcpPermissionOptionId,
   terminateAcpChildProcess,
@@ -3215,5 +3216,78 @@ describe('Antigravity ACP harness', () => {
     const isolatedAppend = isolatedRec.requests.find((r) => r.method === 'session/new')?.params._meta
       ?.antigravity?.systemPrompt?.append;
     expect(isolatedAppend).toBe('Base prompt\n\nAnswer prompt');
+  });
+
+  it('prioritizes core Cindy control MCP servers while preserving relative order of others', () => {
+    const input = [
+      { name: 'lark-cli' },
+      { name: 'cindy_orca' },
+      { name: 'remote_docs' },
+      { name: 'cindy_scheduler' },
+      { name: 'weather' },
+      { name: 'cindy_helper' },
+      { name: 'cindy' },
+    ];
+    expect(prioritizeCindyAcpMcpServers(input).map((s) => s.name)).toEqual([
+      'cindy_helper',
+      'cindy_scheduler',
+      'cindy',
+      'cindy_orca',
+      'lark-cli',
+      'remote_docs',
+      'weather',
+    ]);
+  });
+
+  it('appends Cindy host tracking contract when cindy_helper or cindy_scheduler is attached', async () => {
+    const recordFile = path.join(workTmpDir, 'contract-record.json');
+    const agent = new AntigravityAgent({
+      binaryPath: process.execPath,
+      auth: createMockAuth({ MOCK_ACP_RECORD_FILE: recordFile }),
+      runtimeConfig: { systemPrompt: 'Base prompt' },
+      preparePiExtraSpawnConfig: async () => ({
+        mcpBridge: {
+          token: 'tok-contract',
+          servers: [
+            { name: 'custom_tools', url: 'http://127.0.0.1:4199/mcp' },
+            { name: 'cindy_scheduler', url: 'http://127.0.0.1:4198/mcp' },
+            { name: 'cindy_helper', url: 'http://127.0.0.1:4197/mcp' },
+          ],
+        },
+      }),
+      logger: createSilentLogger(),
+    });
+
+    const handle = await agent.startSession({
+      sessionId: 'sess-contract-1',
+      workingDir: workTmpDir,
+      model: 'gemini-4-neon',
+      vendorOptions: {
+        binaryPrefixArgs: [mockServerPath],
+        initializeTimeoutMs: 5_000,
+        requestTimeoutMs: 5_000,
+      },
+    });
+    await handle.close();
+
+    const rec = JSON.parse(await fsp.readFile(recordFile, 'utf8')) as {
+      requests: Array<{
+        method: string;
+        params: {
+          mcpServers?: Array<{ name: string }>;
+          _meta?: { antigravity?: { systemPrompt?: { append?: string } } };
+        };
+      }>;
+    };
+    const newReq = rec.requests.find((r) => r.method === 'session/new');
+    expect(newReq?.params.mcpServers?.map((s) => s.name)).toEqual([
+      'cindy_helper',
+      'cindy_scheduler',
+      'custom_tools',
+    ]);
+    const appended = newReq?.params._meta?.antigravity?.systemPrompt?.append ?? '';
+    expect(appended).toContain('[Cindy Host Dispatch & Tracking Contract]');
+    expect(appended).toContain('HOST_HANDOFF_CALLBACK');
+    expect(appended).toContain('cindy_scheduler');
   });
 });

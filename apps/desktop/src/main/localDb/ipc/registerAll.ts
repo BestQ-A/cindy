@@ -3,6 +3,7 @@ import { registerCompanionImport } from '../../bot-import/registration.js';
 import { registerTaskTagsIpc } from './taskTags';
 import { registerTaskFlowIpc } from './taskFlow';
 import { registerGoalBoardIpc } from '../../maker-ipc/goalBoardStore';
+import { initSessionHandoffWatch } from '../../maker-ipc/sessionHandoffWatch';
 /**
  * chat-data-localization F2/F5：聚合注册所有 localDb IPC handlers + ensure-ready。
  *
@@ -235,6 +236,7 @@ export function registerLocalDbIpc(opts: RegisterLocalDbIpcOpts = {}): void {
   registerTaskTagsIpc();
   registerTaskFlowIpc();
   registerGoalBoardIpc();
+  initSessionHandoffWatch();
   registerRightSidebarTabsIpc();
   // Durable Subagent projection writes share the agent event path's FIFO, so a
   // reconciliation and an agent_task_update cannot both insert the first

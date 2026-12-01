@@ -42,6 +42,8 @@ export type SendToSessionCallback = (params: {
   fast?: boolean | 'ultrafast';
   /** create 模式可选:新任务的 Agent 所在电脑；null = 本机，缺省继承 dispatcher。jump 不传。 */
   agentDeviceId?: string | null;
+  /** 本机投递默认 true：目标会话本轮完成后自动向 dispatcherSessionId 回传结果摘要。 */
+  notifyOnComplete?: boolean;
 }) => Promise<
   ControlResult<
     {
@@ -148,7 +150,7 @@ const DESCRIPTION = [
   "【working_dir(仅 create 模式)】可选执行目录，缺省为选中或继承的项目目录；不绑项目时分配独立的托管目录。可以指定已有仓库、子目录或临时 worktree；必须为存在的绝对目录。它不改变已指定或继承的项目归属，也不登记项目。不绑项目且 use_worktree=true 时必须显式指定 working_dir 作为 Git 仓库。jump 模式忽略。",
   "",
   "【use_worktree(仅 create 模式)】use_worktree=true 时,host 会先从**新 session 的 workingDir**(即 working_dir 覆盖后的目录;未覆盖时为选中或继承的项目目录)解析出 base git 仓库,为新 session 预建一个正规 session worktree(<baseRepo>/.cindy-worktrees/<自动名> + cindy/<自动名> 分支,UI 有徽标,session 关闭时自动 stash 未提交改动后回收),新 session 的 workingDir 即该 worktree 路径,返回里带 worktree_path，项目归属保持不变，包括不绑项目的任务。历史 xdt/<自动名> 分支仍可恢复与回收。适用:新 session 要改代码 / checkout 分支,不能污染当前工作树时(如 PR 修复跟进)。workingDir 不是 git 仓库 / git 未装 / worktree 创建失败 → 返 WORKTREE_UNAVAILABLE(不静默降级);调用方可视情况去掉该参数重试(新 session 将直接使用 working_dir 或默认执行目录)。jump 模式忽略此参数。",
-  "当前 dispatcher session 不会被本工具关闭或改写,消息投递成功后立即返回。",
+  "当前 dispatcher session 不会被本工具关闭或改写,消息投递成功后立即返回。本机投递默认开启自动完成回执（notify_on_complete=true）：目标会话本轮结束或异常时，宿主会自动向当前会话回传 [HOST_HANDOFF_CALLBACK] 结果摘要；等待下游完成时优先依赖此宿主回调（或持久化的 cindy_scheduler），不要依赖易失的内置定时轮询。",
   "",
   "【典型场景】首次处理外部业务对象时，选择已有项目并传 project_path 新建任务，保存返回的 id；再次处理时传 target_session_id 回到原任务。",
   "",
@@ -294,6 +296,12 @@ export function registerSendToSessionTool(
         .describe(
           '兼容旧名；优先用 provider_device_id。仅 create 模式可选:模型供应商位置，取 list_available_models 的 locations[].provider_device_id；"local" 为任务所在电脑。本机创建缺省继承当前任务，远程缺省用目标电脑本机供应商。那台没有所需模型或连不上 → PROVIDER_ROUTE_UNAVAILABLE；jump 模式忽略。',
         ),
+      notify_on_complete: z
+        .boolean()
+        .optional()
+        .describe(
+          "本机投递默认 true：目标会话本轮执行完成或异常结束时，Cindy 宿主自动向当前派单会话回传一条 [HOST_HANDOFF_CALLBACK] 结果摘要，无需轮询或依赖临时计时器。传 false 可关闭自动回执。",
+        ),
     },
     handler: async ({
       target_session_id,
@@ -309,6 +317,7 @@ export function registerSendToSessionTool(
       effort,
       fast,
       agent_device_id,
+      notify_on_complete,
     }) => {
       if (target_session_id && device !== undefined)
         return errorPayload("INVALID_ARGS", "已有目标请只传 target_session_id；device 仅用于新建任务。");
@@ -357,6 +366,7 @@ export function registerSendToSessionTool(
         ...(fast !== undefined ? { fast } : {}),
         // jump 不改既有任务的位置：只在 create 时传。
         ...(localTargetId === undefined ? toHostAgentDeviceId(provider_device_id ?? agent_device_id) : {}),
+        ...(notify_on_complete !== undefined ? { notifyOnComplete: notify_on_complete } : {}),
       });
 
       if (!result.ok) {

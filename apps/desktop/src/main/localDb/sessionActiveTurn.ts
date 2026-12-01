@@ -117,6 +117,7 @@ let _onTurnEndedPersisted:
   | ((sessionId: string, endedAt: number, context: unknown) => void)
   | null = null;
 let _captureTurnEndedPersistedContext: (() => unknown) | null = null;
+const _turnEndedListeners = new Set<(sessionId: string, endedAt: number) => void>();
 
 /** 注入 ended 落库后的广播回调(传 null 清除;测试与 registerSessionIpc 用)。 */
 export function setOnSessionTurnEndedPersisted(
@@ -125,6 +126,22 @@ export function setOnSessionTurnEndedPersisted(
 ): void {
   _onTurnEndedPersisted = fn;
   _captureTurnEndedPersistedContext = fn ? captureContext : null;
+}
+
+/**
+ * 订阅 turn ended 落库通知(用于 host handoff auto-callback 等多播监听,不替代
+ * `_onTurnEndedPersisted`)。返回幂等取消订阅函数。
+ */
+export function addOnSessionTurnEndedListener(
+  fn: (sessionId: string, endedAt: number) => void,
+): () => void {
+  _turnEndedListeners.add(fn);
+  let removed = false;
+  return () => {
+    if (removed) return;
+    removed = true;
+    _turnEndedListeners.delete(fn);
+  };
 }
 
 function captureTurnEndedPersistedContext(): unknown {
@@ -139,14 +156,25 @@ function captureTurnEndedPersistedContext(): unknown {
 }
 
 function notifyTurnEndedPersisted(sessionId: string, endedAt: number, context: unknown): void {
-  if (!_onTurnEndedPersisted) return;
-  try {
-    _onTurnEndedPersisted(sessionId, endedAt, context);
-  } catch (notifyErr) {
-    log.warn('onTurnEndedPersisted notify failed', {
-      sessionId,
-      error: notifyErr instanceof Error ? notifyErr.message : String(notifyErr),
-    });
+  if (_onTurnEndedPersisted) {
+    try {
+      _onTurnEndedPersisted(sessionId, endedAt, context);
+    } catch (notifyErr) {
+      log.warn('onTurnEndedPersisted notify failed', {
+        sessionId,
+        error: notifyErr instanceof Error ? notifyErr.message : String(notifyErr),
+      });
+    }
+  }
+  for (const listener of [..._turnEndedListeners]) {
+    try {
+      listener(sessionId, endedAt);
+    } catch (listenerErr) {
+      log.warn('onTurnEndedListener failed', {
+        sessionId,
+        error: listenerErr instanceof Error ? listenerErr.message : String(listenerErr),
+      });
+    }
   }
 }
 
@@ -331,7 +359,7 @@ export async function ackSessionTurnEndedIfUnchanged(
         row?.startedAt === expectedStartedAt &&
         row.endedAt != null &&
         row.endedAt >= expectedStartedAt;
-      if (landed && _onTurnEndedPersisted && row?.endedAt != null) {
+      if (landed && (_onTurnEndedPersisted || _turnEndedListeners.size > 0) && row?.endedAt != null) {
         notifyTurnEndedPersisted(sessionId, row.endedAt, notifyContext);
       }
     } catch (err) {
@@ -355,7 +383,7 @@ function enqueueEndedWrite(
         .update(sessions)
         .set({ lastTurnEndedAt: sql`MAX(COALESCE(${sessions.lastTurnEndedAt}, 0), ${endedAt})` })
         .where(eq(sessions.id, sessionId));
-      if (_onTurnEndedPersisted) {
+      if (_onTurnEndedPersisted || _turnEndedListeners.size > 0) {
         // 广播值必须**读回生效值**:MAX 守卫可能保留了比本次 endedAt 更新的已有值
         // (延后定格写晚入队的场景),盲播本次入参会把 renderer 快照的 ended 回退,
         // 复活假中断。每 turn 一次的 SELECT,不在事件热路径(规则 10 无影响)。
@@ -724,6 +752,8 @@ export function _resetSessionActiveTurnStateForTests(): void {
   _quitFrozen = false;
   _endedWriteSuppressions = 0;
   _onTurnEndedPersisted = null;
+  _captureTurnEndedPersistedContext = null;
+  _turnEndedListeners.clear();
   // bootAt 一并重置:它在模块 import 时定格,而用例常以「相对 now 的 startedAt」
   // 造数据 —— 文件内前置用例的累计耗时一旦超过该相对差,后续用例的中断判定就会
   // 因 startedAt >= bootAt 静默翻转(时钟脆弱)。每个用例重新定基消除顺序耦合。

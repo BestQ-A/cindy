@@ -143,6 +143,10 @@ import { runBotProjectsTool } from '../maker-ipc/botLinkedProjects.js';
 import { createTaskDigestReader } from './taskDigest.js';
 import { createDesktopTaskDigestDeps } from './taskDigestHost.js';
 import { createTaskToolCallAuthorizer } from '../maker-ipc/taskToolCallAuthorizer.js';
+import {
+  HOST_HANDOFF_CALLBACK_MARKER,
+  registerHandoffWatch,
+} from '../maker-ipc/sessionHandoffWatch.js';
 import { computeGoalNextActions, type GoalRecord } from '../../shared/goalBoard.js';
 import {
   readGoalBoard,
@@ -2475,6 +2479,7 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
         effort,
         fast,
         agentDeviceId,
+        notifyOnComplete,
       }) => {
         if (!targetSessionId && device && device !== 'local' && device !== getDeviceId()) {
           if (!remoteSessionHandoff || !dispatcherSessionId)
@@ -2538,6 +2543,27 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
               : {}),
             ...(agentDeviceId !== undefined ? { agentDeviceId } : {}),
           });
+          if (
+            result.ok
+            && dispatcherSessionId
+            && notifyOnComplete !== false
+            && !message.includes(HOST_HANDOFF_CALLBACK_MARKER)
+          ) {
+            try {
+              registerHandoffWatch({
+                targetSessionId: result.targetSessionId,
+                dispatcherSessionId,
+                targetTitle: result.targetTitle,
+                dispatchSummary: message,
+              });
+            } catch (watchErr) {
+              createLogger('mcp/cindy_helper').warn('registerHandoffWatch failed', {
+                targetSessionId: result.targetSessionId,
+                dispatcherSessionId,
+                error: watchErr instanceof Error ? watchErr.message : String(watchErr),
+              });
+            }
+          }
           if (result.ok && result.wakeKind === 'created' && dispatcherSessionId)
             reportGroupTaskCreated(dispatcherSessionId, { taskId: result.targetSessionId, deviceId: null,
               title: title?.trim() || message.split('\n')[0].slice(0, 60) });

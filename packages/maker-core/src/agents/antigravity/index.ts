@@ -347,17 +347,66 @@ function bridgeExtraConfigToAcpMcpServers(
   return servers;
 }
 
+const CINDY_PRIORITY_MCP_SERVERS = [
+  'cindy_helper',
+  'cindy_scheduler',
+  'cindy',
+  'cindy_memory',
+  'cindy_orca',
+] as const;
+
+const ANTIGRAVITY_CINDY_HOST_CONTRACT = [
+  '[Cindy Host Dispatch & Tracking Contract]',
+  '- Cross-turn task tracking: NEVER rely on Antigravity built-in `schedule` / `DurationSeconds` timers to wait for or follow up on other sessions — ACP post-turn output is dropped after your turn ends and idle teardown closes inactive ACP processes after 15m.',
+  '- Headless teammate dispatch: ALWAYS use Cindy `cindy_helper` (`send_to_session`, via eager `mcp_cindy_helper_call_tool` when exposed; never use `call_mcp_tool` on an eager MCP server, and never drive desktop GUI windows or lock-screen-sensitive UI tools to talk to Cindy sessions).',
+  '- Automatic completion callback: local `cindy_helper.send_to_session` defaults to `notify_on_complete=true`, so the Cindy host will automatically wake this session with a `[HOST_HANDOFF_CALLBACK]` summary once the target session finishes or errors.',
+  '- Durable deadlines: if you need an explicit recurring or delayed SLA watchdog across restarts, call `cindy_scheduler` (`schedule_create`).',
+].join('\n');
+
+/**
+ * Bubble Cindy control-plane MCP servers to the front so ACP tool-slot limits
+ * cannot evict `cindy_helper` / `cindy_scheduler`, while keeping all remaining
+ * servers in their exact original relative order.
+ */
+export function prioritizeCindyAcpMcpServers<T extends { name: string }>(
+  servers: readonly T[],
+): T[] {
+  if (servers.length <= 1) return [...servers];
+  const rankMap = new Map<string, number>();
+  CINDY_PRIORITY_MCP_SERVERS.forEach((name, idx) => rankMap.set(name, idx));
+
+  const prioritized: T[] = [];
+  const rest: T[] = [];
+  for (const server of servers) {
+    if (rankMap.has(server.name)) {
+      prioritized.push(server);
+    } else {
+      rest.push(server);
+    }
+  }
+  if (prioritized.length <= 1 && prioritized.length === 0) {
+    return rest;
+  }
+  prioritized.sort((a, b) => (rankMap.get(a.name) ?? 999) - (rankMap.get(b.name) ?? 999));
+  return [...prioritized, ...rest];
+}
+
 function assembleAppendedSystemPrompt(
   deps: AgentDeps,
   opts: StartSessionOptions,
+  registeredMcpServerNames?: ReadonlySet<string>,
 ): string | undefined {
   const ghostRosterPrompt = isolatedBotProfile(opts.botRuntimeProfile)
     ? undefined
     : deps.getGhostRosterPrompt?.({ workingDir: opts.workingDir });
+  const hasCindyControlMcp =
+    registeredMcpServerNames?.has('cindy_helper') === true
+    || registeredMcpServerNames?.has('cindy_scheduler') === true;
   const parts = [
     deps.runtimeConfig.systemPrompt,
     deps.runtimeConfig.answerDeliveryPrompt,
     ghostRosterPrompt,
+    hasCindyControlMcp ? ANTIGRAVITY_CINDY_HOST_CONTRACT : undefined,
     opts[TASK_SYSTEM_PROMPT],
     opts.botProfilePrompt,
     opts.botProfileContextPrompt,
@@ -994,7 +1043,13 @@ export class AntigravityAgent extends BaseAgent {
     } else {
       mcpServers = await resolveAcpMcpServers(this.deps.mcpProviders, mcpCtx, vendorServers, log);
     }
+    mcpServers = prioritizeCindyAcpMcpServers(mcpServers);
     const registeredMcpServerNames = new Set(mcpServers.map((s) => s.name));
+    log.info('antigravity: attaching MCP servers', {
+      sessionId: opts.sessionId,
+      count: mcpServers.length,
+      names: mcpServers.map((s) => s.name),
+    });
     const hasHttpMcpServers = mcpServers.some(isHttpMcpServer);
 
     const spawnEnv: NodeJS.ProcessEnv = { ...process.env, ...authEnv };
@@ -1060,7 +1115,11 @@ export class AntigravityAgent extends BaseAgent {
       initResult = await client.initialize();
       await client.authenticate(authMethodId);
 
-      const appendedPrompt = assembleAppendedSystemPrompt(this.deps, opts);
+      const appendedPrompt = assembleAppendedSystemPrompt(
+        this.deps,
+        opts,
+        registeredMcpServerNames,
+      );
       const sessionMeta = buildAntigravitySessionMeta(initResult, appendedPrompt);
 
       if (opts.resumeSessionId) {
