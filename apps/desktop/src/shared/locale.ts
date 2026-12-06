@@ -1,5 +1,5 @@
 /** UI-supported concrete locales. */
-export const SUPPORTED_LOCALES = ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'es', 'fr', 'de', 'pt-PT', 'pt-BR', 'zh-Hant-x-lzh', 'zh-Hans-x-lzh'] as const;
+export const SUPPORTED_LOCALES = ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'es', 'fr', 'de', 'pt-PT', 'pt-BR', 'id', 'zh-Hant-x-lzh', 'zh-Hans-x-lzh'] as const;
 export type SupportedLocale = (typeof SUPPORTED_LOCALES)[number];
 
 /**
@@ -24,6 +24,12 @@ export function modernLocaleOf(locale: SupportedLocale): SupportedLocale {
 
 /** User-facing locale preference. 'system' is resolved by the host process. */
 export type LocalePreference = SupportedLocale | 'system';
+
+export const LOCALE_STORAGE_KEY = 'language';
+
+export function isLocalePreference(value: unknown): value is LocalePreference {
+  return value === 'system' || (typeof value === 'string' && (SUPPORTED_LOCALES as readonly string[]).includes(value));
+}
 
 export const DEFAULT_LOCALE: SupportedLocale = 'en';
 

@@ -9,9 +9,9 @@
  * footer(13/18 400 textSecondary,iOS Section footer / Android 列表辅助文字惯例),
  * 所以行组件不再提供 hint / detail;一组需要多段说明时拆成多个分组(2026-10-19 用户定稿)。
  */
-import { Children, isValidElement, type ReactNode } from 'react';
+import { Children, createContext, isValidElement, useContext, type ReactNode } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
-import { ChevronDown, ChevronRight } from 'lucide-react-native';
+import { ChevronDown, ChevronRight, ChevronUp } from 'lucide-react-native';
 import { Text } from '@/components/AppText';
 import { mobileInteractionStyles } from '@/components/mobileInteractionStyles';
 import { NativeSwitch } from '@/platform/chrome';
@@ -21,8 +21,17 @@ import { fontWeight, iconSize, iconStroke, lineHeight, radius, spacing, typeScal
 import { DisclosureItem } from './listDisclosureTransition';
 
 export const useSettingsRowStyles = () => useThemedStyles(makeSettingsRowStyles);
+export const SettingsCardFill = createContext<string | undefined>(undefined);
 
 export type SettingsGroupMessage = { text: string; testID?: string } | null | undefined | false;
+
+export type SettingsGroupFooterAction = {
+  accessibilityLabel: string;
+  accessibilityRole?: 'button' | 'link';
+  label: string;
+  onPress(): void;
+  testID?: string;
+};
 
 /**
  * iOS 风格分组:组标题在外侧 gutter,组内一块统一卡片,行间用 inset 分隔线。
@@ -32,6 +41,7 @@ export type SettingsGroupMessage = { text: string; testID?: string } | null | un
 export function SettingsGroup({
   children,
   footer,
+  footerAction,
   footerTestID,
   messages,
   testID,
@@ -40,6 +50,7 @@ export function SettingsGroup({
 }: {
   children: ReactNode;
   footer?: string | null;
+  footerAction?: SettingsGroupFooterAction | null;
   footerTestID?: string;
   messages?: ReadonlyArray<SettingsGroupMessage>;
   testID?: string;
@@ -47,6 +58,7 @@ export function SettingsGroup({
   titleAccessory?: ReactNode;
 }) {
   const styles = useSettingsRowStyles();
+  const cardFill = useContext(SettingsCardFill);
   // Children.toArray 会丢弃 null/false 并给每个 child 赋稳定 key(沿用元素自身 key),
   // 比 key={index} 更稳:后续插入/重排行时不会让无关行 remount。
   const rows = Children.toArray(children);
@@ -61,7 +73,7 @@ export function SettingsGroup({
         </View>
       ) : null}
       {rows.length > 0 ? (
-        <DisclosureItem style={styles.card}>
+        <DisclosureItem style={[styles.card, cardFill && { backgroundColor: cardFill }]}>
           {rows.map((row, index) => (
             <DisclosureItem exit key={isValidElement(row) && row.key != null ? row.key : index}>
               {index > 0 ? <View style={styles.divider} /> : null}
@@ -71,7 +83,12 @@ export function SettingsGroup({
         </DisclosureItem>
       ) : null}
       {rows.length > 0 ? (
-        <SettingsGroupFooter footer={footer} messages={messages} testID={footerTestID} />
+        <SettingsGroupFooter
+          footer={footer}
+          footerAction={footerAction}
+          messages={messages}
+          testID={footerTestID}
+        />
       ) : null}
     </DisclosureItem>
   );
@@ -79,16 +96,18 @@ export function SettingsGroup({
 
 function SettingsGroupFooter({
   footer,
+  footerAction,
   messages,
   testID,
 }: {
   footer?: string | null;
+  footerAction?: SettingsGroupFooterAction | null;
   messages?: ReadonlyArray<SettingsGroupMessage>;
   testID?: string;
 }) {
   const styles = useSettingsRowStyles();
   const lines = messages?.filter((message): message is { text: string; testID?: string } => Boolean(message)) ?? [];
-  if (!footer && lines.length === 0) return null;
+  if (!footer && lines.length === 0 && !footerAction) return null;
   return (
     <View style={styles.groupFooterStack}>
       {footer ? <Text style={styles.groupFooter} testID={testID}>{footer}</Text> : null}
@@ -97,6 +116,18 @@ function SettingsGroupFooter({
           {message.text}
         </Text>
       ))}
+      {footerAction ? (
+        <Pressable
+          accessibilityLabel={footerAction.accessibilityLabel}
+          accessibilityRole={footerAction.accessibilityRole ?? 'link'}
+          hitSlop={{ top: 6, bottom: 8, left: 4, right: 8 }}
+          onPress={footerAction.onPress}
+          style={({ pressed }) => [styles.groupFooterActionRow, pressed && styles.pressed]}
+          testID={footerAction.testID}
+        >
+          <Text style={styles.groupFooterAction}>{footerAction.label}</Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }
@@ -117,6 +148,7 @@ export function ChoicePickerRow({
 }) {
   const styles = useSettingsRowStyles();
   const { colors } = useTheme();
+  const Chevron = expanded ? ChevronUp : ChevronDown;
   return (
     <Pressable
       accessibilityLabel={`${label}: ${value}`}
@@ -129,7 +161,7 @@ export function ChoicePickerRow({
       <View style={styles.rowLine}>
         <Text style={styles.rowLabel}>{label}</Text>
         <Text style={styles.rowValue} numberOfLines={1}>{value}</Text>
-        <ChevronDown color={colors.textTertiary} size={iconSize.lg} strokeWidth={iconStroke.regular} />
+        <Chevron color={colors.textTertiary} size={iconSize.lg} strokeWidth={iconStroke.regular} />
       </View>
     </Pressable>
   );
@@ -258,6 +290,16 @@ const makeSettingsRowStyles = (colors: ThemeColors) => StyleSheet.create({
     fontSize: typeScale.footnote,
     lineHeight: lineHeight.caption,
     paddingHorizontal: spacing.md,
+  },
+  groupFooterActionRow: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: spacing.md,
+  },
+  groupFooterAction: {
+    color: colors.textTertiary,
+    fontSize: typeScale.footnote,
+    fontWeight: fontWeight.regular,
+    lineHeight: lineHeight.caption,
   },
   card: {
     backgroundColor: colors.surfaceElevated,

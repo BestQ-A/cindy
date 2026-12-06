@@ -9,11 +9,6 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import type { CatalogModel } from '@cindy/model-providers';
-import {
-  applyExistingModelLocalPatch,
-  sanitizeModelCatalogOverrides,
-} from '../model-plane/localCatalogOverrides.js';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-catalog-overrides-test-'));
 const owner = { current: 'owner-a', generation: 1 };
@@ -48,6 +43,23 @@ function writeOwnerFile(value: unknown): string {
 }
 
 describe('model-catalog-override-store', () => {
+  // #11023, unit with isolated filesystem: the launch override must survive a
+  // cold owner read and an unrelated settings write, unlike temporary models.json.
+  it('retains an explicit Pi store capability when another setting is saved', async () => {
+    owner.current = 'owner-pi-store';
+    const key = 'custom-connection:gemini-4-hydrogen';
+    const file = writeOwnerFile({ version: 1, patches: {
+      [key]: { perAgent: { pi: { supportsStore: false, maxToolCallIdLength: 64 } } },
+    } });
+    expect(readModelCatalogOverrides().patches[key]?.perAgent?.pi?.supportsStore).toBe(false);
+    await writeModelImageInputOverride([{ providerId: 'custom-connection', modelId: 'gemini-4-hydrogen', agent: 'pi' }], true, async () => {});
+    owner.current = 'owner-pi-store-other';
+    expect(readModelCatalogOverrides().patches).toEqual({});
+    owner.current = 'owner-pi-store';
+    expect(readModelCatalogOverrides().patches[key]?.perAgent?.pi).toEqual({ supportsStore: false, maxToolCallIdLength: 64, supportsImageInput: true });
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).patches[key].perAgent.pi.supportsStore).toBe(false);
+  });
+
   it('读取显式 v1 文件', () => {
     owner.current = 'owner-valid';
     writeOwnerFile({ version: 1, patches: { 'openai:gpt-6': patchEntry } });
@@ -166,6 +178,20 @@ describe('image input edits', () => {
     await expect(writeModelImageInputOverride([target], true, refresh)).rejects.toThrow();
     expect(fs.readFileSync(file, 'utf8')).toBe(original);
   });
+  it('preserves the original refresh error when a profile hold forbids rollback', async () => {
+    owner.current = 'image-held';
+    const refreshError = new Error('refresh failed');
+    let held = false;
+    const refreshWhileAcquiringHold = vi.fn(async () => {
+      held = true;
+      throw refreshError;
+    });
+    await expect(writeModelImageInputOverride([target], true, refreshWhileAcquiringHold, {
+      assertWritable: () => { if (held) throw new Error('profile held'); },
+    })).rejects.toBe(refreshError);
+    expect(readModelImageInputOverride(target)).toBe(true);
+    expect(refreshWhileAcquiringHold).toHaveBeenCalledTimes(1);
+  });
 });
 
 // Unit, new-computer setup (docs/product-rules/new-device-setup-migration.md): this store's own merge
@@ -178,44 +204,5 @@ describe('new-computer setup', () => {
     const additions = { 'xai:xai/local-b': { agents: ['codex'], base: { name: 'B', contextWindow: 1_000, efforts: [], defaultEffort: null } } };
     await expect(modelCatalogOverridePortableSettings.applyPatch(() => ({ additions }))).resolves.toBe(true);
     expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toMatchObject({ additions, patches: { 'openai:gpt-6': patchEntry } });
-  });
-});
-
-describe('antigravity local overrides support', () => {
-  it('accepts antigravity in agents/perAgent patches and applies them via applyExistingModelLocalPatch', () => {
-    const raw = {
-      version: 1,
-      patches: {
-        'antigravity:gemini-pro-orchestrator-neon': {
-          agents: ['antigravity'],
-          perAgent: { antigravity: { contextWindow: 1_048_576 } },
-        },
-      },
-    };
-    const sanitized = sanitizeModelCatalogOverrides(raw);
-    expect(sanitized.invalid).toEqual([]);
-    expect(sanitized.overrides.patches['antigravity:gemini-pro-orchestrator-neon']).toEqual(
-      raw.patches['antigravity:gemini-pro-orchestrator-neon'],
-    );
-    const baseModel: CatalogModel = {
-      id: 'gemini-pro-orchestrator-neon',
-      name: 'Orchestrator (Neon)',
-      group: 'google',
-      sortOrder: 0,
-      contextWindow: 200_000,
-      efforts: [],
-      defaultEffort: null,
-      supportsImageInput: true,
-      status: 'active',
-      defaultEnabled: true,
-    };
-    const patched = applyExistingModelLocalPatch(
-      'antigravity',
-      'antigravity',
-      baseModel,
-      sanitized.overrides,
-    );
-    expect(patched.contextWindow).toBe(1_048_576);
-    expect(patched.contextWindowVerified).toBe(true);
   });
 });

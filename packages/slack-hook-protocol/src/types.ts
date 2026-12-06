@@ -1,3 +1,4 @@
+import type { FeishuCardRequest, FeishuCardResult, FeishuCardSubmission, FeishuCardReceipt } from './feishuCards';
 /**
  * slack-hook-protocol/types.ts
  * ---------------------------------------------------------------------------
@@ -238,6 +239,10 @@ export const HOOK_MESSAGE_TYPES = [
   'query.response',
   'task.cancel',
   'session.archive',
+  'feishu.card.request',
+  'feishu.card.result',
+  'feishu.card.submit',
+  'feishu.card.receipt',
   'interaction.request',
   'interaction.decision',
   'interaction.cancel',
@@ -409,6 +414,9 @@ export interface ThreadContextEntry {
   text: string;
   /** 该条目是否为 bot 自身的回复(渲染时可视觉区分)。 */
   isBot?: boolean;
+  /** 共享官方 Bot 消息的归属用户平台标识与可读显示名(可选, 向后兼容; 仅 isBot=true 时使用)。 */
+  ownerPrincipalId?: string;
+  ownerName?: string;
 }
 
 /**
@@ -862,7 +870,7 @@ export interface BindStatePayload {
  * capability — an old peer that does not know the new id never negotiates it,
  * and its parse rejects stray frames without dropping the connection.
  */
-export const HOOK_PROVIDERS = ['slack', 'telegram', 'x', 'feishu'] as const;
+export const HOOK_PROVIDERS = ['slack', 'telegram', 'x', 'feishu', 'discord'] as const;
 export type HookProvider = (typeof HOOK_PROVIDERS)[number];
 
 /**
@@ -1029,6 +1037,10 @@ export interface QueryRequestPayload {
  * group 是目录分组 id(如 'gpt' / 'gpt-budget'): 骨折版与官方版 displayName
  * 故意同名、仅靠分组区分, server 渲染下拉时据此加区分后缀, 否则出现两个
  * 一模一样的 "GPT-5.5"(线上实撞)。可选 —— 旧桌面端不发, server 视为无分组。
+ * provider 是提供这个模型的供应商的展示名(如 'Cindy AI' / 'OpenRouter'): 不同供应商
+ * 会提供同名模型, server 渲染选择卡时把它写在模型名前面。只用于展示, 不参与选择 ——
+ * 选中后回传的仍只有模型 id, 由桌面端按自己的规则决定走哪家。可选 —— 旧桌面端不发,
+ * server 只显示模型名。
  */
 export interface QueryModelEntry {
   id: string;
@@ -1036,6 +1048,7 @@ export interface QueryModelEntry {
   efforts: string[];
   defaultEffort: string | null;
   group?: string | null;
+  provider?: string | null;
 }
 
 /**
@@ -1451,6 +1464,12 @@ export const HOOK_FEATURE_PROVIDER_X = 'provider:x';
 
 /** Server capability announcing that its provider registry enables Feishu / Lark. */
 export const HOOK_FEATURE_PROVIDER_FEISHU = 'provider:feishu';
+
+/**
+ * Server capability announcing the official Discord bot. Hosted by
+ * telegram-hook-server on its own WebSocket path; old peers never negotiate it.
+ */
+export const HOOK_FEATURE_PROVIDER_DISCORD = 'provider:discord';
 
 /**
  * server 支持 hello.lifecycleAnnouncement 与 lifecycle.preference,可由
@@ -1957,6 +1976,12 @@ export interface GroupMessageAuthor {
   id?: string;
   /** Telegram @handle(不含 @ 前缀, [A-Za-z0-9_]{1,32}); 拿不到时省略。 */
   username?: string;
+  /**
+   * 共享官方 Bot 回流消息的归属用户平台标识(与 recipient.principalId 同一 id 空间)与
+   * 可读显示名(可选, 向后兼容; 老服务端缺省时桌面端从 author.name 兼容读取)。
+   */
+  ownerPrincipalId?: string;
+  ownerName?: string;
 }
 
 /** server 针对单个 desktop 扇出 group.message 时的权威接收方绑定。 */
@@ -2128,6 +2153,10 @@ export type HookMessage =
   | HookQueryResponseMessage
   | HookTaskCancelMessage
   | HookSessionArchiveMessage
+  | HookEnvelope<'feishu.card.request', FeishuCardRequest>
+  | HookEnvelope<'feishu.card.result', FeishuCardResult>
+  | HookEnvelope<'feishu.card.submit', FeishuCardSubmission>
+  | HookEnvelope<'feishu.card.receipt', FeishuCardReceipt>
   | HookInteractionRequestMessage
   | HookInteractionDecisionMessage
   | HookInteractionCancelMessage

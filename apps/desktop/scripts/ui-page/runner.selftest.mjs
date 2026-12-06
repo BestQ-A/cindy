@@ -3,15 +3,15 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { setImmediate as nextTurn } from 'node:timers/promises';
+import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import { _electron } from 'playwright-core';
-import { runPlan } from './run.mjs';
+import { chunkOverviewRows, overviewHtml, runPlan, sweepScratch } from './run.mjs';
 import { adhocPage } from './registry.mjs';
 import { parseOptions, variantsFor } from './options.mjs';
 import { scanPage, buildPage, inputsChanged } from './build.mjs';
@@ -601,6 +601,102 @@ test(
   },
 );
 
+// Old previews have no owner identity; age alone cannot prove that their files are unused.
+// Integration tier: sweepScratch must preserve an old legacy directory and a live runner.
+test('scratch sweep preserves legacy previews and live runners', async () => {
+  const tmp = await mkdtemp(path.join(dir, 'scratch-sweep-'));
+  const legacy = path.join(tmp, 'cindy-ui-check-AbCdEf');
+  const live = path.join(tmp, `cindy-ui-check-${process.pid}-AbCdEf`);
+  for (const folder of [legacy, live]) {
+    await mkdir(folder);
+    await writeFile(path.join(folder, 'preview.html'), 'still open');
+    const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    await utimes(folder, old, old);
+  }
+  await sweepScratch(tmp);
+  for (const folder of [legacy, live])
+    assert.equal(await readFile(path.join(folder, 'preview.html'), 'utf8'), 'still open');
+});
+
+// A runner killed outright (stopped task, tool timeout) runs no cleanup at all. Its hidden
+// Electron window used to stay for days and its scratch folder was never removed.
+test(
+  'a runner killed outright leaves no Electron or scratch folder behind',
+  { skip: process.platform === 'win32' && 'finds the runtime with pgrep' },
+  async (t) => {
+    const file = await entry('killed', `export {};\n`);
+    const child = spawn(process.execPath, [cli, '--entry', file, '--timeout', '60000'], {
+      env: { ...process.env, NODE_DEBUG: '', CINDY_UI_PROGRESS: '1' },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    const exited = new Promise((resolve) => child.on('exit', resolve));
+    const electron = new Set();
+    const ownedElectron = () => {
+      try {
+        const args = ['-P', String(child.pid), '-f', 'ui-page/electron.cjs'];
+        return execFileSync('pgrep', args, { encoding: 'utf8' })
+          .trim()
+          .split('\n')
+          .map(Number);
+      } catch (error) {
+        if (error.status === 1) return [];
+        throw error;
+      }
+    };
+    // Cleanup is independent of the watchdog and sweep under test, even on a failed assertion.
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        for (const pid of ownedElectron()) electron.add(pid);
+        child.kill('SIGKILL');
+      }
+      await exited;
+      for (const pid of electron) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch (error) {
+          if (error.code !== 'ESRCH') throw error;
+        }
+      }
+      // Wait for process exit before removing its profile, without the production watchdog.
+      const deadline = Date.now() + 5000;
+      while ([...electron].some(alive) && Date.now() < deadline) await delay(50);
+      for (const name of await readdir(os.tmpdir()))
+        if (name.startsWith(`cindy-ui-check-${child.pid}-`))
+          await rm(path.join(os.tmpdir(), name), { recursive: true, force: true, maxRetries: 3 });
+    });
+    const alive = (pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        return error.code !== 'ESRCH';
+      }
+    };
+    let stderr = '';
+    await new Promise((resolve, reject) => {
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk;
+        if (/^UI_VARIANT /m.test(stderr)) resolve();
+      });
+      child.on('exit', () => reject(new Error(`runner ended before its variant ran:\n${stderr}`)));
+    });
+    for (const pid of ownedElectron()) electron.add(pid);
+    assert.ok(electron.size, 'the runner owns an Electron process');
+    const tmp = os.tmpdir();
+    const scratch = (await readdir(tmp))
+      .filter((name) => name.startsWith(`cindy-ui-check-${child.pid}-`))
+      .map((name) => path.join(tmp, name));
+    assert.equal(scratch.length, 1, 'the scratch folder names its runner');
+    child.kill('SIGKILL');
+    await exited;
+    const deadline = Date.now() + 10000;
+    while ([...electron].some(alive) && Date.now() < deadline) await delay(200);
+    assert.deepEqual([...electron].filter(alive), [], 'Electron quits once its runner is gone');
+    await sweepScratch();
+    assert.equal(existsSync(scratch[0]), false, "the next run removes the dead runner's scratch");
+  },
+);
+
 // UI integration tier: Kimi's quota warning uses the existing accessible-only
 // label. The audit must distinguish it from an actually clipped visible label.
 test('clipping audit ignores accessible-only text but retains visible clipping warnings', async () => {
@@ -614,4 +710,103 @@ test('clipping audit ignores accessible-only text but retains visible clipping w
   const warnings = report.variants.flatMap(variant => variant.warnings);
   assert.ok(warnings.some(warning => warning.includes('Visible quota warning clipped')));
   assert.ok(!warnings.some(warning => warning.includes('Accessible quota warning')));
+});
+
+test('button audit warns on overflowing or wrapped fixed-height buttons and passes truncated ones', async () => {
+  const file = await entry('button-overflow-audit', `mountPage({render:()=> <main style={{width:140}}>
+    <button type="button" className="cindy-button inline-flex h-9 w-full items-center justify-center whitespace-nowrap rounded-full px-6 text-13">
+      Import from local apps overflowing
+    </button>
+    <button type="button" className="cindy-button inline-flex h-9 w-full min-w-0 items-center justify-center whitespace-nowrap rounded-full px-3 text-13" title="Import from local apps truncated">
+      <span className="min-w-0 truncate">Import from local apps truncated</span>
+    </button>
+    <button type="button" className="cindy-button inline-flex h-9 w-full items-center justify-center whitespace-normal rounded-full px-3 text-13">
+      Wrapped fixed-height button label
+    </button>
+    <button type="button" className="cindy-button inline-flex h-auto min-h-9 w-full items-center justify-center whitespace-normal rounded-full px-3 py-1.5 text-13">
+      Adaptive multiline button label that grows vertically
+    </button>
+  </main>});`);
+  const result = await run(['--entry', file, '--json']);
+  assert.equal(result.code, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  const warnings = report.variants.flatMap(variant => variant.warnings);
+  assert.ok(warnings.some(warning => warning.includes('button overflow-x') && warning.includes('Import from local apps overflowing')));
+  assert.ok(!warnings.some(warning => warning.includes('Import from local apps truncated')));
+  assert.ok(warnings.some(warning => warning.includes('button ') && warning.includes('wrapped') && warning.includes('Wrapped fixed-height button label')));
+  assert.ok(!warnings.some(warning => warning.includes('Adaptive multiline button label')));
+});
+
+// UI integration tier: multi-stage `--compare` overviews previously flattened all stages
+// into one 6–9 column strip with a hardcoded 440px img height and 1x scale, making text
+// unreadable. Verify 2-column before/after pairs, natural aspect ratio, visual-row paging,
+// and real 2x Retina PNG output through the CLI.
+test('overview layout keeps 2-column before/after pairs, natural height, and visual-row paging', () => {
+  const makeCompareRow = (index) => ({
+    title: `providers · case-${index}`,
+    subtitle: 'light · en · 1280×760',
+    status: 'passed',
+    warnings: 0,
+    compare: true,
+    viewportWidth: 1280,
+    pairs: [
+      [
+        { src: `v${index}/before/initial.png`, label: 'initial · origin/main' },
+        { src: `v${index}/initial.png`, label: 'initial · now' },
+      ],
+      [
+        { src: `v${index}/before/final.png`, label: 'final · origin/main' },
+        { src: `v${index}/final.png`, label: 'final · now' },
+      ],
+      [{ src: `v${index}/new-only.png`, label: 'new-only · now' }],
+    ],
+  });
+  const rows = Array.from({ length: 6 }, (_, index) => makeCompareRow(index));
+  const chunks = chunkOverviewRows(rows);
+  assert.deepEqual(
+    chunks.map((chunk) => chunk.length),
+    [2, 2, 2],
+    '6 variants × 3 compare pairs split into 3 sheets of 6 visual rows each',
+  );
+  const html = overviewHtml(chunks[0]);
+  assert.match(html, /\.pair\{display:grid;grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
+  assert.doesNotMatch(html, /height:440px/);
+  assert.match(html, /height:auto/);
+  assert.match(html, /<div class="pair"><figure class="empty" aria-hidden="true"><\/figure><figure><figcaption>new-only · now<\/figcaption>/);
+});
+
+test('overview pages split a single long variant without losing its title, order, or columns', () => {
+  for (const { compare, viewportWidth, columns, pairsPerPage } of [
+    { compare: true, viewportWidth: 760, columns: 2, pairsPerPage: 6 },
+    { compare: false, viewportWidth: 1280, columns: 2, pairsPerPage: 12 },
+    { compare: false, viewportWidth: 760, columns: 3, pairsPerPage: 18 },
+  ]) {
+    const pairs = Array.from({ length: pairsPerPage + 1 }, (_, index) => [
+      ...(compare && index < pairsPerPage ? [{ src: 'before/step-' + index + '.png', label: 'before ' + index }] : []),
+      { src: 'step-' + index + '.png', label: 'now ' + index },
+    ]);
+    const row = { title: 'chat-bidi · lists', compare, viewportWidth, pairs };
+    const pages = chunkOverviewRows([row]);
+    assert.deepEqual(pages.map(([part]) => part.pairs), [pairs.slice(0, pairsPerPage), pairs.slice(pairsPerPage)]);
+    const continuation = overviewHtml(pages[1]);
+    assert.match(continuation, /chat-bidi · lists/);
+    if (compare) {
+      assert.ok(continuation.includes('<div class="pair"><figure class="empty" aria-hidden="true"></figure><figure>'));
+    } else {
+      assert.ok(continuation.includes('grid-template-columns:repeat(' + columns + ',minmax(0,1fr))'));
+    }
+  }
+});
+
+test('overview.png renders at 2x Retina width without giant vertical whitespace', async () => {
+  const file = await entry('overview-retina', `mountPage({render:()=> <main className="p-6 text-14">Readable overview check</main>});`);
+  const result = await run(['--entry', file, '--viewport', '1280x760', '--json']);
+  assert.equal(result.code, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.ok(report.overview && existsSync(report.overview));
+  const png = await readFile(report.overview);
+  const width = png.readUInt32BE(16);
+  const height = png.readUInt32BE(20);
+  assert.equal(width, 3200, '1600px overview viewport renders at 2x device scale');
+  assert.ok(height > 800 && height < 2000, `expected compact natural height at 2x, got ${height}`);
 });

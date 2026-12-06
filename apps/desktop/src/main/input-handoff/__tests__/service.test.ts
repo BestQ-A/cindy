@@ -8,6 +8,7 @@ import {
 import { INPUT_HANDOFF_MAX_PER_TASK, InputHandoffService, buildInputHandoffContinuation, type InputHandoffServiceDeps } from '../service.js';
 import { readInputHandoffSetting } from '../botPolicy.js';
 import { fakeDesktop, type FakeStage } from './fakeDesktop.js';
+import type { HostWakeRoute } from '../../maker-ipc/channelTurnSignal.js';
 
 const services: InputHandoffService[] = [];
 afterEach(() => services.splice(0).forEach((s) => s.cleanupAll()));
@@ -16,7 +17,9 @@ function harness(start?: FakeStage, qrFromPicture?: InputHandoffServiceDeps['qrF
   const desktop = fakeDesktop({ start });
   const snapshots: InputHandoffSnapshot[] = [];
   const continued: string[] = [];
+  const continuedRoutes: Array<HostWakeRoute | undefined> = [];
   const notified: InputHandoffSnapshot[] = [];
+  let routeNow: HostWakeRoute | undefined;
   let clock = 0;
   const service = new InputHandoffService({
     broadcast: (_channel, payload) => {
@@ -26,8 +29,10 @@ function harness(start?: FakeStage, qrFromPicture?: InputHandoffServiceDeps['qrF
     createDriver: () => desktop.driver,
     hostPid: 1,
     remoteInputAvailable: () => true,
-    continueAgent: async (_session, _request, message) => {
+    captureWakeRoute: () => routeNow,
+    continueAgent: async (_session, _request, message, route) => {
       continued.push(message);
+      continuedRoutes.push(route);
     },
     notifyOwner: (_session, snapshot) => notified.push(snapshot),
     describeDevice: (deviceId) => (deviceId === 'phone-1' ? { name: 'Synthetic Phone', platform: 'mobile' } : {}),
@@ -37,7 +42,8 @@ function harness(start?: FakeStage, qrFromPicture?: InputHandoffServiceDeps['qrF
   });
   services.push(service);
   const latest = () => snapshots[snapshots.length - 1];
-  return { desktop, service, snapshots, latest, continued, notified, advance: (ms: number) => { clock += ms; } };
+  return { desktop, service, snapshots, latest, continued, continuedRoutes, notified,
+    advance: (ms: number) => { clock += ms; }, routeNow: (route: HostWakeRoute | undefined) => { routeNow = route; } };
 }
 
 async function startReady(h: ReturnType<typeof harness>, sessionId = 'task') {
@@ -147,6 +153,52 @@ describe('代输入 requests the agent makes', () => {
     expect(problem?.errorCode ?? null).toBe(errorCode);
     if (errorCode === 'TARGET_NOT_FOUND') expect(problem!.message).toContain('Example, Google Chrome');
     if (errorCode === 'TARGET_IS_CINDY') expect(problem!.message).toContain('request_input_handoff');
+  });
+
+  // #12506 review: during partial authorization the target's AXWindows read fails.
+  // The request preflight must report the denial even though it cannot read the title (unit).
+  it('reports a named target whose windows are inaccessible instead of suggesting another window', async () => {
+    const h = harness();
+    const list = await h.desktop.driver.windows();
+    h.desktop.driver.windows = async () => ({
+      ...list,
+      apps: list.apps.map((app) => app.pid === 10 ? { ...app, windows: [], controlDenied: true } : app),
+    });
+    expect(await h.service.checkTarget({ app: 'com.example.app', windowTitle: 'Sign in' }))
+      .toMatchObject({ errorCode: 'TARGET_PERMISSION_DENIED', message: expect.stringContaining('System & App Protection Override') });
+    expect(await h.service.checkTarget({ pid: 10, app: 'Google Chrome' }))
+      .toMatchObject({ errorCode: 'TARGET_PERMISSION_DENIED' });
+
+    // The grant can change after preflight. The session must fail without presenting
+    // a window or notifying the owner, even when it starts with a denied target.
+    expect(h.service.start({ sessionId: 'task', purpose: 'Sign in', target: { pid: 10 } }).ok).toBe(true);
+    await vi.waitFor(() => expect(h.continued[0]).toContain('failure=permission'));
+    expect(h.snapshots).toEqual([]);
+    expect(h.notified).toEqual([]);
+  });
+
+  // 2026-11-21 teammate review: a locked computer answered with a pending receipt and
+  // only later ended as screen_locked, each try counting against the hourly limit.
+  // #12017 review: only an explicit `locked` from the preflight counts; it gives the same
+  // guidance as a card that locks later, and a screenshot QR handoff is not checked at all.
+  it('reports a screen that is already locked when the agent asks', async () => {
+    const h = harness(undefined, async () => ({ text: 'https://passport.feishu.cn/qr/abc', jpeg: Buffer.from('jpeg'), width: 8, height: 8 }));
+    h.desktop.driver.windows = async () => { throw new Error('locked'); };
+    const problem = await h.service.checkTarget({ app: 'Example' });
+    expect(problem?.errorCode).toBe('SCREEN_LOCKED');
+    expect(problem!.message).toContain('Cindy\'s remote desktop');
+    expect(buildInputHandoffContinuation({ status: 'failed', reason: 'failure', steps: 0, failure: 'screen_locked' }))
+      .toContain(problem!.message);
+    expect(h.snapshots).toEqual([]);
+    expect(h.notified).toEqual([]);
+    expect((await h.service.startImageQr({ sessionId: 'task', purpose: 'Scan to sign in', image: Buffer.from('png') })).ok).toBe(true);
+    // Without Accessibility the preflight reads no window, so it cannot know.
+    h.desktop.driver.permission = async () => 'missing';
+    expect(await h.service.checkTarget({ app: 'Example' })).toBeNull();
+    // Any other failure to list windows is no evidence of a lock: the session decides.
+    h.desktop.driver.permission = async () => 'granted';
+    h.desktop.driver.windows = async () => { throw new Error('unavailable'); };
+    expect(await h.service.checkTarget({ app: 'Example' })).toBeNull();
   });
 
   it('closes a waiting card when the owner writes in the task, without a second turn, and tells the agent once', async () => {
@@ -310,10 +362,31 @@ describe('代输入 requests the agent makes', () => {
 });
 
 describe('代输入 continuation for the agent', () => {
+  // Regression (2026-12-05, official Telegram): the result answers where the turn that asked was
+  // answered, so the route is the one current as the agent asks, not when the owner finishes.
+  // Production entry: InputHandoffService start → done; minimal input: another route by then. Unit.
+  it('continues along the route captured when the agent asked', async () => {
+    const h = harness();
+    const asked = { sessionId: 'task' } as unknown as HostWakeRoute;
+    h.routeNow(asked);
+    const requestId = await startReady(h);
+    h.routeNow(undefined);
+    const step = h.latest();
+    const email = step.controls.find((c) => c.kind === 'text')!;
+    await h.service.submit(requestId, { expectedRevision: step.revision, values: { [email.id]: 'owner@example.test' }, action: { kind: 'submit' } });
+    await vi.waitFor(() => expect(h.latest().stepNumber).toBe(2));
+    h.service.resolve(requestId, { kind: 'input_handoff', action: 'done', expectedRevision: h.latest().revision });
+    await vi.waitFor(() => expect(h.continuedRoutes).toEqual([asked]));
+  });
+
   it('asks the owner to unlock a locked computer instead of retrying on its own', () => {
     const text = buildInputHandoffContinuation({ status: 'failed', reason: 'failure', steps: 0, failure: 'screen_locked' });
     expect(text).toContain('failure=screen_locked');
-    expect(text).toContain('only after they say it is unlocked');
+    expect(text).toContain('only after they confirm it is unlocked');
+    // The owner is often away: say what still works from the phone.
+    expect(text).toContain('Cindy\'s remote desktop');
+    expect(text).toContain('not from the single-window view');
+    expect(text).toContain('sudo -A');
   });
 });
 

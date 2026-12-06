@@ -11,6 +11,7 @@ import { ChevronDown, Download, FileUp } from 'lucide-react';
 import type { ProviderImportPreview } from '../../../shared/providerImport';
 import { PROVIDER_IMPORT_EXAMPLE_JSON, PROVIDER_IMPORT_BATCH_EXAMPLE_JSON } from '../../../shared/providerImportExample';
 import { OAuthBrowserLink, OAuthDeviceCodeCard } from './OAuthDeviceCodeCard';
+import { Z_INDEX_LAYERS } from '@/styles/generated/token-mappings';
 
 interface ProviderImportDialogProps {
   importId: string;
@@ -63,10 +64,11 @@ export function ProviderImportFileButton({ onImported }: { onImported: (id: stri
 
   return (
     <>
-      <Button type="button" variant="secondary" size="lg" className="w-full"
+      <Button data-settings-search-action="Open the provider configuration file import dialog"
+        type="button" variant="secondary" size="lg" compact title={t('settings.providers.import.fromFile')} className="w-full min-w-0"
         onClick={() => { setShowFormat(false); setOpen(true); }}>
         <FileUp size={15} />
-        {t('settings.providers.import.fromFile')}
+        <span className="min-w-0 truncate">{t('settings.providers.import.fromFile')}</span>
       </Button>
       <ConfirmDialog
         open={open}
@@ -293,8 +295,9 @@ export function ProviderImportDialog({ importId, onClose, onDone }: ProviderImpo
         );
         onDone(result.providerId);
       }
-    } catch {
-      if (alive.current) toast.error(t('settings.providers.import.confirmFailed'));
+    } catch (error) {
+      if (alive.current && extractIpcError(error)?.code !== 'MUTATION_CANCELLED')
+        toast.error(t('settings.providers.import.confirmFailed'));
     } finally {
       savingRef.current = false;
       if (alive.current) setSaving(false);
@@ -383,9 +386,7 @@ export function ProviderImportDialog({ importId, onClose, onDone }: ProviderImpo
                       ? 'Claude Code'
                       : runtime.agent === 'codex'
                         ? 'Codex'
-                        : runtime.agent === 'antigravity'
-                          ? 'Antigravity'
-                          : 'Pi'}{' '}
+                        : 'Pi'}{' '}
                     · {runtime.protocol}
                   </div>
                   <div className="break-all text-[var(--text-secondary)]">{runtime.baseUrl}</div>
@@ -431,7 +432,7 @@ export function ProviderImportDialog({ importId, onClose, onDone }: ProviderImpo
       />
       <ConfirmDialog
         open={busyCount !== null}
-        zIndex={10002}
+        zIndex={Z_INDEX_LAYERS['modal-nested']}
         onOpenChange={(open) => {
           if (!open && !savingRef.current) setBusyCount(null);
         }}
@@ -535,7 +536,13 @@ export function ProviderImportBatchDialog({ importIds, onClose, onDone }: {
             patchRow(row.id, { status: result.modelsPending ? 'modelsPending' : 'saved', selected: false });
           } else patchRow(row.id, { status: 'manual', selected: false });
         } catch (error) {
-          if (alive.current) patchRow(row.id, { status: row.preview?.localSource && extractIpcError(error)?.code === 'PRECONDITION_FAILED' ? 'sourceChanged' : 'failed', ...(row.preview?.localSource && extractIpcError(error)?.code === 'PRECONDITION_FAILED' ? { selected: false } : {}) });
+          if (alive.current) {
+            const code = extractIpcError(error)?.code;
+            if (code === 'MUTATION_CANCELLED') patchRow(row.id, { status: 'ready', selected: false });
+            else if (row.preview?.localSource && code === 'PRECONDITION_FAILED')
+              patchRow(row.id, { status: 'sourceChanged', selected: false });
+            else patchRow(row.id, { status: 'failed' });
+          }
         } finally {
           if (!alive.current) void window.electronAPI.maker.cancelProviderImport(row.id).catch(() => undefined);
         }
@@ -584,7 +591,7 @@ export function ProviderImportBatchDialog({ importIds, onClose, onDone }: {
             {(row.preview.action === 'replace-key' || row.preview.action === 'update') && <p>{t('settings.providers.import.keyOnly')}</p>}
             {row.preview.kind === 'builtin' && <p>{t('settings.providers.import.keyIncluded')}</p>}
             {row.preview.runtimes.map(runtime => <div key={runtime.agent} className="break-words text-[var(--text-secondary)]">
-              <p>{runtime.agent === 'claude-code' ? 'Claude Code' : runtime.agent === 'codex' ? 'Codex' : runtime.agent === 'antigravity' ? 'Antigravity' : 'Pi'} · {runtime.protocol} · {runtime.willFetchModels ? t('settings.providers.import.fetchAfterConfirm') : t('settings.providers.import.modelCount', { count: runtime.modelCount })}</p>
+              <p>{runtime.agent === 'claude-code' ? 'Claude Code' : runtime.agent === 'codex' ? 'Codex' : 'Pi'} · {runtime.protocol} · {runtime.willFetchModels ? t('settings.providers.import.fetchAfterConfirm') : t('settings.providers.import.modelCount', { count: runtime.modelCount })}</p>
               <p className="break-all">{runtime.baseUrl}</p>
               {runtime.modelsUrl && <p className="break-all">{runtime.modelsUrl}</p>}
               {runtime.hasApiKey && <p>{t('settings.providers.import.keyIncluded')}</p>}

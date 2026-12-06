@@ -38,8 +38,8 @@ import { Tip } from '@/components/ui/tooltip';
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuFixedAnchor,
   DropdownMenuItem,
-  DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { registerMedia } from '@/lib/mediaPlaybackBus';
 import { useRemoteMediaUrl } from '@/hooks/useRemoteMediaUrl';
@@ -199,7 +199,7 @@ export function ChatAudioCard({ track, sessionId }: ChatAudioCardProps) {
     >
       {/* Cover (96×96 — 与 .pen 设计稿尺寸一致) */}
       <div
-        className="relative shrink-0 overflow-hidden rounded-[8px]"
+        className="relative shrink-0 overflow-hidden rounded-lg"
         style={{ width: 96, height: 96 }}
       >
         {track.coverUrl && !coverFailed ? (
@@ -285,7 +285,7 @@ export function ChatAudioCard({ track, sessionId }: ChatAudioCardProps) {
                 <Pause size={14} fill="currentColor" />
               ) : (
                 // 把 play 三角往右挪 1px 视觉居中(三角自身重心偏左)
-                <Play size={14} fill="currentColor" style={{ marginLeft: 1 }} />
+                <Play size={14} fill="currentColor" style={{ marginLeft: 'var(--space-px)' }} />
               )}
             </button>
           </Tip>
@@ -319,20 +319,7 @@ export function ChatAudioCard({ track, sessionId }: ChatAudioCardProps) {
             if (!open) setMenuPos(null);
           }}
         >
-          <DropdownMenuTrigger asChild>
-            <span
-              aria-hidden
-              data-fixed-menu-anchor
-              style={{
-                position: 'fixed',
-                left: menuPos?.x ?? 0,
-                top: menuPos?.y ?? 0,
-                width: 0,
-                height: 0,
-                pointerEvents: 'none',
-              }}
-            />
-          </DropdownMenuTrigger>
+          <DropdownMenuFixedAnchor x={menuPos?.x ?? 0} y={menuPos?.y ?? 0} />
           <DropdownMenuContent align="start" sideOffset={2}>
             <DropdownMenuItem onClick={handleRevealInFolder}>
               <FolderOpen className="mr-2 h-4 w-4" />

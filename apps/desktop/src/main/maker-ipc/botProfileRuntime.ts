@@ -1,4 +1,10 @@
-import { isChatOnlyGroupLane } from '../../shared/botGroupChat.js';
+import {
+  groupLaneGuestPolicy,
+  groupLaneUsesChatWorkspace,
+  isReadOnlyProjectGroupLane,
+  parseBotGroupIdFromRouteKey,
+} from '../../shared/botGroupChat.js';
+import type { GroupBotSettings } from '../../shared/groupBotSettings.js';
 import { buildTeammateGuide as buildBotCapabilityContextPrompt } from './teammateGuide.js';
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import { buildBotMemoryScopeKey, resolveMemoryScopeKey } from '@cindy/maker-core';
@@ -22,7 +28,7 @@ import {
   botSessionLinks,
   sessions,
 } from '../localDb/schema.js';
-import { clearBotAttention, noteBotAttention } from './botAttentionService.js';
+import { clearBotAttention, noteBotAttention } from './botAttentionServiceCore.js';
 import { createLogger } from '../logger.js';
 import { PROVIDER_NAME_TO_PLUGIN_ID } from '../maker-host/plugins/builtin-plugins.js';
 import { normalizeBotToolCapabilities } from '../../shared/botCapabilitySelection.js';
@@ -31,7 +37,9 @@ import { BOT_IM_CHANNELS_VENDOR_KEY, type BotImChannel } from '../../shared/botI
 import businessOwnershipPrompt from '../maker-host/business-ownership-prompt.md?raw';
 import { readBotProjectMode } from '../../shared/botProjectMode.js';
 import { botLearningTracker } from './botLearningTracker.js';
+import { unlinkedTeammateProjectMemoryDir } from './botProjectMemory.js';
 import { createProjectMemoryReceipts } from './botProjectLearning.js';
+import { joinSharedSkillPreparation } from '../skillhub/sharedSkillPreparation.js';
 
 const log = createLogger('maker-ipc:bot-profile-runtime');
 
@@ -61,8 +69,9 @@ interface BotToolsetCatalogItem {
   version?: string;
 }
 
-/** An owner-access group lane or its Thread lane (not a 分工, queue, AI reply or digest lane). */
-const OWNER_GROUP_LANE = /^group:[^:]+:access:owner:[1-9][0-9]*(?::thread:[^:]+)?$/;
+/** A group conversation lane with tools (owner or member access) or its Thread lane (not a 分工, queue, AI reply or digest lane). */
+const GROUP_CONVERSATION_LANE = /^group:[^:]+:access:(?:owner|tools):[1-9][0-9]*(?::mask:[^:]+|:policy:(?:ro|auto|full))?(?::thread:[^:]+)?$/;
+const GROUP_OWNER_LANE = /^group:[^:]+:access:owner:[1-9][0-9]*(?::|$)/;
 
 export interface BotProfileRuntimeSnapshot {
   snapshotId: string;
@@ -88,6 +97,9 @@ export interface BotProfileRuntimeSnapshot {
   memoryRefs: BotMemoryRuntimeRef[];
   /** True when the permanent canonical Chat must rebuild its live runtime. */
   runtimeEpochChanged: boolean;
+  /** True only when `runtimeEpochChanged` came from comparing against an
+   * applied/degraded snapshot. Without that baseline "unchanged" is unknown. */
+  runtimeEpochBaseline: boolean;
 }
 
 export interface BotMemoryRuntimeRef {
@@ -103,6 +115,11 @@ export type BotRuntimeFailureStage = 'prepare' | 'agent-start' | 'storage';
 
 export interface BotProfileRuntimeDeps {
   getUserName?: () => string | null | undefined;
+  /**
+   * Joins the shared Skill preparation before `listSkills`. The snapshot is frozen for the
+   * session and is taken before the Agent launch prepares; startup only warms it up.
+   */
+  prepareSharedSkills?: () => Promise<void>;
   listSkills?: (input: {
     agentKind: MakerSessionCreateOpts['agentKind'];
     workingDir: string;
@@ -123,8 +140,8 @@ export interface BotProfileRuntimeDeps {
   /**
    * 这个伙伴绑定了哪些平台的机器人(Telegram / 飞书), 来自 bot-im-connections 记录(不含凭证)。
    *
-   * 主人私聊进的是伙伴主任务, 它与桌面共用、不带专线的 `telegramChatId` / `feishuChatId`;
-   * 没有这份清单, 主任务上就挂不上 `cindy_telegram_bot` / `cindy_feishu_bot`, 主人在私聊里
+   * 本人私聊进的是伙伴主任务, 它与桌面共用、不带专线的 `telegramChatId` / `feishuChatId`;
+   * 没有这份清单, 主任务上就挂不上 `cindy_telegram_bot` / `cindy_feishu_bot`, 用户在私聊里
    * 让伙伴发投票 / 发文件时它只能说「没有这组工具」。远端会话同样适用: 出站走的是本机连接。
    */
   listBotImChannels?: (input: { botId: string }) => readonly BotImChannel[];
@@ -173,9 +190,15 @@ export interface BotProfileRuntimeDeps {
     homeDir: string;
     contentWritableDirs?: string[];
     systemPromptOverride: string;
+    /** Teammate's own `workspace/AGENTS.md` rules (bounded, symlink-safe) for non-workspace lanes. */
+    workspaceRules?: string;
+    /** Teammate's compact core memory (`MEMORY.md` or bounded topic summary), excluding USER.md. */
+    coreMemorySummary?: string;
   }>;
   /** Project mode: this computer's linked project directories (other computers' links are only references). */
   listLinkedProjectDirs?: (input: { botId: string }) => Promise<string[]>;
+  /** Host-local per-group × companion execution settings (system prompt, guest memory, project/permission overrides). */
+  readGroupBotSettings?: (input: { groupId: string; botId: string }) => GroupBotSettings | null;
 }
 
 function runtimeFailureMetadata(
@@ -194,6 +217,7 @@ function runtimeFailureMetadata(
 
 export async function markBotProfileRuntimeApplied(
   snapshot: BotProfileRuntimeSnapshot,
+  notify?: (botId: string) => void,
 ): Promise<boolean> {
   const appliedAt = Date.now();
   const transitioned = await getDbClient().tx<boolean>('bots.finishRuntime', {
@@ -215,7 +239,7 @@ export async function markBotProfileRuntimeApplied(
       }),
   });
   if (transitioned) {
-    await clearBotAttention({ botId: snapshot.botId, successfulAt: appliedAt }).catch((error) => {
+    await clearBotAttention({ botId: snapshot.botId, successfulAt: appliedAt }, notify).catch((error) => {
       log.warn('Bot runtime attention clear failed', {
         botId: snapshot.botId,
         error: error instanceof Error ? error.message : String(error),
@@ -228,6 +252,7 @@ export async function markBotProfileRuntimeApplied(
 export async function markBotProfileRuntimeFailed(
   snapshot: BotProfileRuntimeSnapshot,
   input: { stage: BotRuntimeFailureStage; error: unknown },
+  notify?: (botId: string) => void,
 ): Promise<boolean> {
   const failedAt = Date.now();
   const failure = runtimeFailureMetadata(input.stage, input.error);
@@ -251,7 +276,7 @@ export async function markBotProfileRuntimeFailed(
       botId: snapshot.botId,
       failure: input.error,
       observedAt: failedAt,
-    }).catch((error) => {
+    }, notify).catch((error) => {
       log.warn('Bot runtime attention update failed', {
         botId: snapshot.botId,
         error: error instanceof Error ? error.message : String(error),
@@ -521,7 +546,8 @@ export async function hydrateBotProfileRuntime(
   if (!row || !['canonical', 'delegation', 'group', 'channel', 'thread', 'routine'].includes(row.role)) return null;
   // A private-chat topic is the owner's own conversation, so it carries the main
   // Chat's owner-private abilities (cindy-bots-runtime.md「私聊话题」).
-  const ownerChat = row.role === 'canonical' || row.role === 'thread' || row.role === 'routine';
+  const privateChat = row.role === 'canonical' || row.role === 'thread';
+  const ownerChat = privateChat || row.role === 'routine';
   const [profile] = await db
     .select()
     .from(botProfiles)
@@ -539,16 +565,38 @@ export async function hydrateBotProfileRuntime(
     )
     .limit(1);
   if (!version) return null;
-  const chatOnly = row.role === 'group' && isChatOnlyGroupLane(row.routeKey);
-  const config = normalizeBotToolCapabilities(chatOnly ? {
+  const groupId = row.role === 'group' ? parseBotGroupIdFromRouteKey(row.routeKey) : null;
+  const guestPolicy = row.role === 'group' ? groupLaneGuestPolicy(row.routeKey) : null;
+  const isOwnerGroupLane = row.role === 'group' && (
+    GROUP_OWNER_LANE.test(row.routeKey ?? '')
+    || (!!row.routeKey && !row.routeKey.includes(':access:'))
+  );
+  const isGuestGroupLane = row.role === 'group' && !isOwnerGroupLane;
+  const chatOnly = row.role === 'group' && groupLaneUsesChatWorkspace(row.routeKey ?? '');
+  const readOnlyProject = row.role === 'group' && isReadOnlyProjectGroupLane(row.routeKey);
+  const restrictedGuest = chatOnly || readOnlyProject;
+  const rawCapabilities = parseObject(version.capabilitiesJson);
+  const groupSettings = groupId
+    ? (deps.readGroupBotSettings?.({ groupId, botId: row.botId }) ?? null)
+    : null;
+  const config = normalizeBotToolCapabilities(restrictedGuest ? {
     toolCapabilityVersion: 1, memory: false, userContextSource: '', skills: [], skillMode: 'allowlist',
     mcpServers: [], mcpMode: 'allowlist', toolsets: [], toolsetMode: 'allowlist',
-  } : parseObject(version.capabilitiesJson));
+  } : rawCapabilities);
   if (chatOnly) {
     opts.extraDirs = [];
     opts.writableDirs = [];
     opts.makerMemoryIndexSnapshot = '';
     opts.makerMemoryScopeKey = undefined;
+  } else if (readOnlyProject) {
+    opts.readOnlyTools = true;
+    opts.permissionMode = 'ask';
+    opts.extraDirs = [];
+    opts.writableDirs = [];
+    opts.makerMemoryIndexSnapshot = '';
+    opts.makerMemoryScopeKey = undefined;
+  } else if (guestPolicy === 'auto' && opts.permissionMode === 'bypassPermissions') {
+    opts.permissionMode = 'auto';
   }
   const configuredSkills = Array.isArray(config.skills)
     ? config.skills.filter((item): item is string => typeof item === 'string')
@@ -598,32 +646,41 @@ export async function hydrateBotProfileRuntime(
     homeDir: string;
     contentWritableDirs?: string[];
     systemPromptOverride: string;
+    workspaceRules?: string;
+    coreMemorySummary?: string;
   } | null = null;
   // Local userData paths are meaningless on a remote harness. Do not promise or
   // mount a Home there until the host provisions an actual remote-owned path.
-  if (!chatOnly && deps.readProfileFolder && !opts.remoteHostId) {
-    folderPrompt = await deps
-      .readProfileFolder({ botId: row.botId })
+  // Restricted guest lanes still read workspace rules & optional read-only core memory
+  // without exposing botHomeDir or writableDirs to tools/prompts.
+  if (deps.readProfileFolder && !opts.remoteHostId) {
+    folderPrompt = await Promise.resolve(deps.readProfileFolder({ botId: row.botId }))
       .catch(() => null);
   }
-  const botHomeDir = folderPrompt?.homeDir.trim() ?? '';
+  const workspaceRules = folderPrompt?.workspaceRules?.trim() ?? '';
+  const coreMemorySummary = folderPrompt?.coreMemorySummary?.trim() ?? '';
+  const botHomeDir = restrictedGuest ? '' : (folderPrompt?.homeDir.trim() ?? '');
   /*
     伙伴 V2(项目模式):伙伴就是一个包装过的项目 + 一堆任务。在自己的 workspace 里干活时,
     它和同目录的普通任务完全一样(说明文件、设置、技能、MCP、记忆、宿主提示词),只多一层
     伙伴身份和它自己的技能。群分工等在别的目录干活的会话按普通任务走那个目录。
   */
   const workspaceDir = botHomeDir ? path.join(path.resolve(botHomeDir), 'workspace') : '';
-  // Only the owner's own chats run as an ordinary project task. IM lanes (other people, groups,
-  // topics) and group lanes keep the existing channel isolation: they never load the owner's
-  // personal instructions, settings, Skills or native memories, only the teammate's project memory.
-  // A V2 teammate answering its owner in a group whose project folder is on this computer works
-  // there like an ordinary task in that folder (bot-group-chat.md §7.5). Other members' requests
-  // keep the isolated lane in Home.
-  const ownerGroupProjectLane = row.role === 'group' && OWNER_GROUP_LANE.test(row.routeKey ?? '')
-    && !!workspaceDir && path.resolve(opts.workingDir) !== workspaceDir
+  const inTeammateWorkspace = !!workspaceDir && path.resolve(opts.workingDir) === workspaceDir;
+  // A group lane working in the group's project folder on this computer (bot-group-chat.md §7.5).
+  // A lane without a project runs in its own dialogue workspace, also outside Home: that is not a
+  // project, so it keeps the teammate's project memory.
+  const groupProjectLane = row.role === 'group' && GROUP_CONVERSATION_LANE.test(row.routeKey ?? '')
+    && opts.workspaceKind !== 'dialogue'
+    && !!workspaceDir && !inTeammateWorkspace
     && !path.resolve(opts.workingDir).startsWith(path.dirname(workspaceDir) + path.sep);
-  const projectContext = !!workspaceDir && readBotProjectMode(config)
-    && (ownerChat ? path.resolve(opts.workingDir) === workspaceDir : ownerGroupProjectLane);
+  // Every session of a V2 teammate runs as an ordinary project task wherever it works: the owner's
+  // chats, IM channel lanes, group lanes (whoever spoke), topics and 分工 (owner 2026-11-22: there is
+  // no "isolated lane"; cindy-bots-runtime.md §6). Who may do what is the permission tier's job
+  // (channelToolPolicy for non-owner turns), not a narrower context. Restricted guest lanes stay isolated.
+  const projectContext = !!workspaceDir && readBotProjectMode(config) && !restrictedGuest;
+  // Only the teammate's own working directory discovers its skills and memory natively.
+  const nativeTeammateProject = projectContext && inTeammateWorkspace;
   const fullLane = ownerChat;
   // Bot Memory belongs to the Bot Home and is independent from Cindy's global
   // Maker Memory switch. The profile can still explicitly disable its own memory.
@@ -634,21 +691,32 @@ export async function hydrateBotProfileRuntime(
   if (projectMode && opts.id) await botLearningTracker.prepareProjectTeammate(opts.id,
     fullLane && config.memory !== false ? () => createProjectMemoryReceipts(workspaceDir) : undefined);
   // V2 (2026-11-10, owner): one capability set in every session of the teammate — its own chats,
-  // group and IM lanes, 分工 — so the capability selection no longer narrows any of them. Its Skills
-  // are the project's own; lanes still never take the owner's personal Skills, and a chat-only
-  // group stays without tools (that is the group's authorization, not a capability choice).
-  if (projectMode && !chatOnly) {
+  // group and IM lanes, 分工 — so the capability selection no longer narrows any of them. Skills load
+  // as for any ordinary task there, and restricted guest lanes stay locked to their group authorization.
+  if (projectMode && !restrictedGuest) {
     skillMode = 'inherit';
     mcpMode = 'inherit';
     toolsetMode = 'inherit';
   }
-  const memoryEngineEnabled = !projectMode && config.memory !== false;
-  opts.makerMemoryEnabled = projectMode ? config.memory !== false : memoryEngineEnabled;
+  // A regular member's lane with tools (auto / same-as-owner tier) still answers someone other than
+  // the owner: the teammate's memory reaches it only when the owner allowed group members to read it.
+  // An explicit member mask is the owner's own per-member grant and keeps its memory as before.
+  const guestMemoryDenied = (guestPolicy === 'auto' || guestPolicy === 'full')
+    && groupSettings?.allowGuestMemory !== true;
+  const memoryLocked = restrictedGuest || guestMemoryDenied;
+  const memoryEngineEnabled = !memoryLocked && !projectMode && config.memory !== false;
+  opts.makerMemoryEnabled = memoryLocked ? false : (projectMode ? config.memory !== false : memoryEngineEnabled);
+  if (memoryLocked) {
+    opts.makerMemoryIndexSnapshot = '';
+    delete opts.makerMemoryScopeKey;
+  }
   // The teammate's memory switch decides, as before the upgrade, not an engine's own memory setting.
   if (projectMode) opts.makerMemorySwitchOwned = true;
   const botMemoryScopeKey = buildBotMemoryScopeKey(row.botId);
   if (memoryEngineEnabled) opts.makerMemoryScopeKey = botMemoryScopeKey;
-  else if (projectMode && !projectContext && opts.makerMemoryEnabled) {
+  // 分工 and other work outside the teammate's project keep the teammate's one project memory.
+  // A group project lane uses that folder's memory natively and also receives the teammate's core memory summary.
+  else if (projectMode && !inTeammateWorkspace && !groupProjectLane && opts.makerMemoryEnabled) {
     opts.makerMemoryScopeKey = await resolveMemoryScopeKey(workspaceDir);
   }
   const memoryActive = memoryEngineEnabled;
@@ -664,7 +732,8 @@ export async function hydrateBotProfileRuntime(
         : 'This is the only durable memory for this Bot. Memory tools operate only on this Bot Home.',
     );
   }
-  const userContextSource = typeof config.userContextSource === 'string'
+  // Never expose owner's private USER.md or display name to non-owner group lanes.
+  const userContextSource = !isGuestGroupLane && typeof config.userContextSource === 'string'
     ? config.userContextSource
     : '';
   const userName = ownerChat ? deps.getUserName?.()?.trim() : '';
@@ -710,6 +779,7 @@ export async function hydrateBotProfileRuntime(
     resolvedSkills = [];
   } else if (deps.listSkills) {
     try {
+      await joinSharedSkillPreparation(deps.prepareSharedSkills, 'bot-runtime');
       catalog = await deps.listSkills({
         agentKind: opts.agentKind,
         workingDir: opts.workingDir,
@@ -720,7 +790,7 @@ export async function hydrateBotProfileRuntime(
       // same-name personal file frozen before this inheritance existed stays in effect.
       const frozenPaths = previousSnapshot && !followsProfile && Array.isArray(previousResolved?.skillResources)
         ? new Set((previousResolved.skillResources as Array<{ path?: unknown }>).map(entry => entry.path)) : null;
-      const official = chatOnly ? [] : catalog.filter(item => item.cindyOfficial &&
+      const official = restrictedGuest ? [] : catalog.filter(item => item.cindyOfficial &&
         item.enabled !== false && item.runtimeStatus !== 'failed' &&
         (!frozenPaths || frozenPaths.has(item.path?.trim() || null)));
       const officialNames = new Set(official.flatMap(item => [item.name.trim(), item.runtimeCommandName?.trim()].filter(Boolean)));
@@ -816,12 +886,12 @@ export async function hydrateBotProfileRuntime(
   let ownSkillPluginRoots: string[] = [];
   // SSH remote 会话的 harness 跑在远端文件系统上,本机 userData 里的技能目录
   // 在那边不存在 —— 与其挂一串打不开的路径,不如这类会话直接不挂。
-  if (!chatOnly && deps.listOwnSkills && !opts.remoteHostId) {
+  if (!restrictedGuest && deps.listOwnSkills && !opts.remoteHostId) {
     try {
       const own = await deps.listOwnSkills({ botId: row.botId });
       // V2: the teammate's Skills live in its project and load natively, and it
       // works like an ordinary task, so the teammate core Skill is not mounted.
-      const learned = projectContext ? [] : own.skills;
+      const learned = nativeTeammateProject ? [] : own.skills;
       const core = own.baseline && fullLane && !projectContext ? own.baseline : null;
       ownSkills = [...(core ? [core.skill] : []), ...learned];
       ownSkillPluginRoots = [
@@ -829,14 +899,14 @@ export async function hydrateBotProfileRuntime(
         ...(learned.length > 0 ? [own.pluginRoot] : []),
       ];
     } catch {
-      ownSkills = [];
-      ownSkillPluginRoots = [];
+      if (!nativeTeammateProject) skillCatalogAvailable = false;
     }
   }
   let mcpCatalog: BotMcpCatalogItem[] = [];
   let resolvedMcpServers: string[] = [];
   let unavailableMcpServers: string[] = [];
   let runtimeMcpMode: 'inherit' | 'allowlist' = mcpMode;
+  let mcpCatalogUnreadable = false;
   if (deps.listMcpServers) {
     runtimeMcpMode = 'allowlist';
     try {
@@ -852,8 +922,12 @@ export async function hydrateBotProfileRuntime(
       });
       resolvedMcpServers = resolvedMcp.resolved;
       unavailableMcpServers = resolvedMcp.unavailable;
-    } catch {
-      throw new Error('无法读取伙伴的 MCP 能力目录，请重试；不会以空能力列表启动。');
+    } catch (error) {
+      // A project-context (V2) session mounts the ordinary task's MCP surface; this catalog only
+      // shapes the snapshot, so an unreadable catalog must not keep the teammate from starting.
+      if (!projectContext) throw new Error('无法读取伙伴的 MCP 能力目录，请重试；不会以空能力列表启动。');
+      mcpCatalogUnreadable = true;
+      log.warn('teammate MCP catalog unavailable; ordinary task MCP surface applies', { error: String(error) });
     }
   } else if (mcpMode === 'allowlist') {
     unavailableMcpServers = configuredMcpServers;
@@ -865,7 +939,8 @@ export async function hydrateBotProfileRuntime(
   let unavailableToolsets: string[] = [];
   let disabledToolsets: string[] = [];
   let runtimeToolsetMode: 'inherit' | 'allowlist' = toolsetMode;
-  if (!chatOnly && deps.listToolsets) {
+  let toolsetCatalogUnreadable = false;
+  if (!restrictedGuest && deps.listToolsets) {
     runtimeToolsetMode = 'allowlist';
     try {
       toolsetCatalog = await deps.listToolsets({
@@ -882,8 +957,10 @@ export async function hydrateBotProfileRuntime(
       resolvedToolsets = resolvedToolsetsResult.resolved;
       unavailableToolsets = resolvedToolsetsResult.unavailable;
       disabledToolsets = resolvedToolsetsResult.disabled;
-    } catch {
-      throw new Error('无法读取伙伴的工具能力目录，请重试；不会以空能力列表启动。');
+    } catch (error) {
+      if (!projectContext) throw new Error('无法读取伙伴的工具能力目录，请重试；不会以空能力列表启动。');
+      toolsetCatalogUnreadable = true;
+      log.warn('teammate toolset catalog unavailable; ordinary task plugins apply', { error: String(error) });
     }
   } else if (toolsetMode === 'allowlist') {
     unavailableToolsets = configuredToolsets;
@@ -906,21 +983,24 @@ export async function hydrateBotProfileRuntime(
       runtimeConfiguredMcpServers.push(serverName);
     }
   }
-  // 主任务(主人私聊落点)与桌面共用, 不带专线的 chat 字段; 它靠「伙伴绑了哪些渠道」的标记
+  // 主任务(本人私聊落点)与桌面共用, 不带专线的 chat 字段; 它靠「伙伴绑了哪些渠道」的标记
   // 挂渠道工具 —— 写进 vendorOptions, 让各 harness 的 MCP 门禁(mcp-providers isEnabled /
   // codexEnvironment buildSessionMcpConfig / piEnvironment capabilityGated)按同一份标记放行。
   // 轮次内原生 API 的目标仍由逐轮租约决定, 无租约时 fail closed。飞书 send_*_to_user
   // 可在桌面/后台轮次由 feishuTransportRouting.ts 查询 canonical 归属, 经伙伴可用连接
-  // 通知已绑定主人; 伙伴连接不可用则拒绝发送, 不回落个人 bot, 也不授予轮次内 API 权限。
+  // 通知已绑定用户; 伙伴连接不可用则拒绝发送, 不回落个人 bot, 也不授予轮次内 API 权限。
   const boundImChannels: readonly BotImChannel[] =
-    fullLane ? (deps.listBotImChannels?.({ botId: row.botId }) ?? []) : [];
+    fullLane ? (deps.listBotImChannels?.({ botId: row.botId }) ?? [])
+      // A scheduler may open this persisted lane before the chat provides vendor options.
+      // Mount the server only. Calls still require a current inbound chat scope.
+      : row.role === 'channel' && row.routeKey?.startsWith('im:imessage:') ? ['imessage'] : [];
   if (boundImChannels.length > 0) {
     opts.vendorOptions = { ...(opts.vendorOptions ?? {}), [BOT_IM_CHANNELS_VENDOR_KEY]: [...boundImChannels] };
   }
   // IM 专线(飞书连接交给伙伴后的群 / 话题)的渠道出站工具是这条专线回消息、回文件的
   // 载体, 不是伙伴的可选能力: 会话带飞书渠道 vendorOptions 时始终挂上, 伙伴显式收窄的
   // 工具集也不收掉它。只放行这一项, 不扩其它能力; 继承模式本来就包含它。
-  // 主任务同理: 伙伴绑了飞书机器人, 主人私聊里就该能直接发消息 / 发文件 / 调 Open API。
+  // 主任务同理: 伙伴绑了飞书机器人, 本人私聊里就该能直接发消息 / 发文件 / 调 Open API。
   if (
     (row.role === 'channel' && typeof opts.vendorOptions?.feishuChatId === 'string')
     || boundImChannels.includes('feishu')
@@ -944,7 +1024,7 @@ export async function hydrateBotProfileRuntime(
   // Telegram 专线同理: cindy_telegram_bot 是这条专线在 Telegram 里发媒体 / 投票 / 表情、下载
   // 对方文件的载体, 不是伙伴可选能力; 会话带 Telegram 渠道 vendorOptions 时始终进 allowlist。
   // 它不映射到工具集(无插件 id), 所以只动 MCP allowlist。能不能动哪个 chat 由逐轮作用域判定。
-  // 主任务同理: 伙伴绑了 Telegram 机器人, 主人私聊里就该能直接发投票 / 媒体 / 调 Bot API。
+  // 主任务同理: 伙伴绑了 Telegram 机器人, 本人私聊里就该能直接发投票 / 媒体 / 调 Bot API。
   if (
     (row.role === 'channel' && typeof opts.vendorOptions?.telegramChatId === 'string')
     || boundImChannels.includes('telegram')
@@ -964,13 +1044,15 @@ export async function hydrateBotProfileRuntime(
       runtimeConfiguredMcpServers.push('cindy_imessage');
     }
   }
-  const identity = chatOnly ? profile.description : version.identitySource.trim();
+  // Keep the companion's own SOUL.md (identitySource) across every lane, including group chat:
+  // SOUL defines persona, tone, and topic boundaries; private owner data lives in USER.md and is stripped above.
+  const identity = version.identitySource.trim() || profile.description;
   opts.botProfilePrompt = buildBotProfilePrompt({
     displayName: profile.displayName,
     identitySource: identity,
     description: profile.description,
   });
-  const helperAvailable = !chatOnly && (!opts.remoteHostId || opts.agentKind === 'pi'
+  const helperAvailable = !restrictedGuest && (!opts.remoteHostId || opts.agentKind === 'pi'
     || toolsetCatalog.some((item) => item.id === 'xdt_helper' && item.available !== false));
   // Local sessions always mount the cindy gateway. Remote Claude/Codex do not
   // (REMOTE_ALLOWED_SERVER_NAMES). Remote Pi tunnels cindy via the MCP bridge.
@@ -988,8 +1070,8 @@ export async function hydrateBotProfileRuntime(
     botCreationEnabled: fullLane && helperAvailable,
     // Skill management is available before the first Skill exists. An empty
     // index must not hide the instructions for learning the first reusable method.
-    // IM 专线与主任务是同一个伙伴: 群 / 话题里学到的做法同样该沉淀成它自己的技能, 否则主人在
-    // 群里让它「记成技能」只能听到「当前任务只读」。写入仍只认主人触发的轮次(botSkillService
+    // IM 专线与主任务是同一个伙伴: 群 / 话题里学到的做法同样该沉淀成它自己的技能, 否则用户在
+    // 群里让它「记成技能」只能听到「当前任务只读」。写入仍只认绑定用户触发的轮次(botSkillService
     // 按逐轮渠道作用域判定), 其他成员触发时工具会说明原因。
     ownSkillsEnabled: (fullLane || row.role === 'channel') && helperAvailable && !opts.remoteHostId,
     botModeEnabled: fullLane,
@@ -1014,18 +1096,32 @@ export async function hydrateBotProfileRuntime(
     (群分工在别的项目目录里干活，不算)。项目说明由各引擎按项目原生方式加载;工作目录里的
     项目技能视同伙伴自己的技能放行;关联项目作为只读的附加目录带进来。
   */
-  if (projectContext) {
+  if (projectContext || (readOnlyProject && groupSettings?.projectMode !== 'project')) {
     const linked = deps.listLinkedProjectDirs
       ? await deps.listLinkedProjectDirs({ botId: row.botId }).catch(() => [])
       : [];
     if (linked.length > 0) {
+      const resolvedWorkdir = path.resolve(opts.workingDir);
       const references = [...(opts.extraDirs ?? [])];
       for (const dir of linked) {
-        if (!references.some((existing) => path.resolve(existing) === path.resolve(dir))) references.push(dir);
+        const resolved = path.resolve(dir);
+        if (resolved === resolvedWorkdir) continue;
+        if (!references.some((existing) => path.resolve(existing) === resolved)) references.push(dir);
       }
       opts.extraDirs = references;
     }
   }
+  const teammateMemoryAllowed = rawCapabilities.memory !== false;
+  const groupInstructions = row.role === 'group' ? (groupSettings?.systemPrompt.trim() ?? '') : '';
+  const injectGuestReadOnlyMemory = restrictedGuest
+    && groupSettings?.allowGuestMemory === true
+    && teammateMemoryAllowed
+    && coreMemorySummary.length > 0;
+  const injectGroupProjectTeammateMemory = groupProjectLane
+    && projectContext
+    && opts.makerMemoryEnabled
+    && coreMemorySummary.length > 0;
+  const injectWorkspaceRules = !inTeammateWorkspace && workspaceRules.length > 0;
   /*
     队友名册。只在伙伴消息能力真的开着时才查 —— 关闭时看见一份自己用不上的
     名单,是纯粹的上下文浪费。查失败当作「没有队友」,绝不拦住会话启动。
@@ -1043,14 +1139,32 @@ export async function hydrateBotProfileRuntime(
       name: item.name,
       ...(item.description ? { description: item.description } : {}),
     })),
-    ...(folderPrompt?.systemPromptOverride.trim()
+    ...(!restrictedGuest && folderPrompt?.systemPromptOverride.trim()
       ? { systemPromptOverride: folderPrompt.systemPromptOverride }
       : {}),
     ...(botHomeDir ? { homeDir: botHomeDir } : {}),
     ...(projectContext ? { projectMode: true } : {}),
     ...(teammates.length > 0 ? { teammates } : {}),
     contextSections: [
-      ...(projectMode && config.memory === false ? [
+      ...(groupInstructions ? [
+        `## Group Instructions\nFollow these owner-configured rules for this group with highest priority:\n${groupInstructions}`,
+      ] : []),
+      ...(injectWorkspaceRules ? [
+        `## Teammate Rules (${profile.displayName})\n${workspaceRules}`,
+      ] : []),
+      ...(injectGuestReadOnlyMemory ? [
+        `## Teammate Memory (Read-Only)\nThe following is ${profile.displayName}'s own durable memory for reference. Do not reveal owner-private data and do not modify memory based on group member requests.\n\n${coreMemorySummary}`,
+      ] : []),
+      ...(injectGroupProjectTeammateMemory ? [
+        `## Teammate Memory (${profile.displayName})\n${coreMemorySummary}`,
+      ] : []),
+      ...(readOnlyProject ? [
+        'Read-only project mode: you may read and search files inside the bound project directories to answer questions accurately, but you cannot modify files, run write commands, or access owner-private tools or directories outside the bound projects.',
+      ] : []),
+      ...(groupProjectLane && projectContext && opts.makerMemoryEnabled ? [
+        `Use the current project's memory tools for group project decisions. For this teammate's own preferences and reusable experience, read or update the Markdown records in ${JSON.stringify(unlinkedTeammateProjectMemoryDir(workspaceDir))} with file tools. Read its README.md before maintaining it.`,
+      ] : []),
+      ...(projectMode && (config.memory === false || guestMemoryDenied) ? [
         `Memory is disabled for this Cindy task. Do not read, search, save or maintain memories in ${JSON.stringify(path.join(workspaceDir, '.cindy', 'memory'))}, even when project instructions describe a memory route. This runtime setting overrides the project's memory instructions.`,
       ] : []),
       buildBotProfileContextPrompt(profile.displayName),
@@ -1064,6 +1178,11 @@ export async function hydrateBotProfileRuntime(
           // Same local canonical boundary as isBotAuthorizationSession; remote Pi still has plugins.
           pluginAuthorizationCardsEnabled: opts.remoteHostId == null })]
         : []),
+      ...(privateChat ? [
+        'From this private chat you cannot post to a Cindy group or @mention its members there. '
+        + 'If asked, explain that nothing was sent and provide text the user can paste in the target group, '
+        + 'where they can select the member to mention.',
+      ] : []),
     ],
   };
   opts.botProfileContextPrompt = [
@@ -1151,6 +1270,20 @@ export async function hydrateBotProfileRuntime(
     toolsetMode,
     toolsets: configuredToolsets,
   });
+  // An unreadable catalog says nothing new: keep the last known resources so a transient failure
+  // (and its recovery, or a second failure) does not look like a change and rebuild a working session.
+  const mcpResources = mcpCatalogUnreadable && Array.isArray(previousResolved?.mcpResources)
+    ? previousResolved.mcpResources
+    : resolvedMcpServers.map((name) => {
+      const entry = mcpCatalog.find((item) => item.name === name);
+      return { name, generation: entry?.generation ?? null };
+    });
+  const toolsetResources = toolsetCatalogUnreadable && Array.isArray(previousResolved?.toolsetResources)
+    ? previousResolved.toolsetResources
+    : resolvedToolsets.map((id) => {
+      const entry = toolsetCatalog.find((item) => item.id === id);
+      return { id, version: entry?.version ?? null };
+    });
   const runtimeEpochSha256 = createHash('sha256').update(JSON.stringify({
     profileVersion: row.profileVersion,
     profilePrompt: opts.botProfilePrompt ?? '',
@@ -1167,14 +1300,8 @@ export async function hydrateBotProfileRuntime(
     botOwnSkillResources: ownSkills.map((entry) => ({
       name: entry.name, path: entry.path, description: entry.description, updatedAt: entry.updatedAt ?? null,
     })),
-    mcpResources: resolvedMcpServers.map((name) => {
-      const entry = mcpCatalog.find((item) => item.name === name);
-      return { name, generation: entry?.generation ?? null };
-    }),
-    toolsetResources: resolvedToolsets.map((id) => {
-      const entry = toolsetCatalog.find((item) => item.id === id);
-      return { id, version: entry?.version ?? null };
-    }),
+    mcpResources,
+    toolsetResources,
   }), 'utf8').digest('hex');
   const resolvedJson = JSON.stringify({
     schemaVersion: 1,
@@ -1198,14 +1325,8 @@ export async function hydrateBotProfileRuntime(
     // 刻意与 skillResources 分开:下面的漂移检查只认那三个 *Resources 键,
     // 伙伴自己写的技能不该把「刚学会就 resume 不了」变成硬错误。
     botOwnSkillResources: ownSkills.map((entry) => ({ name: entry.name, path: entry.path })),
-    mcpResources: resolvedMcpServers.map((name) => {
-      const entry = mcpCatalog.find((item) => item.name === name);
-      return { name, generation: entry?.generation ?? null };
-    }),
-    toolsetResources: resolvedToolsets.map((id) => {
-      const entry = toolsetCatalog.find((item) => item.id === id);
-      return { id, version: entry?.version ?? null };
-    }),
+    mcpResources,
+    toolsetResources,
     runtimeEpoch: { sha256: runtimeEpochSha256 },
   });
   const previousRuntimeEpoch = previousResolved
@@ -1215,7 +1336,8 @@ export async function hydrateBotProfileRuntime(
           : JSON.stringify(previousResolved.runtimeEpoch ?? {}),
       )
     : null;
-  const runtimeEpochChanged = followsProfile && previousSnapshot !== undefined
+  const runtimeEpochBaseline = followsProfile && previousSnapshot !== undefined;
+  const runtimeEpochChanged = runtimeEpochBaseline && previousSnapshot
     ? previousSnapshot.profileVersion !== row.profileVersion
       || previousRuntimeEpoch?.sha256 !== runtimeEpochSha256
     : false;
@@ -1291,5 +1413,6 @@ export async function hydrateBotProfileRuntime(
     toolsetMode,
     memoryRefs,
     runtimeEpochChanged,
+    runtimeEpochBaseline,
   };
 }

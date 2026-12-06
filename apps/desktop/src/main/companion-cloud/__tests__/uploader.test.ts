@@ -280,7 +280,7 @@ describe('skill files', () => {
   it('memoizes non-transient upload refusals until file content changes', async () => {
     const retain = vi.fn();
     const refused = new Set<string>();
-    const upload = vi.fn(async () => { throw rejection(409, 'OPERATION_CONFLICT'); });
+    const upload = vi.fn(async () => { throw rejection(400, 'INVALID_ATTACHMENT'); });
     const first = await resolveCompanionSkillFiles([{ key, value: null, localFiles: [local('a.py')] }], { known: () => undefined, upload, refused, retain });
     expect(first[0]?.value).toEqual({ slug: 'brew', files: [], omitted: ['scripts/a.py'] });
     expect(upload).toHaveBeenCalledTimes(1);

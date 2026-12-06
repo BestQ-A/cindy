@@ -23,7 +23,7 @@ import {
   type RemoteActionDescriptor,
   type RemoteResourceBlock,
 } from '@cindy/device-link';
-import { BOT_GROUP_CHAT_PRIMITIVE, type BotGroupMemberView } from '@cindy/maker-shared/botGroupChat';
+import { BOT_GROUP_CHAT_PRIMITIVE, BOT_GROUP_EXECUTION_PRIMITIVE, BOT_GROUP_READ_ONLY_PRIMITIVE, BOT_GROUP_REMOTE_COLLECTION_ID, type BotGroupMemberView } from '@cindy/maker-shared/botGroupChat';
 
 import { normalizeRemoteActions, normalizeRemoteBlocks } from './remoteResourceContent';
 import type { RemoteInvoke } from './mobileMakerTransport';
@@ -35,6 +35,15 @@ export const MOBILE_REMOTE_RESOURCE_PRIMITIVES = [
   'session-controls',
 ] as const;
 
+export const SESSION_IMPORT_REMOTE_COLLECTION = 'session-import';
+export const SESSION_IMPORT_REMOTE_PRIMITIVES = ['session-import', 'session-import-sources-v2'] as const;
+
+/**
+ * Matches Desktop's legacy plugin icon receipt ceiling (768 KiB data URL for up to 512 KiB icons)
+ * so newer phones still render oversized icons from un-updated Desktop hosts without silently falling back.
+ */
+export const MAX_REMOTE_ICON_DATA_URL_CHARS = 768 * 1024;
+
 /**
  * Primitives whose whole block data is kept for a dedicated screen that asked for them
  * (`getRemoteResource(..., supportedPrimitives)`); ordinary resource views never get it.
@@ -43,6 +52,8 @@ export const MOBILE_REMOTE_RESOURCE_PRIMITIVES = [
 const RICH_REMOTE_RESOURCE_PRIMITIVES: readonly string[] = [
   'form',
   BOT_GROUP_CHAT_PRIMITIVE,
+  BOT_GROUP_READ_ONLY_PRIMITIVE,
+  BOT_GROUP_EXECUTION_PRIMITIVE,
   'plugin-capabilities',
   'plugin-card-actions',
   'plugin-card-forms',
@@ -103,10 +114,10 @@ export function remoteResourceDiscoveryKey(
   return JSON.stringify(devices.map((device) => [device.deviceId, device.name, device.canOpen, device.state === 'offline']));
 }
 
-function clientDescriptor(locale?: string): RemoteResourceClientDescriptor {
+function clientDescriptor(locale?: string, group = false): RemoteResourceClientDescriptor {
   return {
     protocolVersion: REMOTE_RESOURCE_PROTOCOL_VERSION,
-    primitives: [...MOBILE_REMOTE_RESOURCE_PRIMITIVES],
+    primitives: [...MOBILE_REMOTE_RESOURCE_PRIMITIVES, ...(group ? [BOT_GROUP_READ_ONLY_PRIMITIVE, BOT_GROUP_EXECUTION_PRIMITIVE] : [])],
     ...(locale ? { locale } : {}),
   };
 }
@@ -162,7 +173,7 @@ function normalizeRemoteStatus(value: unknown): RemoteResourceStatus | null {
 function normalizeRemoteAvatar(value: unknown): RemoteResourceAvatar | null {
   const record = recordOf(value);
   const kind = boundedString(record?.kind, 64);
-  const avatarValue = boundedString(record?.value, 256_000, true);
+  const avatarValue = boundedString(record?.value, MAX_REMOTE_ICON_DATA_URL_CHARS, true);
   const fallbackText = boundedString(record?.fallbackText, 64, true);
   if (!record || !kind || avatarValue === null || fallbackText === null) return null;
   const color = boundedString(record.color, 64);
@@ -179,6 +190,19 @@ function normalizeRemoteTimestamp(value: unknown): number | undefined {
   return Number.isFinite(new Date(value).getTime()) ? value : undefined;
 }
 
+/** The conversation's inbox snooze (Session ISO fields). Malformed values drop the whole object. */
+function normalizeRemoteInboxSnooze(value: unknown): RemoteResourceDisplay['inboxSnooze'] | undefined {
+  const record = recordOf(value);
+  if (!record) return undefined;
+  const time = (raw: unknown): string | null | undefined => raw === null ? null
+    : typeof raw === 'string' && raw.length <= 64 && Number.isFinite(Date.parse(raw)) ? raw : undefined;
+  const snoozedUntil = time(record.snoozedUntil);
+  const snoozedAt = time(record.snoozedAt);
+  const userSendAt = time(record.userSendAt);
+  return snoozedUntil === undefined || snoozedAt === undefined || userSendAt === undefined
+    ? undefined : { snoozedUntil, snoozedAt, userSendAt };
+}
+
 function normalizeRemoteDisplay(value: unknown): RemoteResourceDisplay | null {
   const record = recordOf(value);
   const title = normalizeRemoteText(record?.title, 512);
@@ -191,6 +215,7 @@ function normalizeRemoteDisplay(value: unknown): RemoteResourceDisplay | null {
   const generation = recordOf(record.generation);
   const generationPhase = boundedString(generation?.phase, 80);
   const generationStartedAt = normalizeRemoteTimestamp(generation?.startedAt);
+  const inboxSnooze = normalizeRemoteInboxSnooze(record.inboxSnooze);
   return {
     title,
     ...(subtitle ? { subtitle } : {}),
@@ -201,6 +226,8 @@ function normalizeRemoteDisplay(value: unknown): RemoteResourceDisplay | null {
     ...(timestamp !== undefined ? { timestamp } : {}),
     ...(normalizeRemoteTimestamp(record.lastReplyAt) !== undefined ? { lastReplyAt: record.lastReplyAt as number } : {}),
     ...(normalizeRemoteTimestamp(record.lastReadAt) !== undefined ? { lastReadAt: record.lastReadAt as number } : {}),
+    // Its presence also says the host accepts a snooze written to the conversation Session.
+    ...(inboxSnooze ? { inboxSnooze } : {}),
     ...(avatar ? { avatar } : {}),
     ...(status ? { status } : {}),
     ...(Array.isArray(record.badges) ? { badges: record.badges.slice(0, 8).flatMap(value => {
@@ -286,7 +313,7 @@ export async function loadRemoteResourceManifest(
 ): Promise<RemoteResourceManifestResponse | null> {
   try {
     const raw = await invoke(target.deviceId, REMOTE_RESOURCE_MANIFEST_CHANNEL, [{
-      client: clientDescriptor(locale),
+      client: clientDescriptor(locale, true),
     }]);
     return normalizeManifest(raw);
   } catch (error) {
@@ -334,7 +361,9 @@ export async function discoverRemoteHomeCollections(
   targets: readonly RemoteResourceDiscoveryTarget[],
   locale?: string,
   previous: readonly RemoteHomeCollection[] = [],
-  onProgress?: (collections: RemoteHomeCollection[]) => void,
+  onProgress?: (collections: RemoteHomeCollection[], reply: {
+    target: RemoteResourceHostTarget; manifest: RemoteResourceManifestResponse | null;
+  } | null) => void,
   retrySignal?: AbortSignal,
 ): Promise<RemoteHomeCollection[]> {
   const cachedManifest = (target: RemoteResourceHostTarget): RemoteResourceManifestResponse => ({
@@ -377,7 +406,7 @@ export async function discoverRemoteHomeCollections(
     const manifest = offline ? cachedManifest(target) : await loadHomeManifest(invoke, target, locale, retrySignal);
     if (retrySignal?.aborted) throw new Error('Remote discovery superseded');
     discovered[index] = { target, manifest };
-    onProgress?.(merge(discovered));
+    onProgress?.(merge(discovered), offline ? null : { target, manifest });
     return { target, manifest };
   }));
   if (retrySignal?.aborted) throw new Error('Remote discovery superseded');
@@ -403,8 +432,11 @@ export async function invokeRemoteResourceAction(
 ): Promise<RemoteActionInvokeResponse> {
   assertMobileRemoteCollectionSupported(request.collectionId);
   if (request.resourceRef) assertMobileRemoteCollectionSupported(request.resourceRef.collectionId);
+  const client = clientDescriptor(locale, request.collectionId === BOT_GROUP_REMOTE_COLLECTION_ID);
   return invoke<RemoteActionInvokeResponse>(target.deviceId, REMOTE_RESOURCE_INVOKE_CHANNEL, [{
-    client: clientDescriptor(locale),
+    client: request.collectionId === SESSION_IMPORT_REMOTE_COLLECTION
+      ? { ...client, primitives: [...client.primitives, ...SESSION_IMPORT_REMOTE_PRIMITIVES] }
+      : client,
     ...request,
   }]);
 }
@@ -467,7 +499,7 @@ export async function getRemoteResource(
     if (primitive === 'session-controls') return [{ id, primitive, fallbackMarkdown,
       data: { input: data?.input === 'available' ? 'available' : 'blocked', busy: data?.busy === true } }];
     const inlineIcon = ref.collectionId === 'plugin-identities' && id === 'icon' && primitive === 'image';
-    const url = boundedString(data?.url, inlineIcon ? 256_000 : 4096);
+    const url = boundedString(data?.url, inlineIcon ? MAX_REMOTE_ICON_DATA_URL_CHARS : 4096);
     return [{ id, primitive, fallbackMarkdown, ...(url ? { data: { url } } : {}) }];
   }) : undefined;
   return { ...normalized, ...(actions.length ? { actions } : {}), ...(blocks ? { blocks } : {}) };
@@ -544,13 +576,15 @@ export async function listRemoteCollection(
   collectionId: string,
   locale?: string,
   query?: string,
+  cursor?: string,
 ): Promise<RemoteCollectionListResponse> {
   assertMobileRemoteCollectionSupported(collectionId);
   return invoke<RemoteCollectionListResponse>(target.deviceId, REMOTE_RESOURCE_LIST_CHANNEL, [{
-    client: clientDescriptor(locale),
+    client: clientDescriptor(locale, collectionId === BOT_GROUP_REMOTE_COLLECTION_ID),
     collectionId,
     limit: 200,
     ...(query ? { query } : {}),
+    ...(cursor ? { cursor } : {}),
   }]);
 }
 

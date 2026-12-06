@@ -9,13 +9,11 @@ import { RemoteCompanionAvatar } from '@/components/RemoteCompanionAvatar';
 import { useAuth } from '@/auth/AuthContext';
 import { isRemoteResourceUnread } from '@/device-link/remoteResourceCache';
 import type { HostedRemoteCollectionItem, RemoteResourceHostTarget } from '@/device-link/remoteResources';
-import { useMinuteNow } from '@/utils/useMinuteNow';
 import { BotGroupListRow, OFFLINE_AVATAR_OPACITY } from './BotGroupList';
 import { orderedBotGroups } from './botGroupRemote';
 import { CompanionListRow, COMPANION_ROW_AVATAR_SIZE } from './CompanionListRow';
 import { TeammateStatusDot } from './TeammateStatusDot';
 import { useRosterActivities, teammateAttention } from './useTeammateStatus';
-import { formatRemoteSessionSidebarTime } from './sessionList';
 import { orderedTeammates } from './teammateNavigation';
 import { parseMobileMarkdownInlines } from './messageMarkdown';
 import { TeammateGenerationLabel } from './TeammateGenerationLabel';
@@ -39,7 +37,11 @@ interface TeammateRowOptions {
   onSelect(item: HostedRemoteCollectionItem): void;
   /** Group chats, mixed with the teammates by latest activity. */
   groups?: TeammateListGroups;
+  /** Live activity already read by the caller for these rows; the renderer then subscribes to none. */
+  activities?: ReadonlyMap<string, string>;
 }
+
+const NO_ROWS: readonly HostedRemoteCollectionItem[] = [];
 
 export function conversationSessionId(row: HostedRemoteCollectionItem): string | null {
   const target = row.item.links.find(({ rel, target: link }) => rel === 'conversation' && link.kind === 'session')?.target;
@@ -47,6 +49,24 @@ export function conversationSessionId(row: HostedRemoteCollectionItem): string |
 }
 
 export type TeammateListEntry = { kind: 'bot' | 'group'; row: HostedRemoteCollectionItem };
+
+/**
+ * What a teammate's row shows, from its roster row and the live activity of its conversation.
+ * The inbox passes `quiet: true`: an unreachable computer is not a request for the user.
+ */
+export function teammateRowState(row: HostedRemoteCollectionItem, input: {
+  online: boolean; connected: boolean | null; quiet: boolean;
+  activities: ReadonlyMap<string, string>; userId: string; language: string;
+}) {
+  const display = row.item.display;
+  const generating = input.online && !!display.generation
+    && display.teammateActivity?.phase !== 'needs-interaction' && input.activities.get(row.key) !== 'needs-interaction';
+  const { attention, waiting } = teammateAttention(row, input.online, input.activities, input.language);
+  const unread = isRemoteResourceUnread(input.userId, row.host.deviceId, row.item.ref.id, display.lastReplyAt);
+  const status = resolveTeammateStatus({ online: input.connected, quietOffline: input.quiet, unread, waiting,
+    failed: !!attention, working: generating, activities: [display.teammateActivity, { phase: input.activities.get(row.key) ?? '' }] });
+  return { generating, attention, waiting, unread, status };
+}
 
 /** Teammates and group chats, mixed by latest activity and filtered by the same search. */
 export function useTeammateEntries(items: readonly HostedRemoteCollectionItem[], groups: readonly HostedRemoteCollectionItem[] | undefined, query = '') {
@@ -61,11 +81,11 @@ export function useTeammateEntries(items: readonly HostedRemoteCollectionItem[],
 }
 
 /** The teammate / group row of the task home's teammate section. */
-export function useTeammateRowRenderer({ items, isOnline, connectionState, quietPresence, onSelect, groups }: TeammateRowOptions) {
+export function useTeammateRowRenderer({ items, isOnline, connectionState, quietPresence, onSelect, groups, activities: provided }: TeammateRowOptions) {
   const { i18n } = useTranslation();
   const { user } = useAuth();
-  const now = useMinuteNow();
-  const activities = useRosterActivities(items);
+  const subscribed = useRosterActivities(provided ? NO_ROWS : items);
+  const activities = provided ?? subscribed;
   // Resource refreshes replace objects and navigation closures even when the row
   // looks identical. Keep presses current without invalidating every visible row.
   const selection = useRef({ items, onSelect });
@@ -94,14 +114,10 @@ export function useTeammateRowRenderer({ items, isOnline, connectionState, quiet
     const title = resolveRemoteText(display.title, i18n.language);
     const online = isOnline(row.host);
     const connected = connectionState ? connectionState(row.host) : online;
-    const generating = online && !!display.generation
-      && display.teammateActivity?.phase !== 'needs-interaction' && activities.get(row.key) !== 'needs-interaction';
-    const { attention, waiting } = teammateAttention(row, online, activities, i18n.language);
+    const { generating, attention, waiting, unread, status } = teammateRowState(row, {
+      online, connected, quiet: !!quietPresence?.(row), activities, userId: user?.id ?? '', language: i18n.language });
     const ambiguous = (duplicateNames.get(title.normalize('NFKC').toLocaleLowerCase(i18n.language)) ?? 0) > 1;
-    const unread = isRemoteResourceUnread(user?.id ?? '', row.host.deviceId, row.item.ref.id, display.lastReplyAt);
     const timestamp = display.timestamp;
-    const time = timestamp !== undefined && Number.isFinite(new Date(timestamp).getTime())
-      ? formatRemoteSessionSidebarTime(new Date(timestamp).toISOString(), now) : '';
     return <TeammateRow key={`bot:${row.key}`} rowKey={row.key} deviceId={row.host.deviceId} botId={row.item.ref.id}
       title={title} device={ambiguous ? deviceDisplayName(row.host.deviceId, row.host.deviceName, deviceNameSources) : undefined}
       rawPreview={!generating && display.preview ? resolveRemoteText(display.preview, i18n.language) : ''}
@@ -110,10 +126,9 @@ export function useTeammateRowRenderer({ items, isOnline, connectionState, quiet
       avatarFallback={display.avatar?.fallbackText} avatarColor={display.avatar?.color}
       generating={generating} phase={generating ? display.generation!.phase : ''}
       startedAt={generating ? display.generation!.startedAt : null}
-      status={resolveTeammateStatus({ online: connected, quietOffline: !!quietPresence?.(row), unread, waiting,
-        failed: !!attention, working: generating, activities: [display.teammateActivity, { phase: activities.get(row.key) ?? '' }] })}
+      status={status}
       connected={connected} quiet={!!quietPresence?.(row)} attention={attention} waiting={waiting}
-      unread={unread} time={time} last={last} onSelect={select} />;
+      unread={unread} timestamp={timestamp} last={last} onSelect={select} />;
   };
   return (entry: TeammateListEntry, last: boolean) => {
     if (entry.kind === 'bot' || !groups) return renderBot(entry.row, last);
@@ -129,7 +144,7 @@ interface TeammateRowProps {
   avatarKind?: string; avatarValue?: string; avatarFallback?: string; avatarColor?: string;
   generating: boolean; phase: string; startedAt: number | null;
   connected: boolean | null; quiet: boolean; attention: string; waiting: boolean;
-  unread: boolean; time: string; last: boolean;
+  unread: boolean; timestamp?: number; last: boolean;
   onSelect(key: string): void;
 }
 
@@ -138,7 +153,7 @@ interface TeammateRowProps {
 const TeammateAvatar = memo(RemoteCompanionAvatar);
 const TeammateRow = memo(function TeammateRow({ rowKey, deviceId, botId, title, device, rawPreview, subtitle,
   avatarKind, avatarValue, avatarFallback, avatarColor, generating, phase, startedAt,
-  connected, quiet, attention, waiting, unread, time, last, onSelect, status }: TeammateRowProps) {
+  connected, quiet, attention, waiting, unread, timestamp, last, onSelect, status }: TeammateRowProps) {
   const { t } = useTranslation();
   const preview = useMemo(() => rawPreview ? parseMobileMarkdownInlines(rawPreview)
     .map(inline => inline.type === 'image' ? inline.alt : inline.text).join('').replace(/\s+/g, ' ').trim() : '', [rawPreview]);
@@ -156,7 +171,7 @@ const TeammateRow = memo(function TeammateRow({ rowKey, deviceId, botId, title, 
   return <CompanionListRow testID={`teammates.item.${deviceId}.${botId}`}
     accessibilityLabel={[title, device, connection, prefix,
       status !== 'idle' && status !== 'awaiting' ? t(`devices.companions.avatarStatus.${status}`) : '',
-      generating ? workingCopy : summary, time,
+      generating ? workingCopy : summary,
       unread ? t('devices.companions.unread') : ''].filter(Boolean).join(', ')}
     avatar={<>
       <View style={connected === false && !quiet ? { opacity: OFFLINE_AVATAR_OPACITY } : undefined}>
@@ -165,7 +180,7 @@ const TeammateRow = memo(function TeammateRow({ rowKey, deviceId, botId, title, 
       <TeammateStatusDot status={status} />
     </>}
     title={title} device={device}
-    trailing={{ kind: 'time', text: time }}
+    trailing={{ kind: 'time', timestamp }}
     preview={running ? <TeammateGenerationLabel deviceId={deviceId} botId={botId} generation={{ phase, startedAt }} />
       : connection ? `${connection} · ${summary}` : summary}
     previewTone={connection ? 'tertiary' : 'secondary'}

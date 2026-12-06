@@ -24,6 +24,7 @@
  */
 
 import crypto from 'node:crypto';
+import { renameSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { readBoundedFileNoFollowSync } from '../utils/readBoundedFile.js';
@@ -65,6 +66,11 @@ export interface BrowserExtensionSlotDeps {
   isVerifiedOfficial(ghost: InstalledGhost): boolean;
   /** Trusted main-window confirmation for an explicit registration switch. */
   confirmNativeTakeover?(ghost: InstalledGhost): Promise<boolean>;
+  /**
+   * Caller-owned admission (owner, profile hold, revocation). Re-checked before every
+   * native registration and cache publication step.
+   */
+  assertAdmission(): void;
   getGhost(id: string): InstalledGhost | null;
   /** 把转交事件投到插件逻辑页;false = 逻辑页不在线。 */
   sendToGhost(ghostId: string, payload: unknown): boolean | Promise<boolean>;
@@ -74,6 +80,8 @@ export interface BrowserExtensionSlotDeps {
   policyDir(): string;
   /** 当前数据所有者标识;变化时所有桥接重建(配对不跨账号)。 */
   ownerScopeKey(): string;
+  /** 用户在浏览器操作标记上点击「查看任务」时聚焦 Cindy 主窗口并打开该任务。 */
+  onOpenTask?(taskId: string): boolean | Promise<boolean>;
   createBridge?(options: BrowserExtensionBridgeOptions): BrowserExtensionBridge;
   createNativeBinding?(options: NativeBindingOptions): NativeBinding;
   now?(): number;
@@ -95,8 +103,14 @@ interface Entry {
   saved: SavedBrowserExtensionState;
   /** Earliest time the native binding may be retried after a failed or pending install. */
   nativeRetryAt?: number;
+  nativeFailures?: number;
+  nativeRetryBlocked?: boolean;
+  /** Log reason changes once per failure streak, across startup, retries and explicit activation. */
+  nativeFailureReason?: string;
   /** A native install retry still running; stopping waits for it before withdrawing the registration. */
   nativeRetry?: Promise<unknown>;
+  /** Failed native registration recovers even when no settings page or tool asks for status. */
+  nativeRetryTimer?: ReturnType<typeof setTimeout>;
   /** The startup sequence failed (for example every compatible port was busy); the next request rebuilds it. */
   startFailed?: true;
   /** Where the installed package came from; pairings never carry over to a package from elsewhere. */
@@ -178,6 +192,10 @@ export class GhostBrowserExtensionSlot {
     const entry = this.entries.get(instanceId);
     if (!entry && !this.deps.getGhost(instanceId)?.manifest.browserExtension) return () => undefined;
     this.updating.add(instanceId);
+    if (entry) {
+      clearTimeout(entry.nativeRetryTimer);
+      entry.nativeRetryTimer = undefined;
+    }
     const resume = entry?.bridge.pauseForUpdate();
     try {
       await resume?.settled;
@@ -185,6 +203,8 @@ export class GhostBrowserExtensionSlot {
     } catch (error) {
       this.updating.delete(instanceId);
       resume?.release();
+      if (entry?.native && (entry.nativeRetryAt !== undefined || entry.native.status() === 'unavailable'))
+        this.scheduleNativeRetry(entry);
       throw error;
     }
     return () => {
@@ -197,6 +217,11 @@ export class GhostBrowserExtensionSlot {
     if (this.updating.size) return 'plugin-updating';
     return this.roster.some(ghost => ghost.enabled && mayProvidePageControl(ghost))
       ? 'plugin-selection-required' : 'plugin-missing';
+  }
+
+  /** Boolean form of the admission check for write sites that own their own cleanup. */
+  private admits(assertAdmission?: () => void): boolean {
+    try { this.deps.assertAdmission(); assertAdmission?.(); return true; } catch { return false; }
   }
 
   private start(instanceId: string, ghost: InstalledGhost, ownerScopeKey: string): void {
@@ -224,9 +249,11 @@ export class GhostBrowserExtensionSlot {
               ])).digest('hex'),
             }),
             confirmTakeover: () => this.deps.confirmNativeTakeover?.(ghost) ?? Promise.resolve(false),
+            // Re-checked inside the binding before every registration/write.
+            admit: () => this.deps.assertAdmission(),
             assertCurrent: () => {
               const current = this.deps.getGhost(instanceId);
-              if (this.disposed || !current?.enabled || current.approval.state !== 'approved' ||
+              if (this.disposed || this.updating.has(instanceId) || !current?.enabled || current.approval.state !== 'approved' ||
                 entrySignature(current, this.deps.ownerScopeKey()) !== entrySignature(ghost, ownerScopeKey))
                 throw new Error('PLUGIN_CHANGED');
             },
@@ -238,6 +265,7 @@ export class GhostBrowserExtensionSlot {
       extensionIds: needs.extensionIds,
       ...(native ? { nativeToken: native.token } : {}),
       onRelay: (notice) => void this.relay(instanceId, notice),
+      ...(this.deps.onOpenTask ? { onOpenTask: (taskId) => this.deps.onOpenTask!(taskId) } : {}),
       ...(this.deps.now ? { now: this.deps.now } : {}),
       ...(this.deps.log ? { log: this.deps.log } : {}),
     });
@@ -284,11 +312,7 @@ export class GhostBrowserExtensionSlot {
       if (!saved) void this.requestPairings(instanceId);
       if (native) {
         const installed = await native.install(bridge.listeningPort, needs.extensionIds);
-        if (!installed.ok)
-          this.deps.log?.warn('browser extension native binding unavailable', {
-            instanceId,
-            reason: installed.reason,
-          });
+        this.nativeInstallFinished(entry, installed);
       }
       this.deps.log?.info('browser extension bridge ready', {
         instanceId,
@@ -315,10 +339,93 @@ export class GhostBrowserExtensionSlot {
     });
   }
 
+  private nativeInstallFinished(entry: Entry, result: Awaited<ReturnType<NativeBinding['install']>>): void {
+    clearTimeout(entry.nativeRetryTimer);
+    entry.nativeRetryTimer = undefined;
+    if (!result.ok && result.reason === 'ADMISSION_REFUSED') {
+      entry.nativeRetryBlocked = false;
+      entry.nativeRetryAt = (this.deps.now ?? Date.now)() + 30_000;
+      this.scheduleNativeRetry(entry);
+      return;
+    }
+    if (result.ok) {
+      if (entry.nativeFailureReason)
+        this.deps.log?.info('browser extension native binding restored', { instanceId: entry.instanceId });
+      entry.nativeFailures = 0;
+      entry.nativeRetryAt = undefined;
+      entry.nativeRetryBlocked = false;
+      entry.nativeFailureReason = undefined;
+      return;
+    }
+    // These failures need a package/installation change or an explicit activation. Generic
+    // permission and missing-path errors can be transient; only a missing source binary is final.
+    entry.nativeRetryBlocked = ['NATIVE_HOST_IN_USE', 'NATIVE_PATH_UNSAFE', 'NATIVE_BINARY_MISSING']
+      .includes(result.reason);
+    if (entry.nativeFailureReason !== result.reason) {
+      this.deps.log?.warn('browser extension native binding unavailable', {
+        instanceId: entry.instanceId, reason: result.reason, retryBlocked: entry.nativeRetryBlocked,
+      });
+      entry.nativeFailureReason = result.reason;
+    }
+    const delays = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000];
+    const attempt = entry.nativeFailures ?? 0;
+    entry.nativeFailures = Math.min(attempt + 1, delays.length);
+    entry.nativeRetryAt = (this.deps.now ?? Date.now)() + delays[Math.min(attempt, delays.length - 1)];
+    this.scheduleNativeRetry(entry);
+  }
+
+  private scheduleNativeRetry(entry: Entry): void {
+    if (!this.isLive(entry) || this.updating.has(entry.instanceId) || entry.nativeRetryBlocked || entry.nativeRetryTimer) return;
+    entry.nativeRetryTimer = setTimeout(() => {
+      entry.nativeRetryTimer = undefined;
+      void this.retryNative(entry);
+    }, Math.max(0, (entry.nativeRetryAt ?? 0) - (this.deps.now ?? Date.now)()));
+    entry.nativeRetryTimer.unref?.();
+  }
+
+  private async retryNative(entry: Entry): Promise<void> {
+    if (!this.isLive(entry) || this.updating.has(entry.instanceId) || !entry.native) return;
+    if (entry.nativeRetry) {
+      await entry.nativeRetry;
+      return;
+    }
+    if (entry.nativeRetryBlocked || (entry.nativeRetryAt === undefined && entry.native.status() !== 'unavailable')) return;
+    const now = (this.deps.now ?? Date.now)();
+    if (now < (entry.nativeRetryAt ?? 0)) {
+      this.scheduleNativeRetry(entry);
+      return;
+    }
+    clearTimeout(entry.nativeRetryTimer);
+    entry.nativeRetryTimer = undefined;
+    // Share one install between automatic recovery and the legacy status-triggered ensure.
+    // Never request takeover: conflicting registrations still need the user's explicit choice.
+    const retry = Promise.resolve().then(() => {
+      if (!this.isLive(entry) || this.updating.has(entry.instanceId)) return;
+      return entry.native!.install(
+        entry.bridge.listeningPort, entry.ghost.manifest.browserExtension!.extensionIds,
+      );
+    }).then(result => {
+      if (result) this.nativeInstallFinished(entry, result);
+    }).catch(err => {
+      this.nativeInstallFinished(entry, { ok: false, error: 'NATIVE_BINDING_UNAVAILABLE', reason: 'INSTALL_FAILED' });
+      this.deps.log?.warn('browser extension native binding retry failed', {
+        instanceId: entry.instanceId, error: errorText(err),
+      });
+    });
+    entry.nativeRetry = retry;
+    try {
+      await retry;
+    } finally {
+      if (entry.nativeRetry === retry) entry.nativeRetry = undefined;
+    }
+  }
+
   private stop(instanceId: string): Promise<void> {
     const entry = this.entries.get(instanceId);
     if (!entry || entry.closing) return this.stopping.get(instanceId) ?? Promise.resolve();
     entry.closing = true;
+    clearTimeout(entry.nativeRetryTimer);
+    entry.nativeRetryTimer = undefined;
     this.entries.delete(instanceId);
     const stopped = (async () => {
       // Close first: queued jobs end and new ones are refused at once, even while startup (native
@@ -447,31 +554,18 @@ export class GhostBrowserExtensionSlot {
     try {
       switch (req.kind) {
         case 'status': {
-          // A native install that failed for a passing reason (a busy file, a registry timeout) would
-          // otherwise stay failed until the plugin is toggled; try again on a status request, at most
-          // every 30 seconds.
-          if (entry.native && entry.native.status() === 'unavailable') {
-            const now = (this.deps.now ?? Date.now)();
-            if (now >= (entry.nativeRetryAt ?? 0)) {
-              entry.nativeRetryAt = now + 30_000;
-              const retry = entry.native.install(
-                entry.bridge.listeningPort,
-                entry.ghost.manifest.browserExtension!.extensionIds,
-              );
-              entry.nativeRetry = retry;
-              try {
-                await retry;
-              } finally {
-                if (entry.nativeRetry === retry) entry.nativeRetry = undefined;
-              }
-            }
-          }
+          await this.retryNative(entry);
+          if (!this.isLive(entry) || this.updating.has(entry.instanceId))
+            return fail('HOST_NOT_READY', '浏览器扩展桥接已重建;稍后重试');
           const status = await entry.bridge.status();
           if (!status.ok) return { ...status, errorCode: 'HOST_NOT_READY' };
+          const nativeBinding = entry.native?.status() ?? 'unavailable';
           return {
             ...status,
             host: true,
-            nativeBinding: entry.native ? entry.native.status() : 'unavailable',
+            nativeBinding,
+            ...(nativeBinding === 'unavailable' && entry.nativeFailureReason
+              ? { nativeBindingReason: entry.nativeFailureReason } : {}),
           };
         }
         case 'act':
@@ -545,28 +639,53 @@ export class GhostBrowserExtensionSlot {
   // ── 页面控制:Browser Use 的「我的浏览器」执行端 ─────────────────────────
 
   /** Called only by the trusted main-window action, never by plugin code. */
-  async activate(instanceId: string): Promise<boolean> {
+  async activate(instanceId: string, assertAdmission?: () => void): Promise<boolean> {
+    const admitted = () => this.admits(assertAdmission);
+    if (!admitted()) return false;
     const gate = this.entryFor(instanceId);
     if (!gate.ok) return false;
     const { entry } = gate;
     await entry.ready;
     if (entry.closing || this.updating.has(instanceId) || this.entries.get(instanceId) !== entry) return false;
+    // Startup crosses an await: re-check admission before any install or write.
+    if (!admitted()) return false;
     if (entry.native) {
-      const result = await entry.native.install(entry.bridge.listeningPort,
-        entry.ghost.manifest.browserExtension!.extensionIds, { takeover: true });
-      if (!result.ok) return false;
+      // Explicit activation is the recovery boundary for blocked failures. Let any automatic
+      // install finish first, and keep shutdown waiting for this install as well.
+      await entry.nativeRetry;
+      if (!this.isLive(entry) || this.updating.has(instanceId) || !admitted()) return false;
+      clearTimeout(entry.nativeRetryTimer);
+      entry.nativeRetryTimer = undefined;
+      entry.nativeFailures = 0;
+      const install = entry.native.install(entry.bridge.listeningPort,
+        entry.ghost.manifest.browserExtension!.extensionIds, { takeover: true, admit: assertAdmission });
+      entry.nativeRetry = install;
+      try {
+        const result = await install;
+        this.nativeInstallFinished(entry, result);
+        if (!result.ok) return false;
+      } finally {
+        if (entry.nativeRetry === install) entry.nativeRetry = undefined;
+      }
     }
-    const current = this.deps.getGhost(instanceId);
-    if (this.updating.has(instanceId) || !current || entrySignature(current, this.deps.ownerScopeKey()) !== entry.signature) return false;
-    if (mayProvidePageControl(current)) {
+    if (!admitted() || this.updating.has(instanceId) || !this.isLive(entry)) return false;
+    if (mayProvidePageControl(entry.ghost)) {
       const file = path.join(entry.cacheDir, '.page-control.json');
       const temp = file + '.' + crypto.randomUUID() + '.tmp';
+      let committed = false;
       try {
         await fs.mkdir(entry.cacheDir, { recursive: true, mode: 0o700 });
+        if (!admitted() || !this.isLive(entry)) return false;
         await fs.writeFile(temp, JSON.stringify({ instanceId, source: entry.source }), { mode: 0o600 });
-        if (entry.closing || this.updating.has(instanceId) || this.deps.policyDir() !== entry.cacheDir) return false;
-        await fs.rename(temp, file);
-      } finally { await fs.rm(temp, { force: true }); }
+        if (!this.isLive(entry) || this.updating.has(instanceId) || this.deps.policyDir() !== entry.cacheDir) return false;
+        // The write crossed an await, and the rename is the visible commit.
+        if (!admitted()) return false;
+        renameSync(temp, file);
+        committed = true;
+      } finally {
+        // Only this activation's own temporary file is ever removed.
+        if (!committed) await fs.rm(temp, { force: true });
+      }
     }
     return true;
   }
@@ -664,12 +783,16 @@ export class GhostBrowserExtensionSlot {
     const file = this.policyFile(cacheDir, instanceId);
     const tmp = `${file}.${crypto.randomUUID()}.tmp`;
     try {
+      if (!this.admits()) return;
       await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+      if (!this.admits() || this.deps.policyDir() !== cacheDir) return;
       await fs.writeFile(
         tmp,
         JSON.stringify({ version: 1, source, trustedClients: saved.trustedClients }),
         { mode: 0o600 },
       );
+      // Cache writes must not land for an owner that paused while the write was in flight.
+      if (!this.admits() || this.deps.policyDir() !== cacheDir) { await fs.rm(tmp, { force: true }); return; }
       await fs.rename(tmp, file);
     } catch (err) {
       await fs.rm(tmp, { force: true }).catch(() => undefined);

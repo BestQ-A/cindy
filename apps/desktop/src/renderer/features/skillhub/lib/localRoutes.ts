@@ -1,6 +1,6 @@
 interface LocalSkillRouteEntry {
   id: string;
-  engine: 'claude-code' | 'codex' | 'pi' | 'antigravity';
+  engine: 'claude-code' | 'codex' | 'pi';
   kind: SkillhubKind;
   scope: SkillhubScope;
   name: string;

@@ -26,6 +26,8 @@ vi.mock('../agentNetDeviceDirectory.js', () => ({ readCurrentDeviceDirectory: vi
 // device-management secrets or enumerate devices; fail if that boundary changes.
 vi.mock('../agentNetRuntime.js', () => ({
   agentNetClientForRelay: () => { throw new Error('unexpected device-management runtime'); },
+  // The API assembly registers the device-list reader at load; registering reads nothing.
+  useDeviceLinkDeviceList: () => {},
 }));
 vi.mock('../../appSessionState.js', () => ({
   activeOwnerScopeKey: () => { throw new Error('unexpected device-management owner read'); },
@@ -1031,6 +1033,37 @@ describe('downloadToFile — 无进展超时', () => {
     await vi.advanceTimersByTimeAsync(0);
     caller.abort(reason);
     await settled;
+  });
+
+  it('Agent-Net 首个解密块超过 12 秒时，密文字节进展使取件继续', async () => {
+    const bytes = Uint8Array.of(10, 20, 30);
+    let received: ((bytes: number) => void) | undefined;
+    let body!: ReadableStreamDefaultController<Uint8Array>;
+    installAgentNetMediaBackend({
+      guard: () => () => {}, available: () => true, cacheScope: () => 'test',
+      upload: async () => null, remove: async () => {},
+      open: async (_key, _range, _signal, onByteProgress) => {
+        received = onByteProgress;
+        return new Response(new ReadableStream<Uint8Array>({ start(controller) { body = controller; } }));
+      },
+    });
+    const written = vi.fn();
+    const failed = vi.fn();
+    const done = downloadToFile('agent-net-v3/encrypted-reference', '/tmp/final.bin', {
+      size: bytes.byteLength, sha256: createHash('sha256').update(bytes).digest('hex'),
+    }, written).catch(failed);
+    await vi.advanceTimersByTimeAsync(2_000);
+    received?.(221);
+    await vi.advanceTimersByTimeAsync(10_000);
+    received?.(65_536);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(failed).not.toHaveBeenCalled();
+    expect(written).not.toHaveBeenCalled();
+    body.enqueue(bytes);
+    body.close();
+    await done;
+    expect(written).toHaveBeenCalledWith(bytes.length);
+    expect(renameMock).toHaveBeenCalledWith(expect.stringMatching(/\.part$/), '/tmp/final.bin');
   });
 });
 

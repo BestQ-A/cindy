@@ -53,6 +53,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { useUpdateStatus } from '@/hooks/useUpdateStatus';
 import { useUpdateBannerDismiss } from '@/hooks/useUpdateBannerDismiss';
 import { useDeferUpdateBannerWhileBusy } from '@/hooks/useDeferUpdateBannerWhileBusy';
+import { regionalWebsiteUrl } from '@/lib/regionalWebsiteUrl';
 import { useLocale } from '@/hooks/useLocale';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Tip } from '@/components/ui/tooltip';
@@ -397,7 +398,11 @@ export function UpdateBanner({
           autoFocusConfirm
           onConfirm={() => {
             handleLinuxDialogOpenChange(false);
-            void window.electronAPI.openExternal('https://github.com/makecindy/cindy/blob/main/docs/linux.md');
+            const site = regionalWebsiteUrl(websiteUrl()) ?? new URL(
+              import.meta.env.VITE_CINDY_AUTH_REGION === 'cn' ? 'https://cindy.cn' : 'https://cindy.app',
+            );
+            const locale = site.hostname === 'cindy.cn' || effectiveLocale.startsWith('zh') ? 'zh-cn' : 'en';
+            void window.electronAPI.openExternal(new URL(`/docs/${locale}/start/linux/`, site).href);
           }}
           onCancel={() => handleLinuxDialogOpenChange(false)}
           onTertiary={() => {
@@ -547,7 +552,7 @@ export function UpdateBanner({
   // ── Expanded state: full banner ──
   return withPrerequisiteDialogs(
     <div className="flex select-none flex-col border-t border-sidebar-border">
-      <div className="relative flex flex-col items-center gap-[10px] px-4 py-3">
+      <div className="relative flex flex-col items-center gap-2.5 px-4 py-3">
         {/* X dismiss —— 右上角。error 态 body 本就隐藏,superseding 允许 dismiss。
             hover 前 muted、hover 后主色,不抢主视觉;绝对定位保证不影响居中主内容。 */}
         <Tip text={t('update.banner.dismiss')} side="left">
@@ -637,9 +642,10 @@ export function UpdateBanner({
               compact
               onClick={handleRelaunch}
               aria-label={t('update.banner.confirmAria')}
-              className={cn('w-full', UPDATE_BUTTON_TREATMENT)}
+              title={t('update.banner.confirmButton')}
+              className={cn('w-full min-w-0', UPDATE_BUTTON_TREATMENT)}
             >
-              {t('update.banner.confirmButton')}
+              <span className="min-w-0 truncate">{t('update.banner.confirmButton')}</span>
             </Button>
             <Button
               variant="secondary"
@@ -662,9 +668,10 @@ export function UpdateBanner({
             ref={relaunchTriggerRef}
             onClick={() => { void handleRelaunchClick(); }}
             aria-label={t('update.banner.ariaExpanded', { version: version ?? '' })}
-            className={cn('w-full', UPDATE_BUTTON_TREATMENT)}
+            title={t('update.banner.button')}
+            className={cn('w-full min-w-0', UPDATE_BUTTON_TREATMENT)}
           >
-            {t('update.banner.button')}
+            <span className="min-w-0 truncate">{t('update.banner.button')}</span>
           </Button>
         )}
       </div>
@@ -685,7 +692,7 @@ export function FloatingUpdateBanner({
   const { revealRequested, pinnedByUser, dismissed } = useUpdateBannerDismiss();
   if (!enabled || (!revealRequested && (!pinnedByUser || dismissed))) return null;
   return (
-    <div className="fixed bottom-4 left-4 z-50 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-sidebar-border bg-sidebar empty:hidden">
+    <div className="fixed bottom-4 left-4 z-float w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-sidebar-border bg-sidebar empty:hidden">
       <UpdateBanner
         isCollapsed={false}
         onOpenVersionNotice={onOpenVersionNotice}

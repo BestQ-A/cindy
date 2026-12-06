@@ -3,13 +3,13 @@ import type { GhostOauthAccountManager } from './ghostOauthAccounts.js';
 import type { GhostConnectionManager } from './ghostConnections.js';
 import type { GhostKvStore } from './ghostKvStore.js';
 import { evaluateGhostSetupAssessment, type GhostSetupProbes } from './ghostSetupStatus.js';
-import { assessGhostHostSetupRequirements } from './ghostHostSetupRequirementsCore.js';
 import { appendReadyGhostOauthReauthSuggest, findGhostOauthReauthSuggest } from './ghostOauthScopeStaleness.js';
 
 export interface PluginSetupStores {
   secretSaved(storeId: string, key: string): boolean;
   oauth: Pick<GhostOauthAccountManager, 'listAccounts' | 'clientConfigured' | 'defaultMissingScopes'>;
-  connections: Pick<GhostConnectionManager, 'list'>;
+  /** Only the metadata count: setup readiness never needs token tails. */
+  connections: Pick<GhostConnectionManager, 'count'>;
   kv: Pick<GhostKvStore, 'readStrict'>;
 }
 
@@ -28,7 +28,7 @@ export function pluginSetupProbes(stores: PluginSetupStores, storeId: string, ma
         expired: accounts.filter(account => account.status === 'expired').length,
       };
     },
-    connectionCount: key => stores.connections.list(storeId, key).length,
+    connectionCount: key => stores.connections.count(storeId, key),
     kvValue: key => {
       kvSnapshot ??= stores.kv.readStrict(storeId);
       return kvSnapshot[key];
@@ -44,17 +44,14 @@ export function pluginOauthReauthSuggestion(oauth: PluginSetupStores['oauth'], s
 }
 
 export function assessPluginSetup(input: {
-  translate(key: string): string;
   manifest: GhostManifest;
   probes: GhostSetupProbes;
   revision: number;
-  clientConfigReady(configId: string): boolean;
   reauthSuggestion(): ReturnType<typeof pluginOauthReauthSuggestion>;
 }): GhostSetupAssessment {
   const assessment = evaluateGhostSetupAssessment(input.manifest, input.probes, {
     revision: input.revision,
     strict: true,
-    additionalGroups: assessGhostHostSetupRequirements(input.manifest, { clientConfigReady: input.clientConfigReady }, input.translate),
   });
   return assessment.state === 'ready'
     ? appendReadyGhostOauthReauthSuggest(assessment, input.reauthSuggestion())

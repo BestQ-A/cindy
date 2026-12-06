@@ -5,7 +5,7 @@ import { validModelMetadata } from './modelMetadataLayers.js';
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const text = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 2048;
 const strings = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 4096 && v.every(text) && new Set(v).size === v.length;
-const agents = ['claude-code', 'codex', 'pi', 'antigravity'];
+const agents = ['claude-code', 'codex', 'pi'];
 function requestPath(value: unknown): boolean {
   if (!text(value) || !/^\/[A-Za-z0-9\-._~%!$&()*+,;=:@/]*$/.test(value) || value.startsWith('//') ||
       /%(?![0-9A-Fa-f]{2})/.test(value) || /%(?:2f|5c)/i.test(value)) return false;

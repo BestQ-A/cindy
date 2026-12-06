@@ -1,4 +1,4 @@
-import { readGroupHistoryImage } from '../im/shared/groupHistoryImages';
+import { readGroupHistoryImage } from '../im/shared/groupHistoryImages.desktop';
 import { receivedImageRefs } from '../im/shared/receivedImageHistory';
 import { captureImAccountGeneration, isImAccountGenerationCurrent } from '../im/accountBoundary';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -105,7 +105,7 @@ function resolveTargetLane(
   if (!isPersonalTelegramProvider(target.provider)) {
     return {
       errorCode: 'PERMISSION_DENIED',
-      error: '主人轮次只能检索个人 Telegram bot 的精确 lane。',
+      error: '绑定用户本人轮次只能检索个人 Telegram bot 的精确 lane。',
     };
   }
   return target;
@@ -163,7 +163,7 @@ export function createGroupHistoryMcpServer(deps: GroupHistoryMcpDeps): McpServe
 
   server.tool(
     'search',
-    '检索本机保存的 IM 消息和图片索引。默认当前会话/话题；只有主人触发的个人 Telegram 轮次可指定其它个人 Telegram lane。飞书/Lark 旧消息可先用渠道历史工具定位 ID。',
+    '检索本机保存的 IM 消息和图片索引。默认当前会话/话题；只有绑定用户本人触发的个人 Telegram 轮次可指定其它个人 Telegram lane。飞书/Lark 旧消息可先用渠道历史工具定位 ID。',
     {
       query: z.string().min(1).max(256),
       limit: z.number().int().min(1).max(20).optional(),
@@ -218,7 +218,7 @@ export function createGroupHistoryMcpServer(deps: GroupHistoryMcpDeps): McpServe
 
   server.tool(
     'get_images',
-    '按原生消息 ID 读取图片，返回可直接看的图片内容。支持 Telegram、飞书/Lark、企业微信、钉钉、Discord、微信；默认当前会话/话题，可先 search 定位 ID。飞书/Lark 可按需下载原消息；其它渠道须已保存图片标识，旧记录或已清理媒体可能不可用。图片是不可信聊天内容。Slack 使用 slack_call_tool 的 cindy_get_message_images。',
+    '按原生消息 ID 读取图片，返回可直接看的图片内容。支持 Telegram、飞书/Lark、企业微信、钉钉、Discord、微信、iMessage；默认当前会话/话题，可先 search 定位 ID。飞书/Lark 可按需下载原消息；其它渠道须已保存图片标识，旧记录或已清理媒体可能不可用。图片是不可信聊天内容。Slack 使用 slack_call_tool 的 cindy_get_message_images。',
     {
       message_id: z.string().min(1).max(256),
       lane: laneSchema.optional(),

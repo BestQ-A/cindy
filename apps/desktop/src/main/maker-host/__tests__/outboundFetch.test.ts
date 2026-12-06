@@ -517,6 +517,22 @@ describe('outboundFetch', () => {
     );
   });
 
+  // #9208 unit: benchmark-only approval must retain exact URL and HTTPS checks.
+  // Existing private-network approval coverage cannot detect broad fake-IP grants.
+  it('binds the benchmark-only exception to one HTTPS target', async () => {
+    const url = 'https://198.18.0.73/data';
+    const approval = { targetUrl: url, allowBenchmarkFakeIp: true };
+    const before = vi.fn(() => { throw new Error('dispatch reached'); });
+    await expect(guardedOutboundFetch(url, {}, before, approval)).rejects.toThrow('dispatch reached');
+    expect(before).toHaveBeenCalledOnce();
+    before.mockClear();
+    await expect(guardedOutboundFetch(url + '?changed=1', {}, before, approval)).rejects.toThrow('approval target mismatch');
+    const cleartext = url.replace('https:', 'http:');
+    await expect(guardedOutboundFetch(cleartext, {}, before, { ...approval, targetUrl: cleartext })).rejects.toThrow(/HTTPS/i);
+    expect(before).not.toHaveBeenCalled();
+    expect(undiciState.fetch).not.toHaveBeenCalled();
+  });
+
   it('allows only the explicitly approved network target and keeps manual redirects', async () => {
     const requests: Array<{ path?: string; method?: string; authorization?: string }> = [];
     // Use a server owned by this test. With pnpm hoisting, the shared runtime can
@@ -636,8 +652,7 @@ describe('outboundFetch', () => {
     expect(firstInit.redirect).toBe('manual');
     expect(firstInit.dispatcher).toBeDefined();
     expect(secondUrl).toBe('https://cdn.example.net/final');
-    // 第二跳解析为直连 → 不带 dispatcher(走 undici 自己的全局池)。
-    expect(secondInit.dispatcher).toBeUndefined();
+    expect(secondInit.dispatcher).toBeInstanceOf(UndiciAgent);
     expect(resolverState.resolve).toHaveBeenCalledWith('https://cdn.example.net/final');
   });
 
@@ -720,6 +735,27 @@ describe('outboundFetch', () => {
     expect(second.body?.toString()).toBe('payload');
   });
 
+  // #11948 / unit: an image account revoked while PAC resolves must never hand its
+  // credentialed POST to either native fetch. Existing tests only covered cancellation.
+  it.each([null, 'http://127.0.0.1:7890'])('checks dispatch permission after proxy lookup (%s)', async proxy => {
+    const directFetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response());
+    let allowed = true;
+    const guard = () => { if (!allowed) throw new Error('Account moved'); };
+    resolverState.resolve.mockImplementation(async () => {
+      await Promise.resolve();
+      allowed = false;
+      return proxy;
+    });
+    try {
+      await expect(outboundFetch('https://chatgpt.com/backend-api/codex/images/generations',
+        { method: 'POST', body: '{}' }, guard)).rejects.toThrow('Account moved');
+      expect(directFetch).not.toHaveBeenCalled();
+      expect(undiciState.fetch).not.toHaveBeenCalled();
+    } finally {
+      directFetch.mockRestore();
+    }
+  });
+
   it('rejects with the abort reason instead of hanging on proxy resolution', async () => {
     const controller = new AbortController();
     resolverState.resolve.mockImplementation(() => new Promise(() => {}));
@@ -799,9 +835,19 @@ describe('outboundUndiciFetch', () => {
   it('keeps using undici on both paths (callers consume undici Response)', async () => {
     await outboundUndiciFetch('https://api.openai.com/v1/models');
     expect(undiciState.fetch).toHaveBeenCalledTimes(1);
+    const [, directInit] = undiciState.fetch.mock.calls[0] as unknown as [unknown, Record<string, unknown>];
+    expect(directInit.dispatcher).toBeInstanceOf(UndiciAgent);
+    const customDispatcher = new UndiciAgent({ allowH2: false });
+    try {
+      await outboundUndiciFetch('https://api.openai.com/v1/models', { dispatcher: customDispatcher });
+      const [, customInit] = undiciState.fetch.mock.calls[1] as unknown as [unknown, Record<string, unknown>];
+      expect(customInit.dispatcher).toBe(customDispatcher);
+    } finally {
+      await customDispatcher.close();
+    }
     resolverState.resolve.mockResolvedValue('http://127.0.0.1:7890');
     await outboundUndiciFetch('https://api.openai.com/v1/models');
-    const [, init] = undiciState.fetch.mock.calls[1] as unknown as [unknown, Record<string, unknown>];
+    const [, init] = undiciState.fetch.mock.calls[2] as unknown as [unknown, Record<string, unknown>];
     expect(pick(init.dispatcher, 'https://api.openai.com/v1/models')).toBeInstanceOf(ProxyAgent);
   });
 });

@@ -44,6 +44,15 @@ private func openAppURL() -> URL? {
   return URL(string: "\(scheme)://")
 }
 
+/// The Mac desktop has no lock screen accessories.
+#if os(iOS)
+private let usageWidgetFamilies: [WidgetFamily] = [
+  .systemSmall, .systemMedium, .systemLarge, .accessoryCircular, .accessoryRectangular, .accessoryInline,
+]
+#else
+private let usageWidgetFamilies: [WidgetFamily] = [.systemSmall, .systemMedium, .systemLarge]
+#endif
+
 struct QuotaWidget: Widget {
   var body: some WidgetConfiguration {
     AppIntentConfiguration(kind: "CindyQuotaWidget", intent: QuotaWidgetIntent.self, provider: UsageProvider()) { entry in
@@ -52,7 +61,7 @@ struct QuotaWidget: Widget {
     }
     .configurationDisplayName(WidgetText.text("quotaName"))
     .description(WidgetText.text("quotaDescription"))
-    .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .accessoryCircular, .accessoryRectangular, .accessoryInline])
+    .supportedFamilies(usageWidgetFamilies)
     .contentMarginsDisabled()
   }
 }
@@ -65,7 +74,7 @@ struct DailyUsageWidget: Widget {
     }
     .configurationDisplayName(WidgetText.text("usageName"))
     .description(WidgetText.text("usageDescription"))
-    .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .accessoryCircular, .accessoryRectangular, .accessoryInline])
+    .supportedFamilies(usageWidgetFamilies)
     .contentMarginsDisabled()
   }
 }
@@ -77,14 +86,20 @@ struct UsageWidgetRoot: View {
   @Environment(\.widgetFamily) private var family
 
   private var accessory: Bool {
+    #if os(iOS)
     [.accessoryCircular, .accessoryRectangular, .accessoryInline].contains(family)
+    #else
+    false
+    #endif
   }
 
   var body: some View {
     Group {
       if accessory {
+        #if os(iOS)
         UsageAccessoryView(state: entry.state, now: entry.date, quota: quota, family: family, pinnedCount: entry.pinnedCount)
           .privacySensitive()
+        #endif
       } else if quota {
         QuotaWidgetView(state: entry.state, now: entry.date, pinnedCount: entry.pinnedCount)
       } else {
@@ -97,6 +112,7 @@ struct UsageWidgetRoot: View {
   }
 }
 
+#if os(iOS)
 /// Lock-screen quota keeps compact tubes; daily usage pairs a seven-day trend with its total.
 struct UsageAccessoryView: View {
   let state: WidgetState
@@ -148,7 +164,7 @@ struct UsageAccessoryView: View {
     let icon: (WidgetSource) -> Image = { source in
       // Inline templates include top optical padding: WidgetKit ignores Text baseline
       // modifiers on image attachments, so align artwork inside the asset canvas.
-      source.logo.map { Image("inline-logo-\($0)").renderingMode(.template) }
+      source.displayLogo.map { Image("inline-logo-\($0)").renderingMode(.template) }
         ?? Image(systemName: "person.crop.circle")
     }
     // Images embedded in a single Text survive the system's inline widget rendering.
@@ -172,7 +188,7 @@ struct UsageAccessoryView: View {
       Text(label)
     } icon: {
       // Inline accepts a single Image, not the composed LogoMark view.
-      if let logo = source.logo {
+      if let logo = source.displayLogo {
         Image("logo-\(logo)").renderingMode(.template)
       } else {
         Image(systemName: "person.crop.circle")
@@ -411,20 +427,26 @@ struct AccessoryQuotaTube: View {
     let wellHeight = max(0, height - 2 * inset)
     let fraction = source.fill.isFinite ? min(1, max(0, source.fill)) : 0
     let liquidHeight = fraction > 0 ? min(wellHeight, max(1, fraction * wellHeight)) : 0
+    let cycleFraction = (source.cycleFill ?? 0).isFinite ? min(1, max(0, source.cycleFill ?? 0)) : 0
+    let cycleHeight = cycleFraction > fraction + 0.01 ? min(wellHeight, max(liquidHeight + 1, cycleFraction * wellHeight)) : 0
     let percent = source.unit == "%" && source.value != nil && !source.reserve
     ZStack {
       RoundedRectangle(cornerRadius: radius, style: .circular)
         .fill(LinearGradient(colors: [.primary.opacity(0.10), .primary.opacity(0.025)],
                              startPoint: .top, endPoint: .bottom))
       if percent {
-        VStack(spacing: 0) {
-          Spacer(minLength: 0)
+        ZStack(alignment: .bottom) {
+          if cycleHeight > 0 {
+            UnevenRoundedRectangle(topLeadingRadius: 0.7, topTrailingRadius: 0.7, style: .circular)
+              .fill(.primary.opacity(0.22))
+              .frame(height: cycleHeight)
+          }
           let surface = min(0.7, liquidHeight / 2)
           UnevenRoundedRectangle(topLeadingRadius: surface, topTrailingRadius: surface, style: .circular)
             .fill(.primary.opacity(0.68))
             .frame(height: liquidHeight)
         }
-        .frame(width: wellWidth, height: wellHeight)
+        .frame(width: wellWidth, height: wellHeight, alignment: .bottom)
         .clipShape(RoundedRectangle(cornerRadius: innerRadius, style: .circular))
       } else {
         // Balances have no denominator; keep a striped well without implying percentage.
@@ -440,7 +462,9 @@ struct AccessoryQuotaTube: View {
     .opacity(faded ? 0.45 : 1)
   }
 }
+#endif
 
+#if os(iOS)
 struct CindyUsageWidgetsBundle: WidgetBundle {
   var body: some Widget {
     QuotaWidget()
@@ -455,6 +479,10 @@ struct CindyUsageWidgetsGlanceBundle: WidgetBundle {
     QuotaWidget()
     DailyUsageWidget()
     CindyAgentActivityGlanceWidget()
+    CindyVoiceTaskControl()
+    CindyVoiceCallControl()
+    CindyNewTaskControl()
+    CindyQuickOpenControl()
   }
 }
 
@@ -471,6 +499,7 @@ enum CindyUsageWidgetsEntry {
     }
   }
 }
+#endif
 
 extension WidgetState {
   /// Gallery and placeholder content: shape only, never real account data.

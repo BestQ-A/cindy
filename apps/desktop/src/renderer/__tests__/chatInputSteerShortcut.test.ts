@@ -132,14 +132,38 @@ describe('ChatInput steer shortcut contract', () => {
     expect(modeB(makeEnterEvent({ metaKey: true, repeat: true }))).toBe('ignore');
   });
 
+  it('maps smart mode single-line and multiline Enter handling', () => {
+    expect(
+      resolveComposerEnterIntent(makeEnterEvent(), 'smart', {
+        turnRunning: false,
+        platform: 'darwin',
+        multiline: false,
+      }),
+    ).toBe('queue');
+    expect(
+      resolveComposerEnterIntent(makeEnterEvent(), 'smart', {
+        turnRunning: false,
+        platform: 'darwin',
+        multiline: true,
+      }),
+    ).toBe('native');
+    expect(
+      resolveComposerEnterIntent(makeEnterEvent({ metaKey: true }), 'smart', {
+        turnRunning: true,
+        platform: 'darwin',
+        followUpBehavior: 'steer',
+        alternateOnModifier: true,
+        multiline: true,
+      }),
+    ).toBe('steer');
+  });
+
   it('wires Settings preference updates to ChatInput copy while preserving row-level steer', () => {
     expect(composerSettingsSource).toContain('useComposerSendShortcutPreference()');
-    expect(composerSettingsSource).toContain("setPreference(enabled ? 'modifier-enter' : 'enter')");
-    expect(composerSettingsSource).toContain("setPreference('enter');");
+    expect(composerSettingsSource).toContain('setPreference(next)');
     expect(chatInputSource).toContain('useComposerSendShortcutPreference()');
     expect(chatInputSource).toContain('getComposerSendShortcutLabel(');
-    expect(chatInputSource).toContain("composerSendShortcutPreference === 'modifier-enter'");
-    expect(chatInputSource).toContain('newChat.sendButton.queueTooltipSendMode');
+    expect(chatInputSource).toContain('${runningDeliveryMode}`)} · ${composerSendShortcutLabel}`');
     expect(pendingQueuePanelSource).toContain('isPendingQueueSteerShortcut');
     expect(pendingQueuePanelSource).toContain('void onSteer(entry.clientId);');
   });

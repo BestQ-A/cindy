@@ -553,6 +553,37 @@ describe('mobile plugin pages', () => {
     expect(list.items[0].actions?.some((action) => action.id.startsWith('open:'))).toBe(false);
     await expect(h.open()).rejects.toThrow();
   });
+
+  // Bug (2026-12-01): unified mail plugins declare `mail: true` without `card`, so
+  // `open-interaction` rejected remote mobile/desktop mail card actions with NOT_FOUND.
+  // Existing mobilePageService tests never exercised `open-interaction`.
+  // Minimal input: enabled/disabled plugins across `card` / `mail` / neither. Tier: unit.
+  it.each([
+    { label: 'card plugin', card: {}, mail: undefined, enabled: true, allowed: true },
+    { label: 'mail-only plugin', card: undefined, mail: true as const, enabled: true, allowed: true },
+    { label: 'plugin without card or mail', card: undefined, mail: undefined, enabled: true, allowed: false },
+    { label: 'disabled mail plugin', card: undefined, mail: true as const, enabled: false, allowed: false },
+  ])('gates open-interaction leases for $label', async ({ card, mail, enabled, allowed }) => {
+    const h = setup();
+    delete h.ghost.manifest.panel;
+    delete h.ghost.manifest.mobile;
+    h.ghost.manifest.card = card;
+    h.ghost.manifest.mail = mail;
+    h.ghost.enabled = enabled;
+    if (!allowed) {
+      await expect(h.invoke('open-interaction')).rejects.toThrow();
+      return;
+    }
+    const { pageId } = (await h.invoke('open-interaction')).result as { pageId: string };
+    expect(typeof pageId).toBe('string');
+    expect(() => h.service.assertInteraction(pageId, 'practice', 'phone-a')).not.toThrow();
+    expect(() => h.service.assertInteraction(pageId, 'practice', 'phone-b')).toThrow();
+    // Interaction leases remain card-action-only and never grant page post/fetch access.
+    await expect(h.invoke('post', { pageId, channel: 'practice-ui', data: {} })).rejects.toThrow();
+    await expect(h.invoke('fetch', { pageId, path: '/kv' })).rejects.toThrow();
+    await h.invoke('close', { pageId });
+    expect(() => h.service.assertInteraction(pageId, 'practice', 'phone-a')).toThrow();
+  });
 });
 
 describe('native remote plugin directory consent', () => {
@@ -671,8 +702,8 @@ it('projects the same installed Details as PC, with factual unsigned trust and n
   const pc = toGhostPluginDetail(h.ghost);
   const facts = await read();
   const values = Object.fromEntries(facts.map(fact => [fact.key, fact.value]));
-  expect(values).toMatchObject({version: 'v' + pc.version, author: pc.author, identifier: pc.id, location: pc.installDir, trust: 'Unverified / unsigned', panel: 'This plugin has no panel'});
-  expect(facts.map(fact => fact.title)).toEqual(['Version', 'Author', 'Source & signature', 'Identifier', 'Contains', 'Panel', 'Install location']);
+  expect(values).toMatchObject({version: 'v' + pc.version, author: pc.author, identifier: pc.id, location: pc.installDir, source: 'Unknown source', trust: 'Unverified / unsigned', panel: 'This plugin has no panel'});
+  expect(facts.map(fact => fact.title)).toEqual(['Version', 'Author', 'Source', 'Signature', 'Identifier', 'Contains', 'Panel', 'Install location']);
   expect(values.contents).toBe('Custom settings UI · Executable code');
   h.ghost.trust = {level: 'unverified', publisherSigned: true, publisherVerified: false, reviewed: false, publisherName: 'Independent publisher', publisherKeyId: 'not-a-display-field'};
   const signed = await read();

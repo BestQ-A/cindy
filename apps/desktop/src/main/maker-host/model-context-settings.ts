@@ -1,3 +1,5 @@
+import { getActiveCatalog } from './active-catalog.js';
+import { readRemoteProviderRoute } from '../remote-agent/controller/deviceCatalog.desktop.js';
 import { createModelContextProviderResolver } from './modelContextProvider.js';
 import { isCodexGatewayWireModel, type AgentKind, type Catalog, type Effort } from '@cindy/model-providers';
 
@@ -48,8 +50,42 @@ export function resolveConfiguredContextWindow(
   providerId: string | null | undefined,
   modelId: string,
   sessionBudget?: number | null,
+  verification?: 'required',
 ): number | null {
-  return desktopContextBudget.resolveConfiguredContextWindow(catalog, agent, providerId, modelId, sessionBudget);
+  return desktopContextBudget.resolveConfiguredContextWindow(catalog, agent, providerId, modelId, sessionBudget, verification);
+}
+
+/**
+ * Replay trusts only capacity verified for the execution route. A plugin engine has no catalog
+ * window, so its replay is unbounded here, like a task running on another host.
+ */
+export async function resolveDesktopHandoffWindow(
+  sessionId: string,
+  route: {
+    agentKind: AgentKind | 'acp';
+    model: string | null | undefined;
+    providerId: string | null;
+    agentDeviceId?: string | null;
+    remoteHostId?: string | null;
+    workingBudget?: number | null;
+  },
+): Promise<number | null> {
+  const { agentKind, model, providerId, agentDeviceId, remoteHostId, workingBudget } = route;
+  if (!model || remoteHostId || agentKind === 'acp') return null;
+  if (!agentDeviceId) {
+    return desktopContextBudget.resolveConfiguredContextWindow(
+      getActiveCatalog(), agentKind, providerId, model, workingBudget ?? readSessionContextWindowBudget(sessionId), 'required',
+    );
+  }
+  try {
+    const remote = await readRemoteProviderRoute({ agentDeviceId, agentKind, model, providerId });
+    const verified = remote.verifiedContextWindow;
+    return verified !== null && typeof workingBudget === 'number' && Number.isFinite(workingBudget) && workingBudget > 0
+      ? Math.min(verified, workingBudget) : verified;
+  } catch {
+    // The replay budget probe does not own route admission or retries.
+    return null;
+  }
 }
 
 /**
@@ -65,13 +101,7 @@ export function contextWindowBudgetChangesEffectiveWindow(input: {
   previous: number | null;
   next: number | null;
 }): boolean {
-  const before = resolveConfiguredContextWindow(
-    input.catalog, input.agent, input.providerId, input.modelId, input.previous,
-  );
-  const after = resolveConfiguredContextWindow(
-    input.catalog, input.agent, input.providerId, input.modelId, input.next,
-  );
-  return before !== after;
+  return desktopContextBudget.contextWindowBudgetChangesEffectiveWindow(input);
 }
 
 /**
@@ -93,36 +123,7 @@ export function resolveSessionContextWindowBounds(input: {
   budget?: number | null;
   budgetCustomized?: boolean;
 }): SessionContextWindowBounds {
-  const source = resolveDesktopModelContextProviderId(
-    input.catalog, input.agent, input.providerId, input.modelId,
-  );
-  const bounds = resolveRouteContextWindowBounds(input.catalog, input.agent, source, input.modelId);
-  const modelLimit = source ? readModelContextLimit(input.agent, source, input.modelId) : null;
-  const budget = typeof input.budget === 'number' && Number.isFinite(input.budget) && input.budget > 0
-    ? Math.round(input.budget) : null;
-  return {
-    providerId: source,
-    defaultWindow: bounds?.defaultWindow ?? null,
-    maxWindow: bounds?.maxWindow ?? null,
-    // 「清掉任务预算后跟随默认会得到多少」由主进程按同一套 resolveConfiguredContextWindow 算好
-    // 下发（传 null 预算）；调用方不必（也不该）自己重推。刻意不带当前预算：档位表里的「模型默认」
-    // 档选中后会写 null，运行期回到的正是这个值。
-    defaultEffectiveWindow: resolveConfiguredContextWindow(
-      input.catalog, input.agent, source, input.modelId, null,
-    ),
-    // main 会施加的物理上限。用同一支 resolveVerifiedContextWindow 传一个极大的预算取回它的
-    // `contextWindowMax ?? contextWindow`（不为任何值做第二套推导）；路由不唯一/未核实 → null。
-    maxEffectiveWindow: resolveVerifiedContextWindow(
-      input.catalog, input.agent, source, input.modelId, Number.MAX_SAFE_INTEGER,
-    ),
-    // 本进程就是这两个字段的权威来源：显式申报，调用方据此区分「未核实 → 无这道夹」与
-    // 「老被控端根本没申报 → 必须退回只允许收紧」。
-    effectiveWindowsReported: true,
-    modelLimit: typeof modelLimit === 'number' && Number.isFinite(modelLimit) && modelLimit > 0
-      ? modelLimit : null,
-    budget,
-    budgetCustomized: input.budgetCustomized === true,
-  };
+  return desktopContextBudget.resolveSessionContextWindowBounds(input);
 }
 
 /**

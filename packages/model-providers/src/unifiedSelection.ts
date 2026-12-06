@@ -79,7 +79,7 @@ import type { AgentKind, CatalogModel, Effort, PiModelApi, Provider } from './ty
  * apps/desktop/src/renderer/lib/providerModels.ts)一致,也与 user-provider.ts 的
  * `AGENT_ORDER` 一致 —— 三处同序不是巧合:cc 是覆盖面最广的运行时,pi 是通用兜底。
  */
-export const UNIFIED_AGENT_PRIORITY: readonly AgentKind[] = ['claude-code', 'codex', 'pi', 'antigravity'];
+export const UNIFIED_AGENT_PRIORITY: readonly AgentKind[] = ['claude-code', 'codex', 'pi'];
 
 /**
  * 已有协议或原生底座暂不可用时，保留历史兼容回落序。
@@ -119,7 +119,6 @@ const BRIDGE_NAMESPACE_PREFIXES: readonly string[] = [CHATGPT_MODEL_PREFIX, XAI_
 const BUILTIN_ROOT_PREFERENCE: ReadonlyMap<string, AgentKind> = new Map([
   ['openai', 'codex'],
   ['anthropic', 'claude-code'],
-  ['antigravity', 'antigravity'],
 ]);
 
 /**
@@ -336,8 +335,7 @@ export function nativeAgentForProviderModel(
   const probe =
     findCatalogModel(provider, modelId, 'codex') ??
     findCatalogModel(provider, modelId, 'claude-code') ??
-    findCatalogModel(provider, modelId, 'pi') ??
-    findCatalogModel(provider, modelId, 'antigravity');
+    findCatalogModel(provider, modelId, 'pi');
   const normalizedId = normalizeModelIdForClassification(modelId);
   const budget = probe
     ? isBudgetModel({
@@ -452,7 +450,7 @@ export function recommendedAgentForModel(
 }
 
 /** 某 (provider, model, agent) 已解析的能力(规格 §2.2)。 */
-export interface UnifiedAgentCapability extends Pick<CatalogModel, 'displayPricing' | 'currency' | 'costDiscount'> {
+export interface UnifiedAgentCapability extends Pick<CatalogModel, 'displayPricing' | 'currency' | 'costDiscount' | 'thinkingToggle'> {
   agent: AgentKind;
   /**
    * ★该引擎下真正要发出去的 model id(bridge 壳已还原)。写 draft / 建会话 / 切模型
@@ -538,6 +536,7 @@ function capabilityOf(
     // 按目录里真实那条 id 查 Fast,避免归一命中后误报 false。
     supportsFastMode: modelSupportsFastMode(provider, model.id, agent),
     supportsUltrafastMode: agent === 'codex' && model.supportsUltrafastMode === true,
+    ...(agent === 'pi' && model.thinkingToggle !== undefined ? { thinkingToggle: model.thinkingToggle } : {}),
     contextWindow: model.contextWindow,
     contextWindowVerified: model.contextWindowVerified === true,
   };
@@ -578,6 +577,8 @@ export interface UnifiedModelEntry {
   icon?: string;
   /** 服务端 v5 下发的个人模型可用性；requires_payment 只展示，不可作为新路由。 */
   availability?: CatalogModel['availability'];
+  /** 组织供应商的上游要求成员本人申请(BYOK v3)；与 requires_payment 同锁，只换文案与点击动作。 */
+  upstreamAccess?: CatalogModel['upstreamAccess'];
   /** 候选引擎,按 `UNIFIED_AGENT_PRIORITY` 序。恒 ≥1。 */
   candidates: AgentKind[];
   /** 推荐引擎,恒 ∈ candidates。 */
@@ -607,6 +608,8 @@ export interface UnifiedModelEntriesOptions {
    * 注意:传进来的 `model` 是**该引擎下的目录条目**(wire id 形态),不是行的归一化 id。
    */
   isVisible?: (providerId: string, model: CatalogModel, agent: AgentKind) => boolean;
+  /** 保留用户整家隐藏的供应商(见 deriveModelList.includeHiddenProviders);缺省 false。 */
+  includeHiddenProviders?: boolean;
   /** 整供应商排除(SSH 远程排除 chat-bridged Codex 源等)。 */
   excludeProvider?: (provider: ProviderView, agent: AgentKind) => boolean;
   /** 单模型排除(SSH 远程排除订阅直连前缀等)。 */
@@ -797,6 +800,7 @@ export function unifiedModelEntries(opts: UnifiedModelEntriesOptions): UnifiedMo
         ? { keepSelected: { providerId: keepModel.providerId, modelId: keepModel.modelId } }
         : {}),
       includePaymentRequired,
+      ...(opts.includeHiddenProviders ? { includeHiddenProviders: true } : {}),
     });
     for (const row of rows) {
       // Gateway prefixes identify distinct routes, not Cindy bridge wrappers.
@@ -881,6 +885,7 @@ export function unifiedModelEntries(opts: UnifiedModelEntriesOptions): UnifiedMo
       ...(display?.sortOrder !== undefined ? { sortOrder: display.sortOrder } : {}),
       ...(display?.icon !== undefined ? { icon: display.icon } : {}),
       ...(display?.availability !== undefined ? { availability: display.availability } : {}),
+      ...(display?.upstreamAccess !== undefined ? { upstreamAccess: display.upstreamAccess } : {}),
       candidates,
       recommended,
       nativeAgent: nativeAgentForProviderModel(provider, draft.keyModelId),

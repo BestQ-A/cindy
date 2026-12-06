@@ -11,7 +11,8 @@ vi.mock('electron', () => ({
   },
 }));
 
-import { registerRemoteHistoryIpc, type RemoteHistoryIpcDeps } from '../history';
+import { registerRemoteHistoryIpc } from '../history.desktop';
+import type { RemoteHistoryIpcDeps } from '../history';
 
 /** Tests default to "no terminal tail"; individual cases override readTerminal. */
 function register(
@@ -66,24 +67,6 @@ describe('local-db:history:messages', () => {
       cursor: { createdAt: 700, id: 'message-7' },
       order: 'asc',
     });
-  });
-
-  it('accepts antigravity agentKind filter in remote history requests', async () => {
-    const getMessages = vi.fn(async () => ({
-      items: [],
-      nextCursor: null,
-      hasMore: false,
-    }));
-    register({
-      sessionExists: vi.fn(async () => true),
-      getMessages,
-    });
-
-    const handler = handlers.get(DL_HISTORY_MESSAGES_CHANNEL);
-    await expect(handler?.({}, { ...request, agentKind: 'antigravity' })).resolves.toMatchObject({ hasMore: false });
-    expect(getMessages).toHaveBeenCalledWith(
-      expect.objectContaining({ agentKind: 'antigravity' }),
-    );
   });
 
   it('distinguishes an existing empty session from a missing session', async () => {

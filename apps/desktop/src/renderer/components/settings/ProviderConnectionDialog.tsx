@@ -1,3 +1,5 @@
+import { clearGlmFlashDiscovery } from '../../../shared/glmRealtimeDiscovery';
+import { isLegacySub2apiCatalog } from '../../../shared/sub2apiCatalog';
 import { useFirstRunGuideConnectionDialog } from '@/features/first-run-guide/firstRunGuideStore';
 import { withSpeechApiPresets } from '../../../shared/speechProviderSetup';
 import { ProviderNameSearch } from './ProviderNameSearch';
@@ -42,6 +44,7 @@ import {
 } from 'lucide-react';
 
 import { SegmentedControl } from '@/components/ui/segmented-control';
+import { SearchInput } from '@/components/ui/search-input';
 import { cn } from '@/lib/utils';
 import { toast } from '@/lib/toast';
 import { Button } from '@/components/ui/button';
@@ -60,13 +63,11 @@ import {
 } from '@/components/settings/CustomProviderRuntimeFillOverlay';
 import { extractIpcError } from '@/utils/ipcError';
 import {
-  createCustomProvider,
   customProviderWireProtocolForSave,
   piCatalogProviderIdAfterRouteEdit,
-  readCustomProviderKey,
-  updateCustomProvider,
   type RuntimeKeys,
 } from '@/lib/customProviders';
+import { localProviderSetup, useProviderSetupSource } from './providerSetupSource';
 import type { CodexImageGenerationRestartPolicy } from '@/../shared/customProviderUpdate';
 import { uniqueCustomProviderId } from '@/lib/customProviderId';
 import { modelsAfterProviderEndpointEdit } from '@/lib/customProviderEndpointEdit';
@@ -118,6 +119,7 @@ import type {
   ProviderWireProtocol,
 } from '@cindy/model-providers';
 import { SettingsTextInput } from './SettingsTextInput';
+import { ProviderKeySyncCheckbox } from './ProviderKeySyncCheckbox';
 import { CURRENT_CINDY_REGION } from '@/../shared/brandRegion';
 import {
   configuredPresetAgents,
@@ -133,9 +135,6 @@ type DialogAgentKind = Extract<AgentKind, 'claude-code' | 'codex' | 'pi'>;
 const AGENTS: DialogAgentKind[] = ['claude-code', 'codex', 'pi'];
 
 const VISIBLE_AGENTS: DialogAgentKind[] = AGENTS;
-
-const isDialogAgentKind = (agent: AgentKind | null | undefined): agent is DialogAgentKind =>
-  agent === 'claude-code' || agent === 'codex' || agent === 'pi';
 
 const TAB_META: Record<
   DialogAgentKind,
@@ -433,19 +432,19 @@ function PresetDropdown({
           if (event.isComposing || event.keyCode === 229) event.preventDefault();
         }}
         className={cn(
-          // z-[10001]: 宿主弹窗 overlay 是 z-[10000],默认 z-50 会被盖住。
           // 底/hover 用 cmd-palette 菜单 token 对——settings-menu-bg-hover 在深色下
           // 与卡片底同色,hover 会看不出来。
-          'z-[10001] max-h-[280px] w-[var(--radix-popover-trigger-width)] overflow-y-auto rounded-xl p-2',
+          'max-h-[280px] w-[var(--radix-popover-trigger-width)] overflow-y-auto rounded-xl p-2',
           'border border-[var(--cmd-palette-border)]',
           'bg-[var(--cmd-palette-bg)] shadow-[shadow:var(--shadow-menu)]',
         )}
       >
-        <div className="flex flex-col gap-[2px]" role="listbox" aria-label={label}>
+        <div data-settings-search-action="List the provider presets that can fill the custom provider draft" className="flex flex-col gap-0.5" role="listbox" aria-label={label}>
           {presets.map((p) => {
             const isSelected = appliedPreset === p.id;
             return (
               <button
+                data-settings-search-action="Apply this provider preset to the custom provider draft"
                 key={p.id}
                 type="button"
                 role="option"
@@ -456,7 +455,7 @@ function PresetDropdown({
                 }}
                 className={cn(
                   // 菜单项 hover 不加 transition——渐变会让高亮拖尾跟不上指针,菜单应瞬时切换
-                  'flex w-full items-center justify-between rounded-[8px] px-3 py-2 text-left',
+                  'flex w-full items-center justify-between rounded-lg px-3 py-2 text-left',
                   'hover:bg-[var(--cmd-palette-item-hover)]',
                   isSelected && 'bg-[var(--cmd-palette-item-hover)]',
                 )}
@@ -491,6 +490,9 @@ export function ProviderConnectionDialog({
   onClose: notifyClosed,
 }: ProviderConnectionDialogProps) {
   const { t, i18n } = useTranslation();
+  // The cloud instance settings page supplies its instance; otherwise this computer.
+  const setupSource = useProviderSetupSource();
+  const api = setupSource ?? localProviderSetup;
   const dialog = useDialogExit(returnFocusRef);
   const suspendedRef = useRef(suspended);
   useLayoutEffect(() => { suspendedRef.current = suspended; }, [suspended]);
@@ -547,8 +549,8 @@ export function ProviderConnectionDialog({
     if (simpleAdding && !draft) for (const a of AGENTS) fields[a].headers = [];
     if (draft) {
       for (const a of AGENTS) fields[a].apiKey = draft.keys?.[a] ?? (a === draft.agent ? draft.apiKey : '');
-      if (simpleAdding && isDialogAgentKind(draft.agent)) for (const a of AGENTS) if (!draft.config.runtimes[a]) {
-        const source = fields[draft.agent];
+      if (simpleAdding) for (const a of AGENTS) if (!draft.config.runtimes[a]) {
+        const source = fields[draft.agent as DialogAgentKind];
         fields[a] = { ...fields[a], baseUrl: source.baseUrl, apiKey: source.apiKey,
           headers: source.headers, models: source.models };
       }
@@ -557,8 +559,7 @@ export function ProviderConnectionDialog({
   });
   const [activeTab, setActiveTab] = useState<DialogAgentKind>(
     () =>
-      (draft && isDialogAgentKind(draft.agent) ? draft.agent : null) ??
-      (isDialogAgentKind(focusAgent) && VISIBLE_AGENTS.includes(focusAgent) ? focusAgent : null) ??
+      draft?.agent ?? (focusAgent && VISIBLE_AGENTS.includes(focusAgent as DialogAgentKind) ? focusAgent as DialogAgentKind : null) ??
       ((initial && VISIBLE_AGENTS.find((a) => initial.runtimes[a])) || (simpleAdding ? 'pi' : 'claude-code')),
   );
   const [hasKey, setHasKey] = useState<Record<DialogAgentKind, boolean>>({
@@ -634,7 +635,7 @@ export function ProviderConnectionDialog({
     signature: string;
     status: 'loading' | 'success' | 'error';
     count?: number;
-  }>>>(() => draft?.catalog?.ok && draft.catalog.models && isDialogAgentKind(draft.agent) ? {
+  }>>>(() => draft?.catalog?.ok && draft.catalog.models ? {
     [draft.agent]: {
       signature: providerModelFetchRequestSignature(rt[draft.agent], authMode),
       status: 'success',
@@ -644,7 +645,7 @@ export function ProviderConnectionDialog({
   // 拉取成功后的勾选弹层：行集合 = 拉取结果 ∪ 表单已填（后者默认勾选、保留用户显示名）。
   const [runtimeFill, setRuntimeFill] = useState<RuntimeFillDialogState | null>(null);
   const picker = childLayer?.kind === 'model-picker' ? childLayer.value : null;
-  const providerChoices = useMemo(() => providerSearchChoices(providers, sortPresetsForRegion(withSpeechApiPresets(presets), CURRENT_CINDY_REGION), i18n.language, t('settings.providers.local.title'), t('settings.providers.llamacpp.title'), OFFICIAL_API_PRESETS), [providers, presets, i18n.language, t]);
+  const providerChoices = useMemo(() => providerSearchChoices(providers, sortPresetsForRegion(withSpeechApiPresets(presets), CURRENT_CINDY_REGION), i18n.language, t('settings.providers.local.title'), t('settings.providers.llamacpp.title'), OFFICIAL_API_PRESETS, !setupSource), [providers, presets, i18n.language, t, setupSource]);
   const presetMenuOpen = childLayer?.kind === 'preset-menu';
   const [keyHydrationReady, setKeyHydrationReady] = useState(!editing);
   const [keyHydrationFailed, setKeyHydrationFailed] = useState<Record<DialogAgentKind, boolean>>({
@@ -884,6 +885,59 @@ export function ProviderConnectionDialog({
     codex: 0,
     pi: 0,
   });
+  // Each edited source keeps its own choices. null waits for hydrated defaults;
+  // a target can belong to only one source, and an independent edit releases it.
+  const [keySync, setKeySync] = useState<Partial<Record<
+    DialogAgentKind, Partial<Record<DialogAgentKind, boolean>> | null
+  >>>({});
+  const keySyncTargetsFor = useCallback((source: DialogAgentKind) => {
+    const savedSource = initial?.runtimes[source];
+    if (!editing || authMode !== 'apiKey' || initial?.auth?.native ||
+      !keyHydrationReady || keyHydrationFailed[source] || !savedSource ||
+      !rt[source].baseUrl.trim() || !rt[source].apiKey.trim() ||
+      rt[source].baseUrl.trim() !== savedSource.baseUrl.trim() ||
+      rt[source].modelsUrl.trim() !== (savedSource.modelsUrl ?? '').trim() ||
+      rt[source].apiKey.trim() === loadedKeyRef.current[source].trim()) return [];
+    return VISIBLE_AGENTS.filter(agent => {
+      const saved = initial.runtimes[agent];
+      return agent !== source && saved?.baseUrl.trim() &&
+        !keyHydrationFailed[agent] && keyEditRevisionRef.current[agent] === 0 &&
+        rt[agent].baseUrl.trim() === saved.baseUrl.trim() &&
+        rt[agent].modelsUrl.trim() === (saved.modelsUrl ?? '').trim();
+    });
+  }, [editing, authMode, initial, keyHydrationReady, keyHydrationFailed, rt]);
+  useEffect(() => {
+    if (!keyHydrationReady || !Object.values(keySync).some(choice => choice === null)) return;
+    setKeySync(previous => {
+      const next = { ...previous };
+      const claimed = new Set(VISIBLE_AGENTS.flatMap(source =>
+        keySyncTargetsFor(source).filter(target => next[source]?.[target])));
+      let changed = false;
+      for (const source of Object.keys(previous) as DialogAgentKind[]) {
+        if (next[source] !== null || !rt[source].apiKey.trim() ||
+          rt[source].apiKey.trim() === loadedKeyRef.current[source].trim()) continue;
+        const selected: Partial<Record<DialogAgentKind, boolean>> = {};
+        for (const target of keySyncTargetsFor(source)) {
+          selected[target] = !claimed.has(target) && Boolean(loadedKeyRef.current[target].trim()) &&
+            loadedKeyRef.current[target].trim() === loadedKeyRef.current[source].trim();
+          if (selected[target]) {
+            claimed.add(target);
+            // A temporarily reverted/removed source must not revive a stale
+            // checked claim after this default assigns the target elsewhere.
+            for (const other of VISIBLE_AGENTS) {
+              if (other !== source && next[other]?.[target]) {
+                next[other] = { ...next[other], [target]: false };
+              }
+            }
+          }
+        }
+        next[source] = selected;
+        changed = true;
+      }
+      return changed ? next : previous;
+    });
+  }, [keySync, keySyncTargetsFor, keyHydrationReady, rt]);
+  const keySyncTargets = keySync[activeTab] !== undefined ? keySyncTargetsFor(activeTab) : [];
 
   // 已存供应商在编辑态的基线快照:端点/协议/鉴权模式取自已存配置,apiKey 取回填值,
   // headers 取已存非密文头(自定义鉴权头是 main-only 密文,不回读进表单)。测试连接 /
@@ -930,6 +984,12 @@ export function ProviderConnectionDialog({
     (agent: DialogAgentKind, draft: RuntimeFields): RuntimeFields => {
       const savedBaseline = savedBaselineFor(agent);
       if (!savedBaseline) return draft;
+      // Rebind only the old preset-generated URL. Returning to the original
+      // endpoint must also restore its exact saved credential target.
+      if (draft.catalogPresetId === 'sub2api' && isLegacySub2apiCatalog(savedBaseline) &&
+        (!draft.modelsUrl || draft.modelsUrl === savedBaseline.modelsUrl)) {
+        draft = { ...draft, modelsUrl: draft.baseUrl.trim() === savedBaseline.baseUrl.trim() ? savedBaseline.modelsUrl : '' };
+      }
       return restoreHydratedApiKey(
         draft,
         { ...savedBaseline, apiKey: loadedKeyRef.current[agent] },
@@ -958,7 +1018,7 @@ export function ProviderConnectionDialog({
   // 按实际构建区域排序，不随 UI 语言变化（只排序不过滤，可达性由测试连接实测裁决）。
   useEffect(() => {
     let cancelled = false;
-    void window.electronAPI.maker
+    void api
       .listProviderPresets()
       .then((r) => {
         if (!cancelled) setPresets(sortPresetsForRegion(r.presets, CURRENT_CINDY_REGION));
@@ -1022,7 +1082,7 @@ export function ProviderConnectionDialog({
       // 全部失效——不清空的话陈旧草稿(如 -5)会挂在无关的新行、或挂在被预设清空
       // 的 runtime 上,handleSave 的守卫拦不住"用户已经看不到"的这条草稿,表单
       // 卡死报错却找不到对应输入框(review P1)。
-      const first = configuredPresetAgents(p).find(isDialogAgentKind);
+      const first = configuredPresetAgents(p)[0];
       if (first) setActiveTab(first);
       // 预设整体替换名称/鉴权/全部 runtime:任何既有字段错误的指向(字段值、
       // 行结构、tab)都已失效。程序化赋值不触发输入的 change,须在此显式清除
@@ -1034,7 +1094,7 @@ export function ProviderConnectionDialog({
 
   const [detection, setDetection] = useState<{ signature: string; preset?: ProviderPreset; pending?: boolean; ambiguous?: boolean; code?: string } | null>(null);
   const discoveryCache = useRef(new Map<DialogAgentKind, { signature: string; promise: Promise<DetectionCatalog> }>(
-    draft?.catalog && isDialogAgentKind(draft.agent) ? [[draft.agent, { signature: `${draft.agent}:${providerModelFetchRequestSignature(rt[draft.agent], authMode)}`,
+    draft?.catalog ? [[draft.agent, { signature: `${draft.agent}:${providerModelFetchRequestSignature(rt[draft.agent], authMode)}`,
       promise: Promise.resolve(draft.catalog) }]] : [],
   ));
   const detectionSignature = `${activeTab}:${providerModelFetchRequestSignature(rt[activeTab], authMode)}`;
@@ -1136,13 +1196,13 @@ export function ProviderConnectionDialog({
             preset.runtimes[a] && followsDefaultConnection(a, rtRef.current[a], fields));
           if (!fetchAgent) return { preset: undefined, catalog: undefined };
           const runtime = preset.runtimes[fetchAgent]!;
-          const catalog = await window.electronAPI.maker.fetchProviderModels({ ...spec, agent: fetchAgent,
+          const catalog = await api.fetchProviderModels({ ...spec, agent: fetchAgent,
             allowEmpty: true, redirect: 'error',
             baseUrl: runtime.baseUrl, modelsUrl: fields.modelsUrl.trim() || runtime.modelsUrl, wireProtocol: runtime.wireProtocol ?? defaultWireFor(fetchAgent),
             headers: { ...runtime.headers, ...headers } });
           return { preset, catalog };
         }
-        const result = await window.electronAPI.maker.detectProvider?.({ ...spec, requestId });
+        const result = await api.detectProvider?.({ ...spec, requestId });
         const preset = result?.candidates.length === 1 ? all.find(p => p.id === result.candidates[0]) : undefined;
         return { preset: preset && bindAddPageProvider(preset, spec.baseUrl), catalog: result?.catalog, ambiguous: result?.reason === 'conflict' };
       })().catch(() => ({ preset: undefined, catalog: undefined, ambiguous: false }));
@@ -1178,7 +1238,7 @@ export function ProviderConnectionDialog({
     return () => {
       live = false;
       clearTimeout(timer);
-      void window.electronAPI.maker.detectProvider?.({ requestId, cancel: true }).catch(() => undefined);
+      void api.detectProvider?.({ requestId, cancel: true }).catch(() => undefined);
     };
     // A model selection/name change is not a new connection or a reason to restart detection.
   }, [detectionSignature, presets, editing, authMode, saving, dialog.open, !!onDetected, setRtSynced]);
@@ -1211,7 +1271,7 @@ export function ProviderConnectionDialog({
         if (!initial.runtimes[a]) continue;
         let k: string | null = null;
         try {
-          k = await readCustomProviderKey(initial.id, a);
+          k = await api.readCustomProviderKey(initial.id, a);
         } catch {
           failed[a] = true;
         }
@@ -1517,7 +1577,7 @@ export function ProviderConnectionDialog({
     const current = connectionTestRef.current;
     if (!current) return;
     connectionTestRef.current = null;
-    void window.electronAPI.maker.testProviderConnection({ kind: 'cancel', requestId: current.id }).catch(() => undefined);
+    void api.testProviderConnection({ kind: 'cancel', requestId: current.id }).catch(() => undefined);
   }, []);
   useLayoutEffect(() => {
     const current = connectionTestRef.current;
@@ -1590,7 +1650,7 @@ export function ProviderConnectionDialog({
     }
     setTest((prev) => ({ ...prev, [agent]: { status: 'testing' } }));
     try {
-      const result = await window.electronAPI.maker.testProviderConnection(
+      const result = await api.testProviderConnection(
         useSaved
           ? { kind: 'saved', providerId: initial!.id, agent }
           : {
@@ -1721,13 +1781,14 @@ export function ProviderConnectionDialog({
       const cached = !editing ? discoveryCache.current.get(agent) : undefined;
       const cachedResult = cached?.signature === `${agent}:${requestSig}` ? await cached.promise : undefined;
       if (providerModelFetchRequestSignature(rtRef.current[agent], authModeRef.current) !== requestSig) return;
-      const result = cachedResult?.ok ? cachedResult : await window.electronAPI.maker.fetchProviderModels({
+      const result = cachedResult?.ok ? cachedResult : await api.fetchProviderModels({
         allowEmpty: !editing,
         agent,
         baseUrl,
         authMethod: authMode,
         ...(rf.wireProtocol ? { wireProtocol: rf.wireProtocol } : {}),
         modelsUrl: rf.modelsUrl.trim() || null,
+        ...(rf.catalogPresetId === 'sub2api' ? { catalogPresetId: rf.catalogPresetId } : {}),
         apiKey: authMode === 'apiKey' && canSendApiKey ? rf.apiKey.trim() || null : null,
         ...(Object.keys(requestHeaders).length > 0 ? { headers: requestHeaders } : {}),
         ...(reuseSaved ? { savedProviderId: initial!.id } : {}),
@@ -1773,13 +1834,17 @@ export function ProviderConnectionDialog({
               : {}),
           }))
           .filter((m) => m.id.length > 0);
+        const glmFlashUnavailable = 'glmFlashProbe' in result && result.glmFlashProbe === 'unavailable';
         const currentById = new Map(current.map((m) => [m.id, m]));
         const fetchedIds = new Set(result.models.map((m) => m.id));
         // 行集合 = 表单已填但不在拉取结果里的（置顶保留）+ 拉取结果（撞 id 时保留用户显示名）。
         const rows: ModelRow[] = [
           ...current
             .filter((m) => !fetchedIds.has(m.id))
-            .map((m) => ({ ...m, name: m.name || m.id })),
+            .map((m) => ({
+              ...(glmFlashUnavailable ? clearGlmFlashDiscovery(m) : m),
+              name: m.name || m.id,
+            })),
           ...result.models.map((m) => {
             const cur = currentById.get(m.id);
             // contextWindow:表单已有的行以用户当前值为准——包括「显式清空」
@@ -1833,6 +1898,11 @@ export function ProviderConnectionDialog({
         // 请求期间切过 Tab 也不会在错误上下文里确认。
         setActiveTab(agent);
       } else {
+        if ('glmFlashProbe' in result && result.glmFlashProbe === 'unavailable') {
+          setRtSynced(previous => ({ ...previous, [agent]: { ...previous[agent],
+            models: previous[agent].models.map(clearGlmFlashDiscovery),
+          } }));
+        }
         showFetchError();
         toast.error(t(`providerError.${result.code ?? 'UNKNOWN'}`));
       }
@@ -1848,7 +1918,7 @@ export function ProviderConnectionDialog({
       modelFetchInFlightRef.current = false;
       setFetchingModels((prev) => ({ ...prev, [agent]: false }));
     }
-  }, [activeTab, authMode, rt, fetchingModels, initial, picker, runtimeFill, savedBaselineFor, t, matchesEndpointTemplate]);
+  }, [activeTab, authMode, rt, fetchingModels, initial, picker, runtimeFill, savedBaselineFor, t, matchesEndpointTemplate, setRtSynced]);
 
   /**
    * 勾选弹层确认：勾选集写回该 runtime 的模型行。基于**确认时的最新表单行**合并，
@@ -1895,11 +1965,13 @@ export function ProviderConnectionDialog({
         modalities: latest?.modalities ?? m.modalities,
         officialDocs: latest?.officialDocs ?? m.officialDocs,
         discoveredMetadata: m.discoveredMetadata ?? latest?.discoveredMetadata,
-        discoveredCost: m.discoveredCost ?? latest?.discoveredCost,
+        discoveredCost: m.discoveredCost,
         discoveredSource: m.discoveredSource,
         discoverySnapshotId: m.discoverySnapshotId,
         opaqueModelId: m.opaqueModelId || latest?.opaqueModelId,
         nameExplicit: latest?.nameExplicit ?? m.nameExplicit,
+        // Keep the Settings-refresh listing marker (#11298); a picker save is not a new listing.
+        ...(latest?.listedUpstream ? { listedUpstream: true as const } : {}),
         ...(interfaceId ? { interfaceId } : {}),
         ...(api ? { api } : {}),
         ...(picker.agent === 'pi' && piApi ? { piApi } : {}),
@@ -1931,6 +2003,7 @@ export function ProviderConnectionDialog({
           discoveredSource: m.discoveredSource,
           discoverySnapshotId: m.discoverySnapshotId,
           opaqueModelId: m.opaqueModelId,
+          ...(m.listedUpstream ? { listedUpstream: true as const } : {}),
           nameExplicit: m.nameExplicit,
           ...(m.interfaceId ? { interfaceId: m.interfaceId } : {}),
           ...(m.api ? { api: m.api } : {}),
@@ -1970,7 +2043,7 @@ export function ProviderConnectionDialog({
     if (initial?.auth?.native) {
       setSaving(true);
       try {
-        await updateCustomProvider({ ...initial, name: trimmedName }, {});
+        await api.updateCustomProvider({ ...initial, name: trimmedName }, {});
         onSaved();
       } catch { toast.error(t('settings.providers.custom.toast.saveFailed')); }
       finally { setSaving(false); }
@@ -2056,6 +2129,7 @@ export function ProviderConnectionDialog({
           discoverySnapshotId: m.discoverySnapshotId,
           opaqueModelId: m.opaqueModelId,
           nameExplicit: m.nameExplicit,
+          ...(m.listedUpstream ? { listedUpstream: true as const } : {}),
           ...(m.interfaceId ? { interfaceId: m.interfaceId } : {}),
           ...(m.api ? { api: m.api } : {}),
           ...(a === 'pi' && m.piApi ? { piApi: m.piApi } : {}),
@@ -2112,8 +2186,12 @@ export function ProviderConnectionDialog({
       const baseUrl = endpointTemplate?.includes('{')
         ? canonicalProviderEndpoint(endpointTemplate, typedBaseUrl) ?? typedBaseUrl
         : typedBaseUrl;
+      const savedClaude = initial?.runtimes['claude-code'];
       runtimes[a] = {
         baseUrl,
+        ...(a === 'claude-code' && rf.wireProtocol === 'anthropic-messages' && savedClaude?.supportsDeferredTools === true &&
+          savedClaude.baseUrl === baseUrl && (savedClaude.requestPath ?? '') === (requestPath ?? '')
+          ? { supportsDeferredTools: true } : {}),
         ...(rf.catalogPresetId ? { catalogPresetId: rf.catalogPresetId } : {}),
         ...(requestPath ? { requestPath } : {}),
         ...(savedWireProtocol ? { wireProtocol: savedWireProtocol } : {}),
@@ -2156,6 +2234,13 @@ export function ProviderConnectionDialog({
         t('settings.providers.custom.errors.runtimeRequired'),
       );
       return;
+    }
+    // The existing save submits config + per-runtime keys together. Selection is a
+    // save-time intent, not a live copy, so deselecting/cancelling never edits a target.
+    for (const source of VISIBLE_AGENTS) for (const agent of keySyncTargetsFor(source)) {
+      if (runtimes[source] && runtimes[agent] && keySync[source]?.[agent]) {
+        keys[agent] = rt[source].apiKey.trim();
+      }
     }
     // OAuth 形态：四个必填字段 + 端点必须 https（与 main 侧校验同规则，先在表单挡住）。
     let auth: CustomProviderConfig['auth'];
@@ -2248,7 +2333,7 @@ export function ProviderConnectionDialog({
     setSaving(true);
     try {
       if (editing) {
-        const result = await updateCustomProvider(config, keys, { source: 'manual-settings' });
+        const result = await api.updateCustomProvider(config, keys, { source: 'manual-settings' });
         if (result?.ok === false) {
           setImageGenerationReloadConfirmation({ config, keys, busyCount: result.busyCount });
           savingRef.current = false;
@@ -2257,7 +2342,7 @@ export function ProviderConnectionDialog({
         }
         toast.success(t('settings.providers.custom.toast.updated'));
       } else {
-        const result = await createCustomProvider(config, keys, { source: 'manual-settings' });
+        const result = await api.createCustomProvider(config, keys, { source: 'manual-settings' });
         if (result?.ok === false) {
           setImageGenerationReloadConfirmation({ config, keys, busyCount: result.busyCount });
           savingRef.current = false;
@@ -2283,6 +2368,8 @@ export function ProviderConnectionDialog({
     rowId,
     reportFieldError,
     keyHydrationReady,
+    keySync,
+    keySyncTargetsFor,
     rt,
     authMode,
     oauthFlow,
@@ -2311,8 +2398,8 @@ export function ProviderConnectionDialog({
           codexImageGenerationRestartPolicy: policy,
         };
         const result = editing
-          ? await updateCustomProvider(pending.config, pending.keys, options)
-          : await createCustomProvider(pending.config, pending.keys, options);
+          ? await api.updateCustomProvider(pending.config, pending.keys, options)
+          : await api.createCustomProvider(pending.config, pending.keys, options);
         if (result.ok === false) {
           const next = { ...pending, busyCount: result.busyCount };
           imageGenerationReloadConfirmationRef.current = next;
@@ -2411,10 +2498,12 @@ export function ProviderConnectionDialog({
             {t('settings.providers.custom.fields.runtimeSupportsImageGenerationEndpoints')}
           </p>
           <div className="flex flex-col items-start gap-1.5">
-            <code className="max-w-full break-all rounded-md bg-[var(--surface-chip)] px-2 py-1 font-mono text-11 leading-4 text-[var(--text-primary)]">
+            {/* design: intrinsic-geometry — 行内代码，与 Markdown 行内代码同为 6px（DESIGN.md §5 内容排版） */}
+            <code className="max-w-full break-all rounded-[6px] bg-[var(--surface-chip)] px-2 py-1 font-mono text-11 leading-4 text-[var(--text-primary)]">
               /images/generations
             </code>
-            <code className="max-w-full break-all rounded-md bg-[var(--surface-chip)] px-2 py-1 font-mono text-11 leading-4 text-[var(--text-primary)]">
+            {/* design: intrinsic-geometry — 行内代码，与 Markdown 行内代码同为 6px（DESIGN.md §5 内容排版） */}
+            <code className="max-w-full break-all rounded-[6px] bg-[var(--surface-chip)] px-2 py-1 font-mono text-11 leading-4 text-[var(--text-primary)]">
               /images/edits
             </code>
           </div>
@@ -2441,7 +2530,7 @@ export function ProviderConnectionDialog({
       <Dialog.Portal>
         <Dialog.Overlay
           data-custom-provider-dialog-scrim="true"
-          className="modal-scrim fixed inset-0 z-[10000]"
+          className="modal-scrim fixed inset-0 z-modal"
           style={WINDOW_DRAG_STYLE}
         />
       <Dialog.Content
@@ -2484,7 +2573,7 @@ export function ProviderConnectionDialog({
           }
         }}
         className={cn(
-          'modal-panel fixed inset-0 z-[10000] m-auto flex h-fit max-h-[88vh] w-[min(600px,calc(100vw-32px))] flex-col outline-none',
+          'modal-panel fixed inset-0 z-modal m-auto flex h-fit max-h-[88vh] w-[min(600px,calc(100vw-32px))] flex-col outline-none',
           '[&_button:focus-visible]:outline-none [&_button:focus-visible]:ring-2 [&_button:focus-visible]:ring-[var(--focus-ring)]',
         )}
       >
@@ -2535,7 +2624,7 @@ export function ProviderConnectionDialog({
           )}
 
           {/* 显示名称（共享） */}
-          <div className="flex flex-col gap-[7px]">
+          <div className="flex flex-col gap-1.5">
             <FormField
               id={fieldId('name')}
               label={t('settings.providers.custom.fields.name')}
@@ -2572,10 +2661,10 @@ export function ProviderConnectionDialog({
           {!simpleAdding && <div className="flex flex-col gap-2">
             <FieldLabel>{t('settings.providers.custom.authMode.label')}</FieldLabel>
             <SegmentedControl
+              data-settings-search-action="Choose how the custom provider authenticates"
               aria-label={t('settings.providers.custom.authMode.label')}
               value={authMode}
-              height={38}
-              optionHeight={32}
+              density="lg"
               onValueChange={(mode) => {
                 changeAuthMode(mode);
                 setTest({ 'claude-code': IDLE_TEST, codex: IDLE_TEST, pi: IDLE_TEST });
@@ -2590,14 +2679,14 @@ export function ProviderConnectionDialog({
                 <span className="text-12 leading-snug text-[var(--text-tertiary)]">
                   {t('settings.providers.custom.authMode.oauthHelp')}
                 </span>
-                <div className="flex flex-col gap-[7px]">
+                <div className="flex flex-col gap-1.5">
                   <FieldLabel>{t('settings.providers.custom.authMode.flowLabel')}</FieldLabel>
                   <SegmentedControl
+                    data-settings-search-action="Choose the OAuth sign-in flow for the custom provider"
                     aria-label={t('settings.providers.custom.authMode.flowLabel')}
                     value={oauthFlow}
                     onValueChange={setOauthFlow}
-                    height={38}
-                    optionHeight={32}
+                    density="lg"
                     options={(['authorization-code', 'device-code'] as const).map((flow) => ({
                       value: flow,
                       label: t(`settings.providers.custom.authMode.flow.${flow}`),
@@ -2617,7 +2706,7 @@ export function ProviderConnectionDialog({
                     ['scopes', 'openid offline_access ...'],
                   ] as const
                 ).map(([field, ph]) => (
-                  <div key={field} className="flex flex-col gap-[7px]">
+                  <div key={field} className="flex flex-col gap-1.5">
                     <FormField
                       id={fieldId(`oauth:${field}`)}
                       label={t(`settings.providers.custom.authMode.fields.${field}`)}
@@ -2650,6 +2739,7 @@ export function ProviderConnectionDialog({
           {!simpleAdding && <div className="flex flex-col gap-2">
             <FieldLabel>{t('settings.providers.custom.fields.protocols')}</FieldLabel>
             <SegmentedControl
+              data-settings-search-action="Switch which runtime's endpoint, protocol and models are being edited"
               role="tablist"
               aria-label={t('settings.providers.custom.fields.protocols')}
               value={activeTab}
@@ -2658,8 +2748,7 @@ export function ProviderConnectionDialog({
                 setActiveTab(agent);
               }}
               fullWidth
-              height={36}
-              optionHeight={26}
+              density="lg"
               optionClassName="text-13 px-2"
               options={VISIBLE_AGENTS.map((agent) => {
                 const meta = TAB_META[agent];
@@ -2690,14 +2779,14 @@ export function ProviderConnectionDialog({
 
           {/* 当前 Tab 的独立配置面板 */}
           <div
-            className="flex flex-col gap-4 rounded-[12px] p-4"
+            className="flex flex-col gap-4 rounded-xl p-4"
             style={{
               backgroundColor: 'var(--surface)',
               border: '1px solid var(--settings-theme-card-border)',
             }}
           >
             {/* 基础 URL */}
-            <div className="flex flex-col gap-[7px]">
+            <div className="flex flex-col gap-1.5">
               <FormField
                 id={fieldId(`${activeTab}:baseUrl`)}
                 label={t('settings.providers.custom.fields.baseUrl')}
@@ -2736,7 +2825,7 @@ export function ProviderConnectionDialog({
 
             {/* API 密钥（OAuth 形态隐藏——鉴权走 Runner 的 Bearer，不收集 key） */}
             {(simpleAdding || authMode === 'apiKey') && (
-              <div className="flex flex-col gap-[7px]">
+              <div className="flex flex-col gap-1.5">
                 <FormField
                   id={fieldId(`${activeTab}:apiKey`)}
                   label={t('settings.providers.custom.fields.apiKey')}
@@ -2761,21 +2850,66 @@ export function ProviderConnectionDialog({
                   {(control) => (
                     <SettingsTextInput
                       {...control}
+                      data-settings-search-action="Enter the API key of the current provider draft"
                       key={activeTab}
                       surface="ivory"
                       size={simpleAdding ? 'md' : undefined}
                       value={f.apiKey}
                       onChange={(v) => {
                         keyEditRevisionRef.current[activeTab] += 1;
+                        setKeySync(previous => {
+                          const next = { ...previous };
+                          for (const source of VISIBLE_AGENTS) {
+                            if (source !== activeTab && next[source]) {
+                              next[source] = { ...next[source], [activeTab]: false };
+                            }
+                          }
+                          if (next[activeTab] === undefined) next[activeTab] = null;
+                          return next;
+                        });
                         patch(activeTab, (x) => ({ ...x, apiKey: v }));
                       }}
                       placeholder={keyPlaceholder}
                       mono={!simpleAdding}
                       secret
-                      secretTipContentClassName="z-[10001]"
                     />
                   )}
                 </FormField>
+                {keySyncTargets.length > 0 && (
+                  <fieldset className="mt-2 flex min-w-0 flex-col gap-1 border-0 border-t border-solid border-[var(--border-default)] pt-3">
+                    <legend className="sr-only">{t('settings.providers.custom.keySync.title')}</legend>
+                    <div className="text-13 font-medium text-[var(--settings-section-title)]">
+                      {t('settings.providers.custom.keySync.title')}
+                    </div>
+                    {keySyncTargets.map(agent => (
+                      <label key={agent} className="flex min-h-9 cursor-pointer flex-wrap items-center gap-x-2 gap-y-1 text-13 text-[var(--settings-section-title)]">
+                        <ProviderKeySyncCheckbox checked={keySync[activeTab]?.[agent] === true} disabled={saving}
+                          onChange={event => {
+                            const checked = event.currentTarget.checked;
+                            setKeySync(previous => {
+                              const next = { ...previous };
+                              if (checked) for (const source of VISIBLE_AGENTS) {
+                                if (source !== activeTab && next[source]) {
+                                  next[source] = { ...next[source], [agent]: false };
+                                }
+                              }
+                              next[activeTab] = { ...next[activeTab], [agent]: checked };
+                              return next;
+                            });
+                          }} />
+                        <span>{t(TAB_META[agent].labelKey)}</span>
+                        <span className="text-12 text-[var(--settings-section-desc)]">
+                          {t(loadedKeyRef.current[agent].trim() === loadedKeyRef.current[activeTab].trim()
+                            ? 'settings.providers.custom.keySync.sameKey'
+                            : 'settings.providers.custom.keySync.differentKey')}
+                        </span>
+                      </label>
+                    ))}
+                    <p className="text-12 text-[var(--settings-section-desc)]">
+                      {t('settings.providers.custom.keySync.help')}
+                    </p>
+                  </fieldset>
+                )}
               </div>
             )}
 
@@ -2888,7 +3022,7 @@ export function ProviderConnectionDialog({
             {showAdvanced && (
               <div id={fieldId('advanced-fields')} className="flex flex-col gap-4">
             {(editing || !onDetected) && !templateBound && (
-              <div className="flex flex-col gap-[7px]">
+              <div className="flex flex-col gap-1.5">
                 <FieldLabel>{t('settings.providers.custom.fields.wireProtocol')}</FieldLabel>
                 <div className="flex flex-wrap gap-1.5">
                   {CUSTOM_PROVIDER_CODEX_WIRE_PROTOCOLS.map((option) => (
@@ -2943,7 +3077,7 @@ export function ProviderConnectionDialog({
 
             {/* 精确推理路径：给非标准兼容端点使用；留空仍按所选协议推导。 */}
             {(editing || !onDetected) && !templateBound && activeTab !== 'pi' && f.wireProtocol !== 'google-generative-ai' && (
-              <div className="flex flex-col gap-[7px]">
+              <div className="flex flex-col gap-1.5">
                 <FormField
                   id={fieldId(`${activeTab}:requestPath`)}
                   label={t('settings.providers.custom.fields.requestPath')}
@@ -3045,7 +3179,6 @@ export function ProviderConnectionDialog({
                       </div>
                       <Tip
                         text={t('settings.providers.custom.fields.removeRow')}
-                        contentClassName="z-[10001]"
                       >
                         <Button
                           variant="secondary"
@@ -3289,7 +3422,7 @@ export function ProviderConnectionDialog({
                             onFocusOutside={(event) => {
                               if (imageGenerationHelpPinned) event.preventDefault();
                             }}
-                            className="z-[10001] w-72 max-w-[calc(100vw-2rem)] rounded-xl border-[var(--border-default)] bg-[var(--surface-elevated)] p-3 text-12 text-[var(--text-secondary)]"
+                            className="w-72 max-w-[calc(100vw-2rem)] rounded-xl border-[var(--border-default)] bg-[var(--surface-elevated)] p-3 text-12 text-[var(--text-secondary)]"
                           >
                             {renderImageGenerationHelpContent()}
                           </PopoverContent>
@@ -3444,7 +3577,7 @@ export function ProviderConnectionDialog({
           }}
         >
           <Dialog.Portal>
-            <Dialog.Overlay className="modal-scrim fixed inset-0 z-[10002]" />
+            <Dialog.Overlay className="modal-scrim fixed inset-0 z-modal-nested" />
             <Dialog.Content
               aria-describedby="custom-provider-image-generation-reload-description"
               onPointerDownOutside={(event) => event.preventDefault()}
@@ -3460,7 +3593,7 @@ export function ProviderConnectionDialog({
                 if (saving) event.preventDefault();
               }}
               className={cn(
-                'modal-panel fixed inset-0 z-[10002] m-auto flex h-fit max-h-[85vh] w-[520px] max-w-[calc(100vw-2rem)] flex-col p-4 outline-none',
+                'modal-panel fixed inset-0 z-modal-nested m-auto flex h-fit max-h-[85vh] w-[520px] max-w-[calc(100vw-2rem)] flex-col p-4 outline-none',
               )}
             >
               <button
@@ -3498,8 +3631,8 @@ export function ProviderConnectionDialog({
                 >
                   {t('settings.providers.custom.imageGenerationReload.cancel')}
                 </Button>
-                <Button
-                  variant="secondary"
+                <Button data-settings-search-action="Interrupt running image generation and save this provider"
+                  variant="primary"
                   size="lg"
                   tone="danger-solid"
                   loading={saving}
@@ -3563,7 +3696,7 @@ export function ModelPickerOverlay({
       <Dialog.Portal>
         <Dialog.Overlay
           className={cn(
-            'modal-scrim fixed inset-0 z-[10001]',
+            'modal-scrim fixed inset-0 z-modal-raised',
           )}
           style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
         />
@@ -3578,7 +3711,7 @@ export function ModelPickerOverlay({
             event.preventDefault();
             (
               searchInputRef.current ??
-              contentRef.current?.querySelector<HTMLButtonElement>('[role="checkbox"]') ??
+              contentRef.current?.querySelector<HTMLInputElement>('input[type="checkbox"]') ??
               primaryButtonRef.current
             )?.focus();
           }}
@@ -3587,7 +3720,7 @@ export function ModelPickerOverlay({
             returnFocusRef.current?.focus();
           }}
           className={cn(
-            'modal-panel fixed left-1/2 top-1/2 z-[10001] -translate-x-1/2 -translate-y-1/2',
+            'modal-panel fixed left-1/2 top-1/2 z-modal-raised -translate-x-1/2 -translate-y-1/2',
             'flex max-h-[72vh] w-[460px] max-w-[calc(100vw-2rem)] flex-col outline-none',
           )}
           style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
@@ -3614,18 +3747,13 @@ export function ModelPickerOverlay({
           {/* 搜索（项目多才显示）+ 全选/清空（作用于当前过滤结果） */}
           <div className="flex flex-col gap-2 px-5 pt-2">
             {picker.models.length > 8 && (
-              <input
-                ref={searchInputRef}
+              <SearchInput
+                data-settings-search-action="Filter the fetched model list in the custom provider dialog"
+                inputRef={searchInputRef}
                 value={picker.query}
-                onChange={(e) => onChange({ ...picker, query: e.target.value })}
+                onChange={(query) => onChange({ ...picker, query })}
                 placeholder={t('settings.providers.custom.fetch.searchPlaceholder')}
-                className={cn(
-                  'h-[34px] w-full rounded-[9px] px-[11px] text-13 outline-none transition-colors',
-                  'text-[var(--settings-input-text)] placeholder:text-[var(--settings-input-placeholder)]',
-                  'border border-[var(--settings-input-border)] bg-[var(--settings-input-bg)] focus:border-[var(--settings-input-border-focus)]',
-                  'focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
-                )}
-                style={{ userSelect: 'text', WebkitUserSelect: 'text' }}
+                aria-label={t('settings.providers.custom.fetch.searchPlaceholder')}
               />
             )}
             <div className="flex items-center gap-3">
@@ -3647,24 +3775,15 @@ export function ModelPickerOverlay({
               filtered.map((m) => {
                 const isSelected = picker.selected.has(m.id);
                 return (
-                  <button
+                  <label
                     key={m.id}
-                    type="button"
-                    role="checkbox"
-                    aria-checked={isSelected}
-                    onClick={() => toggle(m.id)}
-                    className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left hover:bg-[var(--settings-menu-bg-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                    className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-left hover:bg-[var(--settings-menu-bg-hover)]"
                   >
-                    <span
-                      className={cn(
-                        'flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors',
-                        isSelected
-                          ? 'border-[var(--settings-input-border-focus)] bg-[var(--surface-elevated)] text-[var(--settings-section-title)]'
-                          : 'border-[var(--settings-input-border)] text-transparent',
-                      )}
-                    >
-                      <Check size={12} strokeWidth={3} />
-                    </span>
+                    <Checkbox
+                      data-settings-search-action="Choose whether this fetched model is added to the custom provider draft"
+                      checked={isSelected}
+                      onChange={() => toggle(m.id)}
+                    />
                     <span className="min-w-0 flex-1 truncate text-13 text-[var(--settings-input-text)]">
                       {m.name}
                     </span>
@@ -3673,7 +3792,7 @@ export function ModelPickerOverlay({
                         {m.id}
                       </span>
                     )}
-                  </button>
+                  </label>
                 );
               })
             )}

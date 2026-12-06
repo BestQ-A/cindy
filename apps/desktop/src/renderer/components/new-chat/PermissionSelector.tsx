@@ -5,6 +5,7 @@ import {
   ClipboardList,
   Sparkles,
   LockOpen,
+  History,
   ChevronDown,
   Check,
 } from 'lucide-react';
@@ -22,20 +23,21 @@ import {
 } from '@/components/ui/menu-row';
 import { MorphPopover } from '@/components/ui/morph-popover';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { Tip } from '@/components/ui/tooltip';
+import { Tip, TooltipShortcutKbd } from '@/components/ui/tooltip';
 import {
   useAgentCapabilities,
   type AgentKind,
   type PermissionModeDescriptor,
 } from '@/hooks/useAgentCapabilities';
+import { resolvePermissionModeForOptions } from '@cindy/maker-shared/permission-mode';
 import type { PermissionMode } from '@/lib/userPreferences.types';
 
 interface PermissionSelectorProps {
   /** Optional Host task action, mounted only while the menu is visible. */
-  footer?: ReactNode;
+  footer?: ReactNode | ((close: () => void) => ReactNode);
   permissionMode: PermissionMode;
   onPermissionModeChange: (mode: PermissionMode) => void;
-  vendorKey?: 'cc' | 'codex' | 'pi' | 'antigravity';
+  vendorKey?: 'cc' | 'codex' | 'pi';
   /** device-link 远程会话所属被控端 id;非空 = 权限档从被控端读(本地会话 undefined,行为不变)。 */
   deviceId?: string;
   /** 禁用 trigger。用于断线远程会话等只读 composer 状态。 */
@@ -68,8 +70,18 @@ interface PermissionSelectorProps {
   disabledModes?: Partial<Record<PermissionMode, string>>;
   /** Restrict the shared picker to a smaller product-approved subset. */
   allowedModes?: readonly PermissionMode[];
+  /** Settings-only policy, never passed to an engine as a permission mode. */
+  onFollowLast?: () => void;
   /** Show a retained legacy value honestly instead of presenting the first available mode as selected. */
   fallbackModeLabel?: string;
+  /**
+   * A plugin engine is selected (draft) or runs the task (docs/plans/acp-plugin-bridge.md): offer
+   * exactly the modes it declares instead of a built-in Harness's capabilities. Labels come from
+   * `newChat.permissionSelector.modes.acp.*`.
+   */
+  pluginEngineModes?: readonly PermissionModeDescriptor[];
+  /** 可选快捷键提示（来自 useAppShortcutDisplay('cycle-permission-mode')，仅在快捷键生效的输入框传入）。 */
+  shortcut?: string;
 }
 
 /**
@@ -85,17 +97,19 @@ const PERMISSION_ICONS: Record<string, typeof Hand> = {
   bypassPermissions: LockOpen,
 };
 
-function vendorKeyToAgentKind(v: 'cc' | 'codex' | 'pi' | 'antigravity'): AgentKind {
+function vendorKeyToAgentKind(v: 'cc' | 'codex' | 'pi'): AgentKind {
   if (v === 'codex') return 'codex';
   if (v === 'pi') return 'pi';
-  if (v === 'antigravity') return 'antigravity';
   return 'claude-code';
 }
 
-/** Codex 不支持 acceptEdits/plan, 落到 ask 兜底 */
+/** 跨引擎统一识别(ask <-> default)，目标不支持时安全回落。 */
 function normalizeMode(mode: PermissionMode, options: PermissionModeDescriptor[]): PermissionMode {
-  if (options.some((o) => o.id === mode)) return mode;
-  return options[0]?.id ?? mode;
+  if (options.length === 0) return mode;
+  return resolvePermissionModeForOptions(
+    mode,
+    options.map((o) => o.id),
+  ) as PermissionMode;
 }
 
 /**
@@ -127,10 +141,16 @@ export function PermissionSelector({
   ariaContext,
   disabledModes,
   allowedModes,
+  onFollowLast,
   fallbackModeLabel,
+  pluginEngineModes,
+  shortcut,
 }: PermissionSelectorProps) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  const footerContent = open && !disabled
+    ? typeof footer === 'function' ? footer(() => setOpen(false)) : footer
+    : null;
   const [focusedOptionId, setFocusedOptionId] = useState<string | null>(null);
   const selectedOptionRef = useRef<HTMLButtonElement>(null);
   // The panel's glide highlight follows keyboard focus; MorphPopover owns the width.
@@ -140,38 +160,32 @@ export function PermissionSelector({
   });
   const agentKind = vendorKeyToAgentKind(vendorKey);
   // device-link:deviceId 非空 → 权限档从被控端读(本地会话 undefined,行为不变)。
-  const { capabilities } = useAgentCapabilities(agentKind, deviceId);
+  // 插件引擎自带两档，不读任何内置 Harness 的能力。
+  const { capabilities } = useAgentCapabilities(pluginEngineModes ? null : agentKind, deviceId);
+  const labelNamespace = pluginEngineModes ? 'acp' : agentKind;
 
-  const options: PermissionModeDescriptor[] = (capabilities?.permissionModes ?? []).filter(
+  const options: PermissionModeDescriptor[] = (pluginEngineModes ?? capabilities?.permissionModes ?? []).filter(
     (option) => allowedModes === undefined || allowedModes.includes(option.id),
   );
+  const followLastId = 'followLast';
+  const followingLast = Boolean(onFollowLast) && permissionMode === followLastId;
   const effectiveMode =
-    options.length > 0 && !fallbackModeLabel ? normalizeMode(permissionMode, options) : permissionMode;
+    options.length > 0 && !followingLast && !fallbackModeLabel ? normalizeMode(permissionMode, options) : permissionMode;
   const current = options.find((o) => o.id === effectiveMode);
-  const TriggerIcon = PERMISSION_ICONS[effectiveMode] ?? Hand;
+  const followLast = { id: followLastId, displayName: t('settings.newChatDefaults.followLast') };
+  const menuOptions = onFollowLast ? [followLast, ...options] : options;
+  const TriggerIcon = followingLast ? History : PERMISSION_ICONS[effectiveMode] ?? Hand;
   const labelOf = (option: PermissionModeDescriptor | undefined, fallbackId: string) => {
     const id = option?.id ?? fallbackId;
-    const key = `newChat.permissionSelector.modes.${agentKind}.${id}.label`;
-    if (agentKind === 'antigravity' && !i18n.exists(key)) {
-      const ccKey = `newChat.permissionSelector.modes.claude-code.${id}.label`;
-      if (i18n.exists(ccKey)) return t(ccKey);
-      const codexKey = `newChat.permissionSelector.modes.codex.${id}.label`;
-      if (i18n.exists(codexKey)) return t(codexKey);
-    }
-    return t(key, {
+    if (onFollowLast && id === followLastId) return followLast.displayName;
+    return t(`newChat.permissionSelector.modes.${labelNamespace}.${id}.label`, {
       defaultValue: option?.displayName ?? fallbackId,
     });
   };
   const descriptionOf = (option: PermissionModeDescriptor | undefined, fallbackId: string) => {
     const id = option?.id ?? fallbackId;
-    const key = `newChat.permissionSelector.modes.${agentKind}.${id}.description`;
-    if (agentKind === 'antigravity' && !i18n.exists(key)) {
-      const ccKey = `newChat.permissionSelector.modes.claude-code.${id}.description`;
-      if (i18n.exists(ccKey)) return t(ccKey);
-      const codexKey = `newChat.permissionSelector.modes.codex.${id}.description`;
-      if (i18n.exists(codexKey)) return t(codexKey);
-    }
-    return t(key, {
+    if (onFollowLast && id === followLastId) return '';
+    return t(`newChat.permissionSelector.modes.${labelNamespace}.${id}.description`, {
       defaultValue: option?.description ?? '',
     });
   };
@@ -227,7 +241,7 @@ export function PermissionSelector({
       {!isIconOnly && (
         // field 形态:chevron 靠右贴边(与 ModelSelector 的 field trigger 同规则),
         // chip 形态维持紧跟文字的历史排布。
-        <div className={cn('pt-[2px]', isFieldTrigger && 'ml-auto')}>
+        <div className={cn('pt-0.5', isFieldTrigger && 'ml-auto')}>
           <ChevronDown
             size={isCreateAgentVariant ? 8 : dense ? 13 : 14}
             className="shrink-0 text-current"
@@ -239,9 +253,25 @@ export function PermissionSelector({
 
   // trigger 与选项列表在 chip(Morph)/ field(Radix)两个弹层原语间共用 —— 权限语义、
   // 归一化、中性呈现只此一份,分叉的只有弹层壳。
+  const triggerTooltipText = isIconOnly ? (
+    t('newChat.permissionSelector.triggerAria', { label: triggerLabel })
+  ) : shortcut && triggerDescription ? (
+    <span className="flex flex-col gap-0.5">
+      <span className="inline-flex items-center justify-between gap-2 font-medium">
+        <span>{triggerLabel}</span>
+        <TooltipShortcutKbd shortcut={shortcut} />
+      </span>
+      <span className="text-[color-mix(in_srgb,var(--tooltip-text)_82%,transparent)]">
+        {triggerDescription}
+      </span>
+    </span>
+  ) : (
+    triggerDescription
+  );
   const triggerButton = (
         <Tip
-          text={isIconOnly ? t('newChat.permissionSelector.triggerAria', { label: triggerLabel }) : triggerDescription}
+          text={triggerTooltipText}
+          shortcut={isIconOnly || !triggerDescription ? shortcut : undefined}
           side="top"
           contentClassName="max-w-[280px] whitespace-normal break-words text-left"
         >
@@ -333,8 +363,8 @@ export function PermissionSelector({
         }}
       >
         <MenuHighlightLayer />
-        {options.map((option) => {
-          const Icon = PERMISSION_ICONS[option.id] ?? Hand;
+        {menuOptions.map((option) => {
+          const Icon = option === followLast ? History : PERMISSION_ICONS[option.id] ?? Hand;
           const isSelected = effectiveMode === option.id;
           const label = labelOf(option, option.id);
           const description = descriptionOf(option, option.id);
@@ -351,7 +381,8 @@ export function PermissionSelector({
                 disabled={Boolean(disabledReason) && !isSelected}
                 onClick={() => {
                   if (disabledReason) return;
-                  onPermissionModeChange(option.id);
+                  if (option === followLast && onFollowLast) onFollowLast();
+                  else onPermissionModeChange(option.id);
                   setOpen(false);
                 }}
                 aria-label={label}
@@ -428,13 +459,13 @@ export function PermissionSelector({
               : 'w-[300px] max-w-[calc(100vw-16px)]',
             // 多行说明会让菜单变高: 高度受可用空间限制, 超出时内部滚动。
             'max-h-[var(--radix-popover-content-available-height)] overflow-y-auto',
-            'rounded-[12px] p-2',
+            'rounded-xl p-2',
             'bg-[var(--model-dropdown-bg)]',
             'border border-[var(--model-dropdown-border)]',
           )}
         >
           {optionsList}
-          {open && !disabled ? footer : null}
+          {footerContent}
         </PopoverContent>
       </Popover>
     );
@@ -454,7 +485,7 @@ export function PermissionSelector({
       trigger={triggerButton}
     >
       {optionsList}
-      {open && !disabled ? footer : null}
+      {footerContent}
     </MorphPopover>
   );
 }

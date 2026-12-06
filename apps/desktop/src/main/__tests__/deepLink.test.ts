@@ -9,7 +9,11 @@ import { afterEach, beforeEach, describe, it, expect } from 'vitest';
 import { app, BrowserWindow } from 'electron';
 import { previewProviderImport } from '../provider-import/providerImport';
 import { registerWindowsDeepLinkName } from '../deepLinkWindowsRegistration';
-import { DEEP_LINK_SCHEMES } from '../../shared/deepLinkSchemes';
+import { allDeepLinkSchemes } from '@cindy/maker-shared/brand-identity';
+import { DEEP_LINK_PRIMARY_SCHEME, DEEP_LINK_SCHEMES } from '../../shared/deepLinkSchemes';
+
+const REGISTERED_SCHEMES = allDeepLinkSchemes();
+const CONSUMED_DEEP_LINK = `${DEEP_LINK_PRIMARY_SCHEME}://consumed`;
 
 // vitest 跑测试时不会真的初始化 Electron app, 单 import 需要 mock electron。
 // 聚焦策略测试通过这些替身观察是否产生窗口激活副作用。
@@ -29,6 +33,7 @@ vi.mock('../device-link/broadcast-tap', () => ({
 }));
 
 import { vi } from 'vitest';
+import { openMcpAppCindyLink, parseMcpAppCindyLink } from '../mcp-apps/cindyLinks';
 import {
   parseDeepLink,
   buildFocusDeepLink,
@@ -50,7 +55,8 @@ import {
   handleIncomingShareFile,
   openMainWindowVoiceSettings,
   openMainWindowSession,
-  openMainWindowRemoteControlSettings,
+  openMainWindowPluginEngineSettings,
+  openMainWindowDeviceManagement,
   setDeepLinkMainWindow,
   takePendingDeepLink,
   takePendingDeepLinkFromRenderer,
@@ -106,18 +112,18 @@ describe('OS deep-link registration', () => {
 
     registerDeepLinkProtocol();
 
-    expect(vi.mocked(app.setAsDefaultProtocolClient).mock.calls).toEqual(DEEP_LINK_SCHEMES.map(scheme => [scheme]));
-    expect(vi.mocked(registerWindowsDeepLinkName).mock.calls).toEqual(DEEP_LINK_SCHEMES.map(scheme => [scheme]));
+    expect(vi.mocked(app.setAsDefaultProtocolClient).mock.calls).toEqual(REGISTERED_SCHEMES.map(scheme => [scheme]));
+    expect(vi.mocked(registerWindowsDeepLinkName).mock.calls).toEqual(REGISTERED_SCHEMES.map(scheme => [scheme]));
   });
 
   it('does not write a Windows display name for a scheme whose registration failed', () => {
     vi.spyOn(app, 'isPackaged', 'get').mockReturnValue(true);
-    vi.mocked(app.setAsDefaultProtocolClient).mockImplementation(scheme => scheme !== DEEP_LINK_SCHEMES[0]);
+    vi.mocked(app.setAsDefaultProtocolClient).mockImplementation(scheme => scheme !== REGISTERED_SCHEMES[0]);
 
     registerDeepLinkProtocol();
 
-    expect(vi.mocked(app.setAsDefaultProtocolClient).mock.calls).toEqual(DEEP_LINK_SCHEMES.map(scheme => [scheme]));
-    expect(vi.mocked(registerWindowsDeepLinkName).mock.calls).toEqual(DEEP_LINK_SCHEMES.slice(1).map(scheme => [scheme]));
+    expect(vi.mocked(app.setAsDefaultProtocolClient).mock.calls).toEqual(REGISTERED_SCHEMES.map(scheme => [scheme]));
+    expect(vi.mocked(registerWindowsDeepLinkName).mock.calls).toEqual(REGISTERED_SCHEMES.slice(1).map(scheme => [scheme]));
   });
 });
 
@@ -137,6 +143,17 @@ function providerImportUrl(scheme: 'cindy' | 'xdt-maker'): string {
   return `${scheme}://provider/import?v=1&data=${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
 }
 
+describe('cloud computer device links', () => {
+  it('focuses only an exact device ID in the local device list', () => {
+    expect(parseDeepLink('cindy://devices/guest-42')).toEqual({
+      type: 'settings', tab: 'remote-control', focusDeviceId: 'guest-42',
+    });
+    for (const suffix of ['/restart', '?action=delete', '#extra', '%2f']) {
+      expect(parseDeepLink('cindy://devices/guest-42' + suffix)).toBeNull();
+    }
+  });
+});
+
 describe('history task links', () => {
   it.each([
     ['task/一', 'host', 'task/一', 'host'],
@@ -147,6 +164,20 @@ describe('history task links', () => {
     expect(parseDeepLink(url)).toEqual({ type: 'session', id: sessionId, deviceId });
     expect(new URL(url).searchParams.get('device')).toBe(deviceId);
     expect(url).not.toContain('::');
+  });
+});
+
+describe('gift card link', () => {
+  const code = 'G0123456789ABCDE';
+  it('yields the canonical redeem code for the forms the gift page and users produce', () => {
+    for (const link of ['cindy://gift/G0123456789ABCDE', 'cindy://gift/G012-3456-789A-BCDE', 'cindy://gift/g012-3456-789a-bcde/', 'xdt-maker://gift/G0123456789ABCDE?from=web']) {
+      expect(parseDeepLink(link)).toEqual({ type: 'gift-card', code });
+    }
+  });
+  it('ignores links that do not carry a complete redeem code', () => {
+    for (const link of ['cindy://gift/', 'cindy://gift/G012-3456-789A-BCD', 'cindy://gift/G012-3456-789A-BCDU', 'cindy://gift/%E0%A4%A']) {
+      expect(parseDeepLink(link)).toBeNull();
+    }
   });
 });
 
@@ -180,6 +211,11 @@ describe('chat invitation handoff', () => {
       expect(parseDeepLink(value)).toEqual({ type: 'chat-invite-malformed' });
     }
     expect(parseDeepLink('cindy://chat-invite')).toBeNull();
+    // A group's public address (server contract docs/chat-server-public-addresses.md) opens the same confirmation.
+    expect(parseDeepLink('cindy://public-group/cindy-feedback')).toEqual({ type: 'public-group', address: 'cindy-feedback' });
+    for (const value of ['cindy://public-group/Bad_Name', 'cindy://public-group/cindy/x', 'cindy://public-group/']) {
+      expect(parseDeepLink(value)).toEqual({ type: 'chat-invite-malformed' });
+    }
   });
   it('queues one malformed-link notice behind valid invitations without logging the link', () => {
     setDeepLinkMainWindow(null);
@@ -217,7 +253,7 @@ describe('chat invitation handoff', () => {
     const argv = ['cindy.exe', link, 'cindy://chat-invite/invalid-secret'];
     expect(findDeepLinkInArgv(['cindy.exe', link])).toBe(link);
     redactConsumedDeepLinkInArgv(argv);
-    expect(argv).toEqual(['cindy.exe', 'cindy://consumed', 'cindy://consumed']);
+    expect(argv).toEqual(['cindy.exe', CONSUMED_DEEP_LINK, CONSUMED_DEEP_LINK]);
     setDeepLinkMainWindow(null);
   });
 });
@@ -266,6 +302,24 @@ describe('user-initiated main-window focus', () => {
 });
 
 describe('internal main-window navigation', () => {
+  // MCP Apps owner boundary, unit: a settings link queued without the main
+  // window may only be consumed by the account that owned its View.
+  it('drops a pending App settings link when the data owner changes', () => {
+    const link = parseMcpAppCindyLink('cindy://settings-link/providers?device=test-device');
+    expect(link).not.toBeNull();
+    const generation = owner.generation;
+    setDeepLinkMainWindow(null);
+    try {
+      openMcpAppCindyLink(link!);
+      expect(takePendingDeepLink()).toEqual(link?.target);
+      openMcpAppCindyLink(link!);
+      owner.generation++;
+      expect(takePendingDeepLink()).toBeNull();
+    } finally {
+      takePendingDeepLink();
+      owner.generation = generation;
+    }
+  });
   // #913 / #500: workspace focus:true must navigate without taking the OS foreground.
   // Existing tests cover explicit clicks, not background navigation or a hidden/loading main window.
   // Production entry: openMainWindowSession; minimal input: focus:'if-active', no focused app window.
@@ -297,6 +351,33 @@ describe('internal main-window navigation', () => {
     }
   });
 
+  // plugin-security-and-authoring.md「插件页面打开自己引擎的供应商设置」: a plugin page's request reaches the
+  // main window as a navigation event, and a request nobody can show is dropped instead of being replayed
+  // at the next start. Existing cases cover session and settings links, not this main-only intent.
+  // Production entry: openMainWindowPluginEngineSettings; minimal input: no window, or one still loading.
+  // tier: unit; the window is a stand-in.
+  it('shows a plugin engine in the ready main window and drops the request when there is none', () => {
+    const win = {
+      isDestroyed: () => false, isVisible: () => true, isMinimized: () => false,
+      show: vi.fn(), restore: vi.fn(), focus: vi.fn(), moveTop: vi.fn(), setAlwaysOnTop: vi.fn(),
+      webContents: { isLoading: vi.fn(() => false), send: vi.fn() },
+    };
+    try {
+      expect(openMainWindowPluginEngineSettings('agy-plugin:agy')).toBe(false);
+      setDeepLinkMainWindow(win as unknown as BrowserWindow);
+      expect(openMainWindowPluginEngineSettings('agy-plugin:agy')).toBe(true);
+      expect(win.webContents.send).toHaveBeenCalledExactlyOnceWith('deep-link:navigate',
+        { type: 'plugin-engine-settings', engineKey: 'agy-plugin:agy' });
+      win.webContents.isLoading.mockReturnValue(true);
+      expect(openMainWindowPluginEngineSettings('agy-plugin:agy')).toBe(false);
+      expect(win.webContents.send).toHaveBeenCalledOnce();
+      expect(takePendingDeepLink()).toBeNull();
+    } finally {
+      takePendingDeepLink();
+      setDeepLinkMainWindow(null);
+    }
+  });
+
   it('still brings the main task forward when Cindy already has an active window', () => {
     const win = {
       isDestroyed: () => false, isVisible: () => true, isMinimized: () => false,
@@ -315,7 +396,7 @@ describe('internal main-window navigation', () => {
     }
   });
 
-  it.each(['providers', 'remote-control'] as const)('focuses the main window and routes settings to %s', (tab) => {
+  it.each(['providers', 'device-management'] as const)('focuses the main window and routes %s', (tab) => {
     const send = vi.fn();
     const mainWindow = {
       isDestroyed: () => false,
@@ -333,7 +414,7 @@ describe('internal main-window navigation', () => {
     };
     setDeepLinkMainWindow(mainWindow as unknown as BrowserWindow);
 
-    if (tab === 'remote-control') openMainWindowRemoteControlSettings();
+    if (tab === 'device-management') openMainWindowDeviceManagement();
     else openMainWindowVoiceSettings(tab);
 
     expect(mainWindow.show).toHaveBeenCalledOnce();
@@ -346,10 +427,10 @@ describe('internal main-window navigation', () => {
       expect(mainWindow.setAlwaysOnTop).toHaveBeenNthCalledWith(1, true);
       expect(mainWindow.setAlwaysOnTop).toHaveBeenNthCalledWith(2, false);
     }
-    expect(send).toHaveBeenCalledWith('deep-link:navigate', {
-      type: 'settings',
-      tab,
-    });
+    expect(send).toHaveBeenCalledWith(
+      'deep-link:navigate',
+      tab === 'device-management' ? { type: 'device-management' } : { type: 'settings', tab },
+    );
     setDeepLinkMainWindow(null);
   });
 });
@@ -649,13 +730,13 @@ describe('dual scheme (cindy primary + legacy xdt-maker)', () => {
   });
 
   it('generates all builders with the primary cindy:// scheme', () => {
-    expect(DEEP_LINK_PROTOCOL).toBe('cindy');
-    expect(buildSessionDeepLink('abc-123')).toBe('cindy://session/abc-123');
+    expect(DEEP_LINK_PROTOCOL).toBe(DEEP_LINK_PRIMARY_SCHEME);
+    expect(buildSessionDeepLink('abc-123')).toBe(`${DEEP_LINK_PRIMARY_SCHEME}://session/abc-123`);
     expect(buildSessionMessageDeepLink('abc-123', 'm1')).toBe(
-      'cindy://session/abc-123?message=m1',
+      `${DEEP_LINK_PRIMARY_SCHEME}://session/abc-123?message=m1`,
     );
-    expect(buildProjectDeepLink('/tmp/x')).toBe('cindy://project/%2Ftmp%2Fx');
-    expect(buildFocusDeepLink('google-auth')).toBe('cindy://focus/google-auth');
+    expect(buildProjectDeepLink('/tmp/x')).toBe(`${DEEP_LINK_PRIMARY_SCHEME}://project/%2Ftmp%2Fx`);
+    expect(buildFocusDeepLink('google-auth')).toBe(`${DEEP_LINK_PRIMARY_SCHEME}://focus/google-auth`);
   });
 });
 
@@ -682,14 +763,14 @@ describe('redactConsumedDeepLinkInArgv', () => {
   it('drops both schemes before restart without selecting or retaining an import', () => {
     const argv = ['electron', '--flag', 'cindy://session/keep', providerImportUrl('cindy'), providerImportUrl('xdt-maker')];
     redactConsumedDeepLinkInArgv(argv);
-    expect(argv).toEqual(['electron', '--flag', 'cindy://session/keep', 'cindy://consumed', 'cindy://consumed']);
+    expect(argv).toEqual(['electron', '--flag', 'cindy://session/keep', CONSUMED_DEEP_LINK, CONSUMED_DEEP_LINK]);
   });
   it('removes every import, including invalid and duplicate arguments, while retaining the selected URL for parsing', () => {
     const selected = providerImportUrl('xdt-maker');
     const argv = ['electron.exe', '--flag', 'cindy://session/keep', 'cindy://provider/import?invalid=FAKE', selected, selected];
     const url = findDeepLinkInArgv(argv)!;
     redactConsumedDeepLinkInArgv(argv, url);
-    expect(argv).toEqual(['electron.exe', '--flag', 'cindy://session/keep', 'cindy://consumed', 'cindy://consumed', 'cindy://consumed']);
+    expect(argv).toEqual(['electron.exe', '--flag', 'cindy://session/keep', CONSUMED_DEEP_LINK, CONSUMED_DEEP_LINK, CONSUMED_DEEP_LINK]);
     expect(parseDeepLink(url)?.type).toBe('provider-import');
   });
   it('parses provider share links and never keeps their invitation in argv', () => {
@@ -697,7 +778,7 @@ describe('redactConsumedDeepLinkInArgv', () => {
     expect(parseDeepLink(link)).toEqual({ type: 'provider-share-join', link });
     const argv = ['electron', link];
     redactConsumedDeepLinkInArgv(argv);
-    expect(argv).toEqual(['electron', 'cindy://consumed']);
+    expect(argv).toEqual(['electron', CONSUMED_DEEP_LINK]);
   });
 
   it('releases an overwritten cold-start draft before a renderer ever mounts', () => {
@@ -716,7 +797,7 @@ describe('redactConsumedDeepLinkInArgv', () => {
   it('replaces a consumed URL without changing unrelated argv entries', () => {
     const argv = ['electron.exe', '--flag', 'cindy://provider/import?v=1&data=secret'];
     redactConsumedDeepLinkInArgv(argv, argv[2]!);
-    expect(argv).toEqual(['electron.exe', '--flag', 'cindy://consumed']);
+    expect(argv).toEqual(['electron.exe', '--flag', CONSUMED_DEEP_LINK]);
   });
 
   it('does nothing when the URL is no longer present', () => {
@@ -875,6 +956,58 @@ describe('findOpenShareFileInArgv', () => {
         '/tmp/team.cshare',
       ]),
     ).toBe('/tmp/team.cshare');
+  });
+
+  // Production entry: findOpenShareFileInArgv called by bootstrap-electron cold-start and second-instance handlers.
+  // Basis: Linux .desktop file association (%U) passes double-clicked .cshare / .xdtshare as positional path or file:// URI.
+  // Gap: existing implementation only checked --open-share-file, silently dropping OS double-click launches on Linux.
+  // Minimal failing input: ['cindy', '/tmp/session.cshare'] or ['cindy', 'file:///tmp/my%20chat.cshare'].
+  // Tier: unit.
+  // POSIX positional paths and file:// URIs only come from Linux .desktop launches;
+  // Windows argv routing deliberately accepts only drive/UNC paths.
+  it.runIf(process.platform !== 'win32').each([
+    {
+      label: 'positional POSIX .cshare path',
+      argv: ['cindy', '/tmp/session.cshare'],
+      expected: '/tmp/session.cshare',
+    },
+    {
+      label: 'positional legacy .xdtshare path after Chromium flag',
+      argv: ['cindy', '--allow-file-access-from-files', '/tmp/Legacy.XDTSHARE'],
+      expected: '/tmp/Legacy.XDTSHARE',
+    },
+    {
+      label: 'local file:/// URI with percent-encoded spaces',
+      argv: ['cindy', 'file:///home/user/my%20share.cshare'],
+      expected: '/home/user/my share.cshare',
+    },
+    {
+      label: 'file://localhost URI',
+      argv: ['cindy', 'file://localhost/tmp/team.xdtshare'],
+      expected: '/tmp/team.xdtshare',
+    },
+  ])('parses Linux file-association argv: $label', ({ argv, expected }) => {
+    expect(findOpenShareFileInArgv(argv)).toBe(expected);
+  });
+
+  it.each([
+    {
+      label: 'remote host file:// URI is rejected',
+      argv: ['cindy', 'file://evil.example/team.cshare'],
+      expected: null,
+    },
+    {
+      label: 'relative path is rejected',
+      argv: ['cindy', 'relative/session.cshare'],
+      expected: null,
+    },
+    {
+      label: 'path belonging to --open-folder is ignored',
+      argv: ['cindy', OPEN_FOLDER_FLAG, '/tmp/dir.cshare'],
+      expected: null,
+    },
+  ])('rejects unusable file-association argv: $label', ({ argv, expected }) => {
+    expect(findOpenShareFileInArgv(argv)).toBe(expected);
   });
 });
 

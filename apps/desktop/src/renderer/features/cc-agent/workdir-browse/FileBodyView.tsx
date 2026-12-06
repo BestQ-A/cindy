@@ -1,4 +1,5 @@
 import { ErrorNotice } from '@/components/ui/error-notice';
+import { DownloadRing } from '@/components/ui/download-meter';
 /**
  * FileBodyView — middle pane of the workdir-browse view.
  *
@@ -46,6 +47,7 @@ import {
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentProps,
@@ -57,12 +59,14 @@ import { fileBrowserApiFor } from '@/lib/fileBrowserTransport';
 import { createFileTransferProgressValues } from '@/lib/fileTransferProgress';
 
 import { Button } from '@/components/ui/button';
+import { SegmentedControl } from '@/components/ui/segmented-control';
 import { Spinner } from '@/components/ui/spinner';
+import { Tip } from '@/components/ui/tooltip';
 import {
   acquireFindInPage,
   getTextPreviewHost,
 } from '@/components/find-in-page/findInPageOwnership';
-import { useAppShortcut } from '@/hooks/useAppShortcut';
+import { useAppShortcut, useAppShortcutDisplay } from '@/hooks/useAppShortcut';
 import {
   PlaintextEditor,
   type PlaintextEditorHandle,
@@ -72,6 +76,7 @@ import { MermaidSourceEditorHost } from '@/components/markdown/MermaidSourceEdit
 import { MarkdownImageLightboxHost } from '@/components/markdown/MarkdownImageLightboxHost';
 import { SelectionQuoteButton } from '@/components/chat/SelectionQuoteButton';
 import { resolveLocalPath, toLocalFileUrl } from '@/lib/localPathResolver';
+import type { RemoteMediaOrigin } from '../../../../shared/remoteMediaUrl';
 import { detectRenderable } from '@/lib/textPreview';
 import { toast } from '@/lib/toast';
 import { cn } from '@/lib/utils';
@@ -84,11 +89,20 @@ import { UnrenderablePlaceholder } from './UnrenderablePlaceholder';
 import { DocSearchBar } from './DocSearchBar';
 import { setActiveFileBodyHandle } from './lib/activeFileBodyHandle';
 import { loadFileScroll, saveFileScroll } from './lib/fileScrollStore';
-import { basename, formatBytes, formatMtime } from './lib/fileMeta';
+import { isVideoPath } from './lib/videoExt';
+import { basename, formatBytes, formatMtime, toOsAbsolutePath } from './lib/fileMeta';
 import { OpenInSystemActions } from './OpenInSystemActions';
 import { isDrawioPath } from './lib/drawioExt';
 import { isImagePath } from './lib/imageExt';
 import { isPdfPath } from './lib/pdfExt';
+import {
+  delimiterForSpreadsheetPath,
+  isCsvPath,
+  isXlsxPath,
+} from './lib/spreadsheetExt';
+import { parseDelimitedPreview } from './lib/csvParser';
+import { SpreadsheetTable } from './SpreadsheetTable';
+import { XlsxPreview } from './XlsxPreview';
 import { shouldConsumeStaleSearchJump } from './lib/fileSelectionParams';
 import {
   createMarkdownAutosave,
@@ -141,6 +155,10 @@ function getContextMenuPosition(x: number, y: number): { x: number; y: number } 
 
 export interface FileBodyViewProps {
   workdir: string;
+  /** A retained sidebar page can stay mounted while its player is hidden. */
+  visible?: boolean;
+  /** A resumed editor has checked its current contents before saving a draft. */
+  autosaveReady?: boolean;
   /**
    * 非空 = SSH remote 会话:保存(writeFile)经 main 路由到远端 file-service;
    * 图片 / PDF 预览与"在系统中打开"依赖本机文件路径,remote 下降级为占位卡。
@@ -164,6 +182,7 @@ export interface FileBodyViewProps {
     size: number;
     mtimeMs: number;
     truncated: boolean;
+    resolvedPath?: string;
   }) => void;
   /**
    * 来自 URL ?search 参数 — workdir-browse 搜索面板里点命中行时,父组件把命中
@@ -201,6 +220,8 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
     content,
     onSaved,
     allowEdit = true,
+    visible = true,
+    autosaveReady = true,
     jumpQuery,
     jumpLine,
     onSearchJumpConsumed,
@@ -208,6 +229,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
   ref,
 ) {
   const { t } = useTranslation();
+  const saveFileShortcut = useAppShortcutDisplay('save-file');
   // chat-text-quote:正文根容器 ref,SelectionQuoteButton 用它判定选区归属。
   // 必须在所有条件 return 之前声明(hooks 顺序不可变)。
   const bodyRootRef = useRef<HTMLDivElement>(null);
@@ -220,6 +242,8 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
   const [editMode, setEditMode] = useState(false);
   const [svgSource, setSvgSource] = useState(false);
   const [svgDraft, setSvgDraft] = useState<string | null>(null);
+  const [csvSource, setCsvSource] = useState(false);
+  const [csvDraft, setCsvDraft] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -236,13 +260,16 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
   // 用 ref 而不是 state 存 initial value:editor 内部是 uncontrolled 的,
   // 外部不需要为了对比而触发 re-render。
   const initialContentRef = useRef('');
+  const initialResolvedPathRef = useRef<string | undefined>(undefined);
   // initialContentRef 的 LF 归一化镜像:onChange 每键 dirty 判定只做一次
   // 原生 !==,归一化成本挪到基准写入时(setBaseline)一次性支付。
   const initialContentNormalizedRef = useRef('');
   const latestDiskContentRef = useRef('');
+  const latestResolvedPathRef = useRef<string | undefined>(undefined);
 
   /** dirty 比对基准的唯一写入口:同步维护原文与归一化两份。 */
-  const setBaseline = useCallback((raw: string) => {
+  const setBaseline = useCallback((raw: string, resolvedPath?: string) => {
+    initialResolvedPathRef.current = resolvedPath;
     initialContentRef.current = raw;
     initialContentNormalizedRef.current = normalizeBaseline(raw);
   }, []);
@@ -261,6 +288,9 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
     });
   }
   const autosave = autosaveRef.current;
+  useLayoutEffect(() => {
+    autosave.setPaused(!visible || !autosaveReady);
+  }, [autosave, autosaveReady, visible]);
 
   // ── Search state ────────────────────────────────────────────────────────
   // barVisible 控制 DocSearchBar 的可见性(Ctrl+F 用户开 / Esc 关)。
@@ -317,6 +347,8 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
     setEditMode(false);
     setSvgSource(false);
     setSvgDraft(null);
+    setCsvSource(false);
+    setCsvDraft(null);
     setDirty(false);
     setSaving(false);
     setSaveError(null);
@@ -339,6 +371,34 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
 
   const isSvg = !!relPath && /\.svg$/i.test(relPath) && !isDrawioPath(relPath);
   const showSvgPreview = isSvg && !svgSource;
+  const isCsv = !!relPath && isCsvPath(relPath);
+  const showCsvPreview = isCsv && !csvSource;
+  const csvSourceText =
+    showCsvPreview && content.kind === 'text'
+      ? dirty && csvDraft !== null
+        ? csvDraft
+        : content.content
+      : null;
+  const [csvPreview, setCsvPreview] = useState<{
+    workdir: string;
+    relPath: string;
+    text: string;
+    table: ReturnType<typeof parseDelimitedPreview>;
+  } | null>(null);
+  const sameCsvFile = csvPreview?.workdir === workdir && csvPreview.relPath === relPath;
+  // Keep the mounted table (and its scroll position) when the sidebar hides
+  // this tab. Only a visible table can parse a new version of the source.
+  if (visible && relPath && csvSourceText !== null && (!sameCsvFile || csvPreview.text !== csvSourceText)) {
+    setCsvPreview({
+      workdir,
+      relPath,
+      text: csvSourceText,
+      table: parseDelimitedPreview(csvSourceText, { delimiter: delimiterForSpreadsheetPath(relPath) }),
+    });
+  } else if (csvPreview && !sameCsvFile) {
+    setCsvPreview(null);
+  }
+  const csvTable = showCsvPreview && sameCsvFile ? csvPreview.table : null;
   const isText = content.kind === 'text';
   const isTruncated = content.kind === 'text' && content.truncated;
   // 可编辑条件:文本 + 未截断 + 有 relPath。Truncated 文件保存会把后半段截掉,
@@ -360,6 +420,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
   useEffect(() => {
     if (content.kind === 'text') {
       latestDiskContentRef.current = content.content;
+      latestResolvedPathRef.current = content.resolvedPath;
     }
   }, [content]);
 
@@ -389,10 +450,10 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
     // 走 setValue 的同时, getValue 比对决定要不要真 dispatch。
     const normalize = (s: string) => s.replace(/\r\n/g, '\n');
     if (normalize(editor.getValue()) === normalize(content.content)) {
-      setBaseline(content.content);
+      setBaseline(content.content, content.resolvedPath);
       return;
     }
-    setBaseline(content.content);
+    setBaseline(content.content, content.resolvedPath);
     editor.setValue(content.content);
   }, [content, editMode, dirty, alwaysEdit, setBaseline]);
 
@@ -409,7 +470,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
     if (content.kind !== 'text') return;
     if (lastInitRelPathRef.current === relPath) return;
     lastInitRelPathRef.current = relPath;
-    setBaseline(content.content);
+    setBaseline(content.content, content.resolvedPath);
     setDirty(false);
     setEditMode(true);
   }, [alwaysEdit, content, relPath, setBaseline]);
@@ -456,7 +517,12 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
       opts?.guardExternalChange &&
       normalize(latestDiskContentRef.current) !== normalize(original)
     ) {
-      const msg = t('ccAgent.workdirBrowse.fileBody.externalChangeBlocked');
+      const targetChanged = initialResolvedPathRef.current !== undefined &&
+        latestResolvedPathRef.current !== undefined &&
+        initialResolvedPathRef.current !== latestResolvedPathRef.current;
+      const msg = targetChanged
+        ? t('ccAgent.workdirBrowse.fileBody.targetChanged')
+        : t('ccAgent.workdirBrowse.fileBody.externalChangeBlocked');
       setSaveError(msg);
       toast.error(t('ccAgent.workdirBrowse.fileBody.saveFailed', { message: msg }));
       return false;
@@ -474,16 +540,19 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
         remoteHostId,
         relPath,
         content: next,
+        expectedResolvedPath: initialResolvedPathRef.current,
       });
       if (!res.ok) {
-        setSaveError(res.message);
+        const message = res.message.includes('FILE_TARGET_CHANGED')
+          ? t('ccAgent.workdirBrowse.fileBody.targetChanged') : res.message;
+        setSaveError(message);
         // 写盘失败:toast 立即提示 + saveError banner 持续展示详情,两者互补
         // (toast 1.2s 自动消失,banner 留到下一次保存或切文件)。
-        toast.error(t('ccAgent.workdirBrowse.fileBody.saveFailed', { message: res.message }));
+        toast.error(t('ccAgent.workdirBrowse.fileBody.saveFailed', { message }));
         return false;
       }
       // 同步推进 baseline,后续 dirty 比对从磁盘最新内容算起。
-      setBaseline(next);
+      setBaseline(next, res.resolvedPath ?? initialResolvedPathRef.current);
       latestDiskContentRef.current = next;
       setDirty(false);
       // 把刚写到磁盘的内容直接回传给父层(走 setLocal 路径同步推 cache + state),
@@ -495,6 +564,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
         size: res.size,
         mtimeMs: res.mtimeMs,
         truncated: false,
+        resolvedPath: initialResolvedPathRef.current,
       });
       if (!opts?.silent) {
         toast.success(t('ccAgent.workdirBrowse.fileBody.saved'));
@@ -548,10 +618,13 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
   // 这个 handler 只在 FileBodyView 挂载期间存在,其它路由下完全不消费这个
   // 组合键。事件通过 window CustomEvent 派发给同路由下的 WorkdirBrowseSidebar,
   // 解耦两侧组件。
+  // A cached-file shell can mount another FileBodyView once readCached
+  // resolves. Only the visible text body that renders DocSearchBar owns find.
+  const ownsDocumentFind = visible && isText;
   useEffect(() => {
-    const release = acquireFindInPage();
-    return () => release();
-  }, []);
+    if (!ownsDocumentFind) return;
+    return acquireFindInPage();
+  }, [ownsDocumentFind]);
 
   // Bail when an app-level mermaid source modal is open. The modal mounts
   // AFTER us so any capture listener it registers can't preempt our
@@ -566,6 +639,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
     () => {
       if (mermaidModalOpen() || getTextPreviewHost()) return false;
       setSvgSource(true);
+      setCsvSource(true);
       setBarVisible(true);
       queueMicrotask(() => {
         searchInputRef.current?.focus();
@@ -573,7 +647,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
       });
       return true;
     },
-    { stopImmediate: true },
+    { enabled: ownsDocumentFind, stopImmediate: true },
   );
 
   useAppShortcut(
@@ -688,7 +762,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
   // 注:这块 effect 必须放在 closeSearch (useCallback) 之后 —— deps 数组
   // 在 render 时同步求值,放前面会撞 const 的 temporal dead zone。
   useEffect(() => {
-    if (!barVisible) return;
+    if (!ownsDocumentFind || !barVisible) return;
     const handler = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || getTextPreviewHost()) return;
       e.preventDefault();
@@ -698,7 +772,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
     };
     window.addEventListener('keydown', handler, true);
     return () => window.removeEventListener('keydown', handler, true);
-  }, [barVisible, closeSearch]);
+  }, [barVisible, closeSearch, ownsDocumentFind]);
 
   // ── Project-search jump (URL ?search&line) ─────────────────────────────
   // 父组件从 workdir-browse 的搜索面板里点命中行 → URL 带上 ?search & ?line。
@@ -722,6 +796,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
     const jumpKey = `${relPath}|${jumpQuery}|${jumpLine ?? ''}`;
     if (lastJumpKeyRef.current === jumpKey) return;
     setSvgSource(true);
+    setCsvSource(true);
 
     // 阶段 1: 把 query 灌进去, 等 runner 跑完。setSearchQuery 同值是 no-op
     // (React 优化), 只在真不同时才 setState。
@@ -803,9 +878,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
   }
 
   if (content.kind === 'fetching') {
-    return (
-      <FetchingProgress received={content.received} total={content.total} phase={content.phase} />
-    );
+    return <FetchingProgress key={content.requestId} {...content} />;
   }
 
   if (content.kind === 'cached') {
@@ -817,6 +890,8 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
         stat={content.stat}
         cachePath={content.cachePath}
         stale={content.stale === true}
+        progress={content.progress}
+        visible={visible}
       />
     );
   }
@@ -849,6 +924,15 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
         />
       );
     }
+    if (isVideoPath(content.stat.relPath)) {
+      const filePath = toOsAbsolutePath(workdir, content.stat.relPath);
+      return (
+        <VideoFilePreview
+          key={JSON.stringify([filePath, content.stat.size, content.stat.mtimeMs])}
+          workdir={workdir} stat={content.stat} filePath={filePath} visible={visible}
+        />
+      );
+    }
     if (isImagePath(content.stat.relPath)) {
       return (
         <ImagePreview
@@ -868,6 +952,18 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
           relPath={content.stat.relPath}
           size={content.stat.size}
           mtimeMs={content.stat.mtimeMs}
+        />
+      );
+    }
+
+    if (isXlsxPath(content.stat.relPath)) {
+      return (
+        <XlsxPreview
+          workdir={workdir}
+          relPath={content.stat.relPath}
+          size={content.stat.size}
+          mtimeMs={content.stat.mtimeMs}
+          visible={visible}
         />
       );
     }
@@ -905,17 +1001,18 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
 
   // ── Text branch ─────────────────────────────────────────────────────────
   const renderable = detectRenderable(relPath);
+  const imageRemoteOrigin: RemoteMediaOrigin | null = deviceId
+    ? { kind: 'device', deviceId }
+    : remoteHostId
+      ? { kind: 'ssh', remoteHostId, workdir }
+      : null;
   // Markdown live-preview 图片的相对路径基准 = 被预览文件自己的父目录(不是
   // workdir 根):`docs/readme.md` 里的 `![](./img/a.png)` 必须解析到
-  // `<workdir>/docs/img/a.png`。纯字符串推导,镜像 TextLightbox 的
-  // fileParentDir 逻辑,无需 IPC。
+  // `<workdir>/docs/img/a.png`。远程会话(device-link / SSH)一并计算远端父目录,
+  // 由 markdownImageLivePreview 经 imageRemoteOrigin 改写到 cindy-remote-media://
+  // (SSH 越出 workdir 自动拒绝,不会读控制端本机磁盘)。
   const imageBaseDir = (() => {
     if (!relPath || renderable.kind !== 'markdown') return undefined;
-    // 远程会话(SSH / device-link):workdir 是远端绝对路径,按它拼出来的
-    // xdt-file:// 指向控制端本地文件系统——路径恰好存在时会渲染出错误的
-    // 本地媒体。禁用行内图片解析(图片位保持占位),远程图片经取回管线
-    // 内联预览属后续任务。
-    if (remoteHostId || deviceId) return undefined;
     const abs = resolveLocalPath(relPath, workdir);
     const idx = Math.max(abs.lastIndexOf('/'), abs.lastIndexOf('\\'));
     if (idx < 0) return workdir;
@@ -975,7 +1072,12 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
           - alwaysEdit (code/text):没有按钮,只在 dirty 时挂 amber "未保存" chip。
             保存通过 Ctrl+S 或右键菜单,UI 更干净。
           z-10 确保浮在内容上。 */}
-      <div className="absolute right-[18px] top-[14px] z-10 flex items-center gap-2">
+      <div
+        className={cn(
+          'absolute right-[18px] z-raised flex items-center gap-2',
+          isCsv ? 'top-[52px]' : 'top-[14px]',
+        )}
+      >
         {!barVisible && canEdit && !isMarkdown && (alwaysEdit ? dirty || saving : editMode) && (
           <EditingChip dirty={dirty} compact={alwaysEdit} saving={saving} />
         )}
@@ -1011,11 +1113,45 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
           </Button>
         </div>
       )}
+      {isCsv && (
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-default)] bg-[var(--surface)] px-4 py-1.5">
+          <SegmentedControl
+            density="sm"
+            value={csvSource ? 'source' : 'table'}
+            onValueChange={(next) => {
+              closeSearch();
+              setCsvSource(next === 'source');
+            }}
+            aria-label={t('ccAgent.workdirBrowse.fileBody.spreadsheet.viewModeAria')}
+            options={[
+              {
+                value: 'table',
+                label: t('ccAgent.workdirBrowse.fileBody.spreadsheet.tableView'),
+              },
+              {
+                value: 'source',
+                label: t('ccAgent.workdirBrowse.fileBody.spreadsheet.sourceView'),
+              },
+            ]}
+          />
+          {csvTable && (csvTable.totalRows > 0 || csvTable.totalColumns > 0) ? (
+            <span className="shrink-0 select-none text-11 tabular-nums text-[var(--text-tertiary)]">
+              {t('ccAgent.workdirBrowse.fileBody.spreadsheet.dimensions', {
+                rows: csvTable.totalRows.toLocaleString(),
+                cols: csvTable.totalColumns.toLocaleString(),
+              })}
+            </span>
+          ) : null}
+        </div>
+      )}
       {/* 保存错误 toast —— 出现在按钮组下方,主动重试或切文件后清掉。 */}
       {saveError && (
         <ErrorNotice
           role="alert"
-          className="absolute right-[18px] top-[54px] z-10 max-w-[360px]"
+          className={cn(
+            'absolute right-[18px] z-raised max-w-[360px]',
+            isCsv ? 'top-[92px]' : 'top-[54px]',
+          )}
           message={t('ccAgent.workdirBrowse.fileBody.saveFailed', { message: saveError })}
         />
       )}
@@ -1036,6 +1172,26 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
             />
           </div>
         )}
+        {showCsvPreview && csvTable && (
+          <div className="col-start-1 row-start-1 flex min-h-0 flex-col">
+            {content.truncated && (
+              <div className="shrink-0 border-b border-[var(--border-default)] bg-[var(--surface-chip)] px-4 py-1.5 text-12 text-[var(--text-secondary)]">
+                {t('ccAgent.workdirBrowse.fileBody.truncatedNotice')}
+              </div>
+            )}
+            <div className="min-h-0 flex-1">
+              <SpreadsheetTable
+                rows={csvTable.rows}
+                totalRows={csvTable.totalRows}
+                totalColumns={csvTable.totalColumns}
+                truncatedRows={csvTable.truncatedRows}
+                truncatedColumns={csvTable.truncatedColumns}
+                headerMode="first-row"
+                visible={visible}
+              />
+            </div>
+          </div>
+        )}
 
         {
           // PlaintextEditor 路径:
@@ -1051,10 +1207,16 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
           // 注意:不 remount 时 initialValue 只在首次 mount 生效 —— 这正是想要
           // 的:用户编辑期间外部 onSaved 回调触发 content 刷新不会把编辑器内容
           // 冲掉。文件切换(relPath 变)时 key 变化仍会 remount,无影响。
-          <div className={cn('col-start-1 row-start-1 flex min-h-0 flex-col', showSvgPreview && !content.truncated && 'invisible')}>
+          <div
+            className={cn(
+              'col-start-1 row-start-1 flex min-h-0 flex-col',
+              ((showSvgPreview && !content.truncated) || showCsvPreview) && 'invisible',
+            )}
+          >
             {content.truncated && (
               // editContainerCls 现在不带 px(为了让 cm-scroller 拉满到右边沿),
               // 这里 banner 自己补 px-[30px] 让左右内边距和 .cm-content 对齐。
+              // 30px 跟随编辑器主题（DESIGN.md §5 登记），改其一须两边同改。
               <div className="flex-none px-[30px] py-3">
                 <div
                   className={cn(
@@ -1100,6 +1262,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
                 initialScrollLine={scrollAnchor?.line}
                 initialScrollOffset={scrollAnchor?.offset}
                 imageBaseDir={imageBaseDir}
+                imageRemoteOrigin={imageRemoteOrigin}
                 onScroll={handleEditorScroll}
                 onChange={
                   editMode
@@ -1109,6 +1272,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
                         const hasChange = val !== initialContentNormalizedRef.current;
                         setDirty(hasChange);
                         if (isSvg) setSvgDraft(val);
+                        if (isCsv) setCsvDraft(val);
                         if (isMarkdown) {
                           if (hasChange) autosave.schedule();
                           else autosave.cancel();
@@ -1131,7 +1295,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
             aria-orientation="vertical"
             onPointerDown={(e) => e.stopPropagation()}
             className={cn(
-              'fixed z-[9999] w-[168px] rounded-xl p-0.5 overflow-hidden',
+              'fixed z-fullscreen w-[168px] rounded-xl p-0.5 overflow-hidden',
               'bg-[var(--cmd-palette-bg)]',
               'border border-[var(--cmd-palette-border)]',
               'shadow-[shadow:var(--shadow-menu)]',
@@ -1151,7 +1315,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
                   );
                 }}
                 className={cn(
-                  'flex h-7 w-full items-center rounded-md px-2.5 text-left',
+                  'flex h-7 w-full items-center rounded-lg px-2.5 text-left',
                   'text-13 leading-none text-[var(--msg-assistant-text)]',
                   'hover:bg-[var(--cmd-palette-item-hover)] focus:bg-[var(--cmd-palette-item-hover)] focus:outline-none',
                 )}
@@ -1173,7 +1337,7 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
                   void writeToDisk();
                 }}
                 className={cn(
-                  'flex h-7 w-full items-center rounded-md px-2.5 text-left',
+                  'flex h-7 w-full items-center rounded-lg px-2.5 text-left',
                   'text-13 leading-none text-[var(--msg-assistant-text)]',
                   'hover:bg-[var(--cmd-palette-item-hover)] focus:bg-[var(--cmd-palette-item-hover)] focus:outline-none',
                   'disabled:pointer-events-none disabled:opacity-45',
@@ -1181,9 +1345,14 @@ export const FileBodyView = forwardRef<FileBodyHandle, FileBodyViewProps>(functi
               >
                 <Save className="mr-2 h-3.5 w-3.5 shrink-0" />
                 <span className="relative top-px">{t('ccAgent.workdirBrowse.fileBody.menuSave')}</span>
-                <span className="ml-auto pl-4 text-11 text-[var(--cmd-palette-item-meta)]">
-                  {window.electronAPI?.platform === 'darwin' ? '⌘S' : 'Ctrl+S'}
-                </span>
+                {saveFileShortcut ? (
+                  <span
+                    aria-hidden="true"
+                    className="ml-auto pl-4 text-11 text-[var(--cmd-palette-item-meta)]"
+                  >
+                    {saveFileShortcut}
+                  </span>
+                ) : null}
               </button>
             )}
           </div>,
@@ -1215,6 +1384,7 @@ function EditingChip({
   saving?: boolean;
 }) {
   const { t } = useTranslation();
+  const saveFileShortcut = useAppShortcutDisplay('save-file');
   // 保存中指示同样延迟门控:本地写盘 <50ms,闪一帧"保存中"反而像抖动;
   // 远程慢通道超过阈值后才切换文案 + 转圈(见 useDelayedFlag 注释)。
   const showSaving = useDelayedFlag(saving);
@@ -1228,7 +1398,7 @@ function EditingChip({
       : dirty
         ? t('ccAgent.workdirBrowse.fileBody.chip.editingUnsaved')
         : t('ccAgent.workdirBrowse.fileBody.chip.editing');
-  return (
+  const chip = (
     <div
       role="status"
       aria-live="polite"
@@ -1254,6 +1424,14 @@ function EditingChip({
       {text}
     </div>
   );
+  if (dirty && !showSaving && saveFileShortcut) {
+    return (
+      <Tip text={t('ccAgent.workdirBrowse.fileBody.menuSave')} shortcut={saveFileShortcut} side="bottom">
+        {chip}
+      </Tip>
+    );
+  }
+  return chip;
 }
 
 
@@ -1269,29 +1447,93 @@ function CachedFileView({
   stat,
   cachePath,
   stale,
+  progress,
+  visible,
 }: {
   workdir: string;
   stat: { relPath: string; size: number; mtimeMs: number };
   cachePath: string;
+  visible: boolean;
   /** true = 实时取回失败后回落的历史副本(可能非远端最新),顶部标注提示。 */
   stale?: boolean;
+  progress?: Extract<FileContent, { kind: 'fetching' }>;
 }) {
   const { t } = useTranslation();
-  const body = <CachedFileBody workdir={workdir} stat={stat} cachePath={cachePath} />;
-  if (!stale) return body;
-  // stale 副本:顶部一条 amber 标注(与本文件 EditingChip 同用 upgrade-banner
-  // 警示 token,语义豁免色),正文照常预览。
   return (
-    <div className="flex h-full w-full flex-col">
-      <div
-        className={cn(
-          'shrink-0 border-b px-4 py-1.5 text-center text-12',
-          'border-[var(--upgrade-banner-border)] bg-[var(--upgrade-banner-bg)] text-[var(--upgrade-banner-fg)]',
-        )}
-      >
-        {t('ccAgent.workdirBrowse.fileBody.cachedStaleNotice')}
+    <div className="flex h-full min-h-0 w-full min-w-0 flex-col">
+      {progress && <FetchingProgress key={progress.requestId} {...progress} compact />}
+      {stale && (
+        <div
+          className={cn(
+            'shrink-0 border-b px-4 py-1.5 text-center text-12',
+            'border-[var(--upgrade-banner-border)] bg-[var(--upgrade-banner-bg)] text-[var(--upgrade-banner-fg)]',
+          )}
+        >
+          {t('ccAgent.workdirBrowse.fileBody.cachedStaleNotice')}
+        </div>
+      )}
+      <div className="min-h-0 flex-1">
+        <CachedFileBody workdir={workdir} stat={stat} cachePath={cachePath} visible={visible} />
       </div>
-      <div className="min-h-0 flex-1">{body}</div>
+    </div>
+  );
+}
+
+function VideoFilePreview({ workdir, stat, filePath, visible, cached = false }: {
+  workdir: string;
+  stat: { relPath: string; size: number; mtimeMs: number };
+  filePath: string;
+  visible: boolean;
+  cached?: boolean;
+}) {
+  const { t } = useTranslation();
+  const [videoFailed, setVideoFailed] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!visible || !video) return;
+    return () => { if (!video.paused) video.pause(); };
+  }, [visible, videoFailed]);
+  if (videoFailed) {
+    return (
+      <UnrenderablePlaceholder
+        workdir={workdir}
+        relPath={stat.relPath}
+        size={stat.size}
+        mtimeMs={stat.mtimeMs}
+        remote={cached}
+        localCopyPath={cached ? filePath : null}
+      />
+    );
+  }
+  // 布局对齐 ImagePreview:播放器 flex-1 自适应,元信息 + 系统打开按钮
+  // shrink-0 固定(min-h-0 + overflow-hidden 防大视频撑破 flex 边界)。
+  return (
+    <div className="flex h-full w-full flex-col items-center justify-center gap-4 px-8 py-6">
+      <div className="flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden">
+        {/* 缓存副本是本地文件,xdt-file:// range 流式,2GB 也可拖进度条 */}
+        <video
+          ref={videoRef}
+          controls
+          className="min-h-0 min-w-0 max-h-full max-w-full rounded-lg bg-black"
+          preload="metadata"
+          src={toLocalFileUrl(filePath, `${stat.mtimeMs}-${stat.size}`)}
+          onPlay={event => { if (!visible) event.currentTarget.pause(); }}
+          onError={() => setVideoFailed(true)}
+        />
+      </div>
+      <div className="shrink-0 text-xs text-[var(--cmd-palette-item-meta)]">
+        {basename(stat.relPath)}
+        {stat.size > 0 && (
+          <>
+            {' · '}
+            {formatBytes(stat.size)}
+            {' · '}
+            {t('ccAgent.workdirBrowse.unrenderable.modifiedAt', { time: formatMtime(stat.mtimeMs) })}
+          </>
+        )}
+      </div>
+      <OpenInSystemActions absPath={filePath} systemPreview={!cached} className="shrink-0" />
     </div>
   );
 }
@@ -1301,10 +1543,12 @@ function CachedFileBody({
   workdir,
   stat,
   cachePath,
+  visible,
 }: {
   workdir: string;
   stat: { relPath: string; size: number; mtimeMs: number };
   cachePath: string;
+  visible: boolean;
 }) {
   const sep = Math.max(cachePath.lastIndexOf('/'), cachePath.lastIndexOf('\\'));
   const cacheDir = cachePath.slice(0, sep);
@@ -1314,23 +1558,20 @@ function CachedFileBody({
   /** 缓存副本超 READ_CACHED 32MB 显示上限被截断:顶部提示,别让局部当全量。 */
   const [textTruncated, setTextTruncated] = useState(false);
   const [probed, setProbed] = useState(false);
-  // 容器被协议放行但轨道编码 Chromium 不支持(典型:HEVC .mov)→ <video>
-  // onError,回落占位卡走系统播放器。
-  const [videoFailed, setVideoFailed] = useState(false);
   const isImg = isImagePath(stat.relPath);
   const isPdf = isPdfPath(stat.relPath);
+  const isXlsx = isXlsxPath(stat.relPath);
   // Chromium 可原生播放的视频容器;其余视频格式落占位卡走系统播放器。
-  const isVideo = /\.(mp4|m4v|mov|webm)$/i.test(stat.relPath);
+  const isVideo = isVideoPath(stat.relPath);
   // 载入缓存副本(读盘 + IPC + 首次渲染)对 30MB 级文本是秒级的,同样走
   // 延迟门控 loading:小文件保持空白零跳变,大文件超阈值后浮现 spinner。
-  const showLoading = useDelayedFlag(!probed && !isImg && !isPdf);
+  const showLoading = useDelayedFlag(!probed && !isImg && !isPdf && !isXlsx);
 
   useEffect(() => {
     setText(null);
     setTextTruncated(false);
     setProbed(false);
-    setVideoFailed(false);
-    if (isImg || isPdf || isVideo) return;
+    if (isImg || isPdf || isVideo || isXlsx) return;
     let cancelled = false;
     void window.electronAPI.fileBrowser.readCached({ cachePath }).then((res) => {
       if (cancelled) return;
@@ -1343,7 +1584,7 @@ function CachedFileBody({
     return () => {
       cancelled = true;
     };
-  }, [cachePath, isImg, isPdf, isVideo]);
+  }, [cachePath, isImg, isPdf, isVideo, isXlsx]);
 
   if (isImg) {
     return <ImagePreview workdir={cacheDir} relPath={cacheBase} size={stat.size} mtimeMs={stat.mtimeMs} />;
@@ -1351,55 +1592,39 @@ function CachedFileBody({
   if (isPdf) {
     return <PdfPreview workdir={cacheDir} relPath={cacheBase} size={stat.size} mtimeMs={stat.mtimeMs} />;
   }
-  if (isVideo) {
-    if (videoFailed) {
-      return (
-        <UnrenderablePlaceholder
-          workdir={workdir}
-          relPath={stat.relPath}
-          size={stat.size}
-          mtimeMs={stat.mtimeMs}
-          remote
-          localCopyPath={cachePath}
-        />
-      );
-    }
-    // 布局对齐 ImagePreview:播放器 flex-1 自适应,元信息 + 系统打开按钮
-    // shrink-0 固定(min-h-0 + overflow-hidden 防大视频撑破 flex 边界)。
+  if (isXlsx) {
     return (
-      <div className="flex h-full w-full flex-col items-center justify-center gap-4 px-8 py-6">
-        <div className="flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden">
-          {/* 缓存副本是本地文件,xdt-file:// range 流式,2GB 也可拖进度条 */}
-          <video
-            controls
-            className="min-h-0 min-w-0 max-h-full max-w-full rounded-lg bg-black"
-            src={toLocalFileUrl(cachePath)}
-            onError={() => setVideoFailed(true)}
-          />
-        </div>
-        <div className="shrink-0 text-xs text-[var(--cmd-palette-item-meta)]">
-          {basename(stat.relPath)}
-          {stat.size > 0 && (
-            <>
-              {' · '}
-              {formatBytes(stat.size)}
-              {' · '}
-              {t('ccAgent.workdirBrowse.unrenderable.modifiedAt', { time: formatMtime(stat.mtimeMs) })}
-            </>
-          )}
-        </div>
-        <OpenInSystemActions absPath={cachePath} className="shrink-0" />
-      </div>
+      <XlsxPreview
+        workdir={cacheDir}
+        relPath={cacheBase}
+        size={stat.size}
+        mtimeMs={stat.mtimeMs}
+        visible={visible}
+        remote
+        localCopyPath={cachePath}
+      />
     );
   }
-  if (text !== null && /\.svg$/i.test(stat.relPath) && !isDrawioPath(stat.relPath)) {
+  if (isVideo) {
+    return (
+      <VideoFilePreview
+        key={JSON.stringify([cachePath, stat.size, stat.mtimeMs])}
+        workdir={workdir} stat={stat} filePath={cachePath} visible={visible} cached
+      />
+    );
+  }
+  const isCachedSvg = /\.svg$/i.test(stat.relPath) && !isDrawioPath(stat.relPath);
+  const isCachedCsv = isCsvPath(stat.relPath);
+  if (text !== null && (isCachedSvg || isCachedCsv)) {
+    const previewPath = isCachedCsv ? stat.relPath : cacheBase;
     return (
       <FileBodyView
         workdir={cacheDir}
-        relPath={cacheBase}
+        relPath={previewPath}
+        visible={visible}
         allowEdit={false}
         content={{
-          kind: 'text', relPath: cacheBase, content: text,
+          kind: 'text', relPath: previewPath, content: text,
           size: stat.size, mtimeMs: stat.mtimeMs, truncated: textTruncated,
         }}
       />
@@ -1456,30 +1681,47 @@ function FetchingProgress({
   received,
   total,
   phase,
+  compact = false,
 }: {
   received: number;
   total: number;
   phase?: 'upload' | 'download';
+  compact?: boolean;
 }) {
   const { t } = useTranslation();
   const sample = useRef(createFileTransferProgressValues());
   const values = sample.current({ received, total, phase });
+  const status = t(
+    values.preparing
+      ? 'chat.remoteFile.fetching'
+      : total <= 0
+        ? phase === 'upload'
+          ? 'chat.remoteFile.uploadProgressUnknown'
+          : 'chat.remoteFile.downloadProgressUnknown'
+        : phase === 'upload'
+          ? 'ccAgent.workdirBrowse.fileBody.fetchingRemoteUpload'
+          : 'ccAgent.workdirBrowse.fileBody.fetchingRemote',
+    values,
+  );
+  if (compact) {
+    return (
+      <div className="flex shrink-0 border-b border-[var(--cmd-palette-border)] px-3 py-1.5">
+        <DownloadRing
+          label={t('chat.remoteFile.fetching')}
+          status={status}
+          progress={{
+            phase: values.preparing ? 'preparing' : 'downloading', loaded: received, total: total > 0 ? total : null,
+            percent: values.percent ?? null, speedBps: 0, etaSeconds: null,
+          }}
+        />
+      </div>
+    );
+  }
   return (
     <div className="flex h-full w-full flex-col items-center justify-center gap-3">
       <Spinner size={18} className="text-[var(--cmd-palette-item-meta)]" />
       <span className="text-13 text-[var(--cmd-palette-item-meta)]">
-        {t(
-          values.preparing
-            ? 'chat.remoteFile.fetching'
-            : total <= 0
-              ? phase === 'upload'
-                ? 'chat.remoteFile.uploadProgressUnknown'
-                : 'chat.remoteFile.downloadProgressUnknown'
-              : phase === 'upload'
-                ? 'ccAgent.workdirBrowse.fileBody.fetchingRemoteUpload'
-                : 'ccAgent.workdirBrowse.fileBody.fetchingRemote',
-          values,
-        )}
+        {status}
       </span>
     </div>
   );

@@ -40,7 +40,7 @@ beforeEach(() => {
   setSessionOpeningModelAdmission(async request => {
     const route = resolveSessionExecutionSelection({ selection: request,
       availableAgents: ['codex'], availableModels: [{ id: 'model', efforts: [] }], hasCindyAiApiKey: false,
-      providerRouting: { availability: { 'claude-code': [], pi: [], antigravity: [], codex: [{ id: 'connected', name: 'Connected', models: ['model'] }] },
+      providerRouting: { availability: { 'claude-code': [], pi: [], codex: [{ id: 'connected', name: 'Connected', models: ['model'] }] },
         resolveDefaultProviderIdForModel: () => 'connected' } });
     return { ...request, model: route.model, providerId: route.providerId, effort: route.effort ?? '' };
   });
@@ -58,6 +58,19 @@ it.each(['desktop', 'plugin'] as const)('opens the same normal Session for %s wi
   expect(opened.row).toMatchObject({ id: 'session', model: 'model', providerId: 'connected', agentKind: 'codex',
     effort: '', permissionMode: 'ask', source, workingDir: '/dialogue/session' });
   expect(h.run).toHaveBeenCalledOnce();
+});
+// User decision (2026-11-27): opening a pure page does not need execution settings.
+// Unit regression: exercise the real Session writer with a model service that rejects all requests.
+it('persists a page Session without an Agent, model or directory', async () => {
+  const admit = vi.fn(async () => { throw new Error('No models'); });
+  setSessionOpeningModelAdmission(admit);
+  await openSession({ id: 'page', source: 'plugin-page', body: { title: 'Page' } });
+  expect(h.values).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    id: 'page', title: 'Page', source: 'plugin-page', model: '', agentKind: '', workingDir: null,
+    projectDir: null, listMessageCount: 0,
+  }));
+  expect(admit).not.toHaveBeenCalled();
+  expect(h.bootstrap).not.toHaveBeenCalled();
 });
 it('rejects an unavailable route before directory preparation and persistence', async () => {
   await expect(openSession({ body: { ...body, providerId: 'disconnected' } })).rejects.toThrow('供应商');
@@ -142,7 +155,7 @@ it.each(['medium', 'low', ''] as const)('returns the execution provider admitted
       availableAgents: ['codex'], availableModels: [{ id: 'model', efforts: ['high'], defaultEffort: 'high' }],
       hasCindyAiApiKey: false,
       providerRouting: {
-        availability: { 'claude-code': [], pi: [], antigravity: [], codex: [{ id: 'connected', name: 'Connected', models: ['model'],
+        availability: { 'claude-code': [], pi: [], codex: [{ id: 'connected', name: 'Connected', models: ['model'],
           effortMetaByModel: { model: { efforts: effort ? [effort] : [], defaultEffort: effort || null } } }] },
         resolveDefaultProviderIdForModel: () => 'connected',
       },
@@ -165,7 +178,7 @@ it.each([
       availableAgents: ['codex'], availableModels: [{ id: 'model', efforts: [], supportsFastMode: true }],
       hasCindyAiApiKey: false,
       providerRouting: {
-        availability: { 'claude-code': [], pi: [], antigravity: [], codex: [{ id: 'connected', name: 'Connected', models: ['model'],
+        availability: { 'claude-code': [], pi: [], codex: [{ id: 'connected', name: 'Connected', models: ['model'],
           fastModels: supportsFast ? ['model'] : [] }] },
         resolveDefaultProviderIdForModel: () => 'connected',
       },
@@ -185,7 +198,7 @@ it('keeps the current unsupported explicit Fast rejection before remote persiste
       availableAgents: ['codex'], availableModels: [{ id: 'model', efforts: [], supportsFastMode: true }],
       hasCindyAiApiKey: false,
       providerRouting: {
-        availability: { 'claude-code': [], pi: [], antigravity: [], codex: [{ id: 'connected', name: 'Connected', models: ['model'], fastModels: [] }] },
+        availability: { 'claude-code': [], pi: [], codex: [{ id: 'connected', name: 'Connected', models: ['model'], fastModels: [] }] },
         resolveDefaultProviderIdForModel: () => 'connected',
       },
     });

@@ -1,4 +1,4 @@
-import { groupTeammateProcess, isSteerUserRow } from '@cindy/maker-shared/message-render';
+import { collapseLegacyIdleGapCards, groupTeammateProcess, isSteerUserRow } from '@cindy/maker-shared/message-render';
 import { isContinuationMessage } from '@cindy/maker-shared/synthetic-trigger';
 import { hasRichAnswer } from '@cindy/maker-shared/rich-answer';
 import { botTaskResultKey, readBotCollaborationMeta } from '@cindy/maker-shared/botCollaboration';
@@ -27,6 +27,34 @@ export function botTurnContinuations(items: readonly RenderItem[]): ReadonlySet<
     start: renderItemStartMs(item),
     end: renderItemEndMs(item),
   }));
+}
+
+/** Project the existing five-minute group starts onto the visible rows. */
+export function botTimeGroupRows(
+  items: readonly RenderItem[],
+  groups: ReadonlyMap<string, number>,
+  continuations: ReadonlySet<string>,
+): ReadonlyMap<string, number> {
+  const timestamps = new Map<string, number>();
+  if (groups.size === 0) return timestamps;
+  let processKey: string | null = null;
+  for (const item of items) {
+    if (item.type === 'work_group') {
+      if (!processKey || !continuations.has(item.key)) processKey = item.key;
+      continue;
+    }
+    if (item.type !== 'message') continue;
+    const { role } = item.message;
+    const reply = isProse(item);
+    const timestamp = groups.get(item.message.clientId);
+    if (timestamp !== undefined) {
+      const key = reply && continuations.has(item.key) ? processKey ?? item.key : item.key;
+      timestamps.set(key, timestamp);
+    }
+    // A later clock must never jump over another clock or an earlier reply.
+    if (timestamp !== undefined || reply || role === 'user') processKey = null;
+  }
+  return timestamps;
 }
 
 /** NEW marks the whole portrait's reply, not the seam between its process and prose.
@@ -62,6 +90,15 @@ function expandWorkGroups(items: readonly RenderItem[]): RenderItem[] {
     item.type === 'work_group' ? expandWorkGroups(item.children) : [item]);
 }
 
+/** Companion chats keep their own teammate journal for an unanswered turn, so the running
+ * process fold of normal tasks (a summary carrying `openTail`) is opened back into the
+ * inner groups and narration it wraps, in their original order. */
+function withoutProcessFolds(items: readonly RenderItem[]): RenderItem[] {
+  if (!items.some(item => item.type === 'work_group' && item.openTail !== undefined)) return items as RenderItem[];
+  return items.flatMap((item): RenderItem[] =>
+    item.type === 'work_group' && item.openTail !== undefined ? item.children : [item]);
+}
+
 /** Internal model prose stays in storage, not in the owner's companion chat.
  * Keep trace cards, errors and the existing expandable work records. */
 function withoutPrivateProse<T extends RenderItem>(items: readonly T[]): T[] {
@@ -91,7 +128,7 @@ export function simplifyBotRenderItems(
   const result: RenderItem[] = [];
   let window: RenderItem[] = [];
   let previousEnd: number | null = null;
-  for (const item of withoutPrivateProse(items)) {
+  for (const item of withoutPrivateProse(withoutProcessFolds(items))) {
     const start = renderItemStartMs(item);
     const end = renderItemEndMs(item);
     const userBoundary = item.type === 'message' && item.message.role === 'user';
@@ -155,7 +192,8 @@ export function botProcessItems(
     streaming: item => item.type === 'work_group' ? item.isStreaming === true
       : liveItems.has(item),
     create: (children, key, streaming, start, end) => ({ type: 'work_group', teammateJournal: true, key,
-      children: children as WorkGroupChildItem[], isStreaming: streaming,
+      children: collapseLegacyIdleGapCards(children as WorkGroupChildItem[],
+        child => child.type === 'message' ? child.message : undefined), isStreaming: streaming,
       ...(start !== null ? { startedAtMs: start } : {}),
       ...(start !== null && end !== null ? { durationMs: Math.max(0, end - start) } : {}) }),
   });

@@ -4,7 +4,10 @@ import {
   createGhostAgentModelsCache,
   GHOST_AGENT_MODELS_CACHE_MAX_CATALOGS,
   projectGhostAgentModels,
+  projectGhostModelGroups,
+  withGhostModelDescriptions,
 } from '../ghostAgentModels.js';
+import type { ModelGroupRoute } from '../../../shared/modelGroups.js';
 
 const provider = (id: string, efforts: string[]) =>
   ({
@@ -51,6 +54,7 @@ describe('plugin model projection', () => {
           providerName: 'a',
           efforts: ['low', 'high'],
           defaultEffort: 'low',
+          supportsFastMode: false,
         },
         {
           visible: true,
@@ -61,8 +65,43 @@ describe('plugin model projection', () => {
           providerName: 'b',
           efforts: ['medium'],
           defaultEffort: 'medium',
+          supportsFastMode: false,
         },
       ],
+    });
+  });
+  /**
+   * 测试价值
+   * - 生产入口与可观察结果：插件 GET /agent-models 的投影带上与 App 模型选择器同源的展示数据
+   *   （图标、分组、上下文窗口、Fast、档位显示名、供应商标、本地化说明），缺的字段不输出。
+   * - Bug／规则依据：plugin-security-and-authoring.md「只读 Agent 模型目录」2026-11 可选展示字段。
+   * - 现有覆盖缺口：既有用例只钉住原字段集合，没有新增字段的来源与缺省行为。
+   * - 最小失败输入：一个带 icon/group/contextWindow/Fast/档位显示名的目录行和一个全缺省的目录行。
+   * - tier：unit。
+   * - 实测耗时：1.2 s（与 ghost.tasks.test.ts 同跑，macOS arm64）。
+   */
+  it('adds optional picker display data from the catalog and omits what is missing', () => {
+    const rich = provider('rich', ['high']);
+    (rich as { logoKind?: string }).logoKind = 'openai';
+    Object.assign(rich.models.codex![0]!, {
+      icon: 'codex', group: 'gpt', contextWindow: 272_000, supportsFastMode: true, supportsUltrafastMode: true,
+      effortDisplayNames: { high: 'Deep' }, description: 'raw catalog text is not the picker copy',
+    });
+    const plain = provider('plain', []);
+    const projected = withGhostModelDescriptions(
+      projectGhostAgentModels([rich, plain], ['codex']),
+      (model) => model.group === 'gpt' ? `blurb:${model.id}` : undefined,
+    );
+    if (!projected.ok) throw new Error('projection failed');
+    expect(projected.models[0]).toEqual({
+      visible: true, id: 'model', name: 'Model', agent: 'codex', providerId: 'rich', providerName: 'rich',
+      efforts: ['high'], defaultEffort: 'high', icon: 'codex', group: 'gpt', contextWindow: 272_000,
+      supportsFastMode: true, supportsUltrafastMode: true, effortDisplayNames: { high: 'Deep' }, logoKind: 'openai',
+      description: 'blurb:model',
+    });
+    expect(projected.models[1]).toEqual({
+      visible: true, id: 'model', name: 'Model', agent: 'codex', providerId: 'plain', providerName: 'plain',
+      efforts: [], defaultEffort: null, supportsFastMode: false,
     });
   });
   it('excludes disconnected, suspended, disabled, retired, paid-locked and non-chat routes', () => {
@@ -94,6 +133,7 @@ describe('plugin model projection', () => {
           providerName: 'a',
           efforts: [],
           defaultEffort: null,
+          supportsFastMode: false,
         },
       ],
     });
@@ -108,6 +148,59 @@ describe('plugin model projection', () => {
     expect(before.ok && before.models.map(m => m.agent)).toEqual(['codex']);
     const after = projectGhostAgentModels([p], ['codex', 'pi']);
     expect(after.ok && after.models.map(m => m.agent)).toEqual(['codex', 'pi']);
+  });
+  // 回归依据：/agent-models 此前用 !route.parent 过滤掉所有合并供应商路由（src:...），导致插件页面看不到这些路由。
+  // 主干 #14869 已经通过此端点返回自定义路由用途说明。带 note 的自定义路由用于保证合并后保留此字段。
+  // 最小失败输入：1 条自定义路由 + 1 条可见合并供应商路由 + 1 条隐藏合并路由。tier: unit。
+  it('projects both custom and visible merged-provider model groups while excluding hidden routes', () => {
+    const routes: ModelGroupRoute[] = [
+      {
+        id: 'custom-pr',
+        name: 'PR Follow',
+        note: 'Review pull requests',
+        strategy: 'order',
+        effort: 'high',
+        candidates: [
+          { agentKind: 'codex', providerId: 'openai', model: 'gpt-6.2-sol' },
+          { agentKind: 'codex', providerId: 'openai-b', model: 'gpt-6.2-sol', off: true },
+        ],
+      },
+      {
+        id: 'src:auto:openai:gpt-6.2-sol',
+        name: 'GPT-6.2-Sol',
+        strategy: 'expiring',
+        parent: { id: 'auto:openai', name: 'OpenAI', model: 'gpt-6.2-sol' },
+        candidates: [
+          { agentKind: 'codex', providerId: 'openai', model: 'gpt-6.2-sol' },
+          { agentKind: 'codex', providerId: 'openai-b', model: 'gpt-6.2-sol' },
+        ],
+      },
+      {
+        id: 'src:auto:openai:hidden-model',
+        name: 'Hidden Model',
+        strategy: 'expiring',
+        hidden: true,
+        parent: { id: 'auto:openai', name: 'OpenAI', model: 'hidden-model' },
+        candidates: [{ agentKind: 'codex', providerId: 'openai', model: 'hidden-model' }],
+      },
+    ];
+    expect(projectGhostModelGroups(routes)).toEqual([
+      {
+        id: 'custom-pr',
+        name: 'PR Follow',
+        note: 'Review pull requests',
+        strategy: 'order',
+        candidateCount: 1,
+        effort: 'high',
+      },
+      {
+        id: 'src:auto:openai:gpt-6.2-sol',
+        name: 'GPT-6.2-Sol',
+        strategy: 'expiring',
+        candidateCount: 2,
+        parent: { id: 'auto:openai', name: 'OpenAI' },
+      },
+    ]);
   });
 
   it('projects a remote location with catalog defaults and distinct provider rows', async () => {
@@ -128,6 +221,7 @@ describe('plugin model projection', () => {
           providerName: 'anthropic',
           efforts: ['high'],
           defaultEffort: 'high',
+          supportsFastMode: false,
         },
         {
           visible: true,
@@ -138,6 +232,7 @@ describe('plugin model projection', () => {
           providerName: 'anthropic-api',
           efforts: ['high'],
           defaultEffort: 'high',
+          supportsFastMode: false,
         },
       ],
     });

@@ -8,13 +8,11 @@ export function isLocalOnlyProviderForAgent(
   provider: Pick<Provider, 'id' | 'auth' | 'routing'>,
   agent: AgentKind,
 ): boolean {
-  if (agent === 'antigravity') return true;
   if (agent === 'codex' && provider.routing?.codex?.wireProtocol === 'openai-chat') return true;
   if (provider.auth?.method === 'oauth') {
     const brand = providerCatalogId(provider);
     if (brand === 'openai') return !(agent === 'codex' && provider.id === 'openai');
     if (brand === 'anthropic') return true;
-    if (brand === 'antigravity') return true;
     if (brand === 'xai') return agent !== 'pi';
   }
   return false;

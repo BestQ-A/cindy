@@ -81,7 +81,14 @@ it('discloses the recorded error and keeps it out of dismissal preferences', asy
   expect(host.textContent).toContain('provider mismatch');
   expect(host.textContent).not.toContain('private-test-value');
   await click('session.tail.diagnose');
-  expect(onDiagnose).toHaveBeenCalledWith(expect.objectContaining({ details: 'provider mismatch api_key=private-test-value' }));
+  expect(onDiagnose).toHaveBeenCalledWith(expect.objectContaining({ details: expect.stringContaining(`runId: ${run.runId}\nfiredAt: ${new Date(run.firedAt).toISOString()}\nprovider mismatch`) }));
   await act(async () => host.querySelector('button')!.click());
   expect(storage.get('scheduleFailureDismissal:owner/device/task')).toBe(JSON.stringify(run));
+});
+
+it('surfaces localized subscription quota guidance instead of generic failed text', async () => {
+  const futureReset = Date.now() + 86_400_000;
+  await act(async () => root.render(<FailedScheduleNotice source="owner/device/task"
+    run={{ ...run, failureKind: 'execution', errorMsg: `[SUBSCRIPTION_ACCOUNT_LIMITED] waiting\nresetAtMs=${futureReset}` }} />));
+  expect(host.textContent).toContain('chat.subscriptionAccountError.limitedUntil');
 });

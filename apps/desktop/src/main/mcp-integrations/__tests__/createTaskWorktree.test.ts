@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import os from 'node:os';
+import path from 'node:path';
 
 // Unit: create_task_worktree creates the worktree for a task that is already running. The fetch and
 // checkout take long, so the task may be archived or deleted, or the account switched, before the
@@ -17,6 +19,7 @@ vi.mock('drizzle-orm', () => ({ eq: () => ({}) }));
 vi.mock('../../localDb/ipc/sessions.js', () => ({ broadcastWorktreeChanged: h.broadcast, recycleSessionWorktreeForStatusChange: h.recycle }));
 vi.mock('../../maker-ipc/handoffWorktree.js', () => ({ prepareTaskWorktree: h.prepare }));
 vi.mock('../../worktree/index.js', () => ({
+  resolveExplicitSourceRef: vi.fn(),
   resolveFreshSourceBranch: vi.fn(),
   WorktreeManager: {
     getForSession: vi.fn(), listAll: vi.fn(), detectCwd: vi.fn(), suggestName: vi.fn(), listBranches: vi.fn(), revParseCommit: vi.fn(),
@@ -43,9 +46,37 @@ describe('create_task_worktree compensation', () => {
 
   it('publishes the worktree while the task is still active', async () => {
     h.rows = [{ workingDir: '/repo', status: 'active', source: null }, { status: 'active', source: null }];
-    await expect(createTaskWorktreeHost()({ callerSessionId: 's1' })).resolves.toMatchObject({ ok: true, worktreePath: '/wt', created: true });
+    // The stale-base reason must survive the host mapping so the tool can warn the agent.
+    h.prepare.mockResolvedValueOnce({ ok: true, created: true, meta, staleBaseReason: 'stale-remote-ref' });
+    await expect(createTaskWorktreeHost()({ callerSessionId: 's1' })).resolves.toMatchObject({
+      ok: true, worktreePath: '/wt', created: true, staleBaseReason: 'stale-remote-ref',
+    });
     expect(h.recycle).not.toHaveBeenCalled();
     expect(h.broadcast).toHaveBeenCalledWith('s1');
+  });
+
+  // A clone in a /tmp scratchpad lost its files to the system purge and left a recycle pause;
+  // the tool can only warn the agent if the host reports the location.
+  it('reports a repository inside a system temporary folder and forwards multibox warnings', async () => {
+    h.rows = [{ workingDir: '/repo', status: 'active', source: null }, { status: 'active', source: null }];
+    h.prepare.mockResolvedValueOnce({
+      ok: true,
+      created: true,
+      meta: {
+        ...meta,
+        baseRepo: path.join(os.tmpdir(), 'clone'),
+        multiboxWarnings: ['Unity Client/Library/ left behind'],
+      },
+    });
+    await expect(createTaskWorktreeHost()({ callerSessionId: 's5' })).resolves.toMatchObject({
+      ok: true,
+      temporaryLocation: true,
+      multiboxWarnings: ['Unity Client/Library/ left behind'],
+    });
+    h.rows = [{ workingDir: '/repo', status: 'active', source: null }, { status: 'active', source: null }];
+    const plain = await createTaskWorktreeHost()({ callerSessionId: 's6' });
+    expect(plain).not.toHaveProperty('temporaryLocation');
+    expect(plain).not.toHaveProperty('multiboxWarnings');
   });
 
   it('runs the terminal recycle and reports failure when the task was archived meanwhile', async () => {

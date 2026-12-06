@@ -23,7 +23,7 @@ export function sshCodexWorkerRoutingContext(views: ProviderView[]): OrcaWorkerP
   return {
     remoteCodexModels: models,
     availability: {
-      'claude-code': [], pi: [], antigravity: [],
+      'claude-code': [], pi: [],
       codex: models.length ? [{
         id: 'openai', name: views[0]!.name, models: models.map((model) => model.id),
         fastModels: models.filter((model) => model.supportsFastMode).map((model) => model.id),
@@ -65,7 +65,6 @@ export function deviceWorkerRoutingContext(views: ProviderView[], agent: AgentKi
     'claude-code': availabilityFor('claude-code'),
     codex: availabilityFor('codex'),
     pi: availabilityFor('pi'),
-    antigravity: availabilityFor('antigravity'),
   };
   const models = deviceRoutableModels(views, agent);
   return {
@@ -126,6 +125,17 @@ export function deviceAvailableModels(views: ProviderView[], agent: AgentKind): 
   }));
 }
 
+export function deviceAvailableModelCatalog(
+  views: ProviderView[],
+  available: readonly AgentKind[],
+  agent?: AgentKind,
+) {
+  return Object.fromEntries((agent ? [agent] : available).map(kind => [
+    kind === 'claude-code' ? 'claude_code' : kind,
+    available.includes(kind) ? deviceAvailableModels(views, kind) : [],
+  ]));
+}
+
 /**
  * list_available_models 用：本机某种 Agent 的模型、提供它的来源与默认来源。
  * 没有任何已启用来源提供的模型(提供商被关/断连后只剩目录骨架)不进返回，
@@ -182,6 +192,29 @@ export async function readOrcaWorkerProviderRoutingContext(deps: {
   return buildLocalProviderRoutingContext(views, catalog.modelRegistry);
 }
 
+/**
+ * Fast snapshot-only provider routing reader for hot session-opening admission.
+ * Never spawns CLI auth probes (`claude auth status`) or awaits network/pool
+ * refreshes; callers fall back to `readOrcaWorkerProviderRoutingContext` when
+ * the snapshot cannot admit the requested selection (e.g. cold first claim).
+ */
+export async function readOrcaWorkerProviderRoutingContextSnapshot(deps: {
+  providerService: ProviderService;
+  getCatalog: () => Catalog;
+}): Promise<OrcaWorkerProviderRoutingContext> {
+  let snapshotCatalog: Catalog | undefined;
+  const views = await deps.providerService.listProviders({
+    allowSideEffects: false,
+    snapshotOnly: true,
+    getCatalog: () => {
+      snapshotCatalog = deps.getCatalog();
+      return snapshotCatalog;
+    },
+  });
+  const catalog = snapshotCatalog ?? deps.getCatalog();
+  return buildLocalProviderRoutingContext(views, catalog.modelRegistry);
+}
+
 /** Both launchers project admission from their current provider views identically. */
 export function buildLocalProviderRoutingContext(views: ProviderView[], modelRegistry?: Catalog['modelRegistry']): OrcaWorkerProviderRoutingContext {
 
@@ -200,7 +233,7 @@ export function buildLocalProviderRoutingContext(views: ProviderView[], modelReg
             modelRegistry,
             provider.id,
             model.id,
-            agent === 'pi' || agent === 'antigravity' ? undefined : agent,
+            agent === 'pi' ? undefined : agent,
           );
           return matched ? [[model.id, matched.entry.id]] : [];
         }),
@@ -238,7 +271,6 @@ export function buildLocalProviderRoutingContext(views: ProviderView[], modelReg
       'claude-code': availabilityFor('claude-code'),
       codex: availabilityFor('codex'),
       pi: availabilityFor('pi'),
-      antigravity: availabilityFor('antigravity'),
     },
     resolveDefaultProviderIdForModel: (agent, model) =>
       effectiveSourceIdForModel(views, null, model, agent),

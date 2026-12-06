@@ -117,12 +117,12 @@ type BindingRead =
 
 let nativeBindingMutationLockDepth = 0;
 
-function readBindingsOrFail(): BindingRead {
+function readBindingsOrFail(repair = true): BindingRead {
   const file = bindingPath();
   let raw: string;
   try {
-    if (nativeBindingMutationLockDepth > 0) {
-      const restored = readAtomicFileSync(file);
+    if (!repair || nativeBindingMutationLockDepth > 0) {
+      const restored = readAtomicFileSync(file, { repair });
       if (restored === null) return { ok: true, bindings: {} };
       raw = restored;
     } else {
@@ -146,6 +146,10 @@ function readBindingsOrFail(): BindingRead {
     // EACCES / EIO / 无法恢复原子备份都说明归属不明，不能当成空。
     return { ok: false, reason: 'unreadable' };
   }
+  return parseBindings(raw);
+}
+
+function parseBindings(raw: string): BindingRead {
   try {
     const value = JSON.parse(raw) as unknown;
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -462,8 +466,8 @@ export function recoverPendingLegacyNativeProviderAuthOwner(
 }
 
 /** Return true only when the native OAuth credential is explicitly bound to this owner. */
-export function isNativeProviderAuthBound(provider: NativeProviderId): boolean {
-  const read = readBindingsOrFail();
+export function isNativeProviderAuthBound(provider: NativeProviderId, { repair = true } = {}): boolean {
+  const read = readBindingsOrFail(repair);
   if (!read.ok) return false;
   const bindings = read.bindings;
   // Revocation describes the credential itself, not the current app owner. It must therefore
@@ -703,13 +707,33 @@ export function markNativeProviderAuthSharedSystemCredential(
 }
 
 /** Whether the current binding carries owner-consistent proof of a previously shared system inode. */
-export function isNativeProviderAuthSharedSystemCredential(provider: NativeProviderId): boolean {
-  const read = readBindingsOrFail();
+export function isNativeProviderAuthSharedSystemCredential(provider: NativeProviderId, { repair = true } = {}): boolean {
+  const read = readBindingsOrFail(repair);
   if (!read.ok) return false;
   const owner = read.bindings[provider]?.trim();
   return Boolean(
     owner && sharedSystemCredentialOwners(read.bindings)[provider]?.trim() === owner,
   );
+}
+
+/** Read current shared-login authorization on async request paths without mutating the binding file. */
+export async function isNativeProviderAuthBoundToSharedSystemCredential(provider: NativeProviderId): Promise<boolean> {
+  const owner = activeDataOwnerId();
+  if (!owner || isOwnerBoundaryPending()) return false;
+  let raw: string;
+  try {
+    raw = await fs.promises.readFile(bindingPath(), 'utf8');
+  } catch {
+    // A missing live file during backup exchange cannot prove current authorization.
+    return false;
+  }
+  if (activeDataOwnerId() !== owner || isOwnerBoundaryPending()) return false;
+  const read = parseBindings(raw);
+  if (!read.ok) return false;
+  const { bindings } = read;
+  return !(bindings.revoked && provider in bindings.revoked)
+    && bindings[provider] === owner
+    && sharedSystemCredentialOwners(bindings)[provider]?.trim() === owner;
 }
 
 /** 返回当前 owner 绑定的授权来源；归属不明或旧文件未记录时返回 null。 */

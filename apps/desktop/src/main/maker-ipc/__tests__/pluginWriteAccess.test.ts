@@ -9,12 +9,53 @@ import { withSessionPermissionChange } from '../sessionPermissionChange.js';
 import { changeSessionPermissionMode } from '../../im/shared/permissionModeControl.js';
 import type { PermissionMode } from '@cindy/maker-core';
 import { forgetCredentialGrants, watchCredentialGrantRevocation } from '../../remote-agent/executor/credentialGrants.js';
+import { parseScheduledModelBaseline } from '../../../shared/scheduledModelBaseline.js';
 const ownership = vi.hoisted(() => ({ current: null as unknown }));
 vi.mock('../../localDb/client/current.js', () => ({ getCurrentDbClientSnapshot: () => ownership.current }));
 
 // Execute the real switch branch with controlled Host boundaries.
 // Git may check out CRLF on Windows; all source boundaries below use LF.
-const source = readFileSync(new URL('../register.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const registerSource = readFileSync(new URL('../register.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+// commitSessionPermissionMode's body, SET_PERMISSION_MODE's and SET_PLAN_MODE's bodies after their sender
+// check, and emitWiredSessionEvent's plan_mode_changed handling moved verbatim into
+// sessionPermissionSettings.ts; register.ts keeps the function, the registrations and the event callback and
+// calls the moved bodies. The text run below is register.ts with each moved body put back in place of its call, as
+// it read before the move.
+const permissionSettingsSource = readFileSync(new URL('../sessionPermissionSettings.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+function movedBody(fn: string, indent = '  '): string {
+  const start = permissionSettingsSource.indexOf(`function ${fn}(`);
+  const open = permissionSettingsSource.indexOf(' = ports;\n', start) + ' = ports;\n'.length;
+  const close = permissionSettingsSource.indexOf('\n}\n', open);
+  if (start < 0 || close < open) throw new Error(`moved body ${fn} not found`);
+  return permissionSettingsSource.slice(open, close).split('\n').map(line => (line ? `${indent}${line}` : line)).join('\n');
+}
+function movedHandlerBody(fn: string, params: string): string {
+  const start = permissionSettingsSource.indexOf(`export function ${fn}(`);
+  const head = `  return async (${params}) => {\n`;
+  const open = permissionSettingsSource.indexOf(head, start) + head.length;
+  const close = permissionSettingsSource.indexOf('\n  };\n}', open);
+  if (start < 0 || close < open) throw new Error(`moved handler body ${fn} not found`);
+  return permissionSettingsSource.slice(open, close).split('\n').map(line => (line ? `  ${line}` : line)).join('\n');
+}
+function putBack(text: string, call: string, body: string): string {
+  if (text.split(call).length !== 2) throw new Error('call to put the moved body back not found');
+  return text.replace(call, () => body);
+}
+const source = putBack(registerSource, `    return commitSessionPermissionModeWith({
+      maker, assertReviewSettingsUnlocked, broadcastSessionPatched, syncBotLinkedLanePermissions,
+      markRemoteSettingPersistedInsideHandler, log,
+    }, sessionId, mode, remote, beforeMutation);`, movedBody('commitSessionPermissionModeWith'))
+  .split('  const handleSetSessionPermissionMode = createSetSessionPermissionMode({ commitSessionPermissionMode });\n').join('')
+  .replace('      return handleSetSessionPermissionMode(sessionId, mode);',
+    () => movedHandlerBody('createSetSessionPermissionMode', 'sessionId: unknown, mode: unknown'))
+  .split(`  const handleSetSessionPlanMode = createSetSessionPlanMode({
+    maker, assertReviewSettingsUnlocked, persistSessionFields, markRemoteSettingPersistedInsideHandler, log,
+  });
+`).join('')
+  .replace('      return handleSetSessionPlanMode(sessionId, enabled);',
+    () => movedHandlerBody('createSetSessionPlanMode', 'sessionId: unknown, enabled: unknown'))
+  .replace('      persistAgentPlanModeChangeWith({ ownerDb, sessionBindings, persistSessionFields, log }, session, event);',
+    () => movedBody('persistAgentPlanModeChangeWith', '    '));
 const branch = source.slice(source.indexOf("      case 'requestWriteAccess': {"), source.indexOf("      case 'startTeam': {"));
 const js = ts.transpileModule(`return async function(pluginId, request, explicitWriteAccess = false, assertCallerCurrent = () => {}) { switch(request.kind) { ${branch} } }`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const settingSource = source.slice(source.indexOf('  ipcMain.handle(\n    MAKER_INVOKE.SET_PERMISSION_MODE,'), source.indexOf('  ipcMain.handle(\n    MAKER_INVOKE.SET_PLAN_MODE,'));
@@ -49,7 +90,7 @@ function fixture() {
  let remote = false;
  const persistedResults = new WeakSet<object>();
  const forgetGrants = vi.fn();
- const settingDeps = {...deps, syncBotLinkedLanePermissions: vi.fn(async()=>{}), forgetCredentialGrants:forgetGrants, log:{warn:vi.fn()}, ipcMain:{handle:(_name:unknown,fn:typeof setMode)=>{setMode=fn;}}, MAKER_INVOKE:{SET_PERMISSION_MODE:'permission'}, isDeviceLinkInvoke:()=>remote, assertTrustedAppRendererEvent:()=>{}, assertReviewSettingsUnlocked:async()=>{}, isSessionPermissionMode:()=>true, throwIpcError:(code:string,message:string)=>{throw Object.assign(Error(message),{code});}, persistPermissionModeWithoutRuntime:async(_id:string,mode:string)=>(await epoch.client.tx('bots.persistSessionPermission',{mode})).updated, markRemoteSettingPersistedInsideHandler:(result:object)=>persistedResults.add(result)};
+ const settingDeps = {...deps, parseScheduledModelBaseline, syncBotLinkedLanePermissions: vi.fn(async()=>{}), forgetCredentialGrants:forgetGrants, log:{warn:vi.fn()}, ipcMain:{handle:(_name:unknown,fn:typeof setMode)=>{setMode=fn;}}, MAKER_INVOKE:{SET_PERMISSION_MODE:'permission'}, isDeviceLinkInvoke:()=>remote, assertTrustedAppRendererEvent:()=>{}, assertReviewSettingsUnlocked:async()=>{}, isSessionPermissionMode:()=>true, throwIpcError:(code:string,message:string)=>{throw Object.assign(Error(message),{code});}, persistPermissionModeWithoutRuntime:async(_id:string,mode:string)=>(await epoch.client.tx('bots.persistSessionPermission',{mode})).updated, markRemoteSettingPersistedInsideHandler:(result:object)=>persistedResults.add(result)};
  new Function(...Object.keys(settingDeps), settingJs)(...Object.values(settingDeps));
  expect(setMode, 'SET_PERMISSION_MODE source extraction must register its handler').toBeTypeOf('function');
  const planPersist=vi.fn(async(_id:string,patch:{planModeEnabled:boolean})=>{history.planModeEnabled=patch.planModeEnabled;});
@@ -169,6 +210,26 @@ describe('plugin write confirmation interleavings', () => {
   });
   await expect(f.run()).rejects.toMatchObject({code:'TASK_BUSY'});
   expect(f.live.setPermissionMode).not.toHaveBeenCalled();expect(f.epoch.client.tx).not.toHaveBeenCalled();
+ });
+
+ it('uses the Full access warning and leaves permissions unchanged on cancellation', async () => {
+  const f = fixture();
+  f.dialog.showMessageBox.mockResolvedValueOnce({ response: 1 });
+  await expect(f.run('bypassPermissions')).resolves.toEqual({ granted: false });
+  expect(f.dialog.showMessageBox).toHaveBeenCalledWith(expect.objectContaining({
+   type: 'warning', title: 'pluginTaskWriteAccess.fullTitle', message: 'pluginTaskWriteAccess.fullMessage',
+   detail: 'pluginTaskWriteAccess.fullDetail', defaultId: 1, cancelId: 1,
+  }));
+  expect(f.live.setPermissionMode).not.toHaveBeenCalled();
+  expect(f.epoch.client.tx).not.toHaveBeenCalled();
+  expect(f.write).not.toHaveBeenCalled();
+ });
+ it('persists the confirmed Full access mode for the task and the plugin', async () => {
+  const f = fixture();
+  await expect(f.run('bypassPermissions')).resolves.toMatchObject({ granted: true });
+  expect(f.live.setPermissionMode).toHaveBeenCalledWith('bypassPermissions');
+  expect(f.epoch.client.tx).toHaveBeenCalledWith('bots.persistSessionPermission', { sessionId: 'task', mode: 'bypassPermissions' });
+  expect(f.write).toHaveBeenCalledWith('plugin', { permissionMode: 'bypassPermissions', model: 'old' });
  });
 
  it('remembers refusal across modes and repeats, and only Host retry opens the original confirmation',async()=>{
@@ -526,7 +587,7 @@ describe('new user input waits outside execution fences',()=>{
   const prior=withSessionPermissionChange('task',()=>new Promise<void>(r=>{release=r;}));
   await vi.waitFor(()=>expect(release).toBeTypeOf('function'));
   const dispatch=vi.fn(async()=>({}));
-  const deps={withSessionPermissionChange,getCurrentDbClientSnapshot:()=>ownership.current,throwIpcError:(code:string,message:string)=>{throw Object.assign(Error(message),{code});},sendToAgentAccepted:dispatch,isDeviceLinkInvoke:()=>false,attachTrustedDesktopSendContext:(_m:unknown,o:unknown)=>o,requireSessionId:(id:string)=>id,assertReviewExternalInputAllowed:async()=>{},assertTrustedAppRendererEvent:()=>{},prepareSharedTaskInput:dispatch,requireQueuedMessage:(x:unknown)=>x};
+  const deps={handoffProvisioningHolder:null,withSessionPermissionChange,getCurrentDbClientSnapshot:()=>ownership.current,throwIpcError:(code:string,message:string)=>{throw Object.assign(Error(message),{code});},sendToAgentAccepted:dispatch,isDeviceLinkInvoke:()=>false,attachTrustedDesktopSendContext:(_m:unknown,o:unknown)=>o,requireSessionId:(id:string)=>id,assertReviewExternalInputAllowed:async()=>{},assertTrustedAppRendererEvent:()=>{},prepareSharedTaskInput:dispatch,requireQueuedMessage:(x:unknown)=>x};
   const run=new Function(...Object.keys(deps),entry==='send'?sendJs:enqueueJs)(...Object.values(deps));
   const result=(entry==='send'?run('task','hello',{},{}):run({},'task',{})).then((v:unknown)=>v,(e:Error)=>e);
   await Promise.resolve();await Promise.resolve();expect(dispatch).not.toHaveBeenCalled();

@@ -1,4 +1,5 @@
 import { buildMessageToolResultPairing, parseMessageToolUse } from './messageNormalize';
+import { isSyntheticTriggerContent } from './syntheticTrigger';
 import { segmentTeammateWork, type ProjectableWorkChild, type WorkActivityMessageLike } from './workActivityProjection';
 
 /** Only a locator is posted to the group. Notes and tool data stay on the execution host. */
@@ -77,7 +78,7 @@ export async function readBotGroupProcessMessages(
       // answer. A seal closes reply prose, not the delivery of thinking/results.
       // Stop before another input or new prose so its work cannot enter this turn.
       if (completed && row.role !== 'thinking' && row.role !== 'tool_result'
-        || row.role === 'user' && meta?.isSyntheticTrigger !== true) {
+        || row.role === 'user' && meta?.isSyntheticTrigger !== true && !isSyntheticTriggerContent(row.content)) {
         onBoundary?.();
         return messages;
       }
@@ -116,7 +117,7 @@ export function projectBotGroupProcess(messages: readonly BotGroupProcessMessage
     else if (row.role === 'tool_use') {
       const tool = parseMessageToolUse(row);
       const result = pairing.resultContentFor(row, tool);
-      const message: WorkActivityMessageLike = { clientId: key, content: '', toolName: tool.toolName, toolInput: tool.input };
+      const message: WorkActivityMessageLike = { clientId: key, content: '', toolName: tool.mcpToolName ?? tool.toolName, toolInput: tool.input, acp: tool.acp };
       items.push({ kind: 'tools', key, toolCalls: [message],
         resultMap: result === undefined ? new Map() : new Map([[key, result]]),
         settledIds: pairing.hasResultFor(row, tool) ? new Set([key]) : new Set() });

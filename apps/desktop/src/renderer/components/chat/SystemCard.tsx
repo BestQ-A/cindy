@@ -1,7 +1,9 @@
 import { formatCompactionDuration, formatSessionDuration, formatShellDuration } from '@/lib/sessionDurationFormat';
+import { formatCompactTokens } from '@/lib/usageFormat';
 import { IMPORT_SOURCE_NAMES, ImportSourceMark } from '@/components/icons/ImportSourceMark';
 import { isImportSourceId } from '../../../shared/sessionImport';
 import { InputHandoffRecordRow, readInputHandoffRecordData } from '@/features/input-handoff/InputHandoffRecordRow';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { BotSessionTaskResultCard } from '@/features/bots/BotSessionTaskResultCard';
 /**
@@ -22,14 +24,16 @@ import {
   ChevronRight,
   Info,
   Layers,
+  MonitorUp,
   Plug,
-  Waypoints,
   RefreshCw,
+  Sparkles,
   Target,
   X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { summarizeContextTextEstimate } from '@cindy/maker-shared/session-controls';
+import { formatModelRecoveryAction, formatModelSourceSwitch } from '@cindy/maker-shared/agent-input-projection';
 import { useNavigate } from 'react-router-dom';
 
 import {
@@ -61,6 +65,7 @@ import {
   ACTIVITY_ROW_RADIUS_CLASS,
 } from './activityRowChrome';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { PLUGIN_ENGINE_DEFAULT_MODEL } from '@/../shared/pluginEngines';
 import { builtInSkillDescriptionKey } from '@/features/skillhub/lib/builtInSkillPresentation';
 import { getSessionDeviceId } from '@/features/device-link/remoteProjectsStore';
 
@@ -94,7 +99,8 @@ interface SystemCardProps {
     | 'bot-direct-message'
     | 'bot-authorization'
     | 'context-rebuild'
-    | 'session-import';
+    | 'session-import'
+    | 'task-move';
   data?: Record<string, unknown>;
   /**
    * 这条自愈记录此刻是否真的在飞（会话有在跑的 turn，且它就是那个 turn 的发起者）。
@@ -106,6 +112,8 @@ interface SystemCardProps {
    *  不能用 useParams(Codex review #548)。 */
   sessionId?: string;
   workingDir?: string;
+  /** 历史语音通话卡的对方说话人无障碍标签：普通任务为 Cindy，伙伴会话默认回退「伙伴」。 */
+  voiceCallAssistantLabel?: string;
 }
 
 const cardClass = cn(
@@ -121,10 +129,10 @@ const cardClass = cn(
 const titleClass = 'text-15 font-medium mb-2';
 const labelClass = 'text-[var(--msg-tool-text)]';
 const valueClass = 'font-medium';
-const rowClass = 'flex items-baseline justify-between gap-3 py-[2px]';
+const rowClass = 'flex items-baseline justify-between gap-3 py-0.5';
 const descClass = cn(labelClass, 'text-right flex-1');
 const codeClass = cn(
-  'inline shrink-0 px-[5px] py-[1px] rounded-[4px] font-mono text-13',
+  'inline shrink-0 px-1 py-px rounded-[4px] font-mono text-13',
   'bg-[var(--status-bar-accent)]/15',
   'text-[var(--status-bar-accent)]',
 );
@@ -150,7 +158,7 @@ function HelpCard({ data }: { data?: Record<string, unknown> }) {
       builtIn?: boolean;
     }>,
   ) => (
-    <div className="flex flex-col gap-[2px]">
+    <div className="flex flex-col gap-0.5">
       {items.map((c) => {
         const descriptionKey = builtInSkillDescriptionKey(c);
         return (
@@ -203,7 +211,7 @@ function CostCard({ data }: { data?: Record<string, unknown> }) {
   return (
     <div className={cardClass}>
       <div className={titleClass}>{t('chat.systemCard.cost.title')}</div>
-      <div className="flex flex-col gap-[2px]">
+      <div className="flex flex-col gap-0.5">
         <div className={rowClass}>
           <span className={labelClass}>{t('chat.systemCard.cost.tokensUsed')}</span>
           <span className={valueClass}>{tokenText}</span>
@@ -439,7 +447,7 @@ function ContextCard({ data }: { data?: Record<string, unknown> }) {
             </div>
           )}
 
-          <div className="flex flex-col gap-[5px]">
+          <div className="flex flex-col gap-1">
             {visibleCategories.map((cat) => (
               <div
                 key={cat.name}
@@ -502,7 +510,7 @@ function ContextCard({ data }: { data?: Record<string, unknown> }) {
                       <span className="shrink-0 tabular-nums">{fmtContextTokens(row.tokens)}</span>
                       <span className="w-[42px] shrink-0 text-right tabular-nums">{row.count}</span>
                     </button>
-                    {isDetailExpanded && <div className="mt-1 pl-[18px]">{row.content}</div>}
+                    {isDetailExpanded && <div className="mt-1 pl-4">{row.content}</div>}
                   </div>
                 );
               })}
@@ -645,7 +653,7 @@ function ContextDetailSection({
   return (
     <div>
       {title && <div className="mb-1 text-12 font-medium text-[var(--msg-user-text)]">{title}</div>}
-      <div className="flex flex-col gap-[2px]">
+      <div className="flex flex-col gap-0.5">
         {visibleRows.map(([label, tokens]) => (
           <div key={label} className="flex items-baseline justify-between gap-3 text-12">
             <span className="min-w-0 flex-1 truncate text-[var(--msg-tool-text)]">{label}</span>
@@ -763,7 +771,7 @@ function StatusCard({ data }: { data?: Record<string, unknown> }) {
   return (
     <div className={cardClass}>
       <div className={titleClass}>{t('chat.systemCard.status.title')}</div>
-      <div className="flex flex-col gap-[2px]">
+      <div className="flex flex-col gap-0.5">
         <div className={rowClass}>
           <span className={labelClass}>{t('chat.systemCard.status.agent')}</span>
           <span className={valueClass}>
@@ -800,18 +808,23 @@ function StatusCard({ data }: { data?: Record<string, unknown> }) {
 function CompactBoundaryCard({ data }: { data?: Record<string, unknown> }) {
   const { t } = useTranslation();
   const trigger = (data?.trigger as 'manual' | 'auto') ?? 'auto';
-  const preTokens = typeof data?.preTokens === 'number' ? data.preTokens : 0;
-  const postTokens = typeof data?.postTokens === 'number' ? data.postTokens : 0;
+  const tokenCount = (value: unknown) =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+  const preTokens = tokenCount(data?.preTokens);
+  const postTokens = tokenCount(data?.postTokens);
   const durationMs = typeof data?.durationMs === 'number' ? data.durationMs : 0;
-  const saved = preTokens > postTokens ? preTokens - postTokens : 0;
 
-  const fmtTokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`);
-
-  // Build a single line of stats — only show pieces that have real data so
-  // the chip doesn't read "saved 0 tokens · 0 ms" when SDK omits the optional
-  // post_tokens / duration_ms fields.
+  // Build a single line of stats — only show pieces that have real data. The
+  // context before and after appear together only when both are known and it
+  // shrank: Codex reports zeros, and an engine that compacted on its own may
+  // know only the size before (a missing size after is not "everything saved").
   const stats: string[] = [];
-  if (saved > 0) stats.push(t('chat.systemCard.compact.savedTokens', { tokens: fmtTokens(saved) }));
+  if (preTokens !== undefined && postTokens !== undefined && preTokens > postTokens) {
+    stats.push(t('chat.systemCard.compact.tokensBeforeAfter', {
+      before: formatCompactTokens(preTokens),
+      after: formatCompactTokens(postTokens),
+    }));
+  }
   if (durationMs > 0) {
     stats.push(formatCompactionDuration(durationMs, t));
   }
@@ -886,7 +899,7 @@ function PluginModelRouteCard({ data }: { data?: Partial<PluginModelRouteNote> }
   return (
     <div className="flex items-start gap-2 py-0.5 text-12 leading-[1.5] text-[var(--text-tertiary)]">
       {data.outcome !== 'routed' ? <Info size={13} className="mt-[3px] shrink-0" aria-hidden />
-        : data.source === 'model-group' ? <Waypoints size={13} className="mt-[3px] shrink-0" aria-hidden />
+        : data.source === 'model-group' ? <Sparkles size={13} className="mt-[3px] shrink-0" aria-hidden />
         : <Plug size={13} className="mt-[3px] shrink-0" aria-hidden />}
       <span className="min-w-0">
         {data.outcome === 'routed' ? (
@@ -917,7 +930,11 @@ function GoalResumedCard({ data }: { data?: { kind?: string } }) {
   //     假恢复通知, 紧接着又是一次容量失败(review #844 codex P1)。
   // 存档里的 kind 仍是 'capacity-resumed'(已落库的卡片按这个值渲染), 只有文案改。
   const label =
-    data?.kind === 'capacity-resumed' ? t('goal.capacityRetryNotice') : t('goal.usageResumeNotice');
+    data?.kind === 'capacity-resumed'
+      ? t('goal.capacityRetryNotice')
+      : data?.kind === 'network-resumed'
+        ? t('goal.networkResumeNotice')
+        : t('goal.usageResumeNotice');
   return (
     <div
       className="flex w-full items-center gap-3 py-2 select-none"
@@ -954,16 +971,7 @@ function summarizeInterruption(detail?: string): string | undefined {
   return firstSentence.length > 72 ? `${firstSentence.slice(0, 71)}…` : firstSentence;
 }
 
-/**
- * silent-stop 自动续跑的分隔条（上游用空回复静默收尾后自动续跑）。形态与文案保持
- * 本 PR 之前的原样：居中 pill + 「连接中断，已自动继续」。它不是重连，没有原因也没有
- * 次数，套用重连行只会给出错误的语义。
- *
- * **文案 key 必须是它自己的 `autoResumeSeparator.label`。** 本 PR 把
- * `autoResume.label` 的**值**改成了「已重新连接」（那是重连成功态），复用它等于让
- * silent-stop 行显示「已重新连接」—— 恢复了组件形态却仍然改错文案，只是把回归从
- * 组件层搬到了 i18n 层（copilot review）。
- */
+/** 上游回复为空时，使用独立分隔条说明已自动继续。 */
 function AutoResumeSeparator() {
   const { t } = useTranslation();
   const label = t('chat.systemCard.autoResumeSeparator.label');
@@ -1016,11 +1024,13 @@ function AutoResumeActionRow({
 }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
-  // 用量上限重置后的自动继续不是重连：不展示「第几次重试 / 累计重连」。
+  // 用量上限重置或断网恢复后的自动继续不是重连：不展示「第几次重试 / 累计重连」。
   const usageLimitReset = info.usageLimitReset === true;
+  const networkRecovery = info.networkRecovery === true;
   const hasProgress =
-    !usageLimitReset && info.attempt !== undefined && info.maxAttempts !== undefined;
-  const showSessionTotal = !usageLimitReset && info.sessionTotal !== undefined;
+    !usageLimitReset && !networkRecovery && info.recoveryAction !== 'switch-source'
+    && info.attempt !== undefined && info.maxAttempts !== undefined;
+  const showSessionTotal = !usageLimitReset && !networkRecovery && !info.recoveryAction && info.sessionTotal !== undefined;
   // **转圈的判据是"此刻真的有 turn 在跑",不是"是不是 ephemeral 行"。**
   //
   // 一次中断的进行中状态跨两种载体:退避那 3–20 秒是 ephemeral 行(state='live'),续跑
@@ -1035,28 +1045,43 @@ function AutoResumeActionRow({
   //   - 已回填          → ✓ / ✗ 定格,`inFlight` 不参与(终态优先)
   const live = state === 'live' || (inFlight === true && info.outcome === undefined);
   const outcome = live ? undefined : info.outcome;
+  const routeRecovery = formatModelRecoveryAction(info, live, t);
   const label = info.groupSwitchPending
     ? t('chat.systemCard.autoResumePending.groupSwitch')
     : info.agentSwitch
-    ? t(`chat.systemCard.autoResume.agentSwitch.${info.agentSwitch.cause}`, {
-        from: info.agentSwitch.from,
-        to: info.agentSwitch.to,
-      })
+    ? formatModelSourceSwitch(info.agentSwitch, t)
     : info.agentReconnect
     ? info.agentReconnect.computer
       ? t('chat.systemCard.autoResume.agentReconnect.named', { computer: info.agentReconnect.computer })
       : t('chat.systemCard.autoResume.agentReconnect.unnamed')
     : info.groupSwitch
     ? t('chat.systemCard.autoResume.groupSwitch')
+    : info.geminiInputRetry
+    ? t('chat.geminiRateLimit.retried')
     : usageLimitReset
     ? t('chat.systemCard.autoResume.labelUsageReset')
+    : networkRecovery
+    ? t('chat.systemCard.autoResume.labelNetworkRecovered')
+    : routeRecovery !== null
+    ? routeRecovery
     : live
     ? hasProgress
-      ? t('chat.systemCard.autoResumePending.labelWithProgress', {
-          attempt: info.attempt,
-          total: info.maxAttempts,
-        })
-      : t('chat.systemCard.autoResumePending.label')
+      ? t(
+          info.providerRestarting
+            ? 'chat.systemCard.autoResumePending.providerRestartingWithProgress'
+            : info.reconnectStalled
+            ? 'chat.systemCard.autoResumePending.continuingWithProgress'
+            : 'chat.systemCard.autoResumePending.labelWithProgress',
+          {
+            attempt: info.attempt,
+            total: info.maxAttempts,
+          },
+        )
+      : t(
+          info.providerRestarting
+            ? 'chat.systemCard.autoResumePending.providerRestarting'
+            : 'chat.systemCard.autoResumePending.label',
+        )
     : outcome === 'succeeded'
       ? t('chat.systemCard.autoResume.label')
       : outcome === 'failed'
@@ -1064,7 +1089,9 @@ function AutoResumeActionRow({
         : t('chat.systemCard.autoResume.labelNeutral');
   // 供应商组正在换电脑时错误先不呈现：行内不带原始错误(它只用来认出终态 event 的回声)。
   const shownError = info.groupSwitchPending ? undefined : info.error;
-  const summary = summarizeInterruption(shownError);
+  const summary = live && info.recoveryAction && !info.agentSwitch ? undefined : info.reconnectStalled && !info.groupSwitchPending
+    ? t('logic.errors.codexReconnectStalled')
+    : summarizeInterruption(shownError);
   const canExpand = Boolean(shownError) || hasProgress || showSessionTotal;
   return (
     <div className="flex flex-col">
@@ -1079,7 +1106,7 @@ function AutoResumeActionRow({
         className={cn(
           'flex w-full items-center gap-1.5',
           ACTIVITY_ROW_RADIUS_CLASS,
-          'px-2 py-[3px]',
+          'px-2 py-0.5',
           'text-left outline-none',
           canExpand
             ? cn(
@@ -1107,18 +1134,21 @@ function AutoResumeActionRow({
             <RefreshCw size={13} />
           )}
         </span>
-        <span className="text-14 text-[var(--msg-tool-card-chevron)] shrink-0">{label}</span>
+        <span
+          aria-live={live && routeRecovery ? 'polite' : undefined}
+          className={cn('text-14 text-[var(--msg-tool-card-chevron)]', routeRecovery ? 'min-w-0 break-words' : 'shrink-0')}
+        >{label}</span>
         {/* param 位:中断原因摘要。与动词同色同字号(工具行的命令同款处理),
             不加色 —— 设计规范禁止在正文里引入 chromatic 色。 */}
         {summary && (
           <span
             title={summary}
-            className="min-w-0 truncate text-14 text-[var(--msg-tool-card-chevron)]"
+            className={cn('min-w-0 truncate text-14 text-[var(--msg-tool-card-chevron)]', routeRecovery && 'flex-1')}
           >
             {summary}
           </span>
         )}
-        <span className="flex-1" />
+        {(!routeRecovery || !summary) && <span className="flex-1" />}
         <span aria-hidden="true" className={ACTIVITY_ROW_CHEVRON_SLOT_CLASS}>
           {canExpand ? expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} /> : null}
         </span>
@@ -1126,7 +1156,7 @@ function AutoResumeActionRow({
       {canExpand && expanded && (
         <div
           className={cn(
-            'mx-2 mt-1 mb-1 rounded-[6px] px-[10px] py-2',
+            'mx-2 mt-1 mb-1 rounded-lg px-[10px] py-2',
             'bg-[var(--msg-user-bg)]',
             'border border-[var(--msg-user-border)]',
             'text-[var(--msg-tool-card-chevron)]',
@@ -1138,13 +1168,13 @@ function AutoResumeActionRow({
               <div className="text-12 text-[var(--text-secondary)]">
                 {t('chat.systemCard.autoResume.detail.reason')}
               </div>
-              <pre className="m-0 mt-[2px] whitespace-pre-wrap break-words font-mono text-[length:calc(var(--app-code-font-size)_-_1px)] leading-[calc(var(--app-code-font-size)_+_4px)]">
+              <pre className="m-0 mt-0.5 whitespace-pre-wrap break-words font-mono text-[length:calc(var(--app-code-font-size)_-_1px)] leading-[calc(var(--app-code-font-size)_+_4px)]">
                 {info.error}
               </pre>
             </>
           )}
           {(hasProgress || showSessionTotal) && (
-            <div className={cn('flex flex-wrap gap-x-4 gap-y-[2px] text-12', info.error && 'mt-2')}>
+            <div className={cn('flex flex-wrap gap-x-4 gap-y-0.5 text-12', info.error && 'mt-2')}>
               {hasProgress && (
                 <span>
                   {t('chat.systemCard.autoResume.detail.attempt', {
@@ -1223,20 +1253,29 @@ function agentRelocationPlace(
     : t('chat.systemCard.agentSwitch.relocatedElsewhere');
 }
 
+function handoffCoverageKey(data: Record<string, unknown> | undefined) {
+  if (data?.handoffCoverage === 'complete') return 'chat.systemCard.handoffCoverage.complete';
+  if (data?.handoffCoverage === 'condensed') return 'chat.systemCard.handoffCoverage.condensed';
+  return null;
+}
+
 function AgentSwitchCard({ data, sessionId }: { data?: Record<string, unknown>; sessionId?: string }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
-  const engineLabel = (kind: unknown): string =>
-    kind === 'codex'
-      ? 'Codex'
-      : kind === 'pi'
-        ? 'Pi'
-        : kind === 'antigravity'
-          ? 'Antigravity'
-          : 'Claude Code';
-  const fromLabel = engineLabel(data?.fromAgentKind);
-  const toLabel = engineLabel(data?.toAgentKind);
-  const toModel = typeof data?.toModel === 'string' ? data.toModel : '';
+  // 'acp' = 插件引擎(docs/plans/acp-plugin-bridge.md)：用切换时记下的引擎名，缺名称时用通用名称。
+  const engineLabel = (kind: unknown, name: unknown): string =>
+    kind === 'acp'
+      ? (typeof name === 'string' && name ? name : t('newChat.pluginEngines.genericName'))
+      : kind === 'codex' ? 'Codex' : kind === 'pi' ? 'Pi' : 'Claude Code';
+  const fromLabel = engineLabel(data?.fromAgentKind, data?.fromEngineName);
+  const toLabel = engineLabel(data?.toAgentKind, data?.toEngineName);
+  const rawToModel = typeof data?.toModel === 'string' ? data.toModel : '';
+  // 插件引擎的 'default' 是「让引擎自己选」，不把内部取值当模型名显示。
+  const toModel = data?.toAgentKind === 'acp' && rawToModel === PLUGIN_ENGINE_DEFAULT_MODEL
+    ? t('newChat.pluginEngines.defaultModel')
+    : rawToModel;
+  const coverageKey = handoffCoverageKey(data);
+  const coverage = coverageKey ? t(coverageKey) : null;
   const handoff = typeof data?.handoff === 'string' ? data.handoff : '';
   const modelOnly = data?.modelOnly === true;
   const label = modelOnly ? `${data?.fromModel ?? ''} → ${toModel}` :
@@ -1244,7 +1283,7 @@ function AgentSwitchCard({ data, sessionId }: { data?: Record<string, unknown>; 
     t('chat.systemCard.agentSwitch.label', { from: fromLabel, to: toLabel });
 
   return (
-    <div className="w-full select-none py-2" role="separator" aria-label={label}>
+    <div className="w-full select-none py-2" role="separator" aria-label={coverage ? `${label} · ${coverage}` : label}>
       <div className="flex w-full items-center gap-3">
         <div className="h-px flex-1 bg-[var(--msg-tool-card-border)]" />
         <button
@@ -1270,7 +1309,13 @@ function AgentSwitchCard({ data, sessionId }: { data?: Record<string, unknown>; 
               </span>
             </>
           )}
-          {(Boolean(data?.resumed) || data?.nativeHistory === 'fallback') && (
+          {coverage && (
+            <>
+              <span className="opacity-50">·</span>
+              <span className="min-w-0 break-words">{coverage}</span>
+            </>
+          )}
+          {!coverage && (Boolean(data?.resumed) || data?.nativeHistory === 'fallback') && (
             <>
               <span className="opacity-50">·</span>
               <span className="shrink-0 whitespace-nowrap">{t(data?.nativeHistory === 'fallback' ? 'chat.systemCard.agentSwitch.fallbackBadge' : 'chat.systemCard.agentSwitch.resumedBadge')}</span>
@@ -1289,15 +1334,17 @@ function AgentSwitchCard({ data, sessionId }: { data?: Record<string, unknown>; 
         {handoff ? (
           <div
             className={cn(
-              'mx-auto mt-2 max-w-full rounded-[10px] border border-[var(--msg-tool-card-border)]',
+              'mx-auto mt-2 max-w-full rounded-xl border border-[var(--msg-tool-card-border)]',
               'bg-[var(--msg-tool-card-bg)] px-4 py-3 select-text',
             )}
           >
             <div className="mb-1.5 text-11 font-medium text-muted-foreground">
               {t(
-                isEnglishSourceHandoff(handoff)
-                  ? 'chat.systemCard.agentSwitch.handoffTitleEnglishSource'
-                  : 'chat.systemCard.agentSwitch.handoffTitle',
+                coverage
+                  ? 'chat.systemCard.handoffCoverage.details'
+                  : isEnglishSourceHandoff(handoff)
+                    ? 'chat.systemCard.agentSwitch.handoffTitleEnglishSource'
+                    : 'chat.systemCard.agentSwitch.handoffTitle',
               )}
             </div>
             <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words font-mono text-12 leading-[1.55] text-[var(--msg-tool-text)]">
@@ -1313,6 +1360,8 @@ function AgentSwitchCard({ data, sessionId }: { data?: Record<string, unknown>; 
 function ContextRebuildCard({ data }: { data?: Record<string, unknown> }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
+  const coverageKey = handoffCoverageKey(data);
+  const coverage = coverageKey ? t(coverageKey) : null;
   const handoff = typeof data?.handoff === 'string' ? data.handoff : '';
   const reason =
     data?.reason === 'pi-prompt-timeout'
@@ -1333,7 +1382,7 @@ function ContextRebuildCard({ data }: { data?: Record<string, unknown> }) {
   );
 
   return (
-    <div className="w-full select-none py-2" role="separator" aria-label={label}>
+    <div className="w-full select-none py-2" role="separator" aria-label={coverage ? `${label} · ${coverage}` : label}>
       <div className="flex w-full items-center gap-3">
         <div className="h-px flex-1 bg-[var(--msg-tool-card-border)]" />
         <button
@@ -1349,6 +1398,12 @@ function ContextRebuildCard({ data }: { data?: Record<string, unknown> }) {
         >
           <RefreshCw size={12} className="shrink-0" />
           <span>{label}</span>
+          {coverage && (
+            <>
+              <span className="opacity-50">·</span>
+              <span className="min-w-0 break-words">{coverage}</span>
+            </>
+          )}
           {handoff && (
             <ChevronRight
               size={12}
@@ -1362,15 +1417,17 @@ function ContextRebuildCard({ data }: { data?: Record<string, unknown> }) {
         {handoff ? (
           <div
             className={cn(
-              'mx-auto mt-2 max-w-full rounded-[10px] border border-[var(--msg-tool-card-border)]',
+              'mx-auto mt-2 max-w-full rounded-xl border border-[var(--msg-tool-card-border)]',
               'bg-[var(--msg-tool-card-bg)] px-4 py-3 select-text',
             )}
           >
             <div className="mb-1.5 text-11 font-medium text-muted-foreground">
               {t(
-                isEnglishSourceHandoff(handoff)
-                  ? 'chat.systemCard.contextRebuild.handoffTitleEnglishSource'
-                  : 'chat.systemCard.contextRebuild.handoffTitle',
+                coverage
+                  ? 'chat.systemCard.handoffCoverage.details'
+                  : isEnglishSourceHandoff(handoff)
+                    ? 'chat.systemCard.contextRebuild.handoffTitleEnglishSource'
+                    : 'chat.systemCard.contextRebuild.handoffTitle',
               )}
             </div>
             <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words font-mono text-12 leading-[1.55] text-[var(--msg-tool-text)]">
@@ -1383,6 +1440,39 @@ function ContextRebuildCard({ data }: { data?: Record<string, unknown> }) {
   );
 }
 
+/** The task moved between computers here: one line in both conversations. */
+function TaskMoveSeparator({ data }: { data?: Record<string, unknown> }) {
+  const { t } = useTranslation();
+  const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : '');
+  const from = text(data?.from) || t('taskMove.divider.anotherComputer');
+  const to = text(data?.to) || t('taskMove.divider.anotherComputer');
+  const label = t('taskMove.divider.moved', { from, to });
+  const model =
+    data?.model && typeof data.model === 'object'
+      ? (data.model as { from?: unknown; to?: unknown })
+      : null;
+  const modelNote =
+    model && text(model.from) && text(model.to)
+      ? t('taskMove.divider.modelChanged', { from: text(model.from), to: text(model.to) })
+      : '';
+  return (
+    <div className="flex w-full select-none flex-col items-center gap-1 py-2" role="separator" aria-label={label}>
+      <div className="flex w-full items-center gap-3">
+        <div className="h-px flex-1 bg-[var(--msg-tool-card-border)]" />
+        {/* Both computer names matter here, so a narrow pane wraps the line instead of cutting it. */}
+        <div className="flex max-w-[78%] shrink-0 items-center gap-1.5 rounded-[12px] border border-[var(--msg-tool-card-border)] bg-background/50 px-2.5 py-1 text-11 text-muted-foreground">
+          <MonitorUp size={12} className="shrink-0" />
+          <span className="min-w-0 [overflow-wrap:anywhere]">{label}</span>
+        </div>
+        <div className="h-px flex-1 bg-[var(--msg-tool-card-border)]" />
+      </div>
+      {modelNote && (
+        <span className="max-w-[78%] text-center text-11 text-[var(--text-tertiary)]">{modelNote}</span>
+      )}
+    </div>
+  );
+}
+
 const IMPORT_HARNESS_LABEL: Record<string, string> = { cc: 'Claude Code', codex: 'Codex', pi: 'Pi' };
 
 /** 任务导入的时间线标记：开头说明来源与原文件夹，结尾一条分隔说明之后由谁接着做。 */
@@ -1391,7 +1481,8 @@ function SessionImportCard({ data }: { data?: Record<string, unknown> }) {
   const source = typeof data?.source === 'string' && isImportSourceId(data.source) ? data.source : null;
   const sourceLabel = source ? IMPORT_SOURCE_NAMES[source] : typeof data?.sourceLabel === 'string' ? data.sourceLabel : '';
   if (data?.phase === 'end') {
-    const harness = typeof data.harness === 'string' ? IMPORT_HARNESS_LABEL[data.harness] : undefined;
+    const customHarness = typeof data.harnessLabel === 'string' && data.harnessLabel.trim() ? data.harnessLabel.trim() : undefined;
+    const harness = customHarness ?? (typeof data.harness === 'string' ? IMPORT_HARNESS_LABEL[data.harness] : undefined);
     const label = data.mode === 'handoff' && harness
       ? t('settings.sessionImport.marker.endHandoff', { source: sourceLabel, harness })
       : t('settings.sessionImport.marker.end', { source: sourceLabel });
@@ -1545,6 +1636,7 @@ export function SystemCard({
   sessionId,
   workingDir,
   autoResumeInFlight,
+  voiceCallAssistantLabel,
 }: SystemCardProps) {
   if (
     cardType === 'cindy-make-doctor' ||
@@ -1590,13 +1682,17 @@ export function SystemCard({
       return <ContextRebuildCard data={data} />;
     case 'session-import':
       return <SessionImportCard data={data} />;
+    case 'task-move':
+      return <TaskMoveSeparator data={data} />;
     case 'learn':
       return <LearnStatusCard data={data} contextSessionId={sessionId} />;
     case 'review':
       return <ReviewCard data={data} workingDir={workingDir} />;
     case 'voice-call': {
       const record = readVoiceCallRecord(data?.record);
-      return record ? <VoiceCallCard record={record} /> : null;
+      return record ? (
+        <VoiceCallCard record={record} assistantLabel={voiceCallAssistantLabel} />
+      ) : null;
     }
     case 'voice-call-task':
       return typeof data?.text === 'string' ? <VoiceCallTaskEntry text={data.text} /> : null;
@@ -1642,15 +1738,9 @@ function CmdCard({ data }: { data?: Record<string, unknown> }) {
   // 文案区分 ok / timeout / spawn-err / exit code。
   const statusText = timedOut ? 'timeout' : spawnError ? 'spawn err' : `exit ${exitCode}`;
   const statusChip = (
-    <span
-      className={cn(
-        'shrink-0 px-[8px] py-[1px] rounded-full font-mono text-11',
-        'bg-[var(--msg-tool-card-bg)] text-[var(--msg-tool-text)]',
-        'border border-[var(--msg-tool-card-border)]',
-      )}
-    >
+    <Badge tone="outline" mono className="bg-[var(--msg-tool-card-bg)] text-[var(--msg-tool-text)]">
       {statusText}
-    </span>
+    </Badge>
   );
 
   // cmdLine + 各种输出块共用同一个等宽 + 灰度 Card-tone block (12px radius 是
@@ -1658,13 +1748,13 @@ function CmdCard({ data }: { data?: Record<string, unknown> }) {
   // 不用红色 (违反 §2 grayscale 硬规则)。
   const blockClass = cn(
     'mt-1 max-h-[320px] overflow-auto whitespace-pre-wrap break-words',
-    'rounded-xl px-[12px] py-[10px]',
+    'rounded-xl px-3 py-2.5',
     'font-mono text-[length:calc(var(--app-code-font-size)_-_1.5px)] leading-[1.55]',
     'bg-[var(--msg-code-block-bg)] text-[var(--msg-user-text)]',
     'border border-[var(--msg-code-block-border)]',
   );
   const cmdLineClass = cn(
-    'mt-2 px-[12px] py-[8px] rounded-xl overflow-x-auto',
+    'mt-2 px-3 py-2 rounded-xl overflow-x-auto',
     'font-mono text-[length:calc(var(--app-code-font-size)_-_1px)] leading-[1.5]',
     'bg-[var(--msg-code-block-bg)] text-[var(--msg-user-text)]',
     'border border-[var(--msg-code-block-border)]',

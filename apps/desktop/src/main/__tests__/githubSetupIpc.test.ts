@@ -1,11 +1,21 @@
+vi.mock('../git-context/githubAppAuthorization.desktop', () => ({ readGithubAppToken: vi.fn(async (): Promise<string | null> => null), onGithubAppAuthorizationChanged: () => () => {} }));
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../secrets/providerSecretStore', () => ({ readGhostSecret: vi.fn() }));
 vi.mock('../maker-host/outbound-fetch.desktop', () => ({ outboundFetch: vi.fn() }));
-vi.mock('../appSessionState', () => ({ activeOwnerScopeKey: () => 'test-owner', getActiveAppSession: () => ({ dataOwnerId: 'test-owner' }) }));
+vi.mock('../appSessionState', () => ({
+  activeOwnerScopeKey: () => 'test-owner', getActiveAppSession: () => ({ dataOwnerId: 'test-owner' }),
+  isAppSessionBoundaryPending: () => false,
+  onAppSessionInvalidated: (callback: () => void) => {
+    mocks.invalidateOwner = callback;
+    return () => { mocks.invalidateOwner = undefined; };
+  },
+}));
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   guard: vi.fn(),
   start: vi.fn(),
+  cancel: vi.fn(async () => ({ phase: 'cancelled' })),
+  invalidateOwner: undefined as undefined | (() => void),
   connectGithub: vi.fn(),
   installGithub: vi.fn(),
   githubStatus: vi.fn(),
@@ -13,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   invalidate: vi.fn(),
   send: vi.fn(),
   readToken: vi.fn(),
+  readTokenDetailed: vi.fn(),
   disposers: [] as Array<() => void>,
   connected: undefined as undefined | (() => void),
   focused: null as null | { isDestroyed(): boolean; webContents: { send(channel: string): void } },
@@ -36,17 +47,21 @@ vi.mock('electron', () => ({
   },
 }));
 vi.mock('../security/trustedAppRenderer', () => ({ assertTrustedAppRendererEvent: mocks.guard }));
-vi.mock('../git-context/ghBinary', () => ({ configureManagedGhRoot: vi.fn() }));
+vi.mock('../git-context/ghBinary', () => ({
+  configureManagedGhRoot: vi.fn(),
+  exposeInstalledManagedGh: vi.fn(async () => undefined),
+}));
 vi.mock('../git-context/ghCliTokenSource', () => ({
-  getSharedGhCliTokenSource: () => ({ invalidate: mocks.invalidate, readToken: mocks.readToken }),
+  getSharedGhCliTokenSource: () => ({ invalidate: mocks.invalidate, readToken: mocks.readToken, readTokenDetailed: mocks.readTokenDetailed }),
 }));
 vi.mock('../git-context/githubSetup', () => ({
-  createGithubSetup: (_root: string, connected: () => void) => {
+  createGithubSetup: (connected: () => void) => {
     mocks.connected = connected;
-    return { start: mocks.start, snapshot: () => ({ phase: 'idle' }), cancel: vi.fn() };
+    return { start: mocks.start, snapshot: () => ({ phase: 'idle' }), cancel: mocks.cancel };
   },
 }));
-import { openGithubSignIn, readGithubConnection, registerGithubSetupIpc } from '../git-context/githubSetupIpc';
+import { readGithubAppToken } from '../git-context/githubAppAuthorization.desktop';
+import { openGithubSignIn, readGithubConnection, readLocalGithubToken, registerGithubSetupIpc } from '../git-context/githubSetupIpc';
 import { readGhostSecret } from '../secrets/providerSecretStore';
 import { outboundFetch } from '../maker-host/outbound-fetch.desktop';
 import { getGhostSetupChangeBus } from '../cindy-brain/ghostSetupChangeBus';
@@ -56,10 +71,16 @@ beforeEach(() => {
   vi.mocked(readGhostSecret).mockReset();
   vi.mocked(outboundFetch).mockReset();
   mocks.readToken.mockResolvedValue(null);
+  mocks.readTokenDetailed.mockResolvedValue({ ok: false, reason: 'gh-not-logged-in' });
 });
 afterEach(() => mocks.disposers.splice(0).forEach(dispose => dispose()));
 
 describe('GitHub setup IPC boundary', () => {
+  it('cancels the active Desktop setup on owner invalidation', () => {
+    registerGithubSetupIpc(vi.fn());
+    mocks.invalidateOwner?.();
+    expect(mocks.cancel).toHaveBeenCalledOnce();
+  });
   it.each(['cindy-github', '_root__cindy-github'])(
     'verifies the PAT and refreshes connected windows for %s', async (instanceId) => {
       const invalidate = vi.fn();
@@ -75,6 +96,13 @@ describe('GitHub setup IPC boundary', () => {
       expect(mocks.send).toHaveBeenCalledWith('git-context:github-connected');
     },
   );
+  it('preserves a local CLI timeout as inconclusive and still verifies a configured fallback', async () => {
+    mocks.readTokenDetailed.mockResolvedValue({ ok: false, reason: 'gh-timeout' });
+    expect(await readGithubConnection()).toEqual({ status: 'network', source: 'gh-cli' });
+    vi.mocked(readGhostSecret).mockReturnValue('fake-fallback');
+    vi.mocked(outboundFetch).mockResolvedValue(new Response('{"login":"test-user"}'));
+    expect(await readGithubConnection()).toMatchObject({ status: 'connected', source: 'token' });
+  });
   it('does not verify or subscribe to a same-name enterprise credential', async () => {
     const instanceId = '_ns__acme__cindy-github';
     vi.mocked(readGhostSecret).mockImplementation((id) => id === instanceId ? 'synthetic-enterprise-pat' : null);
@@ -185,4 +213,60 @@ it('reads only the requested plugin\'s fallback token when one is given', async 
   expect(outboundFetch).not.toHaveBeenCalled();
   expect(readGhostSecret).toHaveBeenCalledWith('other-plugin', 'token');
   expect(readGhostSecret).not.toHaveBeenCalledWith('cindy-github', 'github_pat');
+});
+
+// Unit / trusted local IPC. A legacy gh login cannot stand in for an App grant;
+// failure to read one repository count must preserve the granted scope and permissions.
+it('reads the installation scope with the App grant only when explicitly requested', async () => {
+  registerGithubSetupIpc(vi.fn());
+  const read = mocks.handlers.get('git-context:github-app:access')!;
+  await expect(read({})).resolves.toEqual({ status: 'missing' });
+  expect(mocks.readToken).not.toHaveBeenCalled();
+  expect(outboundFetch).not.toHaveBeenCalled();
+  vi.mocked(readGithubAppToken).mockResolvedValueOnce('synthetic-grant');
+  vi.mocked(outboundFetch)
+    .mockResolvedValueOnce(Response.json({ installations: [{
+      id: 7, app_slug: 'example-app', account: { login: 'example' }, repository_selection: 'all',
+      permissions: { contents: 'write' }, suspended_at: null,
+    }] }))
+    .mockResolvedValueOnce(new Response(null, { status: 403 }));
+  await expect(read({})).resolves.toEqual({ status: 'ready', installations: [{
+    id: 7, app: 'example-app', owner: 'example', selection: 'all', visibleRepositories: null,
+    permissions: { contents: 'write' }, suspended: false,
+  }] });
+  expect(outboundFetch).toHaveBeenLastCalledWith('https://api.github.com/user/installations/7/repositories?per_page=1',
+    expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer synthetic-grant' }) }));
+});
+
+// Unit regression: readLocalGithubToken aligns with unified precedence (gh-cli -> GitHub App -> backup PAT).
+// Gap: previously missed GitHub App fallback, breaking release installs for App-only users.
+it('readLocalGithubToken falls back to GitHub App before backup PAT when gh CLI is unavailable', async () => {
+  vi.mocked(readGithubAppToken).mockResolvedValueOnce('synthetic-app-token');
+  vi.mocked(readGhostSecret).mockReturnValue('synthetic-backup-pat');
+  await expect(readLocalGithubToken()).resolves.toBe('synthetic-app-token');
+  expect(readGhostSecret).not.toHaveBeenCalled();
+
+  vi.mocked(readGithubAppToken).mockResolvedValueOnce(null);
+  await expect(readLocalGithubToken()).resolves.toBe('synthetic-backup-pat');
+});
+
+// Unit / trusted IPC boundary: start accepts validated refresh/org options and rejects unknown/malformed payloads;
+// openGithubSignIn forwards sanitized refresh/org options without changing zero-arg calls.
+it('validates GitHub setup start options and forwards refresh/organization requests cleanly', () => {
+  registerGithubSetupIpc(vi.fn());
+  const start = mocks.handlers.get('git-context:github-setup:start')!;
+  start({}, { mode: 'refresh', organization: 'acme-corp' });
+  expect(mocks.start).toHaveBeenLastCalledWith({ mode: 'refresh', organization: 'acme-corp' });
+  expect(() => start({}, { mode: 'invalid' })).toThrow();
+  expect(() => start({}, { organization: '../bad' })).toThrow();
+  expect(() => start({}, { mode: 'refresh', extra: true })).toThrow();
+
+  const mainSend = vi.fn();
+  mocks.main = { isDestroyed: () => false, webContents: { send: mainSend } };
+  mocks.focused = null;
+  expect(openGithubSignIn({ mode: 'refresh', organization: 'acme-corp' })).toBe(true);
+  expect(mainSend).toHaveBeenLastCalledWith('git-context:github-setup:open', {
+    mode: 'refresh',
+    organization: 'acme-corp',
+  });
 });

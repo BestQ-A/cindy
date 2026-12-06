@@ -15,7 +15,6 @@ const CAPABILITY_ROUTE_ENFORCERS: Readonly<
   'claude-code': isClaudeCapabilityRouteEnforced,
   codex: isCodexCapabilityRouteEnforced,
   pi: () => false,
-  antigravity: () => false,
 };
 
 /**

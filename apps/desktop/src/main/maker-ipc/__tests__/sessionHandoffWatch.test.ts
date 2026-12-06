@@ -91,7 +91,7 @@ function createHandoffTestDb(): { rawDb: DatabaseSync; dbClient: DbClient } {
     }),
     select: () => ({
       from: () => ({
-        where: async () => [{ endedAt: nextEndedAt }],
+        where: async () => [{ activeTurnStartedAt: null, lastTurnEndedAt: nextEndedAt }],
       }),
     }),
   };
@@ -195,7 +195,7 @@ describe('sessionHandoffWatch', () => {
         text: 'Follow-up step',
         persistedContent: 'Follow-up step',
         chatMessage: { role: 'user', content: 'Follow-up step' },
-        createOpts: { agentKind: 'antigravity' },
+        createOpts: { agentKind: 'claude-code' },
       },
     ]);
 

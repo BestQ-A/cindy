@@ -736,6 +736,30 @@ function buildDesktopCommonEntries(apacheText, sharpPackageNames) {
   const entries = [
     ...buildSpeakerModelEntries(apacheText),
     onnxRuntimeEntry("bundled with sherpa-onnx-node 1.13.8"),
+    bundledComponent({
+      name: "JetBrains Mono fonts",
+      version: "bundled",
+      license: "OFL-1.1",
+      url: "https://github.com/JetBrains/JetBrainsMono",
+      licenseText: readBundledLicense(
+        "apps/desktop/resources/system-skills/cindy-plugin-creator/references/examples/interactive-pages/host-ui/assets/JetBrainsMono-OFL.txt",
+      ),
+    }),
+    bundledComponent({
+      name: "Microsoft Fluent Emoji Animated (reaction artwork)",
+      version: "daa0365c09795789ed2bc6e8b228c97736cb6669",
+      license: "MIT",
+      url: "https://github.com/microsoft/fluentui-emoji-animated",
+      licenseText: readBundledLicense("apps/desktop/src/renderer/assets/chat-reactions/LICENSE"),
+    }),
+    // This repository-owned core and its wasm wrapper have no third-party crates.
+    bundledComponent({
+      name: "Cindy agent-net WebAssembly core",
+      version: `sha256:${JSON.parse(readBundledLicense("packages/agent-net-core/prebuilt/manifest.json")).binaryDigest}`,
+      license: "Apache-2.0",
+      url: "https://github.com/makecindy/cindy/tree/main/packages/agent-net-core",
+      licenseText: readBundledLicense("LICENSE"),
+    }),
   ];
 
   // ripgrep — 随包分发的搜索二进制
@@ -1543,6 +1567,9 @@ function assertTrackedBinariesRegistered() {
   const registeredFiles = new Set([
     "apps/desktop/resources/cindy-updater-runtime/vcruntime140.dll",
     "apps/desktop/resources/cindy-updater-runtime/vcruntime140_1.dll",
+    // Disclosed by buildDesktopCommonEntries; keep these registrations exact.
+    "apps/desktop/resources/system-skills/cindy-plugin-creator/references/examples/interactive-pages/host-ui/assets/JetBrainsMono-Regular.ttf",
+    "packages/agent-net-core/prebuilt/core.wasm",
   ]);
   const files = execFileSync("git", ["ls-files", "-z"], {
     cwd: REPO_ROOT,
@@ -1715,6 +1742,17 @@ const restrictedManualEntries = [
     license: "LicenseRef-Anthropic-Commercial-Terms",
     category: "proprietary",
     url: "https://www.anthropic.com/legal/commercial-terms",
+    artifacts: ["desktop-win", "desktop-macos", "desktop-linux"],
+  },
+  {
+    ecosystem: "bundled",
+    name: "SenseVoice-Small int8 by FunAudioLLM (runtime-downloaded model)",
+    version: "sha256:c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+    license: "LicenseRef-FunASR-Model-License-1.1",
+    category: "restricted-review-required",
+    url: "https://github.com/FunAudioLLM/SenseVoice",
+    note: "离线语音识别模型，不随安装包分发，用户开启后从 Cindy CDN 下载。FunASR 模型许可 v1.1 要求保留模型名并注明来源（设置页与帮助文档已注明）；其第 3 条「仅供参考和学习」是否限制商用尚待许可方确认（https://github.com/QwenAudio/SenseVoice/issues/334）。",
+    licenseText: readBundledLicense("apps/desktop/src/main/voice-input/local-asr/FUNASR-MODEL-LICENSE.txt"),
     artifacts: ["desktop-win", "desktop-macos", "desktop-linux"],
   },
   {

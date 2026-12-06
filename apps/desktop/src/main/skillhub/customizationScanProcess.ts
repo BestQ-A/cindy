@@ -22,22 +22,19 @@ parentPort?.once('message', async ({ data: request }) => {
     } catch {
       parentPort.postMessage({ kind: 'result', id: request.id, result: request.kind === 'project'
         ? { skills: [], sources: [{ kind: 'skill', scope: 'global', path: '', status: { state: 'error', message: 'Skill list projection failed' } }] }
-        : { entries: [], records: [], error: 'Skill grant inspection failed' } });
+        : { entries: [], records: [], files: [], error: 'Skill grant inspection failed' } });
     }
     return;
   }
   if (request.kind !== 'scan') return;
-  const scanner =
-    request.engine === 'claude-code'
-      ? scanClaudeCustomizations
-      : request.engine === 'codex'
-        ? scanCodexCustomizations
-        : request.engine === 'pi'
-          ? scanPiCustomizations
-          : null;
-  if (!scanner) return;
+  const scanners = {
+    'claude-code': scanClaudeCustomizations,
+    codex: scanCodexCustomizations,
+    pi: scanPiCustomizations,
+  };
+  if (!Object.hasOwn(scanners, request.engine)) return;
   try {
-    const result = await scanner(request.options);
+    const result = await scanners[request.engine](request.options);
     parentPort.postMessage({ kind: 'result', id: request.id, result });
   } catch {
     parentPort.postMessage({

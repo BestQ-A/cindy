@@ -11,6 +11,7 @@ import { optionalEnum, requireEnum, requireObject, throwIpcError } from '../util
 import { activeOwnerScopeKey, getActiveAppSession, isAppSessionBoundaryPending } from '../appSessionState.js';
 import { createLogger } from '../logger.js';
 import { MAKER_INVOKE, MAKER_PUSH } from './channels.js';
+import { cloudManagementExecution } from '../host-settings/managementCalls.js';
 import type { IpcHandlerRegistry } from './ipcHandlerRegistry.js';
 
 const log = createLogger('maker-ipc:authHandlers');
@@ -19,7 +20,7 @@ const log = createLogger('maker-ipc:authHandlers');
 export type MakerIpcBroadcast = (channel: string, payload: unknown) => void;
 
 /** IPC 允许的 agent 种类；运行时枚举校验不能靠 TypeScript 强转替代。 */
-const AGENT_KINDS = ['claude-code', 'codex', 'pi', 'antigravity'] as const satisfies readonly AgentKind[];
+const AGENT_KINDS = ['claude-code', 'codex', 'pi'] as const satisfies readonly AgentKind[];
 const AGENT_LOGIN_MODES = ['browser', 'device-code', 'local'] as const satisfies readonly AgentLoginMode[];
 const MAX_LOGIN_PROGRESS_CHARS = 16_384;
 const LOGIN_OWNER_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -57,6 +58,8 @@ type ActiveLoginOperation = {
   hasUnmanagedOwner: boolean;
   latestDeviceCodeProgress?: CodexDeviceCodeProgressPayload;
   cancellation?: Promise<void>;
+  /** Cloud settings page: the device code is shown on the controlling computer. */
+  presentDeviceCode?: (payload: CodexDeviceCodeProgressPayload) => void;
 };
 
 type LoginOwner = {
@@ -298,6 +301,7 @@ export function registerMakerAuthHandlers(
           ...deviceCode,
         };
         operation.latestDeviceCodeProgress = payload;
+        operation.presentDeviceCode?.(payload);
         broadcast(MAKER_PUSH.AUTH_LOGIN_PROGRESS, payload);
       },
     });
@@ -434,9 +438,14 @@ export function registerMakerAuthHandlers(
     async (event, agentKind: unknown, rawOptions?: unknown): Promise<AuthState> => {
       const kind = requireAgentKind(agentKind);
       const { mode, ownerId } = requireLoginOptions(kind, rawOptions);
+      // A cloud settings page can only complete a device-code login; a browser would open
+      // on the cloud desktop instead of the controlling computer.
+      const management = cloudManagementExecution();
+      if (management && (kind !== 'codex' || mode !== 'device-code'))
+        throwIpcError('INVALID_PARAMS', 'cloud login uses the codex device code');
       const sender = readController(event);
       const current = activeLoginOperations.get(kind);
-      if (current?.acceptingOwners && !current.settledFlag && current.mode === mode) {
+      if (!management && current?.acceptingOwners && !current.settledFlag && current.mode === mode) {
         registerLoginOwner(kind, current, sender, ownerId);
         // Device URL/code may have been emitted before this BrowserWindow joined the shared
         // operation. Re-broadcast the retained payload so the late caller can render and finish it.
@@ -460,7 +469,19 @@ export function registerMakerAuthHandlers(
         settledFlag: false,
         ownerIds: new Set(),
         hasUnmanagedOwner: false,
+        ...(management
+          ? {
+              presentDeviceCode: (payload: CodexDeviceCodeProgressPayload) =>
+                management.prompt({
+                  kind: 'device',
+                  url: payload.verificationUrl,
+                  userCode: payload.userCode,
+                  expiresAt: Date.now() + 15 * 60_000,
+                }),
+            }
+          : {}),
       };
+      management?.onCancel(() => void cancelLoginOperation(kind, activeOperation));
       registerLoginOwner(kind, activeOperation, sender, ownerId);
       if (current) current.acceptingOwners = false;
       activeLoginOperations.set(kind, activeOperation);

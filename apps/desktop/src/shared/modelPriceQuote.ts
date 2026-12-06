@@ -307,6 +307,54 @@ interface ReferencePriceOptions {
   variant?: 'standard' | 'priority' | 'batch' | 'fast';
 }
 
+export function modelCostQuote(
+  providerId: string,
+  model: CatalogModel,
+): ModelPriceQuote | undefined {
+  const cost = model.cost;
+  if (cost?.input === undefined || cost.output === undefined) return undefined;
+  if (![cost.input, cost.output].every(value => Number.isFinite(value) && value >= 0)) return undefined;
+  const tiers = (cost.tiers ?? [])
+    .filter(tier => Number.isFinite(tier.inputTokensAbove) && tier.inputTokensAbove >= 0)
+    .sort((a, b) => a.inputTokensAbove - b.inputTokensAbove);
+  const inputTokenPriceBands = tiers.length > 0
+    ? [
+        {
+          minInputTokens: 0,
+          maxInputTokens: tiers[0]!.inputTokensAbove + 1,
+          inputPerMtok: cost.input,
+          outputPerMtok: cost.output,
+          ...(cost.cacheRead !== undefined ? { cacheReadPerMtok: cost.cacheRead } : {}),
+          ...(cost.cacheWrite !== undefined ? { cacheCreatePerMtok: cost.cacheWrite } : {}),
+        },
+        ...tiers.map((tier, index) => ({
+          minInputTokens: tier.inputTokensAbove + 1,
+          ...(tiers[index + 1] ? { maxInputTokens: tiers[index + 1]!.inputTokensAbove + 1 } : {}),
+          inputPerMtok: tier.input ?? cost.input,
+          outputPerMtok: tier.output ?? cost.output,
+          ...(tier.cacheRead !== undefined || cost.cacheRead !== undefined
+            ? { cacheReadPerMtok: tier.cacheRead ?? cost.cacheRead }
+            : {}),
+          ...(tier.cacheWrite !== undefined || cost.cacheWrite !== undefined
+            ? { cacheCreatePerMtok: tier.cacheWrite ?? cost.cacheWrite }
+            : {}),
+        })),
+      ]
+    : undefined;
+  return {
+    providerId,
+    modelId: model.id,
+    currency: 'USD',
+    source: 'provider-reference',
+    approximate: true,
+    inputPerMtok: cost.input,
+    outputPerMtok: cost.output,
+    ...(cost.cacheRead !== undefined ? { cacheReadPerMtok: cost.cacheRead } : {}),
+    ...(cost.cacheWrite !== undefined ? { cacheCreatePerMtok: cost.cacheWrite } : {}),
+    ...(inputTokenPriceBands ? { inputTokenPriceBands } : {}),
+  };
+}
+
 export function providerReferencePriceQuote(
   providerId: string,
   modelId: string,
@@ -340,11 +388,11 @@ function referencePriceQuoteForVariant(
   registry: ModelRegistry | null | undefined,
   options: ReferencePriceOptions = {},
 ): ModelPriceQuote | undefined {
-  // 参考价 registry 的 agent 维度只有 claude-code / codex;Pi / Antigravity(动态 BYOM / ACP)
-  // 在此按 agent 无关的参考价解析 —— 降级为 undefined 传给协议函数。
+  // 参考价 registry 的 agent 维度只有 claude-code / codex;Pi(动态 BYOM,按 provider/模型
+  // 路由)在此按 agent 无关的参考价解析 —— pi 一律降级为 undefined 传给协议函数。
   const resolved = resolveModelReferencePrice(registry, providerId, modelId, {
     ...options,
-    agent: options.agent === 'pi' || options.agent === 'antigravity' ? undefined : options.agent,
+    agent: options.agent === 'pi' ? undefined : options.agent,
   });
   if (!resolved) return undefined;
   const day = referencePriceCalendarDate(options.at);
@@ -418,6 +466,49 @@ export function modelPricingKey(modelId: string, agent?: AgentKind): string {
   return agent ? `${modelId}\u0000${agent}` : modelId;
 }
 
+/**
+ * 同一 provider 下，一个上报模型名可能对应的目录路由 id，按优先级排列；首项恒为原名字本身。
+ *
+ * 回落规则只看 provider，不看模型名：
+ * - `openai` 的 `chatgpt/` 前缀是路由前缀而非模型名的一部分；
+ * - `anthropic` 的 Claude Code 会上报带日期的 wire id，而 registry 路由用稳定 id；
+ *   历史 Claude 会话还会只上报家族别名，此时取目录声明序的首条（服务端策展的当前家族）。
+ *
+ * 家族别名只在 provider 的全部路由里展开，结果可能多于一条。
+ * 通道按名字匹配目录时必须复用本函数，否则会与 `getModelPriceQuote` 的判法漂移。
+ */
+export function modelPriceQuoteCandidates(
+  providerId: string,
+  modelId: string,
+  routeModelIds?: readonly string[],
+): string[] {
+  const normalizedProvider = providerId.trim();
+  const normalizedModel = modelId.trim();
+  if (!normalizedProvider || !normalizedModel) return [];
+  const candidates: string[] = [normalizedModel];
+  if (normalizedProvider === 'openai' && normalizedModel.startsWith(CHATGPT_MODEL_PREFIX)) {
+    candidates.push(normalizedModel.slice(CHATGPT_MODEL_PREFIX.length));
+    return candidates;
+  }
+  if (normalizedProvider !== 'anthropic') return candidates;
+  // Claude Code may report a dated wire id although the registry route uses the stable id.
+  const undatedModel = normalizedModel.replace(/-\d{8}$/, '');
+  if (undatedModel !== normalizedModel) candidates.push(undatedModel);
+  // Historical Claude sessions can report a bare family alias. The pricing catalog preserves
+  // server registry order, so the first matching route is the server-curated current family.
+  if (normalizedModel === 'opus' || normalizedModel === 'sonnet' || normalizedModel === 'haiku') {
+    const familyPrefix = `claude-${normalizedModel}-`;
+    const seen = new Set(candidates);
+    for (const routeModelId of routeModelIds ?? []) {
+      const routeModel = routeModelId.split('\u0000', 1)[0]!;
+      if (!routeModel.startsWith(familyPrefix) || seen.has(routeModel)) continue;
+      seen.add(routeModel);
+      candidates.push(routeModel);
+    }
+  }
+  return candidates;
+}
+
 export function getModelPriceQuote(
   pricing: ModelPricingCatalog | null | undefined,
   providerId: string | null | undefined,
@@ -432,32 +523,10 @@ export function getModelPriceQuote(
   const exactQuote = (candidate: string): ModelPriceQuote | undefined =>
     (agent ? providerPricing[modelPricingKey(candidate, agent)] : undefined) ??
     providerPricing[candidate];
-  const exact = exactQuote(normalizedModel);
-  if (exact) return exact;
-  if (normalizedProvider === 'openai' && normalizedModel.startsWith(CHATGPT_MODEL_PREFIX)) {
-    const bareModel = normalizedModel.slice(CHATGPT_MODEL_PREFIX.length);
-    return exactQuote(bareModel);
-  }
-  if (normalizedProvider === 'anthropic') {
-    // Claude Code may report a dated wire id although the registry route uses the stable id.
-    const undatedModel = normalizedModel.replace(/-\d{8}$/, '');
-    if (undatedModel !== normalizedModel) {
-      const undated = exactQuote(undatedModel);
-      if (undated) return undated;
-    }
-    // Historical Claude sessions can report a bare family alias. The pricing catalog preserves
-    // server registry order, so the first matching route is the server-curated current family.
-    if (normalizedModel === 'opus' || normalizedModel === 'sonnet' || normalizedModel === 'haiku') {
-      const familyPrefix = `claude-${normalizedModel}-`;
-      for (const key of Object.keys(providerPricing)) {
-        const routeModel = key.split('\u0000', 1)[0];
-        if (!routeModel.startsWith(familyPrefix)) continue;
-        // Select the server-curated canonical family route first, then resolve that route through
-        // exactQuote so an agent-specific user override wins over its generic reference quote.
-        const familyQuote = exactQuote(routeModel);
-        if (familyQuote) return familyQuote;
-      }
-    }
+  const candidates = modelPriceQuoteCandidates(normalizedProvider, normalizedModel, Object.keys(providerPricing));
+  for (const candidate of candidates) {
+    const quote = exactQuote(candidate);
+    if (quote) return quote;
   }
   return undefined;
 }

@@ -21,6 +21,7 @@ import {
   type RemoteDesktopIceReply,
   type RemoteDesktopLeaseScreen,
   type RemoteLiveScreen,
+  type DesktopIceRouteOverride,
   desktopPermissionReady,
   isLiveScreenOnlyInput,
 } from '@cindy/device-link';
@@ -42,6 +43,7 @@ export type DesktopStopReason =
   | 'user-stop'
   | 'remote-stop'
   | 'privacy-exit'
+  | 'privacy-failed'
   | 'takeover'
   | 'resume-replaced'
   | 'shutdown'
@@ -50,11 +52,15 @@ export type DesktopStopReason =
   | 'display-failed'
   | 'input-failed'
   | 'screen-ended';
-/** Ends caused by losing contact, after which a privacy-screen cover still allows resume. */
+/**
+ * Ends nobody here asked for (lost contact, or the session's input guard failing), after
+ * which a privacy-screen cover still allows resume.
+ */
 const RESUMABLE_AFTER_COVER: ReadonlySet<DesktopStopReason> = new Set([
   'heartbeat-expired',
   'peer-offline',
   'signaling-lost',
+  'privacy-failed',
 ]);
 
 /** The one window a 代输入 live view shows; resolved by the host, never by a viewer. */
@@ -137,6 +143,12 @@ const HANDOFF_WINDOW_OPS = new Set([
   'frame',
 ]);
 
+export interface DesktopOfferIceContext {
+  peerDeviceId: string;
+  region?: string;
+  route?: DesktopIceRouteOverride;
+}
+
 export interface DesktopControllerDeps {
   /** Optional host setup before allocating the first lease or temporary output. */
   prepare?(current: () => boolean): Promise<void>;
@@ -185,7 +197,7 @@ export interface DesktopControllerDeps {
     open(plugin: string, id: string, ended: () => void, identity?: string): Promise<DesktopLiveScreen>;
     close(): void;
   };
-  input(events: DesktopInput[]): void;
+  input(events: DesktopInput[]): void | Promise<boolean>;
   stopInput(): void;
   releaseInput?(): Promise<void>;
   stopVideo(): void;
@@ -200,8 +212,10 @@ export interface DesktopControllerDeps {
    */
   resumeVideo?(display: RemoteDesktopDisplay): Promise<boolean>;
   /**
-   * Cover an unattended desktop; the host falls back to a lock if unavailable.
-   * Resolves 'covered' only when the privacy screen, not a lock, now protects it.
+   * Cover an unattended desktop with the persistent privacy screen, whatever this
+   * computer's own privacy-screen setting; the host falls back to a lock only when no
+   * cover can stand. Resolves 'covered' only when the privacy screen, not a lock, now
+   * protects it.
    */
   protectOnExit?(isCurrent: () => boolean, signal: AbortSignal): Promise<'covered' | void>;
   lockScreen?(isCurrent: () => boolean, signal: AbortSignal): Promise<void>;
@@ -214,8 +228,9 @@ export interface DesktopControllerDeps {
    * This computer's own away rule for idle viewers (docs/product-rules/privacy-screen.md
    * 「远程连接中没人操作」). When present the host ignores the viewer's idleTimeoutMinutes:
    * remote input counts as someone using the computer; once nobody has for `awayAfterMs`,
-   * the lease ends with a real lock, unless `keepWhileWorking` (the privacy screen is on and
-   * an Agent is working), which keeps the lease while the work lasts.
+   * the lease ends like any protected exit (the persistent privacy screen, not a forced
+   * lock), unless `keepWhileWorking` (the privacy screen is on and an Agent is working),
+   * which keeps the lease while the work lasts.
    */
   hostIdle?(): { awayAfterMs: number; keepWhileWorking: boolean } | null;
   /**
@@ -231,8 +246,10 @@ export interface DesktopControllerDeps {
     settings?: RemoteDesktopVideoSettings,
     cursorOverlay?: boolean,
     attemptId?: string,
+    ice?: DesktopOfferIceContext,
   ): Promise<string>;
   ice?(request: RemoteDesktopIceRequest): Promise<RemoteDesktopIceReply>;
+  editableAt?(displayId: string, x: number, y: number): Promise<boolean>;
   displayModes?(displayId: string): Promise<RemoteDesktopDisplayMode[]>;
   /** Local hardware presence; must not hide displays when remote access is revoked. */
   displayPresent?(displayId: string): boolean | Promise<boolean>;
@@ -299,6 +316,12 @@ export class RemoteDesktopController {
           stopReason?: DesktopStopReason;
         };
         sequence: number;
+        lastClick?: {
+          x: number;
+          y: number;
+          generation: number;
+          delivered: Promise<boolean>;
+        };
         authenticationSession: string | undefined;
         backgroundViewing?: boolean;
         mediaHeartbeatAt?: number;
@@ -382,6 +405,9 @@ export class RemoteDesktopController {
   }
   get displayId(): string | null {
     return this.active?.display.id ?? null;
+  }
+  get leaseId(): string | null {
+    return this.active?.lease ?? null;
   }
   /** Expected mirror events must not end the lease while its new geometry is prepared. */
   get changingDisplay(): boolean {
@@ -541,15 +567,16 @@ export class RemoteDesktopController {
         /* Diagnostics must never prevent revocation or cleanup. */
       }
     }
-    // Local privacy exit and process shutdown need the actual OS lock. All other
-    // protected ends may leave a persistent cover so background work can continue.
+    // Only someone at this computer ending privacy, and Cindy quitting (its cover cannot
+    // outlive it), need the actual OS lock. Every other protected end, including idle
+    // expiry, leaves the persistent privacy screen so nothing is shown or forcibly
+    // locked; the system's own sleep and lock settings still apply behind it
+    // (docs/product-rules/privacy-screen.md).
     const protect =
-      reason === 'privacy-exit' || (reason === 'idle-timeout' && active?.hostIdle)
+      reason === 'privacy-exit'
         ? this.lockOrCover()
         : reason === 'shutdown'
-          ? // Nobody used this computer for its away time: Cindy locks it itself rather than
-            // waiting for the system, which may never sleep or may delay the password.
-            this.deps.lockScreen
+          ? this.deps.lockScreen
           : this.deps.protectOnExit ?? this.deps.lockScreen;
     if (active && lockScreen && protect) {
       // A protected connection that ends on loss of contact must not recover
@@ -652,8 +679,11 @@ export class RemoteDesktopController {
     };
   }
   private exitLockEnabled(): boolean {
+    // An explicit viewer choice wins over idle-policy fallback. Idle expiry
+    // independently calls stop(..., true), so opting out only affects exit.
+    if (this.active?.lockOnExit !== undefined) return this.active.lockOnExit;
     return (
-      (this.active?.lockOnExit ?? this.active?.privacyLockOnExit) === true ||
+      this.active?.privacyLockOnExit === true ||
       Boolean(this.active?.idleTimeoutMinutes || this.active?.hostIdle)
     );
   }
@@ -932,6 +962,17 @@ export class RemoteDesktopController {
       if (this.active === active) this.stop(active.peer, undefined, 'user-stop');
     }
   }
+  /**
+   * The session privacy screen can no longer guard this computer's physical input and
+   * could not restart its guard. Nobody here asked to leave, so this is not a privacy
+   * exit: the lease ends like a lost connection, protected the way the viewer chose
+   * (the persistent privacy screen where available), and may resume over that cover.
+   */
+  privacyFailed(): Promise<void> {
+    const active = this.active;
+    if (!active) return Promise.resolve();
+    return this.stop(active.peer, undefined, 'privacy-failed');
+  }
   private require(peer: string, lease: string) {
     this.tick();
     if (this.userStopped.get(peer) === lease)
@@ -976,7 +1017,17 @@ export class RemoteDesktopController {
     if (sequence <= active.sequence) return; // never replay a click after retries/reconnect
     active.sequence = sequence;
     const generation = this.controlGeneration;
-    this.deps.input(request.events);
+    const delivered = this.deps.input(request.events);
+    const last = request.events.at(-1);
+    active.lastClick =
+      this.deps.editableAt && last?.kind === 'button' && last.button === 0 && !last.down
+        ? {
+            x: last.x,
+            y: last.y,
+            generation,
+            delivered: Promise.resolve(delivered).then((value) => value !== false),
+          }
+        : undefined;
     // Release-only cleanup is generated automatically and is not human activity.
     if (request.events.some((event) => event.kind !== 'release'))
       active.lastInputAt = this.idleNow();
@@ -1007,7 +1058,7 @@ export class RemoteDesktopController {
         ...caps,
         displays: publicDisplays,
         automaticReconnect: true,
-        idleLock: Boolean(this.deps.lockScreen),
+        idleLock: Boolean(this.deps.lockScreen && caps.lockOnExit !== false),
         ...(this.deps.lockScreen && this.deps.hostIdle?.() ? { hostIdle: true } : {}),
         // Only hosts that offer a privacy screen say how they protect, so viewers can
         // suggest turning it on; others keep the plain lock wording.
@@ -1016,6 +1067,7 @@ export class RemoteDesktopController {
           : {}),
         connectionTakeover: true,
         autoControl: caps.canControl === true,
+        ...(this.deps.editableAt ? { editableClick: true } : {}),
         resolutionRestore: Boolean(
           caps.displayModes && this.deps.resolution && this.deps.displayModes,
         ),
@@ -1605,6 +1657,29 @@ export class RemoteDesktopController {
           this.clipboardPending = false;
         }
       }
+      case 'editableClick': {
+        if (!active.controlling) throw new Error('DESKTOP_VIEW_ONLY');
+        const click = active.lastClick;
+        if (
+          !click ||
+          click.generation !== this.controlGeneration ||
+          request.sequence !== active.sequence ||
+          !this.deps.editableAt
+        ) return { editable: false };
+        active.lastClick = undefined; // Each delivered click can start at most one hit test.
+        const display = active.display;
+        const isCurrent = () =>
+          this.active === active &&
+          active.controlling &&
+          active.sequence === request.sequence &&
+          click.generation === this.controlGeneration &&
+          active.display === display &&
+          !this.displayChanging;
+        if (!(await click.delivered) || !isCurrent()) return { editable: false };
+        const editable = await this.deps.editableAt(display.id, click.x, click.y);
+        this.require(peer, request.lease);
+        return { editable: editable && isCurrent() };
+      }
       case 'input':
         this.input(request.lease, request.sequence, request.events);
         return { ok: true };
@@ -1706,6 +1781,11 @@ export class RemoteDesktopController {
           request.settings,
           request.cursorOverlay,
           request.attemptId,
+          {
+            peerDeviceId: active.peer,
+            region: request.iceRegion,
+            ...(request.iceRoute === undefined ? {} : { route: request.iceRoute }),
+          },
         );
         this.require(peer, request.lease);
         return { sdp };

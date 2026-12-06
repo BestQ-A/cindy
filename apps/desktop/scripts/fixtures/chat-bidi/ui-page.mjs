@@ -42,7 +42,7 @@ export default {
   notCovered: 'Live model sending, OS clipboard/input methods and remote synchronization. Clipboard events exercise the real editor serializer; OS clipboard is checked in the full mock app. Host/model/voice data use the existing composer fixture stubs.',
   stubs: {
     ...composer.stubs,
-    'src/renderer/contexts/AuthContext': { partial: 'export const useAuth = () => ({ user: { id: "bidi-fixture" } });' },
+    'src/renderer/contexts/AuthContext': { partial: 'export const useAuth = () => ({ user: { id: "bidi-fixture" } }); export const useOptionalDataOwnerGeneration = () => 0;' },
   },
   cases: {
     default: { about: '#10114: independent RTL/LTR paragraphs, code, stream and editable text' },
@@ -50,10 +50,93 @@ export default {
     lists: { about: '#10188: typed/restored composer lists keep each marker beside its mixed-direction item' },
     orca: { about: '#10188: expanded Lead/Worker messages retain per-paragraph direction and original text' },
     context: { about: '#10188: attached IM replies, thread messages and group background retain paragraph direction' },
+    'long-inline-code': {
+      about: '#11312/#11631: unbroken inline-code tokens wrap inside the assistant bubble instead of overflowing it',
+      // The narrow column is the size #11631 reports: the long service name only
+      // exceeds the content width at 420 px (100px past the 388px column; inside
+      // it at 760). Pinned on the case so `--changed`, which runs every case,
+      // covers that size. The #11312 paragraphs overflow at both sizes.
+      viewport: { width: 420, height: 900 },
+    },
   },
   async check(page, ui) {
     const rtl = 'سلام، فایل index.html با API 123 آماده است.';
     const english = 'English paragraph: API 123 and https://example.com/docs.';
+    if (ui.case === 'long-inline-code') {
+      // #11312: real Chromium layout. jsdom and class-name assertions cannot see
+      // that an unbreakable inline-code token widens the bubble and paints past
+      // its right edge; this check fails on the pre-fix component for both a
+      // long path inline among prose and a single enormous standalone token.
+      // #11631: the same has to hold for a *run* of inline-code fragments —
+      // one measurement covers every fragment, the worst one is reported.
+      const section = page.getByTestId('long-inline');
+      const codes = section.locator('code');
+      const count = await codes.count();
+      assert.ok(count >= 3, `expected inline code elements, got ${count}`);
+      // Measure per paragraph: the worst fragment of each paragraph is
+      // reported on its own, so a failure names the body it happened in.
+      const paragraphs = section.locator('p');
+      const paragraphCount = await paragraphs.count();
+      let worst = 0;
+      let worstBody = '';
+      for (let p = 0; p < paragraphCount; p += 1) {
+        const paragraph = paragraphs.nth(p);
+        const fragments = paragraph.locator('code');
+        const fragmentCount = await fragments.count();
+        for (let i = 0; i < fragmentCount; i += 1) {
+          const overflows = await fragments.nth(i).evaluate((element) => {
+            // Measure the glyphs, not the chip's box: the inline-code chip
+            // carries horizontal padding (px-[0.4em]), so its border box always
+            // sticks out past the text it wraps.
+            const range = document.createRange();
+            range.selectNodeContents(element);
+            const rects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
+            if (rects.length === 0) return null;
+            // The edge the message body has to stay inside: the assistant
+            // bubble's content box, its padding and border excluded. The outer
+            // page box is wider than the message column (the page has its own
+            // padding), so measuring against it lets a fragment cross the
+            // message column unnoticed.
+            const bubble = element.closest('[data-plugin-appearance-speaker="assistant"]');
+            if (!bubble) throw Error('assistant bubble not found');
+            const bubbleStyle = getComputedStyle(bubble);
+            const limit = bubble.getBoundingClientRect().right
+              - parseFloat(bubbleStyle.paddingRight) - parseFloat(bubbleStyle.borderRightWidth);
+            // Any painted glyph sticking out past the message content edge
+            // means the token did not wrap inside the available width.
+            return Math.max(...rects.map(r => r.right)) - limit;
+          });
+          if (overflows === null || overflows <= worst) continue;
+          worst = overflows;
+          worstBody = (await paragraph.textContent())?.slice(0, 24) ?? '';
+        }
+      }
+      assert.ok(worst <= 1, `inline code in 「${worstBody}」 paints ${worst.toFixed(1)}px past the container edge`);
+      // The wrapping must not swallow content: every token still present in full.
+      const text = await section.textContent();
+      assert.ok(text?.includes('JudgeAttributeFieldWithVeryLongName.tsx'), 'long path token must stay readable in full');
+      assert.ok(text?.includes(`${'a'.repeat(220)}.tsx`), 'standalone long token must stay readable in full');
+      // #11631: the last name of the run must survive the wrapping as well.
+      assert.ok(text?.includes('customer-profile'), 'last service name must stay readable in full');
+      assert.ok(text?.includes('ShippingOrchestrationDispatchRegistryClientFacade'), 'long service name must stay readable in full');
+      // The fragment runs have to be laid out over several lines — a run that
+      // stayed on one line would make the overflow check above meaningless.
+      const lines = await section.evaluate((element) => {
+        const paragraphs = Array.from(element.querySelectorAll('p'));
+        const count = (marker) => {
+          const paragraph = paragraphs.find((item) => item.textContent?.includes(marker));
+          if (!paragraph) return null;
+          const style = getComputedStyle(paragraph);
+          const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.5;
+          return paragraph.getBoundingClientRect().height / lineHeight;
+        };
+        return { run: count('customer-profile'), long: count('ShippingOrchestrationDispatchRegistryClientFacade') };
+      });
+      assert.ok(lines.run !== null && lines.run >= 2, `service-name run must wrap into several lines, got ${lines.run}`);
+      assert.ok(lines.long !== null && lines.long >= 2, `long-name run must wrap into several lines, got ${lines.long}`);
+      await ui.capture('long-inline-code');
+      return;
+    }
     if (ui.case === 'context') {
       // The real UserMessage -> HookTaskCard disclosure renders three distinct
       // context leaves. jsdom covers their text/counts, but cannot detect this
@@ -85,13 +168,21 @@ export default {
       return;
     }
     if (ui.case === 'orca') {
-      // Orca bodies use a separate plain-text <pre>, not the normal bubble or
-      // Markdown renderer. A Persian-first line reproduces the layout bug.
+      // Orca bodies render through the chat Markdown renderer, so mixed-direction
+      // paragraphs keep their own alignment and Markdown structure is not shown raw.
       // Existing messageLinkActions tests cover content, not browser geometry.
+      assert.ok(['before', 'after'].includes(ui.role), 'ui.role missing from the check context');
       for (const role of ['Lead', 'Worker']) {
         const toggle = page.getByRole('button', { name: await ui.t(`chat.userMessage.orcaFrom${role}`), exact: true });
         await toggle.click();
-        const body = toggle.locator('..').locator('pre[data-selection-quote-body]');
+        const body = toggle.locator('..').locator('[data-selection-quote-body]');
+        // Markdown structure, not raw markers: heading, bold list item, fenced code.
+        // Skipped on the compare side, which replays the old plain-text body.
+        if (ui.role === 'after') {
+          await body.locator('h3').first().waitFor();
+          await body.locator('li strong').first().waitFor();
+          await body.locator('pre code').first().waitFor();
+        }
         for (const [text, side] of [[rtl, 'right'], [english, 'left'],
           ['مرحبا، الإصدار API 123 جاهز.', 'right'], ['שלום, הקובץ index.html מוכן.', 'right'],
           ['中文段落：文件 index.html，版本 123。', 'left']]) {
@@ -103,7 +194,7 @@ export default {
           range.selectNodeContents(e); selection.removeAllRanges(); selection.addRange(range);
           const text = selection.toString(); selection.removeAllRanges(); return text;
         });
-        assert.equal(selected, original);
+        assert.equal(selected.replace(/\s+/g, ' ').trim(), original.replace(/\s+/g, ' ').trim());
         await toggle.focus(); await toggle.press('Enter');
         await body.waitFor({ state: 'hidden' });
         await toggle.press('Enter');

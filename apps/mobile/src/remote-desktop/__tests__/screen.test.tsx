@@ -20,7 +20,8 @@ import { AppState } from "react-native";
 import { goBackGuarded } from "@/utils/backGuard";
 import { resolveMobileInvokeTimeoutMs } from "@/device-link/invokeTimeouts";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { darkColors, lightColors } from "@/theme/tokens";
+import { withTiming } from "react-native-reanimated";
+import { darkColors, lightColors, motionDuration } from "@/theme/tokens";
 
 // Node >= 25 replaces jsdom's localStorage (AsyncStorage's web fallback) with a
 // method-less stub, so keep storage in memory like the other mobile tests.
@@ -57,10 +58,42 @@ vi.mock("expo-blur", async () => ({
   BlurView: (await import("react-native")).View,
 }));
 
+const motionPreference = vi.hoisted(() => ({ value: false as boolean | null }));
+vi.mock("@/hooks/useReduceMotion", () => ({
+  useReduceMotionEnabled: () => motionPreference.value,
+}));
+
 vi.mock("react-native-reanimated", async () => {
-  const { View } = await import("react-native");
-  return { default: { View } };
+  const { View, ScrollView } = await import("react-native");
+  const { useRef } = await import("react");
+  return {
+    default: { View, ScrollView },
+    useAnimatedStyle: (fn: () => unknown) => fn(),
+    useAnimatedScrollHandler: (fn: unknown) => fn,
+    useSharedValue: (value: number) => useRef({ value }).current,
+    runOnJS: (fn: () => void) => fn,
+    Easing: { bezier: (...points: number[]) => points },
+    withTiming: vi.fn((value: number, _: unknown, done?: (finished: boolean) => void) => {
+      done?.(true);
+      return value;
+    }),
+  };
 });
+
+const deckPan = vi.hoisted(() => ({
+  enabled: vi.fn().mockReturnThis(), activeOffsetY: vi.fn().mockReturnThis(),
+  maxPointers: vi.fn().mockReturnThis(), failOffsetX: vi.fn().mockReturnThis(),
+  onUpdate: vi.fn().mockReturnThis(), onEnd: vi.fn().mockReturnThis(),
+  onFinalize: vi.fn().mockReturnThis(),
+}));
+vi.mock("@/platform/gestureHandler", () => ({
+  GestureDetector: ({ children }: any) => children,
+  Gesture: { Pan: () => deckPan },
+}));
+const liveKeyboard = vi.hoisted(() => ({ value: 0 }));
+vi.mock("@/session/useComposerDockKeyboardHeight", () => ({
+  useComposerDockKeyboardHeight: () => liveKeyboard,
+}));
 
 vi.mock("../useAutoUnlockSettings", () => ({
   useAutoUnlockSettings: (
@@ -74,6 +107,7 @@ vi.mock("../useAutoUnlockSettings", () => ({
       biometricVerification: true,
       available: true,
       busy: fixture.securityBusy,
+      isAuthenticating: () => fixture.securityBusy,
       notice: fixture.securityNotice,
       clearNotice: fixture.clearSecurityNotice,
       onAutoUnlock: vi.fn(),
@@ -164,6 +198,8 @@ const fixture = vi.hoisted(() => ({
   keyFeedback: vi.fn(async () => {}),
   keyFeedbackForSkin: vi.fn(async (_skin: string, _code: string) => {}),
   trickleIce: false,
+  iceRegion: false,
+  iceTransportPolicy: false,
   focused: true,
   status: "online",
   appState: null as null | ((state: string) => void),
@@ -195,6 +231,7 @@ vi.mock("react-native", async () => {
     Alert: { alert: fixture.alert },
     View: view("div"),
     Image: view("div"),
+    PixelRatio: { get: () => 3, roundToNearestPixel: (value: number) => Math.round(value * 3) / 3 },
     Modal: (p: any) =>
       p.visible ? createElement("div", {}, p.children) : null,
     Pressable: view("button"),
@@ -277,8 +314,9 @@ vi.mock("react-native-safe-area-context", async () => {
   };
 });
 vi.mock("react-i18next", () => {
-  const t = (key: string) => key;
-  return { useTranslation: () => ({ t }) };
+  const t = (key: string, options?: { value?: string }) =>
+    key === "remoteDesktop.packetLoss" ? `${key} ${options?.value}` : key;
+  return { useTranslation: () => ({ t, i18n: { resolvedLanguage: "en" } }) };
 });
 vi.mock("expo-modules-core", () => ({
   requireOptionalNativeModule: () => null,
@@ -430,10 +468,11 @@ vi.mock("../retroMacArtwork", () => {
       compact: 2,
       edge: 3,
       keycap: 4,
+      iceKeycap: 11,
       darkKeycap: 5,
       trackpoint: 6,
-      displays: { macii: 7, powerbook: 8, thinkpad: 9 },
-      decks: { classic: deck, macii: deck, powerbook: deck, thinkpad: deck },
+      displays: { macii: 7, powerbook: 8, thinkpad: 9, iceblue: 10 },
+      decks: { classic: deck, macii: deck, powerbook: deck, thinkpad: deck, iceblue: deck },
     },
   };
 });
@@ -497,6 +536,9 @@ let host: HTMLDivElement;
 let mounted: boolean;
 const display = { id: "display", width: 1920, height: 1080 };
 const requests = () => fixture.invoke.mock.calls.map((call) => call[2][0]);
+const viewerMessage = (value: object) => act(async () => {
+  fixture.message!({ nativeEvent: { data: JSON.stringify({ epoch: "lease", ...value }) } });
+});
 const sent = () => fixture.post.mock.calls.map(([data]) => JSON.parse(data));
 const visibleInputHint = () =>
   host.querySelector('[data-testid="remoteDesktop.inputHintSlot"]')
@@ -504,6 +546,8 @@ const visibleInputHint = () =>
 const button = (key: string) =>
   host.querySelector<HTMLButtonElement>(`[aria-label="remoteDesktop.${key}"]`)!;
 beforeEach(async () => {
+  motionPreference.value = false;
+  liveKeyboard.value = 0;
   storage.items.clear();
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
@@ -542,6 +586,8 @@ beforeEach(async () => {
   AppState.currentState = "active";
   fixture.canControl = true;
   fixture.trickleIce = false;
+  fixture.iceRegion = false;
+  fixture.iceTransportPolicy = false;
   fixture.size = { width: 390, height: 844 };
   fixture.displaySize = null;
   fixture.openLink.mockResolvedValue({});
@@ -560,6 +606,8 @@ beforeEach(async () => {
           ...(fixture.hostIdle ? { hostIdle: true } : {}),
           ...(fixture.exitProtection ? { exitProtection: fixture.exitProtection } : {}),
           trickleIce: fixture.trickleIce,
+          iceRegion: fixture.iceRegion,
+          iceTransportPolicy: fixture.iceTransportPolicy,
           automaticReconnect: true,
           connectionTakeover: true,
           backgroundViewing: true,
@@ -1122,6 +1170,7 @@ describe("remote desktop controls", () => {
     async (outcome) => {
       fixture.nativeMedia = true;
       fixture.idleSupported = true;
+      fixture.lockOnExit = true;
       act(() => root.render(<RemoteDesktopScreen />));
       await connect();
       await nativePresentation("pipCapability", { supported: true });
@@ -2012,8 +2061,17 @@ describe("remote desktop controls", () => {
     await act(async () => vi.advanceTimersByTimeAsync(5000));
     expect(requests().filter((r) => r.op === "stop")).toHaveLength(0);
   });
-  it("routes native negotiation and stops the exact old native lease on pause", async () => {
-    fixture.nativeMedia = true;
+  // Unit: the mobile bridge must deliver just the negotiated group, not the full pool.
+  // Four nodes in two groups must produce exactly the selected array in native.
+  it("routes only the chosen ICE group to native and stops the exact old native lease on pause", async () => {
+    fixture.nativeMedia = fixture.trickleIce = fixture.iceRegion = true;
+    const iceServers = [0, 1, 2, 3].map(i => ({
+      urls: [`turns:node${i}.example.test:5349?transport=tcp`], username: "unit", credential: "placeholder",
+    }));
+    fixture.apiFetch.mockResolvedValue({
+      iceServers, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      iceServerGroups: [{ region: "east", indexes: [0, 1] }, { region: "west", indexes: [2, 3] }],
+    });
     act(() => root.render(<RemoteDesktopScreen />));
     await connect();
     expect(fixture.nativeReceive).toHaveBeenCalledWith(
@@ -2042,13 +2100,15 @@ describe("remote desktop controls", () => {
         type: "iceConfig",
         epoch: "lease",
         attemptId: "native-1",
-        iceServers: expect.any(Array),
+        iceServers: iceServers.slice(0, 2),
       }),
     );
     expect(fixture.apiFetch).toHaveBeenCalledWith(
-      "/api/device-link/ice-servers",
+      "/api/device-link/ice-servers?peerDeviceId=computer",
       expect.objectContaining({ timeoutMs: 8_000 }),
     );
+    expect(fixture.apiFetch).toHaveBeenCalledTimes(1);
+    expect(sent().some(message => message.type === "iceConfig")).toBe(false);
     act(() => {
       AppState.currentState = "background";
       fixture.appState!("background");
@@ -2056,6 +2116,151 @@ describe("remote desktop controls", () => {
     expect(fixture.nativeReceive).toHaveBeenCalledWith(
       expect.objectContaining({ type: "stop", epoch: "lease" }),
     );
+  });
+
+  // Unit (§3.2): switching connectionRoute on Mobile must persist per-device preference,
+  // rebuild media without stopping the lease, enforce iceTransportPolicy: 'relay' / offer.iceRoute,
+  // and skip ICE fetches when set to 'direct'.
+  it("switches connectionRoute between relay and direct, persists per device, and keeps the lease", async () => {
+    fixture.trickleIce = fixture.iceRegion = fixture.iceTransportPolicy = true;
+    const iceServers = [
+      {
+        urls: ["turns:sg.example.test:5349?transport=tcp"],
+        username: "unit",
+        credential: "placeholder",
+      },
+    ];
+    fixture.apiFetch.mockResolvedValue({
+      iceServers,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      iceServerGroups: [{ region: "sg", indexes: [0], iceTransportPolicy: "all" }],
+    });
+    await connect();
+    await act(async () => {
+      fixture.message!({
+        nativeEvent: { data: JSON.stringify({ type: "iceConfig", epoch: "lease", attemptId: "1" }) },
+      });
+    });
+    await act(async () => {
+      fixture.message!({
+        nativeEvent: { data: JSON.stringify({ type: "streaming", epoch: "lease", attemptId: "1" }) },
+      });
+    });
+    // Open operations -> display settings (where RemoteDesktopDisplaySettings renders connectionRoute).
+    act(() => button("operations").click());
+    act(() => button("displaySettings").click());
+    const routeButtons = () =>
+      Array.from(
+        host.querySelectorAll<HTMLButtonElement>(
+          '[data-testid="remoteDesktop.connectionRouteControl"] button',
+        ),
+      );
+    expect(routeButtons()).toHaveLength(3);
+    fixture.apiFetch.mockClear();
+    fixture.post.mockClear();
+    fixture.invoke.mockClear();
+
+    // Select 'relay' (index 2: auto, direct, relay).
+    await act(async () => routeButtons()[2]!.click());
+    expect(await AsyncStorage.getItem("cindy.mobile.remote-desktop.route.v1.computer")).toBe(
+      "relay",
+    );
+    expect(sent()).toContainEqual(expect.objectContaining({ type: "videoSettings" }));
+    expect(requests().filter((r) => r.op === "stop")).toHaveLength(0);
+
+    await act(async () => {
+      fixture.message!({
+        nativeEvent: { data: JSON.stringify({ type: "iceConfig", epoch: "lease", attemptId: "2" }) },
+      });
+    });
+    expect(sent().findLast((m) => m.type === "iceConfig")).toMatchObject({
+      type: "iceConfig",
+      attemptId: "2",
+      iceTransportPolicy: "relay",
+      iceServers,
+    });
+    await act(async () => {
+      fixture.message!({
+        nativeEvent: {
+          data: JSON.stringify({ type: "offer", epoch: "lease", attemptId: "2", sdp: "offer-2" }),
+        },
+      });
+    });
+    expect(requests().findLast((r) => r.op === "offer")).toMatchObject({
+      op: "offer",
+      iceRegion: "sg",
+      iceRoute: "relay",
+    });
+    await act(async () => {
+      fixture.message!({
+        nativeEvent: { data: JSON.stringify({ type: "streaming", epoch: "lease", attemptId: "2" }) },
+      });
+    });
+
+    // Switch to 'direct' (index 1): skips ICE fetch and sends iceRoute: 'direct' without iceRegion.
+    fixture.apiFetch.mockClear();
+    fixture.post.mockClear();
+    fixture.invoke.mockClear();
+    await act(async () => routeButtons()[1]!.click());
+    expect(await AsyncStorage.getItem("cindy.mobile.remote-desktop.route.v1.computer")).toBe(
+      "direct",
+    );
+    await act(async () => {
+      fixture.message!({
+        nativeEvent: { data: JSON.stringify({ type: "iceConfig", epoch: "lease", attemptId: "3" }) },
+      });
+    });
+    expect(fixture.apiFetch).not.toHaveBeenCalled();
+    const directIceConfig = sent().findLast((m) => m.type === "iceConfig");
+    expect(directIceConfig).toMatchObject({ type: "iceConfig", attemptId: "3" });
+    expect(directIceConfig).not.toHaveProperty("iceTransportPolicy");
+    await act(async () => {
+      fixture.message!({
+        nativeEvent: {
+          data: JSON.stringify({ type: "offer", epoch: "lease", attemptId: "3", sdp: "offer-3" }),
+        },
+      });
+    });
+    const directOffer = requests().findLast((r) => r.op === "offer");
+    expect(directOffer).toMatchObject({ op: "offer", iceRoute: "direct" });
+    expect(directOffer).not.toHaveProperty("iceRegion");
+    expect(requests().filter((r) => r.op === "stop")).toHaveLength(0);
+  });
+
+  // Unit (§3.2): when the route preference is the last AsyncStorage read to settle after
+  // viewer readiness, RemoteDesktopScreen must immediately start connecting without waiting
+  // for an unrelated timer.
+  it("starts connecting immediately when connectionRoute finishes loading last", async () => {
+    act(() => root.unmount());
+    root = createRoot(host);
+    let resolveRoute!: (value: string | null) => void;
+    const originalGetItem = storage.getItem;
+    const getItemSpy = vi
+      .spyOn(storage, "getItem")
+      .mockImplementation((key: string) =>
+        key === "cindy.mobile.remote-desktop.route.v1.computer"
+          ? new Promise<string | null>((resolve) => {
+              resolveRoute = resolve;
+            })
+          : originalGetItem(key),
+      );
+    try {
+      fixture.invoke.mockClear();
+      act(() => root.render(<RemoteDesktopScreen />));
+      await act(async () => {
+        fixture.message!({ nativeEvent: { data: '{"type":"ready"}' } });
+      });
+      // Viewer is ready and all other preferences settled, but route preference is still pending.
+      expect(requests().filter((r) => r.op === "capabilities")).toHaveLength(0);
+      await act(async () => {
+        resolveRoute("direct");
+      });
+      // Resolving the route preference immediately retries connect() without advancing timers.
+      expect(requests().filter((r) => r.op === "capabilities")).toHaveLength(1);
+      expect(requests().filter((r) => r.op === "start")).toHaveLength(1);
+    } finally {
+      getItemSpy.mockRestore();
+    }
   });
 
   describe("control requests over the media channel", () => {
@@ -2462,7 +2667,7 @@ describe("remote desktop controls", () => {
       });
     });
     expect(fixture.apiFetch).toHaveBeenCalledWith(
-      "/api/device-link/ice-servers",
+      "/api/device-link/ice-servers?peerDeviceId=computer",
       {
         baseUrl: "https://relay.example.test",
         timeoutMs: 8000,
@@ -2543,6 +2748,55 @@ describe("remote desktop controls", () => {
     );
     act(() => host.querySelector("button")!.click());
     expect(onChange).toHaveBeenCalledTimes(2);
+  });
+
+  // Unit (§3.2): connectionRoute stays interactive even when host lacks videoSettings
+  // and explains fallback when relay is chosen without a TURN server.
+  it("renders connectionRoute selector and surfaces the no-TURN hint in relay mode", () => {
+    const onConnectionRoute = vi.fn();
+    const renderRoute = (
+      connectionRoute: "auto" | "direct" | "relay",
+      turnAvailable: boolean | null,
+    ) => {
+      act(() =>
+        root.render(
+          <RemoteDesktopDisplaySettings
+            connected
+            controlling={false}
+            displayControl={null}
+            video={{
+              supported: false,
+              busy: false,
+              modesSupported: false,
+              connectionRoute,
+              turnAvailable,
+              onConnectionRoute,
+              settings: { fps: 30, quality: "auto", audio: false },
+              onChange: vi.fn(),
+              readModes: async () => [],
+              onResolution: async () => {},
+            }}
+          />,
+        ),
+      );
+    };
+    renderRoute("auto", null);
+    expect(host.textContent).toContain("remoteDesktop.connectionRouteHint");
+    expect(
+      fixture.views["remoteDesktop.connectionRouteControl"].pointerEvents,
+    ).toBe("auto");
+    const routeButtons = Array.from(
+      host.querySelectorAll<HTMLButtonElement>(
+        '[data-testid="remoteDesktop.connectionRouteControl"] button',
+      ),
+    );
+    expect(routeButtons).toHaveLength(3);
+    act(() => routeButtons[2]!.click());
+    expect(onConnectionRoute).toHaveBeenCalledExactlyOnceWith("relay");
+    renderRoute("relay", false);
+    expect(host.textContent).toContain(
+      "remoteDesktop.connectionRouteRelayUnavailable",
+    );
   });
 
   it("offers viewer sizing only with host support and active control", () => {
@@ -2770,6 +3024,7 @@ describe("remote desktop controls", () => {
       return original(...args);
     });
     await connect();
+    await viewerMessage({ type: "iceConfig", attemptId: "1" });
     await act(async () => vi.advanceTimersByTimeAsync(0));
     fixture.apiFetch.mockClear();
     await act(async () =>
@@ -3678,6 +3933,7 @@ describe("remote desktop controls", () => {
       expect(fixture.playback).not.toHaveBeenCalled();
       await message({ type: terminal });
       expect(changes()).toHaveLength(2);
+      await message({ type: "iceConfig", attemptId: "latest" });
       await message({ type: "offer", sdp: "sdp", attemptId: "latest" });
       expect(
         requests()
@@ -3713,6 +3969,7 @@ describe("remote desktop controls", () => {
           })
         : original(...args),
     );
+    await message({ type: "iceConfig", attemptId: "pending" });
     await message({ type: "offer", sdp: "sdp", attemptId: "pending" });
     await message({ type: "streaming" });
     act(() => button("operations").click());
@@ -4113,9 +4370,13 @@ describe("remote desktop controls", () => {
   });
   // Unit: the real screen loads per-computer policy before connecting and never
   // automatically reopens a protected connection after leaving the foreground.
-  it("sends the default idle policy, saves changes, and locks on background without reopening", async () => {
+  // User decision 2026-12-05 (docs/product-rules/privacy-screen.md): leaving the app is not
+  // someone at the computer leaving its privacy screen. The end asks for protection only
+  // as 「退出后保护电脑」 says (on by default; the host then covers rather than locks).
+  it.each([true, false])("sends the default idle policy, saves changes, and ends on background without reopening (protection %s)", async (protect) => {
     fixture.idleSupported = true;
     fixture.nativeMenus = true;
+    fixture.lockOnExit = protect;
     await connect();
     expect(requests().find((r) => r.op === "start")).toMatchObject({
       idleTimeoutMinutes: 5,
@@ -4139,7 +4400,9 @@ describe("remote desktop controls", () => {
     expect(requests().some((r) => r.lockScreen)).toBe(false);
     await act(async () => fixture.appState?.("background"));
     expect(requests().filter((r) => r.op === "stop")).toEqual([
-      { op: "stop", lease: "lease", lockScreen: true },
+      protect
+        ? { op: "stop", lease: "lease", lockScreen: true }
+        : { op: "stop", lease: "lease" },
     ]);
     await act(async () => fixture.appState?.("active"));
     await act(async () => vi.advanceTimersByTimeAsync(30_000));
@@ -4193,6 +4456,7 @@ describe("remote desktop controls", () => {
   // as a connected viewer; ordinary late-lease cleanup would disable host expiry.
   it("locks a late start reply after protected background exit without reopening", async () => {
     fixture.idleSupported = true;
+    fixture.lockOnExit = true;
     let finish!: (value: unknown) => void;
     const original = fixture.invoke.getMockImplementation()!;
     fixture.invoke.mockImplementation((...args) =>
@@ -4331,6 +4595,19 @@ describe("remote desktop controls", () => {
     expect(requests().some((r) => r.lockScreen)).toBe(false);
     await act(async () => fixture.appState?.("background"));
     expect(requests().some((r) => r.lockScreen)).toBe(false);
+  });
+  it("keeps the security panel and lease while Face ID temporarily interrupts active native PiP viewing", async () => {
+    fixture.nativeMedia = true;
+    fixture.pipEnabled = true;
+    fixture.securityBusy = true;
+    await act(async () => root.render(<RemoteDesktopScreen />));
+    await connect();
+    await nativePresentation("pipCapability", { supported: true });
+    act(() => button("operations").click());
+    await act(async () => fixture.appState?.("inactive"));
+    await act(async () => vi.advanceTimersByTimeAsync(4500));
+    expect(requests().filter((r) => r.op === "presentation" && r.enabled)).toHaveLength(0);
+    expect(requests().filter((r) => r.op === "stop")).toHaveLength(0);
   });
   it.each([true, false])(
     "handles route unmount with lock support %s",
@@ -4544,6 +4821,7 @@ describe("remote desktop controls", () => {
       enabled: true,
     });
     expect(fixture.playback).toHaveBeenLastCalledWith(false);
+    await viewerMessage({ type: "iceConfig", attemptId: "attempt" });
     await act(async () => {
       fixture.message!({
         nativeEvent: {
@@ -4818,12 +5096,78 @@ describe("remote desktop controls", () => {
         .at(-1)?.topInset,
     ).toBe(64);
   });
+  // Unit: remote field taps previously needed the toolbar button. Exercise the real
+  // relay input and keyboard-hide listener; manual toggles never tested reopening.
+  it("opens the phone keyboard only for an editable tap and keeps a dismissed keyboard down", async () => {
+    const original = fixture.invoke.getMockImplementation()!;
+    fixture.invoke.mockImplementation(async (...args) => {
+      const op = args[2][0].op;
+      if (op === "editableClick") return { editable: args[2][0].sequence === 2 };
+      const result = await original(...args);
+      return op === "capabilities" ? { ...result, editableClick: true } : result;
+    });
+    await connect();
+    const panel = () => host.querySelector('[data-testid="remoteDesktop.keyboardPanel"]');
+    const tap = async (sequence: number) => {
+      await act(async () => fixture.message!({ nativeEvent: { data: JSON.stringify({
+        type: "input", epoch: "lease", sequence, fieldTap: true, events: [
+          { kind: "button", button: 0, down: true, x: 0.5, y: 0.5 },
+          { kind: "button", button: 0, down: false, x: 0.5, y: 0.5 },
+        ],
+      }) } }));
+      await act(async () => vi.advanceTimersByTimeAsync(120));
+    };
+    await tap(1);
+    expect(panel()).toBeNull();
+    await tap(2);
+    expect(panel()).not.toBeNull();
+    act(() => fixture.keyboardListeners.keyboardDidShow({ endCoordinates: { screenY: 510, height: 334 } }));
+    act(() => fixture.keyboardListeners.keyboardDidHide({}));
+    await act(async () => vi.advanceTimersByTimeAsync(150));
+    expect(panel()).toBeNull();
+  });
+  it("dismisses the computer keyboard after a downward swipe and releases held keys", async () => {
+    await connect();
+    liveKeyboard.value = 324;
+    act(() => button("keyboard").click());
+    expect(fixture.views["remoteDesktop.keyboardSpacer"].style.height).toBe(324);
+    act(() => fixture.views["remoteDesktop.keyboardMode"].onPress());
+    expect(deckPan.enabled).toHaveBeenLastCalledWith(true);
+    const endDrag = deckPan.onEnd.mock.calls.at(-1)![0];
+    act(() => endDrag({ translationY: 8, velocityY: 100 }));
+    expect(host.querySelector('[data-testid="remoteDesktop.keyboardPanel"]')).not.toBeNull();
+    act(() => endDrag({ translationY: 240, velocityY: 300 }));
+    expect(host.querySelector('[data-testid="remoteDesktop.keyboardPanel"]')).toBeNull();
+    expect(sent()).toContainEqual(expect.objectContaining({ type: "events", events: [{ kind: "release" }] }));
+  });
+  // Unit regression: the previous deck always animated for 140 ms, including
+  // reduced-motion and unknown preferences. Existing swipe coverage only checked
+  // the terminal state. Exercise the screen's drag callbacks and animation port.
+  it.each([false, true, null])("respects reduced motion (%s) for deck settle and cancellation", async (preference) => {
+    motionPreference.value = preference;
+    await connect();
+    act(() => button("keyboard").click());
+    act(() => fixture.views["remoteDesktop.keyboardMode"].onPress());
+    const endDrag = deckPan.onEnd.mock.calls.at(-1)![0];
+    const finalize = deckPan.onFinalize.mock.calls.at(-1)![0];
+    const duration = preference === false ? motionDuration.fast : 0;
+    act(() => endDrag({ translationY: 8, velocityY: 100 }));
+    expect(withTiming).toHaveBeenLastCalledWith(0, expect.objectContaining({ duration }), expect.any(Function));
+    expect(host.querySelector('[data-testid="remoteDesktop.keyboardPanel"]')).not.toBeNull();
+    act(() => finalize({}, false));
+    expect(withTiming).toHaveBeenLastCalledWith(0, expect.objectContaining({ duration }));
+    act(() => endDrag({ translationY: 240, velocityY: 300 }));
+    expect(withTiming).toHaveBeenLastCalledWith(expect.any(Number), expect.objectContaining({ duration }), expect.any(Function));
+    expect(host.querySelector('[data-testid="remoteDesktop.keyboardPanel"]')).toBeNull();
+    expect(sent()).toContainEqual(expect.objectContaining({ type: "events", events: [{ kind: "release" }] }));
+  });
   it("overlays landscape keyboards and includes their measured occlusion", async () => {
+    liveKeyboard.value = 210;
     fixture.size = { width: 844, height: 390 };
     act(() => root.render(<RemoteDesktopScreen />));
     await connect();
     act(() => button("keyboard").click());
-    expect(fixture.views["remoteDesktop.layout"].enabled).toBe(false);
+    expect(fixture.views["remoteDesktop.keyboardSpacer"].style.height).toBe(0);
     const panel = () => fixture.views["remoteDesktop.keyboardPanel"];
     expect(panel().style.flat(Infinity)).toContainEqual(
       expect.objectContaining({ position: "absolute" }),
@@ -4834,7 +5178,7 @@ describe("remote desktop controls", () => {
         endCoordinates: { screenY: 180 },
       }),
     );
-    expect(panel().style.flat(Infinity)).toContainEqual({ bottom: 210 });
+    expect(panel().style.flat(Infinity)).toContainEqual(expect.objectContaining({ transform: [{ translateY: -210 }] }));
     expect(
       sent()
         .filter((m) => m.type === "mouseButtons")
@@ -5076,18 +5420,11 @@ describe("remote desktop controls", () => {
       host.querySelector('[data-testid="remoteDesktop.connectingStatus"]'),
     ).not.toBeNull();
     expect(host.textContent).not.toContain("remoteDesktop.viewOnly");
-    const offer = () =>
-      fixture.message!({
-        nativeEvent: {
-          data: JSON.stringify({
-            type: "offer",
-            epoch: "lease",
-            attemptId: "1",
-            sdp: "offer",
-          }),
-        },
-      });
-    act(offer);
+    const offer = async (attemptId: string) => {
+      await viewerMessage({ type: "iceConfig", attemptId });
+      await viewerMessage({ type: "offer", attemptId, sdp: "offer" });
+    };
+    await offer("1");
     await act(async () => control({ controlling: true }));
     expect(
       host.querySelector('[data-testid="remoteDesktop.connectingStatus"]'),
@@ -5099,7 +5436,7 @@ describe("remote desktop controls", () => {
       attemptId: "1",
       sdp: "valid-answer",
     });
-    act(offer);
+    await offer("2");
     act(() => root.unmount());
     mounted = false;
     await act(async () => answer({ sdp: "late-answer" }));
@@ -5116,21 +5453,12 @@ describe("remote desktop controls", () => {
         ? new Promise((resolve) => answers.push(resolve))
         : original(...args),
     );
-    const offer = (attemptId: string) =>
-      act(() =>
-        fixture.message!({
-          nativeEvent: {
-            data: JSON.stringify({
-              type: "offer",
-              epoch: "lease",
-              attemptId,
-              sdp: "offer",
-            }),
-          },
-        }),
-      );
-    offer("old");
-    offer("new");
+    const offer = async (attemptId: string) => {
+      await viewerMessage({ type: "iceConfig", attemptId });
+      await viewerMessage({ type: "offer", attemptId, sdp: "offer" });
+    };
+    await offer("old");
+    await offer("new");
     expect(
       requests()
         .filter((m) => m.op === "offer")
@@ -5174,6 +5502,7 @@ describe("remote desktop controls", () => {
           nativeEvent: { data: JSON.stringify({ epoch: "lease", ...data }) },
         }),
       );
+    await message({ type: "iceConfig", attemptId: "a" });
     await message({ type: "offer", attemptId: "a", sdp: "offer" });
     await message({
       type: "ice",
@@ -5228,6 +5557,7 @@ describe("remote desktop controls", () => {
             },
           });
         });
+      await message("iceConfig");
       await message("offer");
       await message("streaming");
       const ownership = () =>
@@ -5248,7 +5578,9 @@ describe("remote desktop controls", () => {
       expect(ownership()).toEqual(previousOwnership);
     },
   );
-  it("shows live receive rate, rejects old lease samples, and expires stale metrics", async () => {
+  // Unit, Screen → WebView status bridge (§3.2): a valid interval followed by an
+  // old client message or JPEG fallback must never expose a made-up 0% loss.
+  it("shows receive quality only for current samples and degrades for older native events and JPEG", async () => {
     await connect();
     const message = (data: object) =>
       act(() =>
@@ -5261,6 +5593,8 @@ describe("remote desktop controls", () => {
       transport: "direct",
       bytesPerSecond: 125000,
       latencyMs: 42,
+      decodedFps: 1.4,
+      packetLossPercent: 0.4,
     });
     const badge = () =>
       sent()
@@ -5270,25 +5604,55 @@ describe("remote desktop controls", () => {
     expect(badge()).toContain("125 KB/s");
     expect(badge()).toContain("42 ms");
     expect(badge()).not.toContain("↓");
+    expect(badge()).toContain("1.4 FPS · remoteDesktop.packetLoss 0.4%");
     message({
       type: "network",
       epoch: "old-lease",
       transport: "relay",
       bytesPerSecond: 999000,
+      decodedFps: 60,
     });
     expect(badge()).toContain("remoteDesktop.directConnection");
+    expect(badge()).not.toContain("60 FPS");
+    message({ type: "network", epoch: "lease", transport: "direct", decodedFps: 60, attemptId: "retired" });
+    expect(badge()).toContain("1.4 FPS");
+    message({ type: "network", epoch: "lease", transport: "direct", latencyMs: 42 });
+    expect(badge()).toContain("42 ms");
+    expect(badge()).not.toMatch(/FPS|packetLoss/);
+    message({ type: "network", epoch: "lease", transport: "direct", decodedFps: 0, packetLossPercent: 0 });
+    expect(badge()).toContain("0 FPS · remoteDesktop.packetLoss 0%");
     await act(async () => vi.advanceTimersByTimeAsync(6000));
     expect(badge()).toContain("— KB/s");
     expect(badge()).not.toContain("roundTrip");
+    expect(badge()).not.toMatch(/FPS|packetLoss/);
     message({ type: "fallback", epoch: "lease" });
     message({
       type: "network",
       epoch: "lease",
       transport: "direct",
       bytesPerSecond: 999000,
+      decodedFps: 60,
+      packetLossPercent: 0,
     });
     expect(badge()).toContain("remoteDesktop.connecting");
+    expect(badge()).not.toMatch(/FPS|packetLoss/);
     expect(badge()).not.toContain("999 KB/s");
+  });
+  it("keeps live quality clear of the landscape control rail", async () => {
+    fixture.size = { width: 844, height: 390 };
+    act(() => root.render(<RemoteDesktopScreen />));
+    await connect();
+    const rail = fixture.views["remoteDesktop.toolbarPosition"];
+    act(() => rail.onLayout({ nativeEvent: { layout: { width: 68, height: 390 } } }));
+    const message = (data: object) => act(() => fixture.message!({
+      nativeEvent: { data: JSON.stringify({ epoch: "lease", ...data }) },
+    }));
+    message({ type: "streaming" });
+    message({ type: "network", transport: "direct", decodedFps: 1.4 });
+    expect(sent().findLast((m) => m.type === "networkStatus")).toMatchObject({
+      text: "remoteDesktop.directConnection\n— KB/s\n1.4 FPS",
+      right: 76,
+    });
   });
   it("keeps waiting for a temporarily absent capture source without restarting the lease", async () => {
     const original = fixture.invoke.getMockImplementation()!;
@@ -6415,7 +6779,11 @@ describe("remote desktop controls", () => {
     await leave();
     storage.items.set(key, "thinkpad");
     await enter();
-    swipe(); // ThinkPad -> MacBook.
+    swipe(); // ThinkPad -> Ice Blue.
+    await leave();
+    expect(storage.items.get(key)).toBe("iceblue");
+    await enter();
+    swipe(); // Restored Ice Blue -> MacBook.
     expect(
       host.querySelector('[data-testid="remoteDesktop.macbookBezel"]'),
     ).not.toBeNull();
@@ -7003,6 +7371,34 @@ describe("remote desktop controls", () => {
       type: "events",
       events: [{ kind: "key", code: "KeyA", down: true }],
     });
+    // Unit: the physical face travels with its legend while its hit box stays
+    // fixed (2026-11-07 tactile keyboard request). Previously only opacity changed.
+    const faceStyle = () => Object.assign({}, ...fixture.views["remoteDesktop.keyFace.KeyA"].style.flat(Infinity).filter(Boolean));
+    expect(faceStyle().transform[0].translateY).toBeGreaterThan(0);
+    expect(Object.assign({}, ...fixture.views["remoteDesktop.key.KeyA"].style.flat(Infinity).filter(Boolean))).toEqual(letterStyle);
+    act(() => retroKeys.onTouchEnd({nativeEvent: {identifier: 1}}));
+    expect(faceStyle().transform).toEqual([{translateY: 0}]);
+    expect(sent()).toContainEqual({type: "events", events: [{kind: "key", code: "KeyA", down: false}]});
+
+    // Unit, #11676: a one-shot Shift previously showed the same lamp as a lock.
+    const tapKey = (code: string) =>
+      act(() => fixture.views[`remoteDesktop.key.${code}`].onAccessibilityAction());
+    const shift = host.querySelector('[data-testid="remoteDesktop.key.ShiftLeft"]')!;
+    const lockLamp = () => shift.querySelector('[data-testid="remoteDesktop.keyLock.ShiftLeft"]');
+    tapKey("ShiftLeft");
+    expect(shift.getAttribute("aria-selected")).toBe("true");
+    expect(lockLamp()).toBeNull();
+    tapKey("KeyB");
+    expect(shift.getAttribute("aria-selected")).toBe("false");
+    tapKey("ShiftLeft");
+    tapKey("ShiftLeft");
+    expect(lockLamp()).not.toBeNull();
+    tapKey("KeyB");
+    expect(lockLamp()).not.toBeNull();
+    tapKey("ShiftLeft");
+    expect(lockLamp()).toBeNull();
+    expect(shift.getAttribute("aria-selected")).toBe("false");
+
     const initialFrame = fixture.views["remoteDesktop.media"].style;
     // Unit: a physical skin must fit the host's actual aspect, not the Duo
     // half-screen aspect; switching hardware must not stretch the desktop.
@@ -7033,7 +7429,12 @@ describe("remote desktop controls", () => {
     expect(
       host.querySelector('[data-testid="remoteDesktop.retroKeys"]'),
     ).not.toBeNull();
-    swipe(-100); // ThinkPad → MacBook: same viewer and keyboard input.
+    swipe(-100); // ThinkPad → Ice Blue: retain the live viewport and keyboard.
+    expectHostAspect();
+    act(() => fixture.views["remoteDesktop.retroKeys"].onLayout({nativeEvent: {layout: {width: 600, height: 300}}}));
+    act(() => fixture.views["remoteDesktop.key.KeyZ"].onAccessibilityAction());
+    expect(fixture.keyFeedbackForSkin).toHaveBeenLastCalledWith("iceblue", "KeyZ");
+    swipe(-100); // Ice Blue → MacBook: same viewer and keyboard input.
     // MacBook keeps its own opening regardless of the host aspect. Shorter
     // panels cap the height at the physical fold, and the viewer adds fill.
     expect(
@@ -7063,7 +7464,7 @@ describe("remote desktop controls", () => {
     swipe(100);
     act(() => fixture.views["remoteDesktop.retroKeys"].onLayout({nativeEvent: {layout: {width: 600, height: 300}}}));
     act(() => fixture.views["remoteDesktop.key.KeyZ"].onAccessibilityAction());
-    expect(fixture.keyFeedbackForSkin).toHaveBeenLastCalledWith("thinkpad", "KeyZ");
+    expect(fixture.keyFeedbackForSkin).toHaveBeenLastCalledWith("iceblue", "KeyZ");
     swipe(-100);
     swipe(-100); // MacBook → plain modern controls.
     expect(
@@ -7099,7 +7500,8 @@ describe("remote desktop controls", () => {
     expect(
       host.querySelector('[data-testid="remoteDesktop.retroKeys"]'),
     ).not.toBeNull();
-    swipe(100); // MacBook → ThinkPad.
+    swipe(100); // MacBook → Ice Blue.
+    swipe(100); // Ice Blue → ThinkPad.
     swipe(100); // ThinkPad → PowerBook.
     swipe(100); // PowerBook → Macintosh II restores the same viewport.
     expect(fixture.views["remoteDesktop.media"].style).toEqual(initialFrame);

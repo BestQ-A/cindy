@@ -6,7 +6,7 @@
  *               --relay-id <UUID> --owner-public-key <公钥> --owner-cert <证书 JSON 的 base64url>
  *   relay serve --data <目录> [--host 127.0.0.1] [--port 47820]
  *               [--tls-cert <PEM> --tls-key <PEM>] [--public-url <https://...>] [--trust-proxy]
- *               [--acme-identifier <域名或IP> [--acme-http-port 80] [--acme-directory <URL>]]
+ *               [--acme-identifier <域名或IP> [--acme-http-host <地址>] [--acme-http-port 80] [--acme-directory <URL>]]
  *
  * `--acme-identifier`:自动向 Let's Encrypt 申请并续期证书(http-01 验证走 `--acme-http-port`),
  * 拿到证书后才开始提供 HTTPS;申请失败按退避重试,状态写进数据目录的 status.json。
@@ -21,7 +21,11 @@ import { identifierFor } from './csr';
 import { RelayError } from './errors';
 import type { RelayLogger } from './logger';
 import { readTlsFiles, startRelayServer } from './server';
-import { initializeRelay } from './store';
+import { initializeRelay, RelayStore } from './store';
+import { checkPairedTurn, pairedTurnConfig } from './turn';
+import { networkInterfaces } from 'node:os';
+import { writeFileSync } from 'node:fs';
+import { readFile, readlink } from 'node:fs/promises';
 import { RELAY_VERSION } from './version';
 import { manageNginx } from './nginx';
 import { lookup } from 'node:dns/promises';
@@ -43,7 +47,7 @@ function parsePort(value: string | undefined, fallback: number, name: string): n
 }
 
 /** 自动证书:先在 80 端口提供验证,拿到(或读到)有效证书后返回;之后由调用方定时续期。 */
-async function prepareAcme(flags: Map<string, string>, dataDir: string, host: string) {
+async function prepareAcme(flags: Map<string, string>, dataDir: string) {
   const identifier = identifierFor(required(flags, 'acme-identifier'));
   const manager = new CertificateManager({
     dataDir,
@@ -51,7 +55,16 @@ async function prepareAcme(flags: Map<string, string>, dataDir: string, host: st
     directoryUrl: flags.get('acme-directory'),
     logger: stderrLogger,
   });
-  await startChallengeServer({ host, port: parsePort(flags.get('acme-http-port'), 80, 'acme-http-port'), challenges: manager.challenges });
+  // Keep legacy IPv6 CLI listeners reachable without inheriting a loopback API
+  // address. Explicit deployment/Nginx binds still take precedence.
+  let challengeHost = flags.get('acme-http-host');
+  if (challengeHost === undefined) {
+    const apiHost = flags.get('host') ?? '127.0.0.1';
+    // Node's API listener also resolves hostnames; preserve its selected family.
+    const family = isIP(apiHost) || (apiHost ? (await lookup(apiHost)).family : 4);
+    challengeHost = family === 6 || isIP(identifier.value) === 6 ? '::' : '0.0.0.0';
+  }
+  await startChallengeServer({ host: challengeHost, port: parsePort(flags.get('acme-http-port'), 80, 'acme-http-port'), challenges: manager.challenges });
   let material: TlsMaterial | null = await manager.load();
   if (material && manager.needsRenewal(material)) material = null;
   let failures = 0;
@@ -174,7 +187,15 @@ async function main(): Promise<void> {
     const port = parsePort(flags.get('port'), 47820, 'port');
     const dataDir = required(flags, 'data');
     const host = flags.get('host') ?? '127.0.0.1';
-    const acme = flags.has('acme-identifier') ? await prepareAcme(flags, dataDir, host) : null;
+    const turn = flags.get('paired-turn');
+    let turnUrl: string | undefined;
+    if (turn) {
+      if (!['direct', 'ingress'].includes(turn)) throw new RelayError('BAD_REQUEST', 'invalid paired TURN mode');
+      const published = new URL(required(flags, 'public-url'));
+      if (published.protocol !== 'https:' || published.username || published.password) throw new RelayError('BAD_REQUEST', 'invalid public TURN address');
+      turnUrl = `turns:${published.hostname}:${published.port || 443}?transport=tcp`;
+    }
+    const acme = flags.has('acme-identifier') ? await prepareAcme(flags, dataDir) : null;
     let material = acme?.material ?? null;
     const handle = await startRelayServer({
       dataDir,
@@ -182,6 +203,12 @@ async function main(): Promise<void> {
       port,
       tls: material && !flags.has('tls-at-ingress') ? { cert: material.cert, key: material.key } : certPath && keyPath ? await readTlsFiles(certPath, keyPath) : undefined,
       publicUrl: flags.get('public-url'),
+      turnUrl,
+      turnReady: turn ? async id => {
+        try { return (await readFile('/opt/cindy-relay/paired-turn.ready', 'utf8')).trim() === id; }
+        catch { return false; }
+      } : undefined,
+      turnSocket: turn === 'direct' ? '/run/cindy-relay-turn.sock' : undefined,
       trustProxyHeaders: flags.has('trust-proxy'),
       logger: stderrLogger,
       certificateExpiresAt: () => (material ? new Date(material.notAfter).toISOString() : null),
@@ -212,6 +239,25 @@ async function main(): Promise<void> {
     };
     process.once('SIGINT', shutdown);
     process.once('SIGTERM', shutdown);
+    return;
+  }
+  if (command === 'turn-check-network') {
+    const host = (await readFile('/run/cindy-relay-turn-ingress/host.netns', 'utf8')).trim();
+    const current = await readlink('/proc/self/ns/net');
+    if (!host || current === host || Object.keys(networkInterfaces()).some(name => name !== 'lo')) {
+      throw new Error('TURN_PRIVATE_NETWORK_REQUIRED');
+    }
+    return;
+  }
+  if (command === 'turn-config') {
+    // The installer opens a root-only output file before dropping to the relay
+    // identity. Keep the derived configuration out of the SSH output and logs.
+    const store = await RelayStore.open(required(flags, 'data'), () => {});
+    writeFileSync(3, pairedTurnConfig(store.mediaSigningKey));
+    return;
+  }
+  if (command === 'turn-check') {
+    await checkPairedTurn('/run/cindy-relay-turn.sock');
     return;
   }
   throw new RelayError('BAD_REQUEST', 'usage: relay <init|serve> [options] | relay --version');

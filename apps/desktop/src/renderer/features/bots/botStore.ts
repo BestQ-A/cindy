@@ -81,14 +81,13 @@ export interface BotModelOverride {
 export type { BotHarness, BotModelRoute };
 export { BOT_MODEL_CHAIN_MAX };
 
-function vendorForHarness(
-  harness: BotCapabilities['harness'],
-): 'cc' | 'codex' | 'pi' | 'antigravity' {
-  return harness === 'claude' ? 'cc' : harness;
+function vendorForHarness(harness: BotCapabilities['harness']): 'cc' | 'codex' | 'pi' {
+  return harness === 'claude' ? 'cc' : harness === 'acp' ? 'pi' : harness;
 }
 
 function normalizeBotModel(model: unknown, harness: BotCapabilities['harness']): string {
   if (typeof model === 'string' && model.trim()) return model.trim();
+  if (harness === 'acp') return 'default';
   // 旧记录缺 model 时走与新建同一条口径,不另读 lastByVendor 的种子快照。
   return defaultBotModel(vendorForHarness(harness));
 }
@@ -171,7 +170,7 @@ export interface BotSessionProjection {
   profileVersion?: number;
   runtimeSnapshot?: {
     profileVersion: number;
-    agentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity';
+    agentKind: 'claude-code' | 'codex' | 'pi';
     status: 'prepared' | 'applied' | 'degraded' | 'failed';
     preparedAt: number;
     appliedAt?: number;
@@ -295,7 +294,7 @@ function readGlobalModelOverrides(): Partial<Record<BotModelVendor, BotModelOver
     const value = raw ? (JSON.parse(raw) as unknown) : null;
     if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
     const result: Partial<Record<BotModelVendor, BotModelOverride>> = {};
-    for (const vendor of ['cc', 'codex', 'pi', 'antigravity'] as const) {
+    for (const vendor of ['cc', 'codex', 'pi'] as const) {
       const item = (value as Record<string, unknown>)[vendor];
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
       const record = item as Record<string, unknown>;
@@ -394,24 +393,44 @@ function applyGlobalModelChain(
   emit();
 }
 
+/**
+ * Re-reads and re-projections build fresh rows even when nothing changed. Keep
+ * each unchanged row, and the whole array when every row is kept, by identity:
+ * `useBotProfiles()` subscribers then skip re-rendering for a no-op refresh.
+ */
+function keepUnchangedProfiles(previous: BotProfile[], next: BotProfile[]): BotProfile[] {
+  const previousById = new Map(previous.map((bot) => [bot.id, bot]));
+  let changed = next.length !== previous.length;
+  const merged = next.map((bot, index) => {
+    const old = previousById.get(bot.id);
+    const kept = old && JSON.stringify(old) === JSON.stringify(bot) ? old : bot;
+    if (kept !== previous[index]) changed = true;
+    return kept;
+  });
+  return changed ? merged : previous;
+}
+
 function projectGlobalModelChain(): void {
   if (!globalModelChainCache) return;
   const chain = getEffectiveBotModelChain();
-  const primary = chain[0] ?? { model: '', providerId: null, effort: '', fastMode: false };
-  profiles = profiles.map((bot) =>
+  const primary = chain[0];
+  const scalar = primary
+    ? (({ modelGroup: _group, ...rest }) => rest)(primary)
+    : { model: '', providerId: null, effort: '', fastMode: false };
+  profiles = keepUnchangedProfiles(profiles, profiles.map((bot) =>
     bot.capabilities.modelChainOverride === null
       ? {
           ...bot,
           capabilities: {
             ...bot.capabilities,
-            ...primary,
+            ...scalar,
             modelOverride: null,
             modelChain: chain,
             modelChainOverride: null,
           },
         }
       : bot,
-  );
+  ));
 }
 
 export async function setBotGlobalModelChain(chain: BotModelRoute[]): Promise<void> {
@@ -512,6 +531,8 @@ let profiles: BotProfile[] = [];
 const listeners = new Set<() => void>();
 let hydrated = false;
 let profileListLoaded = false;
+/** Read outcome is separate from the last successful (possibly empty) snapshot. */
+let profileLoadState: 'pending' | 'ready' | 'error' = 'pending';
 let profileOwner = getDataOwnerGeneration();
 let hydrationGeneration = 0;
 const hydrationPromises = new Set<Promise<void>>();
@@ -525,6 +546,7 @@ function ensureProfileOwner(): void {
   profileOwner = getDataOwnerGeneration();
   profiles = [];
   profileListLoaded = false;
+  profileLoadState = 'pending';
   unreadCounts = {};
   globalModelChainCache = null;
   globalModelChainCustomized = null;
@@ -594,7 +616,14 @@ export function normalizeDbProfile(value: unknown): BotProfile | null {
   const followsDefault = rawCapabilities?.modelChainOverride === null || rawCapabilities?.modelOverride === null;
   const resolvedModel = modelOverride ?? (followsDefault
     ? { model: '', providerId: null, effort: '', fastMode: false }
-    : getEffectiveBotModelSettings(vendorForHarness(harness), null));
+    : harness === 'acp'
+      ? {
+          model: typeof rawCapabilities?.model === 'string' && rawCapabilities.model.trim() ? rawCapabilities.model.trim() : 'default',
+          providerId: typeof rawCapabilities?.providerId === 'string' ? rawCapabilities.providerId : null,
+          effort: typeof rawCapabilities?.effort === 'string' ? rawCapabilities.effort : '',
+          fastMode: false,
+        }
+      : getEffectiveBotModelSettings(vendorForHarness(harness), null));
   const modelChain = normalizeBotModelChain(rawCapabilities?.modelChain, followsDefault ? null : {
     harness,
     model: resolvedModel.model || rawCapabilities?.model,
@@ -765,6 +794,11 @@ async function hydrateFromDatabase(): Promise<void> {
   const owner = getDataOwnerGeneration();
   const generation = ++hydrationGeneration;
   const isCurrent = () => isDataOwnerGenerationCurrent(owner) && generation === hydrationGeneration;
+  // Stays a per-refresh 'pending': RemoteBotSessionView's local-recovery hand-off
+  // waits for it as "the roster caught up". keepUnchangedProfiles keeps this
+  // emit from re-rendering useBotProfiles() subscribers.
+  profileLoadState = 'pending';
+  emit();
   try {
     if (typeof api.getModelChainSettings === 'function') {
       try {
@@ -789,9 +823,12 @@ async function hydrateFromDatabase(): Promise<void> {
     const rows = await api.list({ lastReadAtByBotId: getBotLastReadAtMap(), welcomeContext: readCachedBotWelcomeContext(), locale: getEffectiveLocale() });
     if (!isCurrent()) return;
     const dbProfiles = rows.map(normalizeDbProfile).filter((item): item is BotProfile => !!item);
+    const previous = profiles;
     profiles = dbProfiles;
     profileListLoaded = true;
+    profileLoadState = 'ready';
     projectGlobalModelChain();
+    profiles = keepUnchangedProfiles(previous, profiles);
     applyUnreadCounts(rows);
     // Discovery is not an acknowledgement; absent/hidden rows never delete shared reads.
     seedMissingBotReadState(profiles.map((bot) => bot.id));
@@ -800,12 +837,17 @@ async function hydrateFromDatabase(): Promise<void> {
     // DB readiness can race the first renderer render during account/bootstrap.
     // The Bots layout explicitly calls refreshBotProfiles when entered, so do
     // not keep polling a signed-out renderer in the background.
-    if (isCurrent()) { hydrated = false; profileListLoaded = true; emit(); }
+    if (isCurrent()) {
+      hydrated = false;
+      profileLoadState = 'error';
+      // Keep the last successful snapshot; a failed first read proves no emptiness.
+      emit();
+    }
   }
 }
 
-trackHydration();
-
+// Do not read at module import: auth can precede LocalDbGate. AppWindowSync
+// mounts useBotUnreadSync after readiness; other consumers explicitly ensure.
 export function refreshBotProfiles(): void {
   ensureProfileOwner();
   emit();
@@ -820,9 +862,9 @@ export function refreshBotProfiles(): void {
 }
 
 /**
- * Wait for the current owner's profiles outside the Bots views. The module-level
- * hydration can run before sign-in, and an owner change clears the projection
- * without reloading it; `refresh` also re-reads a projection that is already loaded.
+ * Wait for the current owner's profiles outside the Bots views. An owner change
+ * clears the projection without reloading it; `refresh` also re-reads a projection
+ * that is already loaded.
  */
 export async function ensureBotProfilesLoaded(refresh = false): Promise<BotProfile[]> {
   ensureProfileOwner();
@@ -871,6 +913,15 @@ export async function runBotLifecycleAction(
     }
   }
   return result;
+}
+
+/** Subscribe independently: a failed read need not replace the profile array. */
+export function useBotProfilesLoadState(): typeof profileLoadState {
+  const snapshot = () => {
+    ensureProfileOwner();
+    return profileLoadState;
+  };
+  return useSyncExternalStore(subscribeBotProfiles, snapshot, snapshot);
 }
 
 export function hasLoadedBotProfiles(): boolean {
@@ -926,7 +977,7 @@ export function addBotProfile(input: CreateBotProfileInput): BotProfile {
         }),
   };
   const bot: BotProfile = {
-    id: `bot_${now}_${Math.random().toString(36).slice(2, 8)}`,
+    id: `bot_${now}_${crypto.randomUUID()}`,
     templateId: input.templateId,
     name: input.name.trim() || 'New Bot',
     description: input.description.trim(),

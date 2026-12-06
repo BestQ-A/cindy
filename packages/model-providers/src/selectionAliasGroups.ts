@@ -71,7 +71,7 @@ function comparisonWindow(model: CatalogModel): number {
     ? 1_000_000 : model.contextWindow;
 }
 
-const AGENTS: readonly AgentKind[] = ['claude-code', 'codex', 'pi', 'antigravity'];
+const AGENTS: readonly AgentKind[] = ['claude-code', 'codex', 'pi'];
 
 function normalizedUrl(value: string): string | undefined {
   try {
@@ -131,7 +131,8 @@ function compatibleModels(models: readonly CatalogModel[]): boolean {
     const { id, name, description, group, sortOrder, icon, discoveredMetadata,
       userModelConfig, ...facts } = model;
     const explicit = userModelConfig && Object.fromEntries(Object.entries(userModelConfig)
-      .filter(([key]) => !['id', 'name', 'discoveredMetadata', 'discoveredCost'].includes(key)));
+      // listedUpstream is refresh bookkeeping (#11298), not a user setting.
+      .filter(([key]) => !['id', 'name', 'discoveredMetadata', 'discoveredCost', 'listedUpstream', 'missingUpstream'].includes(key)));
     // A removed obsolete quote is missing metadata, not evidence of another tariff. Compare
     // it with the already-present verified reference band; never rewrite runtime costs.
     const comparedCost = model.cost ?? (model.selectionAliasKey === 'deepseek-flash' &&
@@ -211,7 +212,7 @@ export function selectionAliasGroups(options: {
       for (const model of models) presentIds.add(model.id);
     }
     const engineAvailable = engines.every(({ engine }) => engine === undefined ||
-      (['cc', 'codex', 'pi', 'antigravity'] as const).some((candidate) => candidate === engine &&
+      (['cc', 'codex', 'pi'] as const).some((candidate) => candidate === engine &&
         (members[candidate === 'cc' ? 'claude-code' : candidate]?.length ?? 0) > 0));
     if (compatible && presentIds.size > 1 && !conflictingPreferences(engines) && engineAvailable) {
       groups.push({ providerId: provider.id, keyModelId: proof.preferredModelId, members });
@@ -327,7 +328,7 @@ export function markedSelectionAliasGroups(
       models.forEach((model) => ids.add(model.id));
     }
     const engineAvailable = allPrefs.every(({ engine }) => engine === undefined ||
-      (['cc', 'codex', 'pi', 'antigravity'] as const).some((candidate) => candidate === engine &&
+      (['cc', 'codex', 'pi'] as const).some((candidate) => candidate === engine &&
         (members[candidate === 'cc' ? 'claude-code' : candidate]?.length ?? 0) > 0));
     if (compatible && ids.has(key) && ids.size > 1 && !conflictingPreferences(allPrefs) && engineAvailable) {
       result.push({ providerId: provider.id, keyModelId: key, members });

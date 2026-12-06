@@ -1,3 +1,4 @@
+import type { SessionModelChoiceCommit } from '../localDb/sessionModelChoice.js';
 /**
  * Applying a task's runtime selection (model, provider, effort, fast mode, thinking): the desktop's
  * `handleSetModel`, moved verbatim out of register.ts so the Node Host runs the same steps.
@@ -16,15 +17,18 @@
  * assigned once in register.ts, at the top level of registerMakerIpc before the set-model handler is
  * registered, and never reassigned (a guard test keeps that so), so a call sees the same values.
  */
-import type { AgentKind, Maker } from '@cindy/maker-core';
+import { acpHarnessKeyFromProviderId, acpHostProviderIdFromProviderId, type AgentKind, type Maker, type Session, type SessionMeta } from '@cindy/maker-core';
 import { throwIpcError } from '../utils/ipcValidate.js';
 import { sessions } from '../localDb/schema.js';
-import { isDeviceLinkInvoke, deviceLinkInvokeControllerSupports } from '../device-link/invoke-context.js';
+import { isDeviceLinkInvoke, readDeviceLinkModelSelectionOrigin, deviceLinkInvokeControllerSupports } from '../device-link/invoke-context.js';
 import { normalizeSessionProviderId, getSessionProvider, hasSessionProvider, setSessionProvider, hydrateSessionProvider, clearSessionProvider } from '../maker-host/session-provider-store.js';
 import { dbToMakerAgentKind } from '../../shared/agentKindConversion.js';
+import { parseScheduledModelBaseline } from '../../shared/scheduledModelBaseline.js';
+import { PLUGIN_ENGINE_DEFAULT_MODEL, isPluginEngineEffort } from '../../shared/pluginEngines.js';
 import { getSessionFastMode, getSessionEffort, setSessionEffort, setSessionFastMode } from '../maker-host/session-effort-store.js';
+import { customProviderExists } from '../maker-host/custom-provider-store.js';
 import { getActiveCatalog } from '../maker-host/active-catalog.js';
-import { sessionRuntimeControlOwnerEpochMatches, acceptSessionRuntimeMutation, getSessionRuntimeControlSnapshot, captureSessionRuntimeControlOwnerEpoch, resolveSessionRuntimeRefreshEffort, resolveSessionRuntimeAxes, deferSessionRuntimeAxisMutation, recordRecoveredSessionRuntimeMutation, recordRecoveredSessionRuntimeAxisMutation, recordUserSessionRuntimeMutation, settlePendingSessionRuntimeMutation, acceptSessionRuntimeAxisMutation } from './sessionRuntimeControl.js';
+import { sessionRuntimeControlOwnerEpochMatches, acceptSessionRuntimeMutation, getSessionRuntimeControlSnapshot, captureSessionRuntimeControlOwnerEpoch, resolveSessionRuntimeRefreshEffort, resolveSessionRuntimeAxes, deferSessionRuntimeAxisMutation, recordRecoveredSessionRuntimeMutation, recordRecoveredSessionRuntimeAxisMutation, recordUserSessionRuntimeMutation, settlePendingSessionRuntimeMutation, acceptSessionRuntimeAxisMutation, recordSessionRuntimeRouteChange } from './sessionRuntimeControl.js';
 import { withRehydrateCloseSuppressed } from '../maker-host/rehydrateCloseSuppression.js';
 import { eq } from 'drizzle-orm';
 import { buildDeferredRuntimeSelectionProfile, shouldSkipColdPiWindowRehydration, planUserRuntimeModelSwitch } from '../../shared/runtimeModelSwitchGate.js';
@@ -41,25 +45,33 @@ import { readSshCodexModelList, assertSshCodexModel } from '../remote-ssh/codex-
 import { projectPendingAgentSwitchIntent } from './sessionAgentSwitchHandler.js';
 import { closeRejectedRuntimeAndRestoreControlStores, applyRuntimeSetModelChange } from './runtimeSetModel.js';
 import { getSessionLastLiveUsage } from './sessionLastLiveUsage.js';
-import { logColdPiRehydrationFailure, reportColdPiRehydrationFailure, ColdPiRehydrationError } from './coldPiRehydrationFailure.js';
+import { describeMissingColdPiConnection, logColdPiRehydrationFailure, reportColdPiRehydrationFailure, ColdPiRehydrationError } from './coldPiRehydrationFailure.js';
 import { classifyColdPiRehydrationOutcome } from './coldPiRehydration.js';
 import { resolveVerifiedContextWindow } from '../maker-host/catalog-to-descriptors.js';
-import { resolveModelSwitchWindows, resolveModelSwitchContextTokens } from './modelSwitchGateInput.js';
+import { resolveModelSwitchWindows, resolveModelSwitchContextTokens, describeModelWindowGateFailure } from './modelSwitchGateInput.js';
 import { codexThreadTransferSourcePredicate, relinkCodexProviderThread, commitCodexThreadTransfer } from './codexProviderThreadRelink.js';
 import { CredentialModeSwitchBusyError } from '../maker-host/codex-credential-switch.js';
 import { withSendToSessionLock } from './sendToSessionLock.js';
 import type { ModelWindowSwitchPreparationResult } from './contextOverflowRollover.js';
 import type { createContextOverflowRollover } from './contextOverflowRollover.js';
-import type { SessionRuntimeAxisPatch, SessionRuntimeMutationSource, SessionRuntimeProfile } from './sessionRuntimeControl.js';
+import type { FallbackRouteProfile, SessionRuntimeAxisPatch, SessionRuntimeMutationSource, SessionRuntimeProfile, SessionRuntimeRouteChangeActor, SessionRuntimeRouteChangeAttribution } from './sessionRuntimeControl.js';
 import type { MakerSessionAgentSwitchHandlerDeps, PendingAgentSwitchRegistry } from './sessionAgentSwitchHandler.js';
 import type { createSharedTaskSettingGuard } from './sharedTaskSetting.js';
-import type { PendingCredentialSwitchService } from './pendingCredentialSwitch.js';
+import {
+  projectDeferredCredentialSwitchIntent,
+  type PendingCredentialSwitch,
+  type PendingCredentialSwitchService,
+  type PendingCredentialSwitchTarget,
+} from './pendingCredentialSwitch.js';
 import type { AgentInputCoordinator } from './agent-input-coordinator.desktop.js';
 import type { IpcErrorCode } from '../../shared/ipc-errors.js';
 import type { Logger } from '../logger.js';
 import type { createColdPiRehydrationForWindowVerification } from './coldPiRehydration.js';
 import type { createBotModelRouteReconciler } from './botModelRouteReconciler.js';
-import type { ScheduledModelSelection } from './scheduledModelSelection.js';
+import { markModelGroupSessionTaskEffort, unbindModelGroupSession } from '../model-groups/sessionBindings.js';
+import { applyScheduledBaselineSelection } from './scheduledBaselineSelection.js';
+import type { ReadUsableAgentDeviceProviders } from './sessionRuntimeAxisSettings.js';
+import type { ScheduledModelPreferencePatch } from './scheduledModelSelection.js';
 
 /** Moved from register.ts (registerMakerIpc). */
 export type InternalRuntimeSelectionOptions = {
@@ -70,12 +82,20 @@ export type InternalRuntimeSelectionOptions = {
   /** 系统配置对齐(IM 渠道默认跟随 / 伙伴模型对齐)登记: 落地时不打「脱离跟随」标记。 */
   configStaged?: boolean;
   assertSelectionCurrent?: () => void;
+  assertScheduledModelCurrent?: () => void;
   beforeMutation?: () => Promise<void>;
   /** Internal calls from the send / switch transaction already own the route lock. */
   sessionLockHeld?: boolean;
+  /** Stage against the stored route instead of editing the projected scheduled baseline. */
+  useStoredRoute?: boolean;
   applyingUserSelectionOnSend?: boolean;
+  modelChoiceCommit?: SessionModelChoiceCommit;
+  deviceLinkModelSelectionOrigin?: 'owner' | 'scoped';
+  nextInputChars?: number;
   /** Reassess the current Pi route after its catalog descriptor or budget changed. */
   refreshPiConfiguration?: boolean;
+  /** Trusted scheduler call: a saved model choice already accepted the smaller-window handoff. */
+  applyingUnattendedSelection?: boolean;
   /** The pending service owns removal and queue release after this apply commits. */
   applyingPiCredentialPending?: boolean;
   /** Renderer may have staged the target in DB while the old Pi runtime went cold. */
@@ -83,15 +103,23 @@ export type InternalRuntimeSelectionOptions = {
   expectedGeneration?: number;
   deferWhileRunning?: boolean;
   applyingPendingGeneration?: number;
-  previousProfile?: SessionRuntimeProfile;
+  previousProfile?: FallbackRouteProfile;
   /** Effective profile observed by the Agent CAS read; axis-only patches use it as the live base. */
   effectiveProfile?: SessionRuntimeProfile;
+  credentialSelectionAxes?: { effort: boolean; fastMode: boolean };
   effortExplicit?: boolean;
   fastExplicit?: boolean;
   /** False only for Agent axis-only patches; model/provider routing stays untouched. */
   routeExplicit?: boolean;
   /** A send-time ID rename must persist even without a user picker transaction. */
   persistRenamedSessionModel?: boolean;
+  /** 智能路由预检/故障恢复切源时要求强制落库，确保 DB、effective 与绑定三者一致。 */
+  persistRoute?: boolean;
+  /** 本次用户切换属于智能路由选路发起，保留/随后覆盖绑定而不主动解绑。 */
+  preserveModelGroupBinding?: boolean;
+  modelGroupPickedKey?: string;
+  /** 仅限内部：本次路由切换的归因（发起方与原因码）。 */
+  routeChangeAttribution?: SessionRuntimeRouteChangeAttribution;
 };
 /** The type of register.ts `applySessionRuntimeSelection` (moved from its declaration). */
 export type ApplySessionRuntimeSelection = (
@@ -110,13 +138,19 @@ export type ApplySessionRuntimeSelection = (
   deferred: boolean;
   superseded: boolean;
   generation?: number;
+  persistedRoute?: true;
   effectiveProviderId?: string | null;
   effectiveModelId?: string;
   contextWindowConfirmationRequired?: number;
   contextTokensForConfirmation?: number;
 }>;
 
-/** What the body used from register.ts and from modules that load Electron (see the header). */
+/**
+ * What the body used from register.ts and from modules that load Electron (see the header). An object
+ * port is typed as the members the body calls (the provider service's listProviders, the input
+ * coordinator's refreshQueuedRoute, the bot route reconciler's acceptTaskChoice), so a binding that
+ * lacks one does not compile.
+ */
 export interface SessionRuntimeSelectionPorts {
   maker: Maker;
   agentSwitchPending: PendingAgentSwitchRegistry;
@@ -125,11 +159,13 @@ export interface SessionRuntimeSelectionPorts {
   canApplyAutomaticRuntimeSelection: (sessionId: string, expectedGeneration?: number) => boolean;
   applyAgentDeviceRuntimeSelection: (input: AgentDeviceRuntimeSelectionInput) => ReturnType<ApplySessionRuntimeSelection>;
   assertModelRouteUsable: (agent: AgentKind, model: string, providerId: string | null, remoteHostId?: string | null, unavailableCode?: 'MODEL_SELECTION_UNAVAILABLE') => Promise<string | undefined>;
+  readUsableAgentDeviceProviders?: ReadUsableAgentDeviceProviders;
   agentSwitchDeps: MakerSessionAgentSwitchHandlerDeps;
   resolvePendingRuntimeAxisPatch: (sessionId: string, patch: SessionRuntimeAxisPatch) => Promise<SessionRuntimeAxisPatch>;
   rehydrateColdPiRuntimeForWindowVerification: ReturnType<typeof createColdPiRehydrationForWindowVerification>;
-  updateScheduledPreference: (sessionId: string, patch: { effort?: ScheduledModelSelection['effort']; fastMode?: ScheduledModelSelection['fastMode'] } | null, expectedBaseline?: string | null) => Promise<unknown>;
-  reconcileBotModelRoute: ReturnType<typeof createBotModelRouteReconciler>;
+  updateScheduledPreference: (sessionId: string, patch: ScheduledModelPreferencePatch | null, expectedBaseline?: string | null) => Promise<unknown>;
+  updateRouteEffort?: (sessionId: string, effort: string, assertCurrent: () => void) => Promise<boolean>;
+  reconcileBotModelRoute: Pick<ReturnType<typeof createBotModelRouteReconciler>, 'acceptTaskChoice'>;
   log: Logger;
   localModelWindowSwitchErrorCode: (code: IpcErrorCode) => IpcErrorCode;
   wakeSessionInputAfterCredentialSwitch: (sessionId: string) => void;
@@ -137,15 +173,15 @@ export interface SessionRuntimeSelectionPorts {
   clearPendingCredentialSwitchForSession: (sessionId: string, opts?: { wake?: boolean }) => void;
   isSessionInTurn: (sessionId: string) => boolean;
   contextOverflowRolloverHolder: ReturnType<typeof createContextOverflowRollover> | null;
-  getPendingCredentialSwitchTarget: (sessionId: string) => { model: string; providerId: string | null; forceSessionRebuild?: boolean; selectionSource?: 'agent' } | undefined;
+  getPendingCredentialSwitchTarget: (sessionId: string) => PendingCredentialSwitchTarget | undefined;
   captureSharedTaskSettingGuard: (sessionId: string) => ReturnType<typeof createSharedTaskSettingGuard>;
-  registerPendingCredentialSwitchForSession: (sessionId: string, target: { model: string; providerId: string | null; forceSessionRebuild?: boolean; selectionSource?: 'agent' }) => Promise<void>;
-  agentInputCoordinatorHolder: AgentInputCoordinator | null;
+  registerPendingCredentialSwitchForSession: (sessionId: string, target: PendingCredentialSwitchTarget) => Promise<void>;
+  agentInputCoordinatorHolder: Pick<AgentInputCoordinator, 'refreshQueuedRoute'> | null;
   getSessionDbAgentKind: typeof import('../messagePersistBroadcaster.desktop.js').getSessionDbAgentKind;
   broadcastSessionPatched: typeof import('../localDb/ipc/sessions.js').broadcastSessionPatched;
   persistSessionFields: typeof import('../localDb/ipc/sessions.js').persistSessionFields;
   markRemoteSettingPersistedInsideHandler: typeof import('../device-link/dispatch.desktop.js').markRemoteSettingPersistedInsideHandler;
-  getDesktopProviderService: typeof import('../maker-host/createDesktopProviderService.js').getDesktopProviderService;
+  getDesktopProviderService: () => Pick<ReturnType<typeof import('../maker-host/createDesktopProviderService.js').getDesktopProviderService>, 'listProviders'>;
   resolveConfiguredContextWindow: typeof import('../maker-host/model-context-settings.js').resolveConfiguredContextWindow;
   readStoredSessionContextWindowBudget: typeof import('../maker-host/model-context-settings.js').readStoredSessionContextWindowBudget;
   listSshCodexProviders: typeof import('../maker-host/index.js').listSshCodexProviders;
@@ -158,22 +194,33 @@ export interface AgentDeviceRuntimeSelectionInput {
   sessionId: string;
   model: string;
   providerId: unknown;
-  atomicSelection: { effort: SessionRuntimeProfile['effort']; fastMode: boolean | 'ultrafast' } | undefined;
+  atomicSelection: { effort: SessionRuntimeProfile['effort']; fastMode: boolean | 'ultrafast'; thinking?: boolean } | undefined;
   /** 渲染端按那台的目录确认过的目标上下文窗口(换到更小窗口的模型时)。 */
   confirmedContextWindow?: number;
   internalOptions: InternalRuntimeSelectionOptions;
   runtimeStatus: {
+    source: string | null;
     orcaRole: string | null;
     agentKind: string;
     providerId: string | null;
     effort: string | null;
     fastMode: boolean | 'ultrafast';
     agentDeviceId: string | null;
+    model: string | null;
+    sdkSessionId: string | null;
+    scheduledModelBaseline?: string | null;
   };
   assertRuntimeOwnerCurrent(): void;
   assertSharedTaskCurrent: { admit(): void };
+  applyModelChoicePermission?(): Promise<void>;
   supersededByOwnerBoundary(): boolean;
 }
+
+/** Maker as seen after checking the persisted route and the current handle inside the route lock. */
+type BuiltinSessionsMaker = {
+  getSession(sessionId: string): (Session & { agentKind: AgentKind }) | undefined;
+  getSessionMeta(sessionId: string): Promise<(SessionMeta & { agentKind: AgentKind }) | null>;
+} & Maker;
 
 export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPorts) {
   const handleSetModel = async (
@@ -185,17 +232,19 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
     internalOptions: InternalRuntimeSelectionOptions,
   ): ReturnType<ApplySessionRuntimeSelection> => {
     const {
-      maker,
+      maker: makerPort,
       agentSwitchPending,
       broadcastSessionRuntimeProjection,
       assertReviewSettingsUnlocked,
       canApplyAutomaticRuntimeSelection,
       applyAgentDeviceRuntimeSelection,
       assertModelRouteUsable,
+      readUsableAgentDeviceProviders,
       agentSwitchDeps,
       resolvePendingRuntimeAxisPatch,
       rehydrateColdPiRuntimeForWindowVerification,
       updateScheduledPreference,
+      updateRouteEffort,
       reconcileBotModelRoute,
       log,
       localModelWindowSwitchErrorCode,
@@ -221,6 +270,11 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
     } = bindPorts();
     if (typeof sessionId !== 'string' || typeof model !== 'string') {
       throwIpcError('INVALID_PARAMS', 'sessionId + model required');
+    }
+    if (agentSwitchPending.restore) {
+      const owner = captureSessionRuntimeControlOwnerEpoch();
+      await agentSwitchPending.restore(sessionId);
+      if (!sessionRuntimeControlOwnerEpochMatches(owner)) return { deferred: false, superseded: true };
     }
     const requestedModelId = model;
     const normalizedWireArgs =
@@ -285,7 +339,11 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
       );
     }
     let atomicSelection = selection as
-      { effort: SessionRuntimeProfile['effort']; fastMode: boolean | 'ultrafast'; thinking?: boolean } | undefined;
+      { effort: SessionRuntimeProfile['effort']; fastMode: boolean | 'ultrafast'; thinking?: boolean; taskChoice?: true } | undefined;
+    const credentialSelectionAxes = internalOptions.credentialSelectionAxes ?? {
+      effort: atomicSelection !== undefined && internalOptions.configStaged !== true,
+      fastMode: atomicSelection !== undefined && internalOptions.configStaged !== true,
+    };
     const runtimeOwnerEpoch = captureSessionRuntimeControlOwnerEpoch();
     const assertSharedTaskCurrent = internalOptions.pendingSelectionAccess ?? captureSharedTaskSettingGuard(sessionId);
     const assertRuntimeOwnerCurrent = (): void => {
@@ -321,6 +379,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
       const [runtimeStatus] = await getDbClient()
         .drizzle.select({
           status: sessions.status,
+          source: sessions.source,
           orcaRole: sessions.orcaRole,
           orcaRemoteLead: sessions.orcaRemoteLead,
           agentKind: sessions.agentKind,
@@ -335,6 +394,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           workingDir: sessions.workingDir,
           contextTokens: sessions.contextTokens,
           contextWindow: sessions.contextWindow,
+          scheduledModelBaseline: sessions.scheduledModelBaseline,
         })
         .from(sessions)
         .where(eq(sessions.id, sessionId))
@@ -368,10 +428,204 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
       ) {
         return { deferred: false, superseded: true };
       }
+      const live = makerPort.getSession(sessionId);
+      const parsedScheduledBaseline = parseScheduledModelBaseline(runtimeStatus.scheduledModelBaseline);
+      const activeScheduledBaseline =
+        internalOptions.source === 'user'
+        && !internalOptions.applyingUserSelectionOnSend
+        && !internalOptions.configStaged
+        && !internalOptions.useStoredRoute
+        && !internalOptions.modelChoiceCommit
+        && parsedScheduledBaseline
+        && !parsedScheduledBaseline.pendingBotProfileVersion
+          ? parsedScheduledBaseline
+          : null;
+      if (activeScheduledBaseline) {
+        return applyScheduledBaselineSelection({
+          sessionId,
+          model,
+          providerId,
+          atomicSelection,
+          routeExplicit,
+          remoteHostId: runtimeStatus.remoteHostId,
+          currentAgentDeviceId: runtimeStatus.agentDeviceId,
+          rawScheduledModelBaseline: runtimeStatus.scheduledModelBaseline,
+          baseline: activeScheduledBaseline,
+          internalOptions,
+          ports: {
+            agentSwitchPending,
+            agentSwitchDeps,
+            assertModelRouteUsable,
+            readUsableAgentDeviceProviders,
+            updateScheduledPreference,
+            reconcileBotModelRoute,
+            broadcastSessionPatched,
+            broadcastSessionRuntimeProjection,
+            markRemoteSettingPersistedInsideHandler,
+            getDesktopProviderService,
+            listSshCodexProviders,
+            log,
+          },
+          assertRuntimeOwnerCurrent,
+          assertSharedTaskCurrent,
+          supersededByOwnerBoundary,
+        });
+      }
+      const applyModelChoicePermission = async () => {
+        const permissionMode = internalOptions.modelChoiceCommit?.permissionMode;
+        const currentLive = permissionMode ? makerPort.getSession(sessionId) : undefined;
+        if (!currentLive || !permissionMode || currentLive.stablePermissionModeState?.mode === permissionMode) return;
+        assertRuntimeOwnerCurrent();
+        assertSharedTaskCurrent.admit();
+        await currentLive.setPermissionMode(permissionMode);
+        assertRuntimeOwnerCurrent();
+        assertSharedTaskCurrent.admit();
+      };
+      if (runtimeStatus.agentKind === 'acp') {
+        if ((internalOptions.source !== 'user' && internalOptions.source !== 'fallback') || (live && live.agentKind !== 'acp')) {
+          return { deferred: false, superseded: true };
+        }
+        if (!runtimeStatus.providerId || !acpHarnessKeyFromProviderId(runtimeStatus.providerId)
+          || (providerId != null && providerId !== runtimeStatus.providerId)) {
+          throwIpcError('PRECONDITION_FAILED', 'a plugin engine task cannot switch to another engine or model source');
+        }
+        // 引擎在自己的另一台电脑上(第三期)：这台不必装这个插件，没有本机的引擎列表可核对。可选的模型与思考深度
+        // 来自那台握手给出的选项，是否仍然开放、取值认不认识都由那台在 setModel 时裁决，被拒就原样报错。
+        const engineElsewhere = !!runtimeStatus.agentDeviceId && !runtimeStatus.remoteHostId;
+        if (!engineElsewhere && !agentSwitchDeps.admitPluginEngineTarget) {
+          throwIpcError('UNSUPPORTED_CAPABILITY', 'plugin engines are not available here');
+        }
+        if (atomicSelection && atomicSelection.fastMode !== false) {
+          throwIpcError('INVALID_PARAMS', 'Fast is unavailable for plugin engines');
+        }
+        // Keep the same owner, write authorization and send lock across the ACP round trip.
+        if (internalOptions.beforeMutation) await internalOptions.beforeMutation();
+        assertRuntimeOwnerCurrent();
+        assertSharedTaskCurrent.admit();
+        const target = engineElsewhere
+          ? {
+              model: model.trim() ? model : PLUGIN_ENGINE_DEFAULT_MODEL,
+              effort: isPluginEngineEffort(atomicSelection?.effort) ? atomicSelection.effort : '',
+            }
+          : agentSwitchDeps.admitPluginEngineTarget!({
+              providerId: runtimeStatus.providerId,
+              model,
+              effort: atomicSelection?.effort,
+            });
+        const effort = isPluginEngineEffort(target.effort) ? target.effort : undefined;
+        const sameAcpModelOnly = atomicSelection?.taskChoice === true && target.model === runtimeStatus.model
+          && (providerId == null || providerId === runtimeStatus.providerId);
+        const userSelection = internalOptions.source === 'user' && internalOptions.configStaged !== true;
+        if (userSelection && sameAcpModelOnly && effort && await updateRouteEffort?.(sessionId, effort, () => {
+          assertRuntimeOwnerCurrent();
+          assertSharedTaskCurrent.admit();
+        })) {
+          const response = { deferred: true, superseded: false };
+          if (isDeviceLinkInvoke()) markRemoteSettingPersistedInsideHandler(response);
+          await broadcastSessionRuntimeProjection(sessionId);
+          return response;
+        }
+        const hostRoutedAcpModelChanged =
+          Boolean(acpHostProviderIdFromProviderId(runtimeStatus.providerId))
+          && target.model !== runtimeStatus.model;
+        if (live && runtimeStatus.status === 'active' && !hostRoutedAcpModelChanged) {
+          await live.setModel(target.model, effort ? { effort } : undefined);
+          assertRuntimeOwnerCurrent();
+          assertSharedTaskCurrent.admit();
+        }
+        try {
+          if (!hostRoutedAcpModelChanged) {
+            await applyModelChoicePermission();
+          }
+          await persistSessionFields(sessionId, { model: target.model, effort: effort ?? '' }, {
+            allowEmptyEffort: true, modelChoiceCommit: internalOptions.modelChoiceCommit,
+          });
+          if (hostRoutedAcpModelChanged && live) {
+            // Host-routed ACP sessions bind a single-session loopback proxy pinned to the
+            // startup model/endpoint; close the live session so the next turn rehydrates
+            // with a fresh proxy bound to the newly selected model and route.
+            await withRehydrateCloseSuppressed(sessionId, () => makerPort.closeSessionIfCurrent(live, 'runtime-refresh'));
+          }
+        } catch (error) {
+          if (internalOptions.modelChoiceCommit && live) {
+            await withRehydrateCloseSuppressed(sessionId, () => makerPort.closeSessionIfCurrent(live, 'runtime-refresh'));
+          }
+          throw error;
+        }
+        if (userSelection) {
+          await updateScheduledPreference(sessionId, null);
+          await reconcileBotModelRoute.acceptTaskChoice(sessionId);
+          if (sameAcpModelOnly) {
+            if (effort) markModelGroupSessionTaskEffort(sessionId, effort);
+          } else if (!internalOptions.preserveModelGroupBinding) {
+            unbindModelGroupSession(sessionId);
+            if (await agentSwitchPending.clearDeferredRoute?.(sessionId)) {
+              await broadcastSessionRuntimeProjection(sessionId).catch((error) => {
+                log.debug('acp runtime projection broadcast failed', {
+                  sessionId,
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              });
+            }
+          }
+        }
+        assertRuntimeOwnerCurrent();
+        const generation = internalOptions.source === 'fallback'
+          ? acceptSessionRuntimeMutation({
+              sessionId, source: 'fallback', deferred: false, previousProfile: internalOptions.previousProfile,
+              profile: { agentKind: 'acp', agentDeviceId: runtimeStatus.agentDeviceId, providerId: runtimeStatus.providerId,
+                model: target.model, effort: effort ?? null, fastMode: false },
+            })
+          : recordUserSessionRuntimeMutation(sessionId);
+        recordSessionRuntimeRouteChange(sessionId, {
+          by:
+            internalOptions.routeChangeAttribution?.by ??
+            (internalOptions.source === 'fallback'
+              ? 'fallback'
+              : internalOptions.runtimeSource === 'agent'
+                ? 'agent'
+                : internalOptions.configStaged
+                  ? 'config-sync'
+                  : 'user'),
+          reason:
+            internalOptions.routeChangeAttribution?.reason ??
+            (internalOptions.source === 'fallback'
+              ? 'fallback'
+              : internalOptions.configStaged
+                ? 'config-sync'
+                : 'explicit'),
+          from: {
+            agentKind: 'acp',
+            model: runtimeStatus.model,
+            providerId: runtimeStatus.providerId,
+            agentDeviceId: runtimeStatus.agentDeviceId ?? null,
+          },
+          to: {
+            agentKind: 'acp',
+            model: target.model,
+            providerId: runtimeStatus.providerId,
+            agentDeviceId: runtimeStatus.agentDeviceId ?? null,
+          },
+        });
+        const response = {
+          deferred: false,
+          superseded: false,
+          generation,
+          persistedRoute: true as const,
+          effectiveModelId: target.model,
+          effectiveProviderId: runtimeStatus.providerId,
+        };
+        if (internalOptions.modelChoiceCommit) await broadcastSessionRuntimeProjection(sessionId);
+        if (isDeviceLinkInvoke()) markRemoteSettingPersistedInsideHandler(response);
+        return response;
+      }
+      if (live?.agentKind === 'acp') return { deferred: false, superseded: true };
+      const maker = makerPort as BuiltinSessionsMaker;
       if (runtimeStatus.agentDeviceId && !runtimeStatus.remoteHostId) {
         return applyAgentDeviceRuntimeSelection({
           sessionId, model, providerId, atomicSelection, internalOptions, runtimeStatus,
           assertRuntimeOwnerCurrent, assertSharedTaskCurrent, supersededByOwnerBoundary,
+          ...(internalOptions.modelChoiceCommit ? { applyModelChoicePermission } : {}),
           ...(typeof confirmedContextWindow === 'number' ? { confirmedContextWindow } : {}),
         });
       }
@@ -514,7 +768,8 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
         });
         if ((!provider?.connected && routeExplicit) || !catalogModel) {
           throwIpcError(
-            'INVALID_PARAMS',
+            runtimeAgentKind === 'pi' && provider?.connected && !catalogModel
+              ? 'MODEL_SELECTION_UNAVAILABLE' : 'INVALID_PARAMS',
             `model "${model}" is unavailable from provider "${actualProviderId ?? 'default'}"`,
           );
         }
@@ -566,19 +821,33 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           previousIntent?.sameAgentSelection && previousIntent.model === model &&
           previousIntent.targetAgentKind === dbToMakerAgentKind(runtimeStatus.agentKind) &&
           previousIntent.providerId === selectedProviderId ? previousIntent.confirmedContextWindow : undefined);
+        const deviceLinkModelSelectionOrigin = readDeviceLinkModelSelectionOrigin();
+        const currentAgentDeviceId = runtimeStatus.agentDeviceId ?? null;
+        const projectedAgentDeviceId =
+          parsedScheduledBaseline?.agentDeviceId !== undefined
+            ? parsedScheduledBaseline.agentDeviceId
+            : currentAgentDeviceId;
         const intent = {
+          ...(deviceLinkModelSelectionOrigin ? { deviceLinkModelSelectionOrigin } : {}),
           ...(internalOptions.runtimeSource ? { runtimeSource: internalOptions.runtimeSource } : {}),
           ...(internalOptions.configStaged === true ? { configStaged: true } : {}),
+          ...(internalOptions.preserveModelGroupBinding ? { preserveModelGroupBinding: true } : {}),
+          ...(internalOptions.modelGroupPickedKey ? { modelGroupPickedKey: internalOptions.modelGroupPickedKey } : {}),
+          ...(internalOptions.routeChangeAttribution ? { routeChangeAttribution: internalOptions.routeChangeAttribution } : {}),
           sameAgentSelection: true,
+          credentialSelectionAxes,
           targetAgentKind: dbToMakerAgentKind(runtimeStatus.agentKind),
           model,
           providerId: effectiveProviderId === undefined ? currentProviderId : effectiveProviderId,
           effort: atomicSelection ? atomicSelection.effort ?? undefined : runtimeStatus.effort ?? undefined,
           fastMode: atomicSelection?.fastMode ?? runtimeStatus.fastMode,
+          ...(currentAgentDeviceId !== projectedAgentDeviceId ? { targetAgentDeviceId: currentAgentDeviceId } : {}),
           ...(atomicSelection?.thinking !== undefined ? { thinking: atomicSelection.thinking } : {}),
           ...(acknowledgedWindow !== undefined ? { confirmedContextWindow: acknowledgedWindow } : {}),
         };
-        agentSwitchPending.set(sessionId, intent);
+        await agentSwitchPending.set(sessionId, intent, {
+          beforeMutation: internalOptions.beforeMutation, assertSelectionCurrent: assertRuntimeOwnerCurrent,
+        });
         agentSwitchDeps.onPendingSwitchChanged?.(sessionId, projectPendingAgentSwitchIntent(intent));
         wakeSessionInputAfterCredentialSwitch(sessionId);
         const response = { deferred: true, superseded: false, pendingUntilSend: true };
@@ -617,6 +886,9 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
               ...(atomicSelection?.thinking !== undefined
                 ? { thinking: atomicSelection.thinking }
                 : {}),
+              ...(internalOptions.routeChangeAttribution
+                ? { routeChangeAttribution: internalOptions.routeChangeAttribution }
+                : {}),
               profile: buildDeferredRuntimeSelectionProfile({
                 agentKind: maker.getSession(sessionId)?.agentKind ?? meta.agentKind,
                 model,
@@ -642,6 +914,9 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
               pendingPatch: pendingAxisPatch,
               ...(atomicSelection?.thinking !== undefined
                 ? { thinking: atomicSelection.thinking }
+                : {}),
+              ...(internalOptions.routeChangeAttribution
+                ? { routeChangeAttribution: internalOptions.routeChangeAttribution }
                 : {}),
             });
         // A later accepted route supersedes an earlier context-only rebuild.
@@ -684,6 +959,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
         hadLiveSession: maker.getSession(sessionId) !== undefined,
       };
       let liveSessionBeforeRouteChange = maker.getSession(sessionId);
+      let coldPiRecoveryError: unknown;
       let rehydratedColdPiRuntime: typeof liveSessionBeforeRouteChange = undefined;
       // 冷 Pi 但没做活进程窗口核验（本轮新增：目标窗口对已知占用有余量、压力预检证明
       // 核实不可能改变结论，于是跳过了冷启动核实）：目标 route 照常落定，由下一次发送
@@ -740,6 +1016,9 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
         (getSessionDbAgentKind(sessionId)
           ? dbToMakerAgentKind(getSessionDbAgentKind(sessionId))
           : persistedSessionMeta?.agentKind);
+      const configuredCredentialSelection = internalOptions.source === 'user' &&
+        internalOptions.configStaged === true &&
+        (runtimeAgentKind === 'claude-code' || runtimeAgentKind === 'codex');
       const targetRouteProviderId = targetProviderId;
       let currentRuntimeModel = liveSessionBeforeRouteChange?.model ??
         internalOptions.previousPiRoute?.model ?? persistedSessionMeta?.model;
@@ -755,7 +1034,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
       // piConfigurationRefresh 预演路径同样共用这个值。
       const sessionContextWindowBudget = await readStoredSessionContextWindowBudget(sessionId);
       const piConfigurationRefresh = runtimeAgentKind === 'pi' && internalOptions.refreshPiConfiguration === true;
-      const piPreview = runtimeAgentKind === 'pi' && (runtimeRouteChanged || piConfigurationRefresh) && liveSessionBeforeRouteChange
+      let piPreview = runtimeAgentKind === 'pi' && (runtimeRouteChanged || piConfigurationRefresh) && liveSessionBeforeRouteChange
         ? await liveSessionBeforeRouteChange.previewModelSwitch?.(model, {
             providerId: targetRouteProviderId,
           })
@@ -764,7 +1043,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
       if (runtimeAgentKind === 'pi' && (runtimeRouteChanged || piConfigurationRefresh) && liveSessionBeforeRouteChange) {
         if (!piPreview || piPreview.action === 'unavailable') {
           throwIpcError(
-            'PRECONDITION_FAILED',
+            piPreview?.modelNotOffered ? 'MODEL_SELECTION_UNAVAILABLE' : 'PRECONDITION_FAILED',
             piPreview?.reason ?? 'Pi target route cannot be previewed; runtime selection was not changed',
           );
         }
@@ -810,6 +1089,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           );
           const skipColdPiWindowVerification =
             !!runtimeStatus.sdkSessionId &&
+            internalOptions.deviceLinkModelSelectionOrigin !== 'owner' &&
             shouldSkipColdPiWindowRehydration({
               contextTokens: coldPiLastLiveUsage?.contextTokens ?? null,
               targetContextWindow: coldPiTargetContextWindow,
@@ -851,6 +1131,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
               // fail-open 放行热切，目标路由由下一次发送懒创建；届时 bootstrap 失败
               // 会带真实原因浮现。完整原因仍进 Main 日志（#5508）。
               logColdPiRehydrationFailure({ log }, coldPiFailureContext, error);
+              coldPiRecoveryError = error;
               coldPiRehydrationFailed = true;
               coldPiRouteWithoutLiveWindowCheck = true;
             }
@@ -877,6 +1158,9 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
               currentRuntimeModel = liveSessionBeforeRouteChange.model;
               runtimeRouteChanged =
                 currentRuntimeModel !== model || currentProviderId !== targetRouteProviderId;
+              if (internalOptions.deviceLinkModelSelectionOrigin === 'owner' && runtimeRouteChanged) {
+                piPreview = await liveSessionBeforeRouteChange.previewModelSwitch?.(model, { providerId: targetRouteProviderId });
+              }
             }
           }
         }
@@ -887,13 +1171,30 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
       let budgetCompareWindow: number | undefined;
       let modelWindowContextNeedsProtection = false;
       let modelWindowRebuilt = false;
+      let ownerPiFinalWindow = false;
+      const modelSelectionOrigin = internalOptions.deviceLinkModelSelectionOrigin;
+      const ownerWindowRebuild = modelSelectionOrigin === 'owner' && !runtimeStatus.remoteHostId;
+      const localWindowRebuild = modelSelectionOrigin === undefined &&
+        !runtimeStatus.orcaRole && !parseOrcaRemoteLead(runtimeStatus.orcaRemoteLead);
+      // A saved automation model is an explicit owner choice. Unlike an Agent
+      // catalog refresh, it may accept the documented automatic context handoff.
+      const unattendedWindowRebuild = internalOptions.applyingUnattendedSelection === true && localWindowRebuild;
       const resolveWindowForRoute = (
         agentKind: AgentKind,
         routeModelId: string,
         pid: string | null,
-      ): number | null => resolveConfiguredContextWindow(
-        getActiveCatalog(), agentKind, pid, routeModelId, sessionContextWindowBudget,
-      );
+        verification = ownerWindowRebuild ? 'required' as const : undefined,
+      ): number | null => {
+        // Created Claude subscriptions can publish account-specific model metadata.
+        // Use the route's projected models, which the picker and admission just read.
+        const subscription = agentKind === 'claude-code' && pid
+          ? runtimeProviders.find(provider => provider.id === pid && provider.subscriptionPool === 'anthropic')
+          : undefined;
+        return resolveConfiguredContextWindow(
+          subscription ? { providers: [subscription] } : getActiveCatalog(),
+          agentKind, pid, routeModelId, sessionContextWindowBudget, verification,
+        );
+      };
       if (runtimeAgentKind && (runtimeRouteChanged || piConfigurationRefresh || confirmedContextWindow !== undefined)) {
         const resolveRouteWindow = (_agentKind: string, modelId: string, pid: string | null) =>
           // SSH Codex 路由用上游新增的 SSH provider 快照解析（那边保持上游语义、不跟任务预算走）；
@@ -925,10 +1226,6 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
             && resolvedCurrentWindow > 0
             ? resolvedCurrentWindow
             : undefined);
-        const targetDoesNotShrink =
-          typeof verifiedCurrentWindow === 'number' &&
-          typeof verifiedTargetWindow === 'number' &&
-          verifiedTargetWindow >= verifiedCurrentWindow;
         // Materialized/user-provider catalog windows can be display-only fallbacks.
         // A destructive native-context rebuild may use only a route-verified window.
         targetContextWindow = verifiedTargetWindow ?? undefined;
@@ -937,9 +1234,11 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           runtimeAgentKind !== 'pi' &&
           confirmedContextWindow !== targetContextWindow
         ) {
+          // 确认窗口与核实目标不一致(目标未知,或目录刷新后已变化)时,重放同一条确认永远不会成功。
+          // 用可操作的窗口错误码,发送边界才能停止重放并要求重新确认 (#6509);原始差异保留在消息与日志里。
           throwIpcError(
-            isDeviceLinkInvoke() ? 'PRECONDITION_FAILED' : 'INVALID_PARAMS',
-            'confirmedContextWindow does not match the verified target window',
+            'MODEL_WINDOW_TARGET_CONTEXT_UNKNOWN',
+            `confirmed context window ${confirmedContextWindow} does not match the verified target window ${targetContextWindow ?? 'unknown'} for model "${model}"`,
           );
         }
         // A remote Pi confirmation may name the smaller window verified by the
@@ -955,6 +1254,50 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           contextTokensKnown,
           contextTokens,
         );
+        // A local Pi process can reload with its native history. Retiring the SSH
+        // handle would leave a cold task that cannot verify a switch back.
+        if (runtimeStatus.remoteHostId && localWindowRebuild && runtimeAgentKind === 'pi' &&
+            runtimeRouteChanged && piPreview?.action === 'rebuild' &&
+            runtimeStatus.sdkSessionId && modelWindowContextNeedsProtection &&
+            resolveWindowForRoute('pi', model, targetRouteProviderId, 'required') === null) {
+          throwIpcError(localModelWindowSwitchErrorCode('MODEL_WINDOW_TARGET_CONTEXT_UNKNOWN'),
+            'Pi cannot rebuild this task with an unverified target context window');
+        }
+        ownerPiFinalWindow = ownerWindowRebuild && runtimeAgentKind === 'pi' &&
+          !!runtimeStatus.sdkSessionId && modelWindowContextNeedsProtection;
+        const windowGateFailure = ownerWindowRebuild && runtimeAgentKind !== 'codex' &&
+            runtimeStatus.sdkSessionId && modelWindowContextNeedsProtection
+          ? describeModelWindowGateFailure({
+              contextTokensKnown, verifiedCurrentWindow, targetContextWindow, runtimeAgentKind,
+              model, targetRouteProviderId, rebuildLiveOrcaWorker, piPreview,
+            })
+          : null;
+        if (windowGateFailure) {
+          if (rehydratedColdPiRuntime) await withRehydrateCloseSuppressed(sessionId, () => maker.closeSession(sessionId));
+          if (windowGateFailure.category === 'current-window-unverified' && coldPiRecoveryError) {
+            const missingConnection = await describeMissingColdPiConnection({
+              error: coldPiRecoveryError, currentProviderId, providers: runtimeProviders,
+              providerExists: customProviderExists, applyingOnSend: internalOptions.applyingUserSelectionOnSend,
+            });
+            assertRuntimeOwnerCurrent();
+            if (missingConnection) {
+              windowGateFailure.category = missingConnection.category;
+              windowGateFailure.detail = `${missingConnection.detail}, ${windowGateFailure.detail}`;
+            }
+          }
+          log.warn('set-model: model window gate refused the runtime selection', {
+            sessionId, ...windowGateFailure, model, targetRouteProviderId,
+            contextTokens, verifiedCurrentWindow, targetContextWindow,
+            piPreviewAction: piPreview?.action ?? null,
+          });
+          const prefix = runtimeAgentKind === 'pi'
+            ? 'Pi final context window could not be verified'
+            : 'target context window or current usage could not be verified';
+          // The fixed prefixes stay: the IPC error and the Main log both name the failing check.
+          const message = `${prefix} (${windowGateFailure.category}: ${windowGateFailure.detail}); runtime selection was not changed`;
+          throwIpcError('PRECONDITION_FAILED',
+            `${message}. Switch back to the previous model or switch models on the computer running this task.`);
+        }
         const modelSwitchPlan = planUserRuntimeModelSwitch({
           agentKind: runtimeAgentKind ?? 'claude-code',
           model,
@@ -962,8 +1305,8 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           currentFastMode: getSessionFastMode(sessionId),
           gate: {
             inTurn: isSessionInTurn(sessionId),
-            isRemote: !!runtimeStatus.remoteHostId ||
-              (!internalOptions.applyingUserSelectionOnSend && isDeviceLinkInvoke()),
+            isRemote: !!runtimeStatus.remoteHostId || modelSelectionOrigin === 'scoped' ||
+              (!ownerWindowRebuild && !internalOptions.applyingUserSelectionOnSend && isDeviceLinkInvoke()),
             agentKind: runtimeAgentKind,
             runtimeRouteChanged: runtimeRouteChanged || piConfigurationRefresh,
             verifiedTargetWindow,
@@ -983,10 +1326,10 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           );
         }
         if (
+          !ownerPiFinalWindow &&
           !modelSwitchPlan.skipRebuild &&
           typeof targetContextWindow === 'number' &&
-          targetContextWindow > 0 &&
-          !targetDoesNotShrink
+          targetContextWindow > 0
         ) {
           if (!contextOverflowRolloverHolder) {
             throwIpcError(
@@ -1000,11 +1343,15 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           try {
             preparation = await contextOverflowRolloverHolder.prepareModelWindowSwitch(sessionId, {
               contextWindow: targetContextWindow!,
+              verifiedHandoffWindow: runtimeAgentKind ? resolveWindowForRoute(
+                runtimeAgentKind, model, targetRouteProviderId, 'required',
+              ) : null,
+              nextInputChars: internalOptions.nextInputChars,
               recheckTargetPressure: true,
               confirmedTargetPressure:
-                (internalOptions.source === 'user' && internalOptions.applyingUserSelectionOnSend === true &&
-                  !runtimeStatus.orcaRole && !parseOrcaRemoteLead(runtimeStatus.orcaRemoteLead)) ||
-                (!isDeviceLinkInvoke() && confirmedContextWindow === targetContextWindow),
+                (internalOptions.source === 'user' &&
+                  (ownerWindowRebuild || localWindowRebuild)) || unattendedWindowRebuild ||
+                (modelSelectionOrigin === undefined && !isDeviceLinkInvoke() && confirmedContextWindow === targetContextWindow),
               onConfirmationRequired: (contextTokens) => {
                 confirmationContextTokens = contextTokens;
               },
@@ -1169,7 +1516,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           });
         }
         if (!internalOptions.applyingUserSelectionOnSend) {
-          agentSwitchPending.clear(sessionId);
+          await agentSwitchPending.clear(sessionId);
           broadcastSessionPatched(sessionId, {
             agentSwitchIntent: null,
             agentSwitchIntentCanceled: true,
@@ -1256,7 +1603,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
                 ...(target.effort !== null && isSupportedRuntimeEffort(target.effort) ? { effort: target.effort } : {}),
                 fastMode: target.fastMode,
                 ...(modelWindowRebuilt && targetContextWindow ? { contextWindow: targetContextWindow } : {}),
-              });
+              }, internalOptions.modelChoiceCommit);
             },
           }, {
             sessionId,
@@ -1272,6 +1619,8 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
               broadcastSessionPatched(sessionId, {
                 sdkSessionId: transferred.newSdkSessionId,
                 model, providerId: targetRouteProviderId,
+                ...(internalOptions.modelChoiceCommit?.permissionMode !== undefined
+                  ? { permissionMode: internalOptions.modelChoiceCommit.permissionMode } : {}),
               }, transferOwner);
             } catch (error) {
               log.warn('Codex writer transfer projection failed after commit', {
@@ -1281,6 +1630,19 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           }
         };
         assertRuntimeOwnerCurrent();
+        const deferredSelection: PendingCredentialSwitch['deferredSelection'] = internalOptions.source === 'user' &&
+          !configuredCredentialSelection &&
+          (runtimeAgentKind === 'claude-code' || runtimeAgentKind === 'codex') &&
+          dbToMakerAgentKind(runtimeStatus.agentKind) === runtimeAgentKind
+          ? {
+              agentKind: runtimeAgentKind,
+              explicitAxes: credentialSelectionAxes,
+              effort: atomicSelection ? atomicSelection.effort : currentEffort ?? runtimeStatus.effort,
+              fastMode: atomicSelection?.fastMode ?? runtimeStatus.fastMode ?? false,
+              clearScheduledBaseline: true,
+              onCommitted: () => reconcileBotModelRoute.acceptTaskChoice(sessionId),
+            }
+          : undefined;
         const result: Awaited<ReturnType<typeof applyRuntimeSetModelChange>> = routeExplicit
           ? await applyRuntimeSetModelChange({
               maker,
@@ -1338,6 +1700,8 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
                 : {}),
               isSessionInTurn,
               registerPendingCredentialSwitch: registerPendingCredentialSwitchForSession,
+              ...(configuredCredentialSelection ? { deferBusyCredentialSwitch: false } : {}),
+              deferredSelection,
               clearPendingCredentialSwitch: internalOptions.applyingPiCredentialPending
                 ? () => {}
                 : atomicSelection ||
@@ -1367,10 +1731,25 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
         if (supersededByOwnerBoundary()) {
           return { deferred: false, superseded: true };
         }
+        if (response.deferred && deferredSelection) {
+          // The credential registry owns this choice until settlement. Keep the
+          // effective projection and prevent Device Link's lock-free write-back.
+          if (isDeviceLinkInvoke()) markRemoteSettingPersistedInsideHandler(response);
+          const generation = recordUserSessionRuntimeMutation(sessionId, { preserveEffective: true });
+          await agentSwitchPending.clear(sessionId);
+          broadcastSessionPatched(sessionId, {
+            agentSwitchIntent: projectDeferredCredentialSwitchIntent(getPendingCredentialSwitchTarget(sessionId)),
+          });
+          return Object.assign(response, { generation });
+        }
         if (result.persistedRoute === true && isDeviceLinkInvoke()) {
           markRemoteSettingPersistedInsideHandler(response);
         }
         const piSessionAfterRouteChange = maker.getSession(sessionId);
+        if (ownerPiFinalWindow && result.status === 'applied' && result.retiredRuntime) {
+          restoreControlStores();
+          throwIpcError('PRECONDITION_FAILED', 'Pi final context window could not be verified (runtime-retired: the Pi runtime was retired before its final window could be read); runtime selection was not changed');
+        }
         if (
           runtimeAgentKind === 'pi' &&
           (runtimeRouteChanged || piConfigurationRefresh) &&
@@ -1387,16 +1766,16 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
             );
           }
           const reportedPiWindow = piSessionAfterRouteChange.getUsageSnapshot?.().contextWindow;
-          if (typeof reportedPiWindow !== 'number' || !Number.isFinite(reportedPiWindow) || reportedPiWindow <= 0) {
+          // Pi's live working budget can still be based on a catalog fallback.
+          const verifiedPiWindow = resolveWindowForRoute('pi', model, targetRouteProviderId);
+          if (typeof reportedPiWindow !== 'number' || !Number.isFinite(reportedPiWindow) || reportedPiWindow <= 0 ||
+              (ownerPiFinalWindow && verifiedPiWindow === null)) {
             await closeRejectedPiRuntime('final context window was not verified');
             throwIpcError(
               localModelWindowSwitchErrorCode('MODEL_WINDOW_TARGET_CONTEXT_UNKNOWN'),
               'Pi did not expose its verified final context window; runtime selection was not accepted',
             );
           }
-          // Pi reports the configured native budget, which may exceed the route
-          // ceiling. Final verification must not undo the history safety cap.
-          const verifiedPiWindow = resolveWindowForRoute('pi', model, targetRouteProviderId);
           const finalPiWindow = verifiedPiWindow === null
             ? reportedPiWindow : Math.min(reportedPiWindow, verifiedPiWindow);
           targetContextWindow = finalPiWindow;
@@ -1419,11 +1798,16 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
                 sessionId,
                 {
                   contextWindow: finalPiWindow,
+                  verifiedHandoffWindow: resolveConfiguredContextWindow(
+                    getActiveCatalog(), 'pi', targetRouteProviderId, model,
+                    Math.min(sessionContextWindowBudget ?? finalPiWindow, finalPiWindow), 'required',
+                  ),
+                  nextInputChars: internalOptions.nextInputChars,
                   recheckTargetPressure: true,
                   confirmedTargetPressure:
                     (internalOptions.source === 'user' && internalOptions.applyingUserSelectionOnSend === true &&
-                      !runtimeStatus.orcaRole && !parseOrcaRemoteLead(runtimeStatus.orcaRemoteLead)) ||
-                    (!isDeviceLinkInvoke() && confirmedContextWindow === finalPiWindow),
+                      (ownerWindowRebuild || localWindowRebuild)) || unattendedWindowRebuild ||
+                    (modelSelectionOrigin === undefined && !isDeviceLinkInvoke() && confirmedContextWindow === finalPiWindow),
                   onConfirmationRequired: (contextTokens) => {
                     finalPressureContextTokens = contextTokens;
                   },
@@ -1508,11 +1892,14 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
             commitControlStores();
           }
         }
+        if (result.status === 'deferred' && internalOptions.modelChoiceCommit) return response;
+        let persistedRoute = result.persistedRoute === true;
         if (
-          result.persistedRoute !== true &&
+          !persistedRoute &&
           (modelWindowRebuilt ||
             (runtimeAgentKind === 'pi' && (runtimeRouteChanged || piConfigurationRefresh)) ||
             internalOptions.persistRenamedSessionModel === true ||
+            internalOptions.persistRoute === true ||
             (internalOptions.source === 'user' && (isDeviceLinkInvoke() || atomicSelection)))
         ) {
           // device-link 的通用持久化原本发生在 handler 返回、session 锁释放之后；
@@ -1542,7 +1929,10 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           try {
             assertRuntimeOwnerCurrent();
             assertSharedTaskCurrent.admit();
-            await persistSessionFields(sessionId, patch);
+            await applyModelChoicePermission();
+            await persistSessionFields(sessionId, patch, internalOptions.modelChoiceCommit
+              ? { modelChoiceCommit: internalOptions.modelChoiceCommit } : undefined);
+            persistedRoute = true;
           } catch (persistenceError) {
             // The live route and host stores are applied before SQLite so the
             // harness can switch atomically. If SQLite rejects, unwind every
@@ -1600,7 +1990,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           }
         }
         if (!internalOptions.applyingUserSelectionOnSend) {
-          agentSwitchPending.clear(sessionId);
+          await agentSwitchPending.clear(sessionId);
           broadcastSessionPatched(sessionId, {
             agentSwitchIntent: null,
             agentSwitchIntentCanceled: true,
@@ -1614,6 +2004,11 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           if (!internalOptions.configStaged) {
             await updateScheduledPreference(sessionId, null);
             await reconcileBotModelRoute.acceptTaskChoice(sessionId).catch(() => {});
+            // 用户手动选择具体模型时解除智能路由托管(即使重选当前模型也显式退出托管)，并清掉待生效的智能路由。
+            if (!internalOptions.preserveModelGroupBinding) {
+              unbindModelGroupSession(sessionId);
+              await agentSwitchPending.clearDeferredRoute?.(sessionId);
+            }
           }
           generation = recordUserSessionRuntimeMutation(sessionId);
         } else if (internalOptions.applyingPendingGeneration !== undefined) {
@@ -1660,6 +2055,50 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
               currentEffort,
               currentFastMode: getSessionFastMode(sessionId),
             }),
+          });
+        }
+        if (!response.deferred) {
+          const committedProviderId =
+            effectiveProviderId === undefined
+              ? currentProviderId
+              : normalizeSessionProviderId(effectiveProviderId) ?? null;
+          const commitActor: SessionRuntimeRouteChangeActor =
+            internalOptions.routeChangeAttribution?.by ??
+            (internalOptions.source === 'fallback'
+              ? 'fallback'
+              : internalOptions.source === 'agent'
+                ? (internalOptions.persistRenamedSessionModel ? 'config-sync' : 'agent')
+                : internalOptions.runtimeSource === 'agent'
+                  ? 'agent'
+                  : internalOptions.configStaged
+                    ? 'config-sync'
+                    : 'user');
+          const commitReason =
+            internalOptions.routeChangeAttribution?.reason ??
+            (internalOptions.source === 'fallback'
+              ? 'fallback'
+              : internalOptions.persistRenamedSessionModel
+                ? 'model-renamed'
+                : internalOptions.refreshPiConfiguration
+                  ? 'pi-config-refresh'
+                  : internalOptions.configStaged
+                    ? 'config-sync'
+                    : 'explicit');
+          recordSessionRuntimeRouteChange(sessionId, {
+            by: commitActor,
+            reason: commitReason,
+            from: {
+              agentKind: currentAgentKind,
+              model: currentModelId,
+              providerId: currentProviderId,
+              agentDeviceId: runtimeStatus.agentDeviceId ?? null,
+            },
+            to: {
+              agentKind: currentAgentKind,
+              model,
+              providerId: committedProviderId,
+              agentDeviceId: runtimeStatus.agentDeviceId ?? null,
+            },
           });
         }
         if (!internalOptions.applyingPiCredentialPending && (rebuildLiveOrcaWorker || modelWindowRebuilt || atomicSelection ||
@@ -1742,6 +2181,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
         // to dispatch and cannot be followed by a stale lock-free route write.
         return Object.assign(response, {
           generation,
+          ...(internalOptions.source === 'fallback' && persistedRoute ? { persistedRoute: true as const } : {}),
           effectiveModelId: model,
           effectiveProviderId: effectiveProviderId === undefined
             ? currentProviderId : normalizeSessionProviderId(effectiveProviderId) ?? null,
@@ -1754,6 +2194,8 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           wakeSessionInputAfterCredentialSwitch(sessionId);
         }
         if (err instanceof CredentialModeSwitchBusyError) {
+          // The send coordinator retains this configured route and its queue head.
+          if (configuredCredentialSelection) throw err;
           // 兜底(正常路径 busy 已转 deferred):切模型撞上凭证切换忙,独立 code,
           // renderer toast 走 ipcError.CREDENTIAL_SWITCH_BUSY 专属文案。
           throwIpcError('CREDENTIAL_SWITCH_BUSY', err.message);

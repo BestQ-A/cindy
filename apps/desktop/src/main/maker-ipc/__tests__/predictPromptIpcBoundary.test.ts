@@ -250,7 +250,7 @@ vi.mock('electron', () => ({
 vi.mock('../../logger.js', () => ({
   createLogger: () => ({ warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() }),
 }));
-vi.mock('../../appSessionState.js', () => ({ activeOwnerScopeKey: () => h.ownerScope }));
+vi.mock('../../appSessionState.js', () => ({ getDataOwnerLifetime: () => 0, activeOwnerScopeKey: () => h.ownerScope }));
 vi.mock('../../localDb/client/current.js', () => ({
   getDbClient: () => ({
     drizzle: {
@@ -597,6 +597,26 @@ describe('maker:predict-prompt — 多窗口同轮幂等', () => {
     h.sessionRow = { ...h.sessionRow!, activeTurnStartedAt: 3 };
     await expect(invokePredict({ ...VALID_REQUEST, cacheOnly: true })).resolves.toEqual({ prompt: null });
     expect(h.predict).toHaveBeenCalledTimes(1);
+  });
+
+  it('cold desktop and mobile opens share one generation and reopen from the same host cache', async () => {
+    const open = (controllerPlatform: string) => runDeviceLinkInvokeContext({
+      controllerDeviceId: controllerPlatform, controllerPlatform, channel: 'maker:predict-prompt',
+    }, () => invokePredict({ ...VALID_REQUEST, cacheOnly: false }));
+    const expected = [{ prompt: '下一步做什么' }, { prompt: '下一步做什么' }];
+    await expect(Promise.all([open('darwin'), open('ios')])).resolves.toEqual(expected);
+    expect(h.predict).toHaveBeenCalledTimes(1);
+    await expect(Promise.all([open('ios'), open('darwin')])).resolves.toEqual(expected);
+    expect(h.predict).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects recovery after a new user message has landed in the durable transcript', async () => {
+    h.regenerateMaterial.mockResolvedValueOnce({
+      opening: { text: '', createdAt: null, rowid: null },
+      recent: [{ role: 'user', text: 'new message', createdAt: 3, rowid: 3 }],
+    });
+    await expect(invokePredict(VALID_REQUEST)).resolves.toEqual({ prompt: null });
+    expect(h.predict).not.toHaveBeenCalled();
   });
 
   it('同一 session 同一 completion revision 并发时共享 Promise 和结果', async () => {

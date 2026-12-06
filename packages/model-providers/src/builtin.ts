@@ -258,36 +258,13 @@ const GEMINI_PROVIDER: Provider = {
   models: {},
 };
 
-/**
- * Google Antigravity（本地 `agy acp` stdio 子进程，不经 HTTP 代理）。
- * `routing.antigravity.upstream` 使用合法 URL 占位；模型清单运行时经 `active-catalog.ts`
- * 从 `agy acp` 的 `configOptions` / `models` 动态填充。
- */
-const ANTIGRAVITY_PROVIDER: Provider = {
-  id: 'antigravity',
-  name: 'Google Antigravity',
-  source: 'builtin',
-  agents: ['antigravity'],
-  auth: { method: 'oauth' },
-  access: { kind: 'subscription', product: 'Google Antigravity' },
-  routing: {
-    antigravity: {
-      // Valid URL placeholder: Antigravity runs via local `agy acp` stdio subprocess, not HTTP proxy.
-      upstream: 'https://antigravity.google',
-      authStrategy: 'oauth-passthrough',
-    },
-  },
-  models: { antigravity: [] },
-};
-
-/** 内置供应商(顺序契约见文件头;gemini 与 antigravity 追加在 xd 之后,聊天分段与 first-wins 契约零影响)。 */
+/** 内置供应商(顺序契约见文件头;gemini 追加在 xd 之后,聊天分段与 first-wins 契约零影响)。 */
 export const BUILTIN_PROVIDERS: Provider[] = [
   ANTHROPIC_PROVIDER,
   OPENAI_PROVIDER,
   XAI_PROVIDER,
   XD_PROVIDER,
   GEMINI_PROVIDER,
-  ANTIGRAVITY_PROVIDER,
 ].map((provider) => projectProviderMediaModels(provider, bundledModelRegistry, { addDeclared: true }));
 
 /** 打包进 App 的内置目录(离线兜底 / 远端拉取失败时使用)。 */

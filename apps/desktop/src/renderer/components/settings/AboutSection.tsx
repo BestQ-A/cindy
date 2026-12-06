@@ -11,7 +11,7 @@ import { aboutSettings } from './AboutSection.settings-search';
  * 分区、卡片与行用 settings-rows;版本菜单行与日志行来自别的文件,包在 SettingsBlock(p-0) 里只取分割线。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ExternalLink } from 'lucide-react';
 
@@ -25,12 +25,22 @@ import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdow
 import { useExperimentalFlag } from '@/hooks/useExperimentalFeatures';
 import { OpenLogsRow } from '@/components/log-support/LogSupportActions';
 import { PiKernelVersionRow } from './PiKernelVersionRow';
-import { HARNESS_MENU_ITEM_CLASS, HarnessMenuFootnote, HarnessVersionMenuItem, HarnessVersionMenuRow } from './HarnessVersionMenuRow';
+import {
+  HARNESS_MENU_ITEM_CLASS,
+  HarnessMenuFootnote,
+  HarnessVersionMenuItem,
+  HarnessVersionMenuRow,
+} from './HarnessVersionMenuRow';
+import {
+  DefaultOverrideControls,
+  withDefaultOverride,
+  type DefaultOverrideReset,
+} from './DefaultOverrideControls';
 import { MANUAL_APP_UPDATE_URL } from '../../../shared/appUpdatePolicy';
 import { CURRENT_CINDY_REGION } from '../../../shared/brandRegion';
 import { LEGAL_LINKS } from '../../../shared/legalLinks';
 
-type UpdatableAgentKind = 'claude-code' | 'codex';
+type AgentKind = 'claude-code' | 'codex' | 'pi';
 
 interface AgentVersionState {
   loading: boolean;
@@ -75,7 +85,10 @@ const DESKTOP_SOCIAL_LINKS = [
   },
 ] as const;
 
-function useAgentBinaryVersion(kind: UpdatableAgentKind): { state: AgentVersionState; check: () => void } {
+function useAgentBinaryVersion(kind: AgentKind, checkOnMount: boolean): {
+  state: AgentVersionState;
+  check: () => void;
+} {
   const [state, setState] = useState<AgentVersionState>(INITIAL);
   const mounted = useRef(false);
   const checkPending = useRef(false);
@@ -109,7 +122,12 @@ function useAgentBinaryVersion(kind: UpdatableAgentKind): { state: AgentVersionS
         },
         () => {
           if (mounted.current) {
-            setState((prev) => ({ ...prev, checking: false, checkFailed: true, updateAvailable: false }));
+            setState((prev) => ({
+              ...prev,
+              checking: false,
+              checkFailed: true,
+              updateAvailable: false,
+            }));
           }
         },
       )
@@ -121,8 +139,6 @@ function useAgentBinaryVersion(kind: UpdatableAgentKind): { state: AgentVersionS
   useEffect(() => {
     mounted.current = true;
     let cancelled = false;
-    // Local first so the version shows immediately even offline; the online
-    // comparison follows and only ever adds the update action.
     void window.electronAPI.maker.agent
       .getBinaryVersion(kind)
       .then(
@@ -137,13 +153,13 @@ function useAgentBinaryVersion(kind: UpdatableAgentKind): { state: AgentVersionS
         },
       )
       .then(() => {
-        if (!cancelled) check();
+        if (!cancelled && checkOnMount) check();
       });
     return () => {
       cancelled = true;
       mounted.current = false;
     };
-  }, [kind, check]);
+  }, [kind, check, checkOnMount]);
 
   return { state, check };
 }
@@ -163,33 +179,41 @@ function renderVersion(state: AgentVersionState, t: (key: string) => string): st
 
 export function AgentVersionsRows() {
   const { t } = useTranslation();
-  const claudeCode = useAgentBinaryVersion('claude-code');
-  const codex = useAgentBinaryVersion('codex');
-
+  const hostClient = window.electronAPI.hostClientMode === true;
+  const hostLabel = (name: string) => t(aboutSettings.hostVersionLabel.titleKey, { name });
   return (
     <>
-      <SettingsBlock className="p-0">
-        <AgentVersionRow
-          kind="claude-code"
-          name="Claude Code"
-          label={t('settings.about.claudeCodeVersionLabel')}
-          state={claudeCode.state}
-          onCheck={claudeCode.check}
+      {hostClient && (
+        <InfoRow
+          id={aboutSettings.desktopClientVersionLabel.targetId}
+          label={t(aboutSettings.desktopClientVersionLabel.titleKey)}
+          value={window.electronAPI.appDisplayVersion}
+          title={window.electronAPI.appDisplayVersionDetail}
         />
-      </SettingsBlock>
-      <SettingsBlock className="p-0">
-        <AgentVersionRow
-          kind="codex"
-          name="Codex"
-          label={t('settings.about.codexVersionLabel')}
-          state={codex.state}
-          onCheck={codex.check}
-        />
-      </SettingsBlock>
-      <SettingsBlock className="p-0">
-        <PiKernelVersionRow />
-      </SettingsBlock>
+      )}
+      <HarnessVersionBlock kind="claude-code" name="Claude Code"
+        id={aboutSettings.hostVersionLabel.targetId}
+        label={hostClient ? hostLabel('Claude Code') : t('settings.about.claudeCodeVersionLabel')} hostClient={hostClient} />
+      <HarnessVersionBlock kind="codex" name="Codex"
+        label={hostClient ? hostLabel('Codex') : t('settings.about.codexVersionLabel')} hostClient={hostClient} />
+      {hostClient ? (
+        <HarnessVersionBlock kind="pi" name="Pi" label={hostLabel('Pi')} hostClient />
+      ) : (
+        <SettingsBlock className="p-0"><PiKernelVersionRow /></SettingsBlock>
+      )}
     </>
+  );
+}
+
+function HarnessVersionBlock({ kind, name, id, label, hostClient }: {
+  kind: AgentKind; name: string; id?: string; label: string; hostClient: boolean;
+}) {
+  const { state, check } = useAgentBinaryVersion(kind, !hostClient);
+  return (
+    <SettingsBlock id={id} className="p-0">
+      <AgentVersionRow kind={kind} name={name} label={label}
+        state={state} onCheck={check} hostClient={hostClient} />
+    </SettingsBlock>
   );
 }
 
@@ -199,13 +223,15 @@ function AgentVersionRow({
   label,
   state,
   onCheck,
+  hostClient,
 }: {
-  kind: UpdatableAgentKind;
+  kind: AgentKind;
   /** Product name for actions and dialogs; `label` is the row label ("<name> version"). */
   name: string;
   label: string;
   state: AgentVersionState;
   onCheck: () => void;
+  hostClient: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const { confirm } = useConfirmDialog();
@@ -246,6 +272,7 @@ function AgentVersionRow({
         : '';
 
   const handleUpdate = async () => {
+    if (hostClient || kind === 'pi') return;
     if (preparingRef.current || !canUpdate() || !currentVersion || !latestVersion) return;
     const targetVersion = stateRef.current.latestVersion;
     if (!targetVersion) return;
@@ -314,16 +341,19 @@ function AgentVersionRow({
       <HarnessVersionMenuItem
         label={t('settings.about.harnessUpdateButton', { name })}
         version={latestVersion}
-        disabled={!updateAvailable || state.checking || preparing}
+        disabled={hostClient || !updateAvailable || state.checking || preparing}
         onSelect={() => void handleUpdate()}
       />
+      {hostClient && <HarnessMenuFootnote>{t('settings.about.hostHarnessUpdateUnavailable')}</HarnessMenuFootnote>}
       <DropdownMenuSeparator />
       <DropdownMenuItem className={HARNESS_MENU_ITEM_CLASS} disabled={state.checking || preparing} onSelect={onCheck}>
         {state.checking ? t('settings.about.harnessChecking') : t('settings.about.harnessCheck')}
       </DropdownMenuItem>
       {state.checkedAt && (
         <HarnessMenuFootnote>
-          {t('settings.about.harnessCheckedAt', { time: new Date(state.checkedAt).toLocaleString(i18n.language) })}
+          {t('settings.about.harnessCheckedAt', {
+            time: new Date(state.checkedAt).toLocaleString(i18n.language),
+          })}
         </HarnessMenuFootnote>
       )}
     </HarnessVersionMenuRow>
@@ -334,10 +364,10 @@ export function AboutSection() {
   const { t } = useTranslation();
 
   return (
-    <SettingsSection variant="page" title={t('settings.about.title')} description={t('settings.about.description')}>
-      {/* Info Card */}
-      <SettingsCard id={aboutSettings.appVersionLabel.targetId}>
-        {CURRENT_CINDY_REGION === 'cn' && (
+    <AboutSectionView
+      card={
+        <>
+        {CURRENT_CINDY_REGION === 'cn' && !window.electronAPI.hostClientMode && (
           <InfoRow
             label={t(aboutSettings.appVersionLabel.titleKey)}
             value={window.electronAPI.appDisplayVersion}
@@ -351,9 +381,33 @@ export function AboutSection() {
           <OpenLogsRow />
         </SettingsBlock>
         <LegalLinksRows />
-      </SettingsCard>
-
+        </>
+      }
+    >
       <SocialLinksPanel />
+    </AboutSectionView>
+  );
+}
+
+/** 关于页框架:页标题 + 信息卡片(card)+ 卡片下方内容(children)。云实例设置复用同一框架。 */
+export function AboutSectionView({
+  card,
+  children,
+  headingStatus,
+}: {
+  card: ReactNode;
+  children?: ReactNode;
+  /** Cloud settings: rows of the card that could not be read say so here, in the page heading. */
+  headingStatus?: ReactNode;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <SettingsSection variant="page" title={t('settings.about.title')} description={t('settings.about.description')} action={headingStatus}>
+      {/* Info Card */}
+      <SettingsCard id={aboutSettings.appVersionLabel.targetId}>{card}</SettingsCard>
+
+      {children}
     </SettingsSection>
   );
 }
@@ -533,6 +587,54 @@ export function AppUpdateRow() {
   );
 }
 
+/** Shared alias for callers (e.g. DeviceStatusModal) expecting the local update row. */
+export { AppUpdateRow as AutoUpdateToggleRow };
+
+const CLOUD_ANALYTICS_SETTING = {
+  id: 'settings.about.analyticsLabel',
+  targetId: 'settings-search-settings-about-analyticsLabel',
+  titleKey: 'settings.about.analyticsLabel',
+  descriptionKey: 'settings.about.analyticsDescription',
+} as const;
+
+/** Stateless presentational row reused by remote cloud-instance settings only (not mounted locally). */
+export function AnalyticsToggleView({
+  customized,
+  enabled,
+  disabled,
+  handleReset,
+  handleToggle,
+}: {
+  customized: boolean;
+  enabled: boolean;
+  disabled: boolean;
+  handleReset: () => Promise<void>;
+  handleToggle: (next: boolean) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  return (
+    <SettingsRow
+      title={<span id={CLOUD_ANALYTICS_SETTING.targetId}>{t(CLOUD_ANALYTICS_SETTING.titleKey)}</span>}
+      hint={t(CLOUD_ANALYTICS_SETTING.descriptionKey)}
+      trailing={
+        <div className="flex shrink-0 items-center gap-2">
+          <DefaultOverrideControls
+            isCustomized={customized}
+            disabled={disabled}
+            onReset={handleReset}
+          />
+          <Switch data-setting-id={CLOUD_ANALYTICS_SETTING.id}
+            checked={enabled}
+            disabled={disabled}
+            onCheckedChange={handleToggle}
+            aria-label={t(CLOUD_ANALYTICS_SETTING.titleKey)}
+          />
+        </div>
+      }
+    />
+  );
+}
+
 /**
  * Debug 日志开关。
  *
@@ -545,7 +647,6 @@ export function AppUpdateRow() {
  *     在 mount 时同步一次,toggle 变化时立即同步
  */
 function DebugLogToggleRow() {
-  const { t } = useTranslation();
   const { enabled, setEnabled } = useExperimentalFlag('debug-network');
   const lockedOn = import.meta.env.DEV;
   const effectiveEnabled = lockedOn ? true : enabled;
@@ -554,28 +655,93 @@ function DebugLogToggleRow() {
     void window.electronAPI?.ccSetDebugNet?.(effectiveEnabled);
   }, [effectiveEnabled]);
 
+  return <DebugLogToggleView enabled={effectiveEnabled} disabled={lockedOn} onChange={setEnabled} />;
+}
+
+export function DebugLogToggleView({
+  enabled,
+  disabled,
+  onChange,
+  reset,
+}: {
+  enabled: boolean;
+  disabled: boolean;
+  onChange: (next: boolean) => void;
+  /** Optional: a saved override and how to clear it (the cloud page). */
+  reset?: DefaultOverrideReset;
+}) {
+  const { t } = useTranslation();
   return (
     <SettingsRow
       title={<span id={aboutSettings.debugLogLabel.targetId}>{t(aboutSettings.debugLogLabel.titleKey)}</span>}
       hint={t(aboutSettings.debugLogLabel.descriptionKey)}
-      trailing={
+      trailing={withDefaultOverride(
         <Switch data-setting-id={aboutSettings.debugLogLabel.id}
-          checked={effectiveEnabled}
-          disabled={lockedOn}
-          onCheckedChange={setEnabled}
+          checked={enabled}
+          disabled={disabled}
+          onCheckedChange={onChange}
           aria-label={t(aboutSettings.debugLogLabel.titleKey)}
-        />
+        />,
+        reset,
+      )}
+    />
+  );
+}
+
+const CLOUD_CRASH_UPLOAD_SETTING = {
+  id: 'settings.about.logUpload.crashAutoLabel',
+  targetId: 'settings-search-settings-about-logUpload-crashAutoLabel',
+  titleKey: 'settings.about.logUpload.crashAutoLabel',
+} as const;
+
+/** Stateless presentational row reused by remote cloud-instance settings only (not mounted locally). */
+export function CrashAutoUploadToggleView({
+  customized,
+  enabled,
+  disabled,
+  resetting,
+  handleReset,
+  handleToggle,
+}: {
+  customized: boolean;
+  enabled: boolean;
+  disabled: boolean;
+  resetting: boolean;
+  handleReset: () => Promise<void>;
+  handleToggle: (next: boolean) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  return (
+    <SettingsRow
+      title={<span id={CLOUD_CRASH_UPLOAD_SETTING.targetId}>{t(CLOUD_CRASH_UPLOAD_SETTING.titleKey)}</span>}
+      hint={t('settings.about.logUpload.crashAutoDescription')}
+      trailing={
+        <div className="flex shrink-0 items-center gap-2">
+          <DefaultOverrideControls
+            isCustomized={customized}
+            disabled={resetting}
+            onReset={handleReset}
+          />
+          <Switch data-setting-id={CLOUD_CRASH_UPLOAD_SETTING.id}
+            checked={enabled}
+            disabled={disabled}
+            onCheckedChange={handleToggle}
+            aria-label={t(CLOUD_CRASH_UPLOAD_SETTING.titleKey)}
+          />
+        </div>
       }
     />
   );
 }
 
-function InfoRow({
+export function InfoRow({
+  id,
   label,
   value,
   title = value,
   dim = false,
 }: {
+  id?: string;
   label: string;
   value: string;
   title?: string;
@@ -584,6 +750,7 @@ function InfoRow({
   // SettingsRow 的 title 是行名称,悬停说明挂在名称和值上
   return (
     <SettingsRow
+      id={id}
       title={<span title={title}>{label}</span>}
       trailing={
         <span

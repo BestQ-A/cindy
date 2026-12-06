@@ -6,17 +6,19 @@
  * 双栏布局与独立 resize/maximize。
  */
 
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 
+import { isSharedTaskPeer } from '@cindy/device-link';
 import { Button } from '@/components/ui/button';
+import { remoteProjectsStore } from '@/features/device-link/remoteProjectsStore';
 import { isAgentIslandSupported } from '@/hooks/useAgentIslandSettings';
 import { useAgentCapabilities } from '@/hooks/useAgentCapabilities';
 import { toast } from '@/lib/toast';
 import { isSidebarWindow } from '@/lib/sidebarWindow';
 import { CCAgentSessionView } from './CCAgentSessionView';
-import { CreateWorkerPopover } from './CreateWorkerPopover';
+import { CreateWorkerPopover, type WorkerLeadModelDefault } from './CreateWorkerPopover';
 import { EditWorkerPopover } from './EditWorkerPopover';
 import { RemoteWorkerSessionPane } from './RemoteWorkerSessionPane';
 import { WorkerListToolbar } from './RolePillDropdown';
@@ -36,6 +38,10 @@ export interface OrcaWorkerPanelProps {
   deviceId?: string | null;
   /** Lead 的 Agent 运行设备：null = 已确认本机，undefined = 任务信息尚未解析。 */
   agentDeviceId?: string | null;
+  /** Lead 当前权限档；完全访问时新建 Worker 弹窗默认完全访问。 */
+  leadPermissionMode?: string | null;
+  /** Lead 当前模型配置；尚无上次 Worker 模型记忆时默认跟随它。 */
+  leadModel?: WorkerLeadModelDefault | null;
   /** SSH 远程 Lead:worker 创建面板的模型清单按 SSH 口径过滤(见 CreateWorkerPopover.sshRemote)。 */
   sshRemote?: boolean;
   /** tab active && RSB 未折叠 && 窗口可见。挂载但不可见时不能清红点 / ack 消息。 */
@@ -55,6 +61,43 @@ export interface OrcaWorkerPanelProps {
   onViewWorkerInMainWindow?: (workerSessionId: string) => void;
 }
 
+/**
+ * Lead 在被控设备上时,与它同机运行的 worker(没有单独的运行设备)也在那台设备。
+ * 在工具栏、任务视图发出任何读取之前,把这些 worker 的归属钉到 Lead 的设备。
+ *
+ * 设备列表尚未跟上时(唤醒 / 重连后首拉还没落地,或 worker 晚于上一次快照创建),
+ * worker 不在镜像分片里,路由会回落本机:2026-11-17 协同面板显示「找不到这条任务」,
+ * main 日志是本机 `local-db:sessions:get` NOT_FOUND 与 `maker:worker:project-label`
+ * 「Local project required」。远程 worker 的读取不得回退到本机。
+ *
+ * 只登记路由;访问仍由 main 的 invoke 边界按设备与任务授权。已归属其他设备的不改。
+ * 返回值:选中的 worker 是否已经有归属,没有时任务视图先不挂载。
+ */
+function useLeadDeviceWorkerOrigins(
+  leadDeviceId: string | null,
+  workerSessionIds: readonly string[],
+  selectedSessionId: string | null,
+): boolean {
+  // 数组引用每次渲染都会变:用内容键驱动,effect 内从键还原输入。
+  const key = leadDeviceId
+    ? JSON.stringify([leadDeviceId, [...workerSessionIds, ...(selectedSessionId ? [selectedSessionId] : [])]])
+    : null;
+  useLayoutEffect(() => {
+    if (!key) return;
+    const [deviceId, sessionIds] = JSON.parse(key) as [string, string[]];
+    for (const sessionId of new Set(sessionIds)) {
+      if (remoteProjectsStore.getSessionDeviceId(sessionId) === undefined) {
+        remoteProjectsStore.pinSessionOrigin(deviceId, sessionId);
+      }
+    }
+  }, [key]);
+  const selectedOrigin = useSyncExternalStore(
+    remoteProjectsStore.subscribe,
+    () => (selectedSessionId ? remoteProjectsStore.getSessionDeviceId(selectedSessionId) : undefined),
+  );
+  return !leadDeviceId || !selectedSessionId || selectedOrigin !== undefined;
+}
+
 function sameVisibleSessionPayload(
   a: string | string[] | null,
   b: string | string[] | null,
@@ -68,6 +111,8 @@ export function OrcaWorkerPanel({
   leadSessionId,
   deviceId,
   agentDeviceId,
+  leadPermissionMode,
+  leadModel,
   sshRemote,
   viewVisible,
   chatRealtime = true,
@@ -126,13 +171,20 @@ export function OrcaWorkerPanel({
     shownWorker && shownWorker.sessionId === workerSessionId
       ? shownWorker.executionDevice
       : undefined;
+  const workerOriginReady = useLeadDeviceWorkerOrigins(
+    typeof deviceId === 'string' ? deviceId : null,
+    workers.filter((worker) => !worker.executionDevice && worker.sessionId).map((worker) => worker.sessionId),
+    workerSessionId && !remoteDevice ? workerSessionId : null,
+  );
 
   // 改名入口的远程兼容门:归属已确认本机时始终可编辑；device-link 被控端必须显式
   // 声明支持 maker:worker:update(旧被控端 allowlist 不认该 channel)。
   // 归属未解析(undefined)与「设置」入口同口径 fail closed。
   const editingRemote = typeof deviceId === 'string';
+  const editWorkerAgent = (selectedWorkerRecord ?? focusedWorker)?.agent;
+  // 这里只读整台电脑的协议位；插件引擎不是内置 Agent，按默认的 Codex 读。
   const editCapabilities = useAgentCapabilities(
-    (selectedWorkerRecord ?? focusedWorker)?.agent ?? 'codex',
+    editWorkerAgent && editWorkerAgent !== 'acp' ? editWorkerAgent : 'codex',
     editingRemote ? deviceId : undefined,
   );
   const canEditWorker =
@@ -227,6 +279,7 @@ export function OrcaWorkerPanel({
           onSwitchFocus={handleSwitchFocus}
           onOpenCreate={() => void handleOpenCreate()}
           onOpenSettings={isSidebarWindow() || deviceId !== null ? undefined : handleOpenSettings}
+          pluginEngineDeviceId={typeof deviceId === 'string' ? deviceId : undefined}
           onArchiveWorker={handleArchiveWorker}
           onEditWorker={canEditWorker ? handleOpenEditWorker : undefined}
           clearAttentionWhenVisible={workerConversationVisible}
@@ -255,8 +308,10 @@ export function OrcaWorkerPanel({
             device={remoteDevice}
             viewVisible={viewVisible}
             chatRealtime={chatRealtime}
+            searchJumpProp={searchJump}
+            onSearchJumpConsumed={onSearchJumpConsumed}
           />
-        ) : workerSessionId ? (
+        ) : workerSessionId && !workerOriginReady ? null : workerSessionId ? (
           <CCAgentSessionView
             key={workerSessionId}
             sessionIdProp={workerSessionId}
@@ -287,8 +342,13 @@ export function OrcaWorkerPanel({
         executionDevicesEnabled={deviceId === null && !sshRemote}
         // Worker 的模型目录默认跟 Lead 的 Agent 所在电脑；远控时由任务所在电脑代读。
         leadAgentDeviceId={workerAgentDevices.leadAgentDeviceId}
+        actualLeadAgentDeviceId={agentDeviceId === undefined ? 'unknown' : agentDeviceId}
         remoteAgentDevices={workerAgentDevices.devices}
         catalogHostDeviceId={workerAgentDevices.catalogHostDeviceId}
+        // 本机与 Device Link 远端 Lead 均可选插件引擎；未解析、SSH 与共享访客保持关闭。
+        pluginEnginesEnabled={deviceId !== undefined && !sshRemote && !isSharedTaskPeer(deviceId ?? '')}
+        leadPermissionMode={leadPermissionMode}
+        leadModel={leadModel}
       />
       <EditWorkerPopover
         open={!!editWorker}

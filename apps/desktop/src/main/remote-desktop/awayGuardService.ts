@@ -2,12 +2,14 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { release as osRelease } from 'node:os';
 import { app, BrowserWindow, ipcMain, powerMonitor, powerSaveBlocker, screen } from 'electron';
+import type { DesktopPermissionStatus } from '@cindy/device-link';
 import { createLogger } from '../logger';
+import { onPowerMonitorEvent } from '../powerMonitorHub.js';
 import { t } from '../i18n.desktop';
 import { onQuit } from '../lifecycle';
 import { assertTrustedAppRendererEvent } from '../security/trustedAppRenderer';
 import { requireBoolean, throwIpcError } from '../utils/ipcValidate';
-import { AwayGuardController, consoleSessionLocked, parseWindowsDisplayOffMs } from './awayGuard';
+import { AwayGuardController, awayGuardFailure, consoleSessionLocked, parseWindowsDisplayOffMs } from './awayGuard';
 import {
   verifyDesktopOwner,
   lockDesktopScreen,
@@ -19,6 +21,7 @@ import { watchAwayGuardInput, type AwayGuardInputMonitor } from './privacyInput'
 import { keepAwakeController } from '../device-link/power-blocker';
 import { PrivacyScreen } from './privacyScreen';
 import { privacyScreenHtml } from './privacyScreenHtml';
+import { macPermissionAppPath } from '../../shared/macControlPermission';
 import {
   AWAY_GUARD_GET_STATE_CHANNEL,
   AWAY_GUARD_PREVIEW_CHANNEL,
@@ -27,6 +30,7 @@ import {
   AWAY_GUARD_SET_ENABLED_CHANNEL,
   isAwayGuardDelaySeconds,
   type AwayGuardDelaySeconds,
+  type AwayGuardFailure,
   type AwayGuardPreviewResult,
   type AwayGuardState,
 } from '../../shared/awayGuard';
@@ -43,6 +47,7 @@ const LOCK_SCREEN_SETTLE_MS = 1500;
 export interface AwayGuardServiceDeps {
   /** Publish cover IDs to the shared remote-capture exclusion filter. */
   excludedWindows(ids: number[]): void;
+  notifyFailure(reason: AwayGuardFailure): void;
   enabled(): boolean;
   /** Chosen absence before the cover; null follows the system display-sleep time. */
   delaySeconds(): AwayGuardDelaySeconds | null;
@@ -50,7 +55,7 @@ export interface AwayGuardServiceDeps {
   /** Startup lock state, used until the first lock/unlock event. */
   seedScreenLocked(locked: boolean): void;
   msSinceOwnerInput(): number | null;
-  /** Work needs the screen awake (see displayDemand.ts); otherwise the system sleeps and locks. */
+  /** Work currently needs this screen (see displayDemand.ts), used for remote desktop idle keep-alive. */
   needsDisplay(): boolean;
 }
 
@@ -118,8 +123,10 @@ let hostPolicy: { enabled(): boolean; awayAfterMs(): number; needsDisplay(): boo
   null;
 
 /**
- * 「用隐私屏代替锁屏」 is on and usable here. It alone decides whether a protected remote
- * exit covers or really locks (docs/product-rules/privacy-screen.md).
+ * 「用隐私屏代替锁屏」 is on and usable here: the privacy screen replaces the system's own
+ * sleep and lock, so covers keep the display awake. With it off, a protected remote exit
+ * still covers, but the system sleeps and locks by its own settings behind the cover
+ * (docs/product-rules/privacy-screen.md).
  */
 export function privacyScreenEnabled(): boolean {
   return privacyScreenAvailable() && hostPolicy?.enabled() === true;
@@ -141,11 +148,13 @@ export function isAwayCoverUp(): boolean {
   return controller?.inputShielded === true;
 }
 
-/** Reuse the persistent local cover; remote lease cleanup must not remove it. */
+/**
+ * Reuse the persistent local cover; remote lease cleanup must not remove it. Used whatever
+ * the 「用隐私屏代替锁屏」 setting: a remote session ending is not someone here asking to
+ * leave the privacy screen, so it never forces the lock by itself.
+ */
 export async function coverRemoteDesktopExit(): Promise<void> {
   if (!controller) throw new Error('DESKTOP_PRIVACY_UNAVAILABLE');
-  // With the privacy screen off, a protected exit is a real lock.
-  if (!privacyScreenEnabled()) throw new Error('DESKTOP_PRIVACY_DISABLED');
   await controller.coverRemoteExit();
 }
 
@@ -209,7 +218,7 @@ export function startAwayGuard(deps: AwayGuardServiceDeps): void {
     }, LOCK_SCREEN_SETTLE_MS);
     settleTimer.unref?.();
   };
-  powerMonitor.on('unlock-screen', () => {
+  const stopUnlockScreen = onPowerMonitorEvent('unlock-screen', () => {
     lockScreenUp = false;
     // An OS unlock also ends a held cover (#10665); with the owner back, uncover now.
     releaseHeld();
@@ -319,7 +328,7 @@ export function startAwayGuard(deps: AwayGuardServiceDeps): void {
     heldUntilLocked = false;
     stopMasksUnderLockScreen();
   };
-  powerMonitor.on('lock-screen', () => {
+  const stopLockScreen = onPowerMonitorEvent('lock-screen', () => {
     lockScreenUp = true;
     releaseHeld();
     controller?.screenLockedNow();
@@ -329,7 +338,9 @@ export function startAwayGuard(deps: AwayGuardServiceDeps): void {
   const masks = new PrivacyScreen(
     // Persistent covers must also be excluded when a viewer reconnects.
     deps.excludedWindows,
-    // The helper or a mask ended on its own: never leave the desktop without a lock.
+    // The helper locked (or tried to) because someone touched this Mac, or the cover could
+    // not be kept whole even after restarting its helper or replacing a mask: never leave
+    // the desktop without a lock.
     async (): Promise<false | void> => {
       const transition = coverLockTransition;
       const locked = helperLocked || transition !== lockTransition || (await lockNow());
@@ -352,7 +363,8 @@ export function startAwayGuard(deps: AwayGuardServiceDeps): void {
           helperLocked = locked;
           if (failure) log.warn('away guard helper lock not confirmed', { reason: failure });
           if (monitor === watched) monitor = null;
-          failed();
+          // Gone without locking or trying to (crashed, killed): the masks restart it first.
+          failed(!locked && !failure);
         },
         (reason) => log.info('away guard locking', { reason }),
         undefined,
@@ -397,7 +409,6 @@ export function startAwayGuard(deps: AwayGuardServiceDeps): void {
     screenLocked: deps.screenLocked,
     msSinceOwnerInput: deps.msSinceOwnerInput,
     awayAfterMs: currentAwayAfterMs,
-    needsDisplay: deps.needsDisplay,
     keepDisplayAwake: (requested) => {
       // While masks wait for macOS to lock by itself, the display must be free to sleep.
       const awake = requested && !heldUntilLocked;
@@ -423,6 +434,7 @@ export function startAwayGuard(deps: AwayGuardServiceDeps): void {
         throw error;
       }
     },
+    coverNewDisplays: () => masks.extend(),
     lockAndHideMasks: async () => {
       generation++;
       const transition = coverLockTransition;
@@ -448,6 +460,7 @@ export function startAwayGuard(deps: AwayGuardServiceDeps): void {
       masks.stop();
       restoreFront();
     },
+    notifyFailure: deps.notifyFailure,
     now: Date.now,
     log: (event, detail) => log.info(event, detail ?? {}),
   });
@@ -457,6 +470,8 @@ export function startAwayGuard(deps: AwayGuardServiceDeps): void {
   timer.unref();
   onQuit('away-guard', () => {
     clearInterval(timer);
+    stopUnlockScreen();
+    stopLockScreen();
     // The helper also locks on EOF; ask first so the lock does not wait for exit.
     monitor?.lockOnExit();
   });
@@ -467,13 +482,18 @@ interface AwayGuardSettings {
   delaySeconds: AwayGuardDelaySeconds | null;
 }
 
-export async function readAwayGuardState(settings: AwayGuardSettings): Promise<AwayGuardState> {
+export async function readAwayGuardState(
+  settings: AwayGuardSettings,
+  knownPermission?: DesktopPermissionStatus,
+): Promise<AwayGuardState> {
   if (!privacyScreenAvailable())
     return { available: false, enabled: false, delaySeconds: null, permission: 'unknown' };
-  const status = await readDesktopInputPermission();
+  const status = knownPermission ?? await readDesktopInputPermission();
   return {
     available: true,
     enabled: settings.enabled,
+    permissionAppPath: macPermissionAppPath(process.platform, process.execPath),
+    backgroundFailure: settings.enabled ? controller?.backgroundFailure : undefined,
     delaySeconds: settings.delaySeconds,
     // Windows needs no Accessibility-style grant for the input guard.
     permission:
@@ -486,11 +506,13 @@ export async function readAwayGuardState(settings: AwayGuardSettings): Promise<A
 }
 
 /** Turning the guard on asks macOS for the input helper's Accessibility access once. */
-export async function prepareAwayGuardPermission(): Promise<void> {
-  if (!supportsAwayGuard() || (await readDesktopInputPermission()) !== 'missing') return;
+async function prepareAwayGuardPermission() {
+  const status = await readDesktopInputPermission();
+  if (status !== 'missing') return status;
   await requestDesktopInputPermission(() => true, AbortSignal.timeout(6000)).catch((error) =>
     log.warn('away guard permission request failed', error),
   );
+  return readDesktopInputPermission();
 }
 
 /** Settings → App behavior toggle. Local app renderer only; not a device-link capability. */
@@ -507,12 +529,13 @@ export function registerAwayGuardIpc(settings: {
     assertTrustedAppRendererEvent(event);
     const next = requireBoolean(enabled, 'enabled');
     if (!privacyScreenAvailable()) return readAwayGuardState(settings.read());
-    if (next) await prepareAwayGuardPermission();
+    const permission = next && supportsAwayGuard() ? await prepareAwayGuardPermission() : undefined;
     settings.writeEnabled(next);
     keepAwakeController.setPrivacyScreen(privacyScreenEnabled());
-    // Apply now: turning it off while covered locks before the masks go.
+    // Apply now: turning it off while covered releases the display to the system's own
+    // sleep and lock; the cover stays until that lock or someone touches it.
     void controller?.tick();
-    return readAwayGuardState(settings.read());
+    return readAwayGuardState(settings.read(), permission);
   });
   ipcMain.handle(AWAY_GUARD_SET_DELAY_CHANNEL, async (event, delaySeconds: unknown) => {
     assertTrustedAppRendererEvent(event);
@@ -524,15 +547,17 @@ export function registerAwayGuardIpc(settings: {
   ipcMain.handle(AWAY_GUARD_PREVIEW_CHANNEL, async (event): Promise<AwayGuardPreviewResult> => {
     assertTrustedAppRendererEvent(event);
     if (!supportsAwayGuard() || !controller) return { ok: false, reason: 'unavailable' };
-    await prepareAwayGuardPermission();
-    const permission = await readDesktopInputPermission();
-    if (permission !== 'granted' && permission !== 'notRequired')
-      return { ok: false, reason: 'permission' };
+    const permission = await prepareAwayGuardPermission();
+    if (permission === 'missing') return { ok: false, reason: 'permission' };
+    if (permission === 'unknown') return { ok: false, reason: 'checkFailed' };
     const target = controller;
     // The click that asked for this must not count as someone touching the Mac.
-    setTimeout(() => {
-      void target.preview().catch((error) => log.warn('away guard preview failed', error));
-    }, AWAY_GUARD_PREVIEW_DELAY_MS);
-    return { ok: true };
+    await new Promise<void>((resolve) => setTimeout(resolve, AWAY_GUARD_PREVIEW_DELAY_MS));
+    try {
+      return await target.preview() ? { ok: true } : { ok: false, reason: 'unavailable' };
+    } catch (error) {
+      log.warn('away guard preview failed', error);
+      return { ok: false, reason: awayGuardFailure(error) };
+    }
   });
 }

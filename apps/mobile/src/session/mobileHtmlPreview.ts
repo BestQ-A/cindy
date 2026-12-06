@@ -361,8 +361,6 @@ async function prepareOnDemand(absPath: string, deps: HtmlPreviewDeps,
   const server = native!;
   assertHtmlSnapshotActive(signal);
   const { root, entry } = htmlSnapshotLocation(absPath);
-  const workdir = deps.ssh?.workdir.replace(/\/$/, '');
-  if (workdir && root !== workdir && !root.startsWith(workdir + '/')) throw new Error('OUTSIDE_WORKDIR');
   sweepInterruptedSnapshots();
   const token = Array.from(getRandomBytes(24), (n) => n.toString(16).padStart(2, '0')).join('');
   const dir = new Directory(Paths.cache, 'html-previews', token);
@@ -439,7 +437,7 @@ async function prepareOnDemand(absPath: string, deps: HtmlPreviewDeps,
       } catch (error) {
         const aborted = closed || controller.signal.aborted;
         const message = error instanceof Error ? error.message : '';
-        const status = /NOT_FOUND|ENOENT/.test(message) ? 404 : 502;
+        const status = /NOT_FOUND|ENOENT|\[MEDIA_SOURCE_MISSING\]/.test(message) ? 404 : 502;
         mobileDebugLog(aborted ? 'debug' : 'warn', 'files', 'html resource failed', {
           request, ext, route, bytes,
           status: aborted ? 'aborted' : status,

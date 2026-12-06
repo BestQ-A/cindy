@@ -55,6 +55,14 @@
       "desc": "pass chipName into decorateOpenClawProfile instead of the disk key"
     },
     {
+      "file": "extension/src/browser/chrome.ts",
+      "desc": "contain Chrome spawn errors in bootstrap and launch, revalidate automatic executables and rediscover once after ENOENT"
+    },
+    {
+      "file": "extension/src/browser/chrome.ts",
+      "desc": "carry the host launch guard across profile writes and every managed Chrome spawn"
+    },
+    {
       "file": "extension/src/browser/config.ts",
       "desc": "preserve narrow fake-IP SSRF allowances from the host config without enabling general private-network access"
     },
@@ -129,10 +137,18 @@
     {
       "file": "extension/src/browser/ssrf-policy-helpers.ts",
       "desc": "one-off hostname grants must also pass a strict hostnameAllowlist (else the loopback CDP endpoint is blocked by proxyAllowedHostnames and every proxied navigation fails)"
+    },
+    {
+      "file": "packages/net-policy/ip.ts",
+      "desc": "support explicit RFC 5180 benchmark fake-IP policy without allowing private networks"
+    },
+    {
+      "file": "leaf/src/infra/net/ssrf.ts",
+      "desc": "support explicit RFC 5180 benchmark fake-IP policy without allowing private networks"
     }
   ],
   "fileCount": 335,
-  "contentHash": "4384650a128fa29db23ef9bfbba184090b2c3f21b7e0a028b798a5b7a0e7b239",
+  "contentHash": "26b8b974b7dfa0183321568d09f54158dff4690608a493c8f40b087aaae49b29",
   "fsSafe": {
     "package": "@openclaw/fs-safe",
     "version": "0.4.0"

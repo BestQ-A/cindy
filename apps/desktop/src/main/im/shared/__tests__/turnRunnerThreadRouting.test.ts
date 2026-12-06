@@ -11,6 +11,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setMainLocale } from '../../../i18n.desktop';
 import path from 'node:path';
+import { activateTelegramQuestionReply } from '../../../maker-ipc/telegramQuestionReply';
+import { createTurnNotificationRegistry, setTurnSilenceProbe, stampTurnCompletionPolicy } from '../../../maker-ipc/turnNotificationState';
 import { readTelegramReplyMediaScope, readChannelToolScope } from '../channelToolScope';
 
 import type { AgentEvent, InteractionDecision, InteractionRequest, InteractionResolver, Session, SessionSendResult } from '@cindy/maker-core';
@@ -19,6 +21,7 @@ import type { ChannelIM } from '@cindy/im';
 const mocks = vi.hoisted(() => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
   slackIm: {
+    getStatus: () => ({ kind: 'connected' as const, appId: 'bot-1' }),
     reactToMessage: vi.fn(),
     removeMessageReaction: vi.fn(),
     sendText: vi.fn(),
@@ -81,7 +84,7 @@ vi.mock('../../../localDb/schema', () => ({ sessions: {} }));
 vi.mock('../../../imageCacheStore.desktop', () => ({ resolveSafe: mocks.resolveXdtImageUrl }));
 vi.mock('../sessionRepo', () => ({
   touchUserSent: mocks.touchUserSent,
-  toCoreAgentKind: (kind: string) => (kind === 'codex' ? 'codex' : 'claude-code'),
+  toCoreEngineKind: (kind: string) => (kind === 'acp' ? 'acp' : kind === 'codex' ? 'codex' : 'claude-code'),
 }));
 vi.mock('../../messagePersistence', () => ({
   persistUserMessage: mocks.persistUserMessage,
@@ -118,6 +121,24 @@ vi.mock('../fbotTitle', () => ({
 }));
 
 import { ImAccountScopeClosedError } from '../../accountBoundary';
+import * as control from '../../../maker-ipc/register';
+import { getMaker } from '../../../maker-host';
+import { readXdGatewayApiKey } from '../apiKey';
+import { persistUserMessage } from '../../messagePersistence';
+import { bindImRuntimeFixture } from '../../__tests__/bindImRuntimeFixture';
+
+bindImRuntimeFixture({
+  maker: getMaker,
+  createSession: options => getMaker().createSession(options),
+  sessionControl: control,
+  listProviders: mocks.listProviders,
+  persistUserMessage,
+  readGatewayKey: readXdGatewayApiKey,
+  pendingHandoff: { peek: async () => null, consume: () => undefined },
+  readRemoteProviderRoute: mocks.readRemoteRoute,
+  resolveImageUrl: url => mocks.resolveXdtImageUrl(url).absPath,
+});
+
 import { createTurnRunner, type ImTurnRunner } from '../turnRunner';
 import { installDesktopInteractionHandler } from '../../../maker-ipc/interactionRouter';
 import { setSilencedRunProbe } from '../../../scheduler-host/silent-output';
@@ -436,7 +457,8 @@ describe('turnRunner thread = session 路由(slack threadScoped)', () => {
     expect(mocks.slackIm.sendMarkdownText).toHaveBeenCalledWith(
       'U1',
       expect.stringContaining('排队'),
-      { threadTs: '100.1' },
+      // issue #1558: 排队提示点名挂回排队那条消息本身, 不借用在途 turn 的目标
+      { threadTs: '100.1', replyToMessageId: 'C1|100.1' },
     );
     expect(harnesses.get('slack_T1_U1_100_1')!.send).toHaveBeenCalledTimes(1);
   });
@@ -567,6 +589,8 @@ describe('turnRunner thread = session 路由(slack threadScoped)', () => {
       'slack_T1_U1_100_1',
       'hello',
       'Slack · ',
+      'Slack · U1',
+      undefined,
     );
   });
 
@@ -613,6 +637,8 @@ describe('turnRunner thread = session 路由(slack threadScoped)', () => {
       'desktop-new-1',
       '帮我做个新功能',
       'Slack · ',
+      'FBot · New',
+      undefined,
     );
   });
 });
@@ -912,7 +938,31 @@ describe('turnRunner 渠道任务后台结果回传', () => {
       h.emit({ type: 'done', data: { silentStop: true }, turnOrigin: origin('exhausted') });
       settle(h.session.id, 'exhausted');
       await vi.waitFor(() => expect(delivered()).toHaveLength(3));
-      expect(delivered()[2]).toContain(slackUi.agent.runtimeError('模型连续多次返回空响应，自动续跑已暂停。'));
+      expect(delivered()[2]).toContain(slackUi.agent.runtimeError('检测到空响应，自动续跑已暂停。'));
+    } finally {
+      setSilencedRunProbe(null);
+      await runner.disposeAllSessions();
+    }
+  });
+
+  // Regression (owner 2026-11-22): a teammate's daily summary scheduled in a private-chat channel lane
+  // was marked silent, finished with a summary and never reached the chat. A channel lane exists to
+  // talk in that chat, so its scheduled results are posted; silence only quiets desktop notifications.
+  it('伙伴渠道专线上静默的自动任务轮次照样回传终稿', async () => {
+    const silencedRuns = new Set<string>(['quiet']);
+    setSilencedRunProbe((runId) => silencedRuns.has(runId));
+    try {
+      runner = createTurnRunner({ ...fakeAdapter, output: {
+        kind: 'chunked-text', im: fakeAdapter.im, commitFinal: vi.fn(async () => undefined),
+      } }, fakeRepo, fakeCards);
+      const h = makeSessionHarness('silent-lane');
+      runner.attachSessionOutput(h.session, 'U1', { attached: false, companionChannel: true });
+      const turnOrigin = { kind: 'scheduler' as const, scheduleId: 's', scheduleName: 'daily', runId: 'quiet' };
+      h.emit({ type: 'text', data: { text: '今天没有新的重要邮件', isFinal: true }, turnOrigin });
+      h.emit({ type: 'done', data: {}, turnOrigin });
+      await vi.waitFor(() => expect(mocks.slackIm.sendMarkdownText).toHaveBeenCalledExactlyOnceWith(
+        'U1', '🤖 自动任务「daily」\n\n今天没有新的重要邮件', { threadTs: undefined },
+      ));
     } finally {
       setSilencedRunProbe(null);
       await runner.disposeAllSessions();
@@ -1042,6 +1092,33 @@ describe('turnRunner 渠道任务后台结果回传', () => {
     expect(mocks.slackIm.startStreamingText).toHaveBeenCalledTimes(1);
     expect(mocks.slackIm.startStreamingText).toHaveBeenCalledWith('U1', undefined, { threadTs: '100.1' });
     expect(stub.finalize).toHaveBeenCalledWith(turnOrigin ? '🤖 自动任务「检查进度」\n\n处理结果' : '处理结果');
+  });
+
+  // Unit regression: answering a Telegram question after the original turn finished
+  // opens one reply in its original topic, and loses delivery on bot replacement.
+  it('delivers a late question answer only to the originating Telegram account and topic', async () => {
+    let appId = 'bot-1';
+    runner = createTurnRunner({ ...fakeAdapter, channel: 'telegram',
+      im: { ...fakeAdapter.im, getStatus: () => ({ kind: 'connected', appId }) },
+      replyMediaScopeFor: laneUserId => ({ laneUserId, im: { getBotId: () => appId } as never }),
+    }, fakeRepo, fakeCards);
+    const h = await channelAndIdle('desktop');
+    const origin = h.send.mock.calls[0][1].origin;
+    const stub = streamingHandleStub();
+    mocks.slackIm.startStreamingText.mockResolvedValue(stub);
+    const emitReply = () => {
+      h.emit({ type: 'text', data: { text: 'answer result', isFinal: true } });
+      h.emit({ type: 'done', data: {} });
+    };
+    activateTelegramQuestionReply(origin, h.session);
+    expect(readTelegramReplyMediaScope({ sessionId: h.session.id, sessionInstanceId: h.session.instanceId }))
+      .toMatchObject({ requesterIsOwner: false });
+    emitReply();
+    await vi.waitFor(() => expect(stub.finalize).toHaveBeenCalledExactlyOnceWith('answer result'));
+    appId = 'replacement-bot';
+    activateTelegramQuestionReply(origin, h.session);
+    emitReply();
+    expect(mocks.slackIm.startStreamingText).toHaveBeenCalledExactlyOnceWith('U1', undefined, { threadTs: '100.1' });
   });
 
   it('Agent 自己唤醒的轮次(后台任务完成)回到原聊天，子代理与桌面轮次仍不回传', async () => {
@@ -1190,6 +1267,32 @@ describe('turnRunner 自动任务转播(scheduler turn → 远程控制 thread)'
   const schedulerOrigin = { kind: 'scheduler', scheduleId: 's1', scheduleName: 'PR #118 跟进' };
   const withOrigin = (e: Partial<AgentEvent>): AgentEvent =>
     ({ ...e, turnOrigin: schedulerOrigin }) as AgentEvent;
+
+  it.each(['silent', 'notify'] as const)('uses the settled %s decision for a previously quiet personal relay', async (mode) => {
+    const handle = streamingHandleStub();
+    mocks.slackIm.startStreamingText.mockResolvedValue(handle);
+    const session = await attachAndIdle();
+    const sessionId = 'desktop-sess-1';
+    const registry = createTurnNotificationRegistry({ isProjectKeyMuted: () => true });
+    setTurnSilenceProbe(id => registry.isSilenced(id));
+    try {
+      registry.beginTurn(sessionId, { mode: 'notify', projectKey: 'local:/tmp/desktop-wd' });
+      session.emit(withOrigin({ type: 'text', data: { text: 'scheduled result', isFinal: true } }));
+      expect(mocks.slackIm.startStreamingText).not.toHaveBeenCalled();
+      if (mode === 'notify') registry.setMode(sessionId, 'notify');
+      const completion = withOrigin({ type: 'done', data: {} });
+      stampTurnCompletionPolicy(registry, sessionId, completion);
+      registry.settleTurn(sessionId, 'done');
+      session.emit(completion);
+      if (mode === 'notify') {
+        await vi.waitFor(() => expect(handle.finalize).toHaveBeenCalledWith(expect.stringContaining('scheduled result')));
+      } else {
+        expect(mocks.slackIm.startStreamingText).not.toHaveBeenCalled();
+      }
+    } finally {
+      setTurnSilenceProbe(null);
+    }
+  });
 
   // #7125 review, unit: a lone image component used to miss attachment collection.
   // Exercise background delivery through the runner; only file import is stubbed.

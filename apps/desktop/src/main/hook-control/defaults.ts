@@ -32,32 +32,32 @@
  * 纯函数 + 注入依赖(规则 14), Electron / maker 绑定在 session-runner 组装。
  */
 
-import type { Effort } from '@cindy/maker-core';
+import type { Effort, EngineKind } from '@cindy/maker-core';
 
 /** 依赖注入面: IM 默认值 + 各 agent 当前可用模型清单。 */
 export interface HookDefaultsDeps {
   readDefaults: () => {
-    agentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity';
+    agentKind: 'claude-code' | 'codex' | 'pi';
     agents: Record<
-      'claude-code' | 'codex' | 'pi' | 'antigravity',
+      'claude-code' | 'codex' | 'pi',
       { providerId: string | null; model: string; effort: string }
     >;
   };
-  getModels: (agentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity') => Array<{
+  getModels: (agentKind: 'claude-code' | 'codex' | 'pi') => Array<{
     id: string;
     efforts: readonly string[];
     defaultEffort: string | null;
   }>;
   /** 该 agent 支持的权限档 id 清单(capabilities.permissionModes)。 */
-  getPermissionModes: (agentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity') => readonly string[];
+  getPermissionModes: (agentKind: 'claude-code' | 'codex' | 'pi') => readonly string[];
   log: { warn(msg: string): void };
 }
 
 export interface ResolvedHookSessionConfig {
   agentDeviceId?: string | null;
-  agentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity';
+  agentKind: EngineKind;
   model: string;
-  effort: Effort | undefined;
+  effort: Effort | '' | undefined;
   permissionMode: string;
   /**
    * 草稿默认的来源(供应商)id, 未设置为 null。这里只透传设置值不校验连接态 ——
@@ -67,7 +67,12 @@ export interface ResolvedHookSessionConfig {
   providerId: string | null;
 }
 
-const AGENT_KINDS = new Set(['claude-code', 'codex', 'pi', 'antigravity']);
+export type ResolvedBuiltinHookSessionConfig = Omit<ResolvedHookSessionConfig, 'agentKind' | 'effort'> & {
+  agentKind: 'claude-code' | 'codex' | 'pi';
+  effort: Effort | undefined;
+};
+
+const AGENT_KINDS = new Set(['claude-code', 'codex', 'pi']);
 
 /**
  * 合成新 hook 会话的 agent/model/effort。
@@ -81,13 +86,13 @@ export function resolveHookSessionConfig(
     effort: string | null;
     permissionMode: string | null;
   },
-): ResolvedHookSessionConfig {
+): ResolvedBuiltinHookSessionConfig {
   const defaults = deps.readDefaults();
 
   // 1. agent: 显式合法值 > 草稿默认
-  const agentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity' =
+  const agentKind: 'claude-code' | 'codex' | 'pi' =
     overrides.agentKind !== null && AGENT_KINDS.has(overrides.agentKind)
-      ? (overrides.agentKind as 'claude-code' | 'codex' | 'pi' | 'antigravity')
+      ? (overrides.agentKind as 'claude-code' | 'codex' | 'pi')
       : defaults.agentKind;
 
   const models = deps.getModels(agentKind);

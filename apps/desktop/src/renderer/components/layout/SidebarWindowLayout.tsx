@@ -35,7 +35,9 @@ import { useDeviceLinkRemoteProjects } from '@/features/device-link/useDeviceLin
 import { onRequestRightSidebarVisibility } from '@/features/right-sidebar/lib/sidebarCommands';
 import { executeSidebarCommand } from '@/features/right-sidebar/lib/executeSidebarCommand';
 import { mergeSidebarWindowBack } from '@/features/right-sidebar/lib/mergeSidebarWindowBack';
-import { closeTab, getBucket, importTabSnapshot } from '@/features/right-sidebar/store';
+import { closeTab, getBucket, getTabSnapshot, importTabSnapshot } from '@/features/right-sidebar/store';
+import { browserWebviewPool } from '@/features/right-sidebar/lib/browserWebviewPool';
+import { markPtyDetached } from '@/features/right-sidebar/plugins/terminal/lib/xtermEntries';
 import { getGlobalTabs, type PluginViewTabState } from '@/features/right-sidebar/globalTabs';
 import { WindowControls } from '@/components/title-bar/WindowControls';
 import { ChromeIconButton } from '@/components/title-bar/ChromeIconButton';
@@ -67,7 +69,7 @@ interface SidebarWindowContext {
 
 export function SidebarWindowLayout() {
   const { t } = useTranslation();
-  const { effectiveLocale, setLocale } = useLocale();
+  const { setDisplayLocale } = useLocale();
   // 意识面板注册:子窗口没有 LayoutRoot,必须自行初始化 ghost 面板注册表
   // 并订阅 ghosts:changed(停靠形态所需;历史持久化的 ghost 页签也靠它识别 kind)。
   ensureGhostPanelsRegistered();
@@ -112,6 +114,17 @@ export function SidebarWindowLayout() {
     const offTabHandoff = window.electronAPI.rightSidebarWindow.onTabHandoff((handoff) => {
       for (const snapshot of handoff.snapshots) importTabSnapshot(snapshot);
     });
+    const sidebar = window.electronAPI.rightSidebarWindow;
+    const offYield = sidebar.onYieldToSecondaryWindow?.((payload) => {
+      const snapshot = getTabSnapshot(payload.sessionId);
+      for (const tab of getBucket(payload.sessionId).tabs) {
+        browserWebviewPool.release(tab.id);
+        if (tab.kind === 'terminal') markPtyDetached(tab.id);
+      }
+      void sidebar.handoffToSecondaryWindow?.({ ...payload, snapshot, reveal: true }).catch((err) => {
+        log.warn('handoff to secondary window failed', err);
+      });
+    });
     // renderer-ready:Shell 已挂载,controller 可知 React 组件树就绪。
     void window.electronAPI.rightSidebarWindow.rendererReady().catch((err) => {
       log.warn('renderer-ready handshake failed', err);
@@ -120,14 +133,13 @@ export function SidebarWindowLayout() {
       cancelled = true;
       offCtx();
       offTabHandoff();
+      offYield?.();
     };
   }, []);
 
   useEffect(() => {
-    return window.electronAPI.onLocaleChanged?.((locale) => {
-      if (locale !== effectiveLocale) setLocale(locale);
-    }) ?? undefined;
-  }, [effectiveLocale, setLocale]);
+    return window.electronAPI.onLocaleChanged?.(setDisplayLocale) ?? undefined;
+  }, [setDisplayLocale]);
 
   // presentation-ready 只代表轻量壳已经提交首帧。不能等待主窗 context:
   // 隐藏预热阶段 Chromium 可能节流 renderer，而 context 又由主窗异步上推；
@@ -343,7 +355,7 @@ export function SidebarWindowLayout() {
           />
         </DetachedBotMenuOwnerContext.Provider>
         {(!windowVisible || (!sessionId && !activeNamedView)) && (
-          <div className="absolute inset-0 z-10 flex items-center justify-center bg-[var(--panel-bg)]">
+          <div className="absolute inset-0 z-raised flex items-center justify-center bg-[var(--panel-bg)]">
             <span className="text-13 text-[var(--text-tertiary)]">
               {t('rightSidebar.window.followPlaceholder')}
             </span>

@@ -7,6 +7,7 @@ import {
   findStackedSessionRoute,
   navigateToCollabSession,
   planCollabSessionNavigation,
+  resolveOrcaSourceSessionTarget,
   type CollabSessionNavigator,
   type CollabSessionRouteLike,
   type CollabSessionStateLike,
@@ -35,6 +36,34 @@ const deviceList: CollabSessionTarget = {
   deviceId: "pc",
   deviceName: "PC",
 };
+
+describe("resolveOrcaSourceSessionTarget", () => {
+  const workers = [
+    { sessionId: "local-worker" },
+    {
+      sessionId: "proxy-worker",
+      executionDevice: {
+        deviceId: "executor", deviceName: "Executor", remoteSessionId: "real-worker", reachable: true,
+      },
+    },
+  ];
+
+  it.each(["proxy-worker", "pc::proxy-worker"])(
+    "opens the execution task for a report from %s",
+    (source) => {
+      expect(resolveOrcaSourceSessionTarget(source, "pc", workers)).toEqual({
+        deviceId: "executor", sessionId: "real-worker",
+      });
+    },
+  );
+
+  it.each([
+    ["local-worker", { sessionId: "local-worker" }],
+    ["different-pc::proxy-worker", { deviceId: "different-pc", sessionId: "proxy-worker" }],
+  ])("keeps the original target for %s", (source, target) => {
+    expect(resolveOrcaSourceSessionTarget(source, "pc", workers)).toEqual(target);
+  });
+});
 
 const route = (
   target: CollabSessionTarget,
@@ -303,7 +332,7 @@ describe("collaboration navigation wiring", () => {
     expect(source).toContain("type CollabSessionStateLike,");
     expect(block).toContain("navigateToCollabSession(");
     expect(block).toContain("getState: () => navigation.getState(),");
-    expect(block).toContain("push: (target) => router.push({");
+    expect(block).toContain("push: (target) => pushSessionDrillDown(router, {");
     expect(block).toContain("dismissTo: (target) => router.dismissTo({");
     // 旧的裸 push(直接拿目标 id 组 params)已不存在:那正是命中「同 id 复用 + 移到栈顶」的那一行。
     expect(block).not.toContain(

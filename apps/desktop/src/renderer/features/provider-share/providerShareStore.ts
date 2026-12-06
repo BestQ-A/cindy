@@ -14,14 +14,26 @@
  */
 import { useSyncExternalStore } from 'react';
 
-import { PROVIDER_METADATA_TRUST_MS, readProviderMetadataContinuity, type ProviderShareReceived } from '@cindy/device-link';
+import {
+  PROVIDER_METADATA_TRUST_MS,
+  providerSharePickerState,
+  readProviderMetadataContinuity,
+  type ProviderShareReceived,
+} from '@cindy/device-link';
 
 import { hasDeviceProvidersInterest, hasSubscriptionShareCatalog, isSubscriptionShareCatalogStale } from '@/hooks/useDeviceProviders';
 import { hasDeviceCapabilitiesInterest } from '@/hooks/useAgentCapabilities';
-import { refreshRemoteCatalogSnapshot } from '@/lib/remoteCatalogSnapshot';
+import {
+  evictRemotePluginEngines,
+  hasRemotePluginEngineInterest,
+  markRemotePluginEnginesStale,
+  prefetchRemotePluginEngines,
+} from '@/hooks/usePluginEngines';
+import { refreshRemoteCatalogSnapshot, wasShareCatalogRecovered } from '@/lib/remoteCatalogSnapshot';
 import { createLogger } from '@/lib/logger';
 import { getDataOwnerGeneration, isDataOwnerGenerationCurrent, isDataOwnerPushStampCurrent } from '@/contexts/dataOwnerGeneration';
 import { getProviderShareFavoriteRegions, reconcileProviderShareFavorites } from '@/state/providerShareFavorites';
+import { pluginEngineKeyFromProviderId } from '../../../shared/pluginEngines';
 
 import type {
   ProviderShareOwnerState,
@@ -49,6 +61,8 @@ function providerShareApi(): ProviderShareApi | null {
 
 export interface ReceivedSnapshot {
   received: readonly ProviderShareReceived[];
+  /** Unavailable ordinary shares that settings may offer to retry. */
+  retryCatalogShareIds?: ReadonlySet<string>;
   /** 已拿到过一次权威列表(命令返回或推送)。 */
   loaded: boolean;
 }
@@ -83,11 +97,30 @@ interface RegionRetention {
   retired: boolean;
 }
 const regionRetention = new Map<ShareRegion, RegionRetention>();
+/** Per-share retention bucket override when Main polls a peer-region share via the local runtime (e.g. Agent-Net). */
+const shareRetentionRegions = new Map<string, ShareRegion>();
 let regionRetentionTimer: ReturnType<typeof setTimeout> | null = null;
 let expiredReadSource: ReceivedSnapshot | null = null;
 let expiredReadSnapshot: ReceivedSnapshot | null = null;
 let retentionCleanupTimer: ReturnType<typeof setTimeout> | null = null;
 let expiredReadKey = '';
+
+function readShareBudgetRegionOverride(
+  shareId: string,
+  overrides?: Readonly<Record<string, ShareRegion>>,
+): ShareRegion | undefined {
+  const override = overrides && Object.hasOwn(overrides, shareId) ? overrides[shareId] : undefined;
+  return override === 'cn' || override === 'global' ? override : undefined;
+}
+
+function retentionRegionOf(
+  share: ProviderShareReceived,
+  overrides?: Readonly<Record<string, ShareRegion>>,
+): ShareRegion {
+  return readShareBudgetRegionOverride(share.shareId, overrides)
+    ?? shareRetentionRegions.get(share.shareId)
+    ?? share.owner.region;
+}
 
 function clearRegionRetention(): void {
   if (regionRetentionTimer) clearTimeout(regionRetentionTimer);
@@ -95,6 +128,7 @@ function clearRegionRetention(): void {
   regionRetentionTimer = null;
   retentionCleanupTimer = null;
   regionRetention.clear();
+  shareRetentionRegions.clear();
 }
 
 function scheduleExpiredRetentionCleanup(): void {
@@ -239,15 +273,22 @@ function expireRegionRetention(): void {
     if (deadline) deadline.retired = true;
   }
   const previous = receivedSnapshot.received;
-  const next = previous.filter(share => !expired.has(share.owner.region));
+  const next = previous.filter(share => !expired.has(retentionRegionOf(share)));
   if (next.length !== previous.length) setReceived(next, { clearEmpty: true });
   armRegionRetentionTimer();
+}
+
+interface ReceivedCatalogUpdate {
+  clearEmpty?: boolean;
+  skipCatalogs?: boolean;
+  refreshShareIds?: ReadonlySet<string>;
+  receivedChangeSequence?: number;
 }
 
 function invalidateShareCatalogs(
   previous: readonly ProviderShareReceived[],
   next: readonly ProviderShareReceived[],
-  options?: { clearEmpty?: boolean; skipCatalogs?: boolean; retireShareIds?: ReadonlySet<string>; refreshShareIds?: ReadonlySet<string> },
+  options?: ReceivedCatalogUpdate & { retireShareIds?: ReadonlySet<string> },
 ): void {
   // 旧 Main 把临时不可达也投影成空列表；调用方只有在确认区域完整时
   // 才允许用空列表撤权，否则必须保留上一份有界显示。
@@ -256,28 +297,60 @@ function invalidateShareCatalogs(
   // per-target refresh against the new owner.
   if (options?.skipCatalogs) return;
   const revokedCatalog = { providerContinuity: { stale: true, remainingMs: 0 } };
+  const previousById = new Map(previous.map((share) => [share.shareId, share]));
   const nextById = new Map(next.map((share) => [share.shareId, share]));
   const { changed, removed, revoked } = diffReceivedShares(previous, next);
   const revokedById = new Set(revoked);
+  const sequence = options?.receivedChangeSequence;
+  const recovered = (deviceId: string) => sequence !== undefined && wasShareCatalogRecovered(deviceId, sequence);
   for (const shareId of changed) {
     const deviceId = providerShareAgentDeviceId(shareId);
     const after = nextById.get(shareId);
+    const before = previousById.get(shareId);
     // 暂停、成员/供应商/区域/主机身份变化是明确换了一代许可：
     // 即使刷新失败或卡住，也不能继续显示旧目录。
     const mustClear = revokedById.has(shareId) || after?.status !== 'active';
+    if (pluginEngineKeyFromProviderId(after?.providerId ?? before?.providerId)) {
+      if (mustClear || options?.retireShareIds?.has(shareId)) evictRemotePluginEngines(deviceId);
+      else {
+        markRemotePluginEnginesStale(deviceId);
+        if (
+          after
+          && providerSharePickerState(after) === 'available'
+          && after.hostCapable
+          && hasRemotePluginEngineInterest(deviceId)
+        ) {
+          void prefetchRemotePluginEngines(deviceId);
+        }
+      }
+      continue;
+    }
     if (options?.retireShareIds?.has(shareId)) void refreshRemoteCatalogSnapshot(deviceId, revokedCatalog, { retireOnly: true }).catch(() => undefined);
-    else void refreshRemoteCatalogSnapshot(deviceId, mustClear ? revokedCatalog : undefined)
+    else if (mustClear || !recovered(deviceId)) void refreshRemoteCatalogSnapshot(deviceId, mustClear ? revokedCatalog : undefined)
       .catch(() => undefined);
   }
   for (const shareId of removed) {
     // 已移出名单的分享没有可再读的目录；清掉界面上可能仍挂着的旧行。
     const deviceId = providerShareAgentDeviceId(shareId);
+    if (pluginEngineKeyFromProviderId(previousById.get(shareId)?.providerId)) {
+      evictRemotePluginEngines(deviceId);
+      continue;
+    }
     // A share no longer in the authoritative list has no target to read; do
     // not repopulate its mounted catalog after removing the row.
     void refreshRemoteCatalogSnapshot(deviceId, revokedCatalog, { retireOnly: true }).catch(() => undefined);
   }
   for (const share of next) {
     const deviceId = providerShareAgentDeviceId(share.shareId);
+    if (pluginEngineKeyFromProviderId(share.providerId)) {
+      if (providerSharePickerState(share) === 'available' && share.hostCapable
+        && options?.refreshShareIds?.has(share.shareId) && !changed.includes(share.shareId)) {
+        markRemotePluginEnginesStale(deviceId);
+        if (hasRemotePluginEngineInterest(deviceId)) void prefetchRemotePluginEngines(deviceId);
+      }
+      continue;
+    }
+    if (recovered(deviceId)) continue;
     // A received-list push is also a catalog invalidation even when membership
     // is unchanged. Refresh live consumers, including successful empty results;
     // retire an unused cached copy so reopening reads once without background polling.
@@ -300,12 +373,17 @@ function invalidateShareCatalogs(
 
 function setReceived(
   next: readonly ProviderShareReceived[],
-  options?: { clearEmpty?: boolean; skipCatalogs?: boolean; ownerId?: string | null; ownerGeneration?: number; loaded?: boolean; refreshShareIds?: ReadonlySet<string> },
+  options?: ReceivedCatalogUpdate & {
+    ownerId?: string | null;
+    ownerGeneration?: number;
+    loaded?: boolean;
+    retryCatalogShareIds?: ReadonlySet<string>;
+  },
 ): void {
   const previous = receivedSnapshot.received;
   const expiredShareIds = new Set<string>();
   const filtered = next.filter(share => {
-    if (retentionLive(share.owner.region)) return true;
+    if (retentionLive(retentionRegionOf(share))) return true;
     expiredShareIds.add(share.shareId);
     return false;
   });
@@ -314,16 +392,24 @@ function setReceived(
   // Do not turn one expired region into a blanket retirement of changed,
   // healthy neighbours in the same snapshot.
   for (const share of previous) {
-    if (!retentionLive(share.owner.region)) expiredShareIds.add(share.shareId);
+    if (!retentionLive(retentionRegionOf(share))) expiredShareIds.add(share.shareId);
   }
   receivedOwnerId = options?.ownerId !== undefined ? options.ownerId : getDataOwnerGeneration().dataOwnerId;
   receivedOwnerGeneration = options?.ownerGeneration ?? getDataOwnerGeneration().generation;
-  receivedSnapshot = { received: filtered, loaded: options?.loaded ?? true };
+  receivedSnapshot = {
+    received: filtered,
+    loaded: options?.loaded ?? true,
+    ...(options?.retryCatalogShareIds?.size ? { retryCatalogShareIds: options.retryCatalogShareIds } : {}),
+  };
   expiredReadSource = null;
   expiredReadSnapshot = null;
   expiredReadKey = '';
   invalidateShareCatalogs(previous, filtered, expiredShareIds.size > 0
     ? { ...options, retireShareIds: expiredShareIds } : options);
+  const activeShareIds = new Set(filtered.map(share => share.shareId));
+  for (const id of shareRetentionRegions.keys()) {
+    if (!activeShareIds.has(id)) shareRetentionRegions.delete(id);
+  }
   for (const listener of receivedSubscribers) listener();
 }
 
@@ -361,6 +447,19 @@ function readRegionBudget(value: unknown): RegionBudget | undefined {
   return Object.keys(parsed).length > 0 ? parsed : undefined;
 }
 
+function readShareBudgetRegions(value: unknown): Readonly<Record<string, ShareRegion>> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const parsed: Record<string, ShareRegion> = Object.create(null);
+  let count = 0;
+  for (const [shareId, region] of Object.entries(value as Record<string, unknown>)) {
+    if (!shareId || shareId.length > 128) continue;
+    if (region !== 'cn' && region !== 'global') continue;
+    parsed[shareId] = region;
+    count += 1;
+  }
+  return count > 0 ? parsed : undefined;
+}
+
 function readReceivedSnapshot(value: unknown): ProviderShareReceivedSnapshot | null {
   if (!value || typeof value !== 'object') return null;
   const row = value as Partial<ProviderShareReceivedSnapshot>;
@@ -368,13 +467,17 @@ function readReceivedSnapshot(value: unknown): ProviderShareReceivedSnapshot | n
     || !row.confirmedRegions.every(region => region === 'cn' || region === 'global')
     || !isDataOwnerPushStampCurrent(row.ownerStamp)) return null;
   const regionBudget = readRegionBudget(row.regionBudget);
+  const shareBudgetRegions = readShareBudgetRegions(row.shareBudgetRegions);
   return {
     ownerStamp: row.ownerStamp,
     confirmedRegions: row.confirmedRegions,
+    ...(typeof row.receivedChangeSequence === 'number' && Number.isSafeInteger(row.receivedChangeSequence)
+      ? { receivedChangeSequence: row.receivedChangeSequence } : {}),
     received: row.received,
     ...(Array.isArray(row.unavailableShareIds) ? { unavailableShareIds: row.unavailableShareIds.filter((id): id is string => typeof id === 'string') } : {}),
     ...(typeof row.active === 'boolean' ? { active: row.active } : {}),
     ...(regionBudget ? { regionBudget } : {}),
+    ...(shareBudgetRegions ? { shareBudgetRegions } : {}),
   };
 }
 
@@ -397,14 +500,45 @@ function applyReceivedSnapshot(snapshot: ProviderShareReceivedSnapshot, requestS
     regionSourceCurrent(region, budget?.[region]?.id));
   const confirmed = new Set(acceptedConfirmed);
   const unavailable = new Set(snapshot.unavailableShareIds);
-  const incoming = snapshot.received.filter(share => !unavailable.has(share.shareId) &&
-    retentionLive(share.owner.region) && regionSourceCurrent(share.owner.region, budget?.[share.owner.region]?.id));
+  const retryCatalogShareIds = new Set<string>();
+  if (unavailable.size > 0) {
+    if (!ownerChanged && receivedOwnerGeneration === snapshot.ownerStamp.ownerGeneration) {
+      for (const id of receivedSnapshot.retryCatalogShareIds ?? []) {
+        if (unavailable.has(id)) retryCatalogShareIds.add(id);
+      }
+    }
+    const known = new Map((ownerChanged ? [] : previous).map(share => [share.shareId, share]));
+    for (const share of snapshot.received) known.set(share.shareId, share);
+    for (const id of unavailable) {
+      const share = known.get(id);
+      if (!share) continue;
+      if (share.status === 'active' && !pluginEngineKeyFromProviderId(share.providerId)) retryCatalogShareIds.add(id);
+      else retryCatalogShareIds.delete(id);
+    }
+  }
+  const shareBudgetRegions = snapshot.shareBudgetRegions;
+  const incomingRegionOf = (share: ProviderShareReceived): ShareRegion =>
+    readShareBudgetRegionOverride(share.shareId, shareBudgetRegions) ?? share.owner.region;
+  const incoming = snapshot.received.filter(share => {
+    if (unavailable.has(share.shareId)) return false;
+    const region = incomingRegionOf(share);
+    return retentionLive(region) && regionSourceCurrent(region, budget?.[region]?.id);
+  });
   const currentIds = new Set(incoming.map(share => share.shareId));
   // Same-owner incomplete projections keep their unconfirmed rows only within the
   // deadline inherited from their last true confirmation; an owner change must not
   // carry the previous account's rows into the new owner.
-  const retained = ownerChanged ? [] : previous.filter(share => !unavailable.has(share.shareId) && !confirmed.has(share.owner.region)
-    && !currentIds.has(share.shareId) && retentionLive(share.owner.region));
+  const retained = ownerChanged ? [] : previous.filter(share => {
+    if (unavailable.has(share.shareId) || currentIds.has(share.shareId)) return false;
+    const region = retentionRegionOf(share, shareBudgetRegions);
+    return !confirmed.has(region) && retentionLive(region);
+  });
+  for (const share of snapshot.received) {
+    const region = incomingRegionOf(share);
+    if (!currentIds.has(share.shareId) && retentionLive(region)) continue;
+    if (region !== share.owner.region) shareRetentionRegions.set(share.shareId, region);
+    else shareRetentionRegions.delete(share.shareId);
+  }
   // An empty, unconfirmed snapshot is not an authoritative empty list. This also
   // keeps a favorites-side query from claiming the new owner is fully loaded.
   const loaded = acceptedConfirmed.length > 0 || incoming.length > 0
@@ -412,6 +546,7 @@ function applyReceivedSnapshot(snapshot: ProviderShareReceivedSnapshot, requestS
   const next = [...incoming, ...retained];
   setReceived(next, { clearEmpty: true, skipCatalogs: ownerChanged, ownerId,
     ownerGeneration: snapshot.ownerStamp.ownerGeneration, loaded,
+    receivedChangeSequence: snapshot.receivedChangeSequence, retryCatalogShareIds,
     ...(refreshCatalogs ? { refreshShareIds: new Set(incoming.map(share => share.shareId)) } : {}) });
   armRegionRetentionTimer();
 }
@@ -421,7 +556,7 @@ function applyReceivedSnapshot(snapshot: ProviderShareReceivedSnapshot, requestS
 function applyReceivedSnapshotBudget(snapshot: ProviderShareReceivedSnapshot, requestStart?: BudgetRequestStart): void {
   if (!advanceRegionRetention(snapshot.regionBudget, Date.now(), performance.now(), requestStart)) return;
   const previous = receivedSnapshot.received;
-  const next = previous.filter(share => retentionLive(share.owner.region));
+  const next = previous.filter(share => retentionLive(retentionRegionOf(share, snapshot.shareBudgetRegions)));
   if (next.length !== previous.length) {
     setReceived(next, { clearEmpty: true,
       ownerId: snapshot.ownerStamp.dataOwnerId, loaded: receivedSnapshot.loaded });
@@ -485,6 +620,14 @@ function refreshFavoriteMembership(api: ProviderShareApi): void {
         applyReceivedSnapshotBudget(snapshot, requestStart);
       }
       const cleaned = reconcileProviderShareFavorites(snapshot);
+      if (cleaned && !retired && snapshot.leftMemberRevision !== undefined) {
+        const updated = await api.command({
+          action: 'received-snapshot',
+          favoriteRecovery: { ownerStamp: snapshot.ownerStamp, regions: [], cleanedLeftMemberRevision: snapshot.leftMemberRevision },
+        });
+        if (!current()) return;
+        if (!isDataOwnerPushStampCurrent(updated.ownerStamp) || !reconcileProviderShareFavorites(updated)) { retry(); return; }
+      }
       if (!cleaned || regions.some((region) => !snapshot.confirmedRegions.includes(region))) retry();
       else membershipFailures = 0;
     } catch { retry(); } // 读失败不是撤权，重取最新名单而不是重放旧删除。
@@ -501,8 +644,17 @@ export function ensureProviderShareReceivedStarted(): void {
   receivedStarted = true;
   unsubscribeCatalogPush = window.electronAPI?.deviceLink?.onRemotePush?.(push => {
     if (push.channel !== 'maker:provider:changed' || !push.deviceId.startsWith('share:')) return;
-    if (!getReceivedSnapshot().received.some(share => providerShareAgentDeviceId(share.shareId) === push.deviceId && share.status === 'active')) return;
+    const matched = getReceivedSnapshot().received.find(share => providerShareAgentDeviceId(share.shareId) === push.deviceId && share.status === 'active');
+    if (!matched) return;
     const continuity = readProviderMetadataContinuity(push.payload);
+    if (pluginEngineKeyFromProviderId(matched.providerId)) {
+      if (continuity?.remainingMs === 0) evictRemotePluginEngines(push.deviceId);
+      else {
+        markRemotePluginEnginesStale(push.deviceId);
+        if (hasRemotePluginEngineInterest(push.deviceId)) void prefetchRemotePluginEngines(push.deviceId);
+      }
+      return;
+    }
     if (continuity?.remainingMs === 0) {
       // Explicit denial / expired budget: retire the display without reopening
       // the denied target (a prefetch would revive it and can feed a 403 loop).
@@ -511,6 +663,7 @@ export function ensureProviderShareReceivedStarted(): void {
       void refreshRemoteCatalogSnapshot(push.deviceId, push.payload).catch(() => undefined);
     }
   });
+  if (!api?.command || typeof api.onReceivedChanged !== 'function') return;
   api.onReceivedChanged((list) => {
     const pushed = Array.isArray(list) ? list : [];
     receivedPushSeq += 1;
@@ -633,15 +786,15 @@ function getReceivedSnapshot(): ReceivedSnapshot {
   // the previous account's rows while the store is still attributed to the old owner.
   const owner = getDataOwnerGeneration().dataOwnerId;
   if (receivedOwnerId !== owner && (receivedOwnerId !== null || receivedSnapshot.loaded || receivedSnapshot.received.length > 0)) return EMPTY_OWNER_SNAPSHOT;
-  const live = receivedSnapshot.received.filter(share => retentionLive(share.owner.region));
+  const live = receivedSnapshot.received.filter(share => retentionLive(retentionRegionOf(share)));
   if (live.length === receivedSnapshot.received.length) return receivedSnapshot;
-  const liveKey = live.map(share => share.shareId + '@' + share.owner.region).join('|');
+  const liveKey = live.map(share => share.shareId + '@' + retentionRegionOf(share)).join('|');
   // A timer may be suspended while the renderer is in the background. Keep the
   // read synchronous and stable, but never mutate/notify from getSnapshot.
   if (expiredReadSource !== receivedSnapshot || expiredReadKey !== liveKey) {
     expiredReadSource = receivedSnapshot;
     expiredReadKey = liveKey;
-    expiredReadSnapshot = { received: live, loaded: receivedSnapshot.loaded };
+    expiredReadSnapshot = { ...receivedSnapshot, received: live };
   }
   return expiredReadSnapshot!;
 }

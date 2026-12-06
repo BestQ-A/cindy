@@ -1,6 +1,7 @@
 import type { AgentKind, MediaCapability, ProviderVideoApi } from '@cindy/model-providers';
 import type { ImageParameters, ImageProtocol } from './imageParameters.js';
 import { supportsMediaCapability } from './mediaCapabilities.js';
+import type { SharedImageStart } from './sharedImageClient.js';
 
 export interface ProviderMediaRuntimeModel {
   id: string;
@@ -21,6 +22,7 @@ export interface ProviderVideoConnection {
   headers: Record<string, string>;
   /** Opaque binding revision; never contains the source's credentials. */
   revision: string;
+  imageProtocol?: 'gemini';
   /** Native account adapters may resolve a namespaced catalog id at the wire boundary. */
   requestModelId?: string;
   onAuthRejected?(failure: { status: number; body: string }): Promise<unknown>;
@@ -42,6 +44,8 @@ export type ProviderMediaRuntimeResult = {
 } | { url: string };
 
 interface ProviderMediaRuntime {
+  generateSharedSubscriptionImage?(request: SharedImageStart, assertAllowed: () => void, signal: AbortSignal): Promise<{ buffer: Buffer; mimeType: string }>;
+  guideTarget?(target: { providerId: string; agent: AgentKind; modelId: string }): { providerId: string; agent: AgentKind; modelId: string };
   guideScope?(target: { providerId: string; agent: AgentKind; modelId: string }): string | null;
   guideProtocol?(target: { providerId: string; agent: AgentKind; modelId: string }): string | undefined;
   resolveHttpConnection?(providerId: string, modelId: string, capability: MediaCapability, agent: AgentKind): ProviderVideoConnection | null | Promise<ProviderVideoConnection | null>;
@@ -55,6 +59,10 @@ interface ProviderMediaRuntime {
 }
 
 let runtime: ProviderMediaRuntime | null = null;
+
+export function providerMediaGuideTarget(target: { providerId: string; agent: AgentKind; modelId: string }) {
+  return runtime?.guideTarget?.(target) ?? target;
+}
 
 export function providerMediaGuideScope(target: { providerId: string; agent: AgentKind; modelId: string }): string | null {
   return runtime?.guideScope?.(target) ?? null;
@@ -84,6 +92,11 @@ export function resolveProviderHttpConnection(providerId: string, modelId: strin
 
 export function configureProviderMediaRuntime(next: ProviderMediaRuntime): void {
   runtime = next;
+}
+
+export async function generateSharedSubscriptionImage(request: SharedImageStart, assertAllowed: () => void, signal: AbortSignal) {
+  if (!runtime?.generateSharedSubscriptionImage) throw new Error('SHARED_IMAGE_UNAVAILABLE');
+  return runtime.generateSharedSubscriptionImage(request, assertAllowed, signal);
 }
 
 export function listProviderMediaModels(capabilities: readonly MediaCapability[] = []): ProviderMediaRuntimeModel[] {

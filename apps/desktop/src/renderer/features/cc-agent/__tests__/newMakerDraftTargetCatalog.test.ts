@@ -2,10 +2,13 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
+import type { JSONContent } from '@tiptap/core';
+import { clearDraft, getDraft, saveDraft } from '@/lib/composerDraftStore';
 
 import type { Effort, ProviderView } from '@cindy/model-providers';
 import { chatEligibleSourcesForModel, effectiveSourceIdForModel, getModel, isModelSelectableForNewRoute, reconcileInvocationEffort } from '@cindy/model-providers';
 import { isDeviceModelVisible, resolveFastSupported } from '@/lib/providerModels';
+import * as taskDraft from '@/state/newMakerDraft';
 import type { RemoteProjectTarget } from '@/components/new-chat/AddRemoteProjectDialog';
 import type { AgentCapabilities } from '@/hooks/useAgentCapabilities';
 import { parseDeviceProvidersPayload } from '@/hooks/useDeviceProviders';
@@ -28,6 +31,7 @@ import {
   type RemoteDraftDefaults,
 } from '../deviceLinkDraftDefaults';
 import { isSameNewMakerDevice } from '../lib/newMakerRouteState';
+import { isCloudDeviceId } from '@cindy/device-link';
 import { rememberRemoteDraftDefaults } from '../remoteDraftDefaultsCache';
 
 // Run the real async project-selection and target-transition callbacks. Only their
@@ -48,7 +52,8 @@ function compile<T>(
   cache: Map<string, (...args: unknown[]) => unknown> = factories,
 ): T {
   const keys = Object.keys(bindings);
-  let factory = cache.get(id);
+  const signature = JSON.stringify([id, ...keys]);
+  let factory = cache.get(signature);
   if (!factory) {
     let expression: ts.Node | undefined;
     const visit = (node: ts.Node) => {
@@ -61,7 +66,7 @@ function compile<T>(
       compilerOptions: { target: ts.ScriptTarget.ES2022 },
     }).outputText;
     factory = new Function(...keys, code + ';return callback;') as (...args: unknown[]) => unknown;
-    cache.set(id, factory);
+    cache.set(signature, factory);
   }
   return factory(...Object.values(bindings)) as T;
 }
@@ -69,7 +74,7 @@ function callback<T>(name: string, bindings: Record<string, unknown>): T {
   return compile<T>(name, node => ts.isVariableDeclaration(node) && node.name.getText(source) === name
     && node.initializer && ts.isCallExpression(node.initializer)
     ? node.initializer.arguments[0]
-    : undefined, bindings);
+    : undefined, { isDraftSourcePinned: taskDraft.isDraftSourcePinned, ...bindings });
 }
 // 目标目录里**可选**的型号清单:与路由同一份过滤(新路由准入 + 被控端自己的显示/隐藏)。
 function selectableProviders(
@@ -129,6 +134,8 @@ function selection(effort: Effort | null): DeviceLinkDraftSelection {
 
 function harness(options: {
   sameDevice?: boolean;
+  sourceDeviceId?: string | null;
+  initialWorkingDir?: string;
   separateAgent?: boolean;
   previous?: DeviceLinkDraftSelection | null;
   targetEfforts?: Effort[];
@@ -157,13 +164,18 @@ function harness(options: {
   });
   const patchDraft = vi.fn();
   const setRemoteDraftState = vi.fn();
+  const recordRecentDeviceUsage = vi.fn();
   const dlSeedKeyRef = { current: null as string | null };
   const bindings = {
     // These are target-machine POSIX paths, not local filesystem paths.
-    draft: { vendor: 'pi', workingDir: '/remote/project' },
-    effectiveDeviceLinkDeviceId: options.sameDevice ? 'target-device' : 'old-device',
+    draft: { vendor: 'pi', workingDir: options.initialWorkingDir ?? '/remote/project' },
+    recordRecentDeviceUsage,
+    effectiveDeviceLinkDeviceId: 'sourceDeviceId' in options
+      ? options.sourceDeviceId ?? undefined : options.sameDevice ? 'target-device' : 'old-device',
     effectiveRemoteHostId: null,
     effectiveAgentDeviceId: options.separateAgent ? 'agent-device' : undefined,
+    dataOwnerId: 'owner-test',
+    rememberDeviceTaskWorkspace: vi.fn(),
     capabilityAgentKind: 'pi',
     agentCatalogProviders: [provider('source', ['low'])],
     isSameNewMakerDevice, normalizeDbAgentKind, resolveDeviceLinkDraftDefaults,
@@ -180,29 +192,76 @@ function harness(options: {
     wtBranchPreferenceSavingRef: { current: false }, wtBranchTargetRef: { current: null },
     wtBranchSyncRef: { current: null }, wtBranchPreferenceErrorRef: { current: false },
     wtPreferenceWriteSeqRef: { current: 0 }, wtPreferenceSavingRef: { current: false },
-    stripProjectRelativeMentions: vi.fn(),
+    stripProjectRelativeMentions: callback<(deviceChanged?: boolean) => void>('stripProjectRelativeMentions', {
+      getComposerDraft: getDraft, saveComposerDraft: saveDraft, NEW_MAKER_DRAFT_KEY: 'target-roster-regression',
+      stripLocalMentionChips: compile<(node: JSONContent | null, deviceChanged?: boolean) => JSONContent | null>(
+        'stripLocalMentionChips', node => ts.isFunctionDeclaration(node)
+          && node.name?.text === 'stripLocalMentionChips' ? node : undefined, {}),
+    }),
     evictDeviceCapabilities: vi.fn(), evictDeviceProviders: vi.fn(), evictDeviceGitSafetySettings: vi.fn(),
     prefetchDeviceCapabilities: vi.fn(), prefetchDeviceProviders: vi.fn(), prefetchDeviceGitSafetySettings: vi.fn(),
     setWtBranchPreferenceSaving: vi.fn(), setWtBranchSync: vi.fn(), setWtBranchPreferenceError: vi.fn(),
     setWtBaseRepo: vi.fn(), setWtSourceBranch: vi.fn(), setWtSupportsRecoveryKeyDiscard: vi.fn(),
     setWtConfirmedIneligible: vi.fn(), setWtPreferenceSaving: vi.fn(),
+    setWtOneOff: vi.fn(), setWtExistingWorktree: vi.fn(), setWtUseMainOnce: vi.fn(),
+    setRemoteDraftPluginEngine: vi.fn(), forgetRemoteAlternateDraftModel: vi.fn(),
+    prepareLocalWorkdirModelRestore: () => ({ draftFields: {} }),
   };
   const applyDraftTarget = callback<(request: unknown) => void>('applyDraftTarget', bindings);
   const add = callback<(target: RemoteProjectTarget) => Promise<void>>('handleRemoteProjectAdded', { ...bindings, applyDraftTarget });
   return {
-    invoke, patchDraft, setRemoteDraftState, defaults, dlSeedKeyRef,
+    invoke, patchDraft, setRemoteDraftState, recordRecentDeviceUsage, defaults, dlSeedKeyRef,
+    evictDeviceCapabilities: bindings.evictDeviceCapabilities,
+    evictDeviceProviders: bindings.evictDeviceProviders,
+    changeDevice: () => callback<(id: string, name: string) => void>('handleDeviceChange', {
+      ...bindings, applyDraftTarget,
+      sendInFlightRef: { current: false }, directoryRecoveryRef: { current: null },
+      // 工作区记忆由「remembers and restores」单独用真实现 + localStorage stub 覆盖；
+      // 这里按「目标设备从未用过」打桩，避免引入 localStorage 依赖。
+      effectiveWorkingDir: bindings.draft.workingDir,
+      getLastDeviceTaskWorkspace: () => null,
+      resolveDeviceSwitchWorkspace: () => ({ workingDir: null, remoteHostId: null, explicitNoProject: true }),
+      getDefaultNewTaskWorkingDir: () => null,
+    })('target-device', 'Target'),
     current: () => current,
     add: () => add({ kind: 'device-link', deviceId: 'target-device', deviceName: 'Target', path: '/remote/project' }),
   };
 }
 
 describe('remote project draft catalog ownership', () => {
+  it('only evicts the target host direct cache so its routed shared-model catalogs stay warm', async () => {
+    const h = harness({ previous: selection('low') });
+    await h.add();
+    expect(h.evictDeviceCapabilities).toHaveBeenCalledWith('target-device', { directOnly: true });
+    expect(h.evictDeviceProviders).toHaveBeenCalledWith('target-device', { directOnly: true });
+  });
+  // PR #12916: exercise the device picker and real store together. A local
+  // plugin selection must never be carried into the controlled computer's draft.
+  it('drops the local agy Worker when the device picker switches to a controlled computer', () => {
+    taskDraft.__reloadForTest();
+    try {
+      taskDraft.patchCollab({
+        enabled: true, worker: 'acp',
+        workerConfig: { role: 'developer', providerId: 'acp-plugin:agy-plugin:agy', model: 'gemini-3-pro' },
+      });
+      expect(taskDraft.getDraft().collab.worker).toBe('acp');
+      const h = harness({ sourceDeviceId: null });
+      h.patchDraft.mockImplementation(taskDraft.patchDraft);
+      h.changeDevice();
+      expect(taskDraft.getDraft().deviceLinkDeviceId).toBe('target-device');
+      expect(taskDraft.getDraft().collab).toEqual({ enabled: false, worker: 'codex' });
+    } finally {
+      taskDraft.clearDraft();
+    }
+  });
+
   it.each([false, true])('seeds the new task device using its source-level efforts (previous separate Agent: %s)', async (separateAgent) => {
     const h = harness({ separateAgent, previous: selection('low') });
     await h.add();
     expect(h.current()).toEqual(selection('medium'));
     expect(h.dlSeedKeyRef.current).toBe('target-device:pi');
     expect(h.patchDraft).toHaveBeenCalledWith(expect.objectContaining({ deviceLinkDeviceId: 'target-device' }));
+    expect(h.recordRecentDeviceUsage).toHaveBeenCalledWith('owner-test', 'target-device');
   });
 
   it.each([false, true])('clears effort when the target source explicitly has no efforts (same device: %s)', async (sameDevice) => {
@@ -215,6 +274,97 @@ describe('remote project draft catalog ownership', () => {
     const h = harness({ sameDevice: true, previous: selection(null) });
     await h.add();
     expect(h.current()).toEqual(selection('high'));
+  });
+
+  it('remembers and restores each device’s selected project when switching devices via handleDeviceChange', async () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => { storage.set(key, value); },
+      removeItem: (key: string) => { storage.delete(key); },
+      clear: () => { storage.clear(); },
+    });
+    const {
+      getLastDeviceTaskWorkspace,
+      rememberDeviceTaskWorkspace,
+      resolveDeviceSwitchWorkspace,
+    } = await import('@/state/lastCreatedTaskWorkspace');
+
+    let state = {
+      deviceLinkDeviceId: null as string | null,
+      deviceLinkDeviceName: null as string | null,
+      workingDir: '/local/cindy' as string | null,
+      remoteHostId: null as string | null,
+      explicitNoProject: false,
+    };
+    const applyDraftTarget = vi.fn((req: {
+      deviceId: string | null;
+      deviceName: string | null;
+      workingDir: string | null;
+      remoteHostId?: string | null;
+      explicitNoProject?: boolean;
+    }) => {
+      state = {
+        deviceLinkDeviceId: req.deviceId,
+        deviceLinkDeviceName: req.deviceName,
+        workingDir: req.workingDir,
+        remoteHostId: req.remoteHostId ?? null,
+        explicitNoProject: req.workingDir == null && req.explicitNoProject === true,
+      };
+    });
+    const makeHandlers = () => {
+      const env = {
+        sendInFlightRef: { current: false },
+        directoryRecoveryRef: { current: null },
+        dataOwnerId: 'owner-switch',
+        recordRecentDeviceUsage: vi.fn(),
+        draft: state,
+        effectiveDeviceLinkDeviceId: state.deviceLinkDeviceId ?? undefined,
+        effectiveRemoteHostId: state.remoteHostId,
+        effectiveWorkingDir: state.workingDir,
+        getLastDeviceTaskWorkspace,
+        rememberDeviceTaskWorkspace,
+        resolveDeviceSwitchWorkspace,
+        getDefaultNewTaskWorkingDir: () => null,
+        applyDraftTarget,
+      };
+      return {
+        handleDeviceChange: callback<(deviceId: string | null, deviceName: string | null) => void>('handleDeviceChange', env),
+        handleWorkingDirChange: callback<(dir: string | null) => void>('handleWorkingDirChange', env),
+      };
+    };
+
+    // Start on local with /local/cindy → switch to studio-a (never used → dialogue).
+    makeHandlers().handleDeviceChange('studio-a', 'Studio A');
+    expect(state).toMatchObject({ deviceLinkDeviceId: 'studio-a', workingDir: null, explicitNoProject: true });
+
+    // Pick /studio/project on studio-a → switch back to local → restores /local/cindy.
+    makeHandlers().handleWorkingDirChange('/studio/project');
+    expect(state).toMatchObject({ deviceLinkDeviceId: 'studio-a', workingDir: '/studio/project', explicitNoProject: false });
+    makeHandlers().handleDeviceChange(null, null);
+    expect(state).toMatchObject({ deviceLinkDeviceId: null, workingDir: '/local/cindy', explicitNoProject: false });
+
+    // Switch back to studio-a → restores /studio/project.
+    makeHandlers().handleDeviceChange('studio-a', 'Studio A');
+    expect(state).toMatchObject({ deviceLinkDeviceId: 'studio-a', workingDir: '/studio/project', explicitNoProject: false });
+
+    // Explicitly switch studio-a to dialogue → switch to local and back → studio-a remembers dialogue.
+    makeHandlers().handleWorkingDirChange(null);
+    makeHandlers().handleDeviceChange(null, null);
+    expect(state).toMatchObject({ deviceLinkDeviceId: null, workingDir: '/local/cindy', explicitNoProject: false });
+    makeHandlers().handleDeviceChange('studio-a', 'Studio A');
+    expect(state).toMatchObject({ deviceLinkDeviceId: 'studio-a', workingDir: null, explicitNoProject: true });
+
+    // Regression: device A remembers /local/cindy, then enters explicit dialogue (e.g. sidebar
+    // "Dialogue +" sets workingDir=null & explicitNoProject=true), switches to B, and returns to A.
+    // A must remain in dialogue instead of reverting to /local/cindy.
+    makeHandlers().handleDeviceChange(null, null);
+    expect(state).toMatchObject({ deviceLinkDeviceId: null, workingDir: '/local/cindy', explicitNoProject: false });
+    state = { ...state, workingDir: null, explicitNoProject: true };
+    makeHandlers().handleDeviceChange('studio-a', 'Studio A');
+    makeHandlers().handleDeviceChange(null, null);
+    expect(state).toMatchObject({ deviceLinkDeviceId: null, workingDir: null, explicitNoProject: true });
+    vi.unstubAllGlobals();
   });
 
   it('seeds from the fresh catalog when the same device has no prior selection', async () => {
@@ -242,19 +392,44 @@ describe('remote project draft catalog ownership', () => {
   });
 });
 
+// #8941: execute the real target-change callback and persisted document cleanup.
+// A selected local buddy is device-scoped, while changing only the project must
+// preserve it. Existing editor tests cover selecting/serializing the bot chip.
+it.each([
+  { deviceChanged: true, sourceDeviceId: null, initialWorkingDir: '/remote/project' },
+  { deviceChanged: true, sourceDeviceId: 'other-device', initialWorkingDir: '/remote/project' },
+  { deviceChanged: false, sourceDeviceId: 'target-device', initialWorkingDir: '/old-project' },
+])('invalidates selected buddy only on device change: $deviceChanged/$sourceDeviceId', async (options) => {
+  const key = 'target-roster-regression';
+  saveDraft(key, { text: { type: 'doc', content: [{ type: 'paragraph', content: [
+    { type: 'text', text: 'Ask ' },
+    { type: 'mentionChip', attrs: { kind: 'bot', path: 'local-buddy', label: 'Local buddy' } },
+    { type: 'mentionChip', attrs: { kind: 'session', path: 'cindy://sessions/same-name-task', label: 'Local buddy' } },
+    { type: 'mentionChip', attrs: { kind: 'file', path: 'src/main.ts', label: 'main.ts' } },
+  ] }] }, attachments: [] });
+  try {
+    await harness(options).add();
+    const content = getDraft(key)?.text?.content?.[0]?.content;
+    expect(content?.some(node => node.type === 'mentionChip' && node.attrs?.kind === 'bot')).toBe(!options.deviceChanged);
+    expect(content?.some(node => node.type === 'mentionChip' && node.attrs?.kind === 'session')).toBe(true);
+    expect(content?.some(node => node.type === 'mentionChip' && node.attrs?.kind === 'file')).toBe(false);
+    expect(content?.[0]).toEqual({ type: 'text', text: 'Ask ' });
+  } finally { clearDraft(key); }
+});
+
 // A task computer's source list can offer the controller itself, which the
 // controller's own device list never contains.
 describe('Agent location chosen on a controlled new-task draft', () => {
   function runLocationFallback(catalogHostDeviceId: string | undefined) {
-    const patchDraft = vi.fn();
+    const clearUnavailableRemoteAgentDevice = vi.fn();
     effect('selected agent computer is no longer selectable', {
       effectiveAgentDeviceId: 'controller-device',
       selectableDevices: [{ deviceId: 'task-device' }],
       selectableDevicesLoaded: true,
       controlledModelRoute: { catalogHostDeviceId },
-      isProviderShareAgentDeviceId, patchDraft, log: { warn: vi.fn() },
+      isProviderShareAgentDeviceId, clearUnavailableRemoteAgentDevice, localAlternate: null, log: { warn: vi.fn() },
     })();
-    return patchDraft;
+    return clearUnavailableRemoteAgentDevice;
   }
 
   it('keeps a location offered by the task computer', () => {
@@ -262,7 +437,36 @@ describe('Agent location chosen on a controlled new-task draft', () => {
   });
 
   it('still drops a location missing from the device list when this computer owns that list', () => {
-    expect(runLocationFallback(undefined)).toHaveBeenCalledWith({ agentDeviceId: null, agentDeviceName: null });
+    expect(runLocationFallback(undefined)).toHaveBeenCalledWith('controller-device');
+  });
+
+  it.each([
+    { loaded: true, listed: false, clears: true, deviceId: 'alternate-device', catalogHostDeviceId: undefined },
+    { loaded: false, listed: false, clears: false, deviceId: 'alternate-device', catalogHostDeviceId: undefined },
+    { loaded: true, listed: true, clears: false, deviceId: 'alternate-device', catalogHostDeviceId: undefined },
+    { loaded: true, listed: false, clears: false, deviceId: 'alternate-device', catalogHostDeviceId: 'task-device' },
+    { loaded: true, listed: false, clears: false, deviceId: 'share:alternate', catalogHostDeviceId: undefined },
+  ])('invalidates a temporary Agent only after authoritative device removal: %o', ({ loaded, listed, clears, deviceId, catalogHostDeviceId }) => {
+    const setAlternateModel = vi.fn();
+    const setDlSel = vi.fn();
+    const clearUnavailableRemoteAgentDevice = vi.fn();
+    effect('selected agent computer is no longer selectable', {
+      effectiveAgentDeviceId: deviceId,
+      localAlternate: { agentDevice: { deviceId } },
+      selectableDevices: listed ? [{ deviceId, online: false }] : [],
+      selectableDevicesLoaded: loaded,
+      controlledModelRoute: { catalogHostDeviceId },
+      isProviderShareAgentDeviceId, clearUnavailableRemoteAgentDevice, setAlternateModel, setDlSel, forgetRemoteAlternateDraftModel: vi.fn(),
+      log: { warn: vi.fn() },
+    })();
+    if (clears) {
+      expect(setAlternateModel).toHaveBeenCalledWith(null);
+      expect(setDlSel).toHaveBeenCalledWith(null);
+      expect(clearUnavailableRemoteAgentDevice).not.toHaveBeenCalled();
+    } else {
+      expect(setAlternateModel).not.toHaveBeenCalled();
+      expect(setDlSel).not.toHaveBeenCalled();
+    }
   });
 
   it('does not reseed the chosen model when its catalog is read through the task computer', () => {
@@ -270,7 +474,10 @@ describe('Agent location chosen on a controlled new-task draft', () => {
     const dlRuntimeTouchedRef = { current: false };
     const patchDraft = vi.fn();
     const select = callback<(selection: unknown) => void>('handleUnifiedDraftSelect', {
+      localModelIssue: null, localAlternate: null, setAlternateModel: vi.fn(), usesDeviceCatalog: true,
       setDraftFavoriteAnchor: vi.fn(), getDraft: () => ({}), switchVendor: vi.fn(), setDlSel: vi.fn(),
+      setRemoteDraftPluginEngine: vi.fn(), forgetRemoteAlternateDraftModel: vi.fn(),
+      clearPendingLocalWorkdirModelRestore: vi.fn(), rememberLocalWorkdirModelChoice: vi.fn(),
       normalizeDbAgentKind, dbToMakerAgentKind, modelCatalogKey, patchDraft,
       effectiveAgentDeviceId: undefined, isDeviceLinkDraft: true, deviceLinkInitial: null,
       controlledModelRoute: { catalogHostDeviceId: 'task-device' },
@@ -763,6 +970,19 @@ describe('new task model falls back when the seeded model is empty', () => {
       })) },
     };
   }
+
+  it('shows the saved host selection on the first render and waits for unknown defaults', () => {
+    const preview = (ready: boolean) => callback<() => DeviceLinkDraftSelection | null>('deviceLinkInitial', {
+      usesDeviceCatalog: true, dlSel: null, deviceDraftDefaultsReady: ready, catalogDeviceId: 'target-device',
+      capabilities: { availableModels: ['first', 'saved'].map(id => ({
+        id, displayName: id, efforts: [], defaultEffort: null,
+      })), permissionModes: [], effortLevels: [] },
+      capabilityAgentKind: 'codex', agentCatalogProviders: [], resolveDeviceLinkDraftDefaults,
+      deviceDraftDefaults: { model: 'saved', modelChosenByUser: true },
+    })();
+    expect(preview(false)).toBeNull();
+    expect(preview(true)?.model).toBe('saved');
+  });
 
   it('uses the seeded model when the catalog offers one', () => {
     // 种子档位是**请求值**:它来自被控端 capabilities 的跨来源并集,最终路由落到的来源
@@ -1356,15 +1576,82 @@ describe('the remote draft holder follows the displayed model', () => {
       deviceLinkInitial: staleHolder,
       remoteDraftRevisionRef: { current: 0 },
       forgetRemoteDraftDefaults: vi.fn(),
+      isCloudDeviceId,
       window: { electronAPI: { deviceLink: { invoke } } },
       invoke,
     };
   }
   function pushPref(bindings: ReturnType<typeof pushBindings>) {
     return callback<
-      (patch: { effort?: Effort; fast?: boolean | 'ultrafast' }) => void
+      (
+        patch: { effort?: Effort; fast?: boolean | 'ultrafast' },
+        target?: { agent: string; providerId: string | null; modelId: string; markModelChoice?: boolean },
+      ) => void
     >('pushActiveDraftPref', bindings);
   }
+
+  it.each([
+    { returningToTaskComputer: false, resetToRecommended: undefined, explicit: true },
+    { returningToTaskComputer: true, resetToRecommended: undefined, explicit: true },
+    { returningToTaskComputer: false, resetToRecommended: true, explicit: false },
+  ])('sends the picker intent for the chosen model: %o', ({ returningToTaskComputer, resetToRecommended, explicit }) => {
+    const bindings = {
+      ...pushBindings(),
+      effectiveAgentDeviceId: returningToTaskComputer ? 'other-computer' : undefined,
+    };
+    const select = callback<(selection: unknown) => void>('handleUnifiedDraftSelect', {
+      ...bindings, localModelIssue: null, localAlternate: null, setAlternateModel: vi.fn(),
+      setDraftFavoriteAnchor: vi.fn(), getDraft: () => ({}), switchVendor: vi.fn(),
+      setRemoteDraftPluginEngine: vi.fn(), forgetRemoteAlternateDraftModel: vi.fn(),
+      clearPendingLocalWorkdirModelRestore: vi.fn(), rememberLocalWorkdirModelChoice: vi.fn(),
+      normalizeDbAgentKind, dbToMakerAgentKind, setDlSel: vi.fn(), patchDraft: vi.fn(),
+      catalogDeviceId: 'target-device', usesDeviceCatalog: true,
+      dlRuntimeTouchedRef: { current: false }, dlExplicitChoiceRef: { current: false },
+      dlSeedKeyRef: { current: null }, dlSeedCapabilitiesRef: { current: null },
+      pushActiveDraftPref: callback('pushActiveDraftPref', bindings),
+    });
+    select({
+      vendor: 'codex', providerId: 'new-source', modelId: 'new-model',
+      fast: false, favoriteUid: null, agentDevice: null, resetToRecommended,
+    });
+    expect(bindings.invoke).toHaveBeenCalledWith('target-device', 'maker:apply-new-maker-draft-pref', [{
+      agent: 'codex', providerId: 'new-source', modelId: 'new-model', active: true, fast: false,
+      markModelChoice: explicit, ...(explicit ? { selectDraftAgent: true } : {}),
+    }]);
+  });
+
+  // 测试价值:生产入口 handleModelDidChange(编译路由源码里的真实回调，只替换隧道)。只有托管云实例
+  // 把换模型写穿到被控端的新建任务记忆;其它电脑换模型只改控制端草稿。
+  // 最小失败输入:非云 device id 上的一次换模型。tier:unit。
+  const cloudDevice = 'cloud-device-0123456789abcdef01234567';
+  it.each([
+    { deviceId: 'target-device', writes: 0 },
+    { deviceId: cloudDevice, writes: 1 },
+  ])('writes a model change through to the remote memory only on a managed cloud instance: $deviceId', ({ deviceId, writes }) => {
+    const pushActiveDraftPref = vi.fn();
+    const handleModelDidChange = compile<(modelId: string) => void>('handleModelDidChange:write-through',
+      node => ts.isVariableDeclaration(node) && node.name.getText(source) === 'handleModelDidChange'
+        && node.initializer && ts.isCallExpression(node.initializer)
+        ? node.initializer.arguments[0]
+        : undefined, {
+        sshCodexDraftHostId: null, patchSshDraftSelection: vi.fn(), usesDeviceCatalog: true,
+        dlRuntimeTouchedRef: { current: false }, dlExplicitChoiceRef: { current: false },
+        capabilities: {
+          availableModels: [{ id: 'shared-model', displayName: 'Shared model', contextWindow: 200_000,
+            efforts: [], defaultEffort: null, effortsUnknown: false }],
+          hasFastMode: false, effortLevels: [], permissionModes: [],
+        } satisfies AgentCapabilities,
+        deviceDraftDefaults: null, capabilityAgentKind: 'pi', agentCatalogProviders: [],
+        catalogDeviceId: deviceId, effectiveDeviceLinkDeviceId: deviceId,
+        resolveDeviceLinkDraftDefaults, setDlSel: vi.fn(), pushActiveDraftPref,
+        dlSel: staleHolder, deviceLinkInitial: staleHolder, isCloudDeviceId,
+        markDefaultTupleCustomized: vi.fn(), patchActiveTuplePrefs: vi.fn(),
+        setRemoteDraftPluginEngine: vi.fn(), forgetRemoteAlternateDraftModel: vi.fn(),
+      clearPendingLocalWorkdirModelRestore: vi.fn(), rememberLocalWorkdirModelChoice: vi.fn(), localAlternate: null,
+      });
+    handleModelDidChange('shared-model');
+    expect(pushActiveDraftPref).toHaveBeenCalledTimes(writes);
+  });
 
   it('writes the displayed model to the controlled draft, not the stale seed model', () => {
     const bindings = pushBindings();
@@ -1372,7 +1659,7 @@ describe('the remote draft holder follows the displayed model', () => {
     expect(bindings.invoke).toHaveBeenCalledWith(
       'target-device',
       'maker:apply-new-maker-draft-pref',
-      [expect.objectContaining({ modelId: 'other-model', effort: 'low' })],
+      [expect.objectContaining({ modelId: 'other-model', effort: 'low', markModelChoice: false })],
     );
   });
 
@@ -1460,6 +1747,7 @@ describe('the seeded source is pinned only by an explicit model or source choice
       if (next) Object.assign(dlSel, next);
     });
     const common = {
+      localAlternate: null,
       dlRuntimeTouchedRef,
       dlExplicitChoiceRef,
       setDlSel,
@@ -1474,6 +1762,10 @@ describe('the seeded source is pinned only by an explicit model or source choice
       patchActiveTuplePrefs: vi.fn(),
       patchActivePrefs: vi.fn(),
       pushActiveDraftPref: vi.fn(),
+      activePluginEngine: null,
+      dlPluginEngine: null,
+      setRemoteDraftPluginEngine: vi.fn(), forgetRemoteAlternateDraftModel: vi.fn(),
+      clearPendingLocalWorkdirModelRestore: vi.fn(), rememberLocalWorkdirModelChoice: vi.fn(),
     };
     // 显式来源(用户为这个目标**明确选过**的那家)。没有显式选择时是 null。
     const explicitProviderId = () => callback<() => string | null>('explicitDraftProviderId', {
@@ -1487,9 +1779,14 @@ describe('the seeded source is pinned only by an explicit model or source choice
 
   it('does not pin the seeded source after a permission-only edit', () => {
     const h = harness();
+    const setRemoteDraftPermission = vi.fn();
     callback<(mode: string) => void>('handlePermissionModeDidChange', {
-      ...h.common, isDeviceLinkDraft: true,
+      ...h.common,
+      isDeviceLinkDraft: true,
+      effectiveDeviceLinkDeviceId: 'dev-1',
+      setRemoteDraftPermission,
     })('auto');
+    expect(setRemoteDraftPermission).toHaveBeenCalledWith({ deviceId: 'dev-1', permissionMode: 'auto' });
     expect(h.dlRuntimeTouchedRef.current).toBe(true);
     expect(h.dlExplicitChoiceRef.current).toBe(false);
     expect(h.explicitProviderId()).toBeNull();
@@ -1516,6 +1813,28 @@ describe('the seeded source is pinned only by an explicit model or source choice
     callback<(modelId: string) => void>('handleModelDidChange', h.common)('other-model');
     expect(h.dlExplicitChoiceRef.current).toBe(true);
     expect(h.explicitProviderId()).toBe('seeded-source');
+  });
+
+  it.each([
+    ['handleModelDidChange', 'other-model', { model: 'other-model' }],
+    ['handleEffortDidChange', 'low', { effort: 'low' }],
+    ['handleProviderDidChange', 'picked-source', { providerId: 'picked-source' }],
+  ])('keeps the alternate draft current after %s', (name, value, patch) => {
+    const h = harness();
+    callback<(value: unknown) => void>(name as string, {
+      ...h.common, localAlternate: { agentDevice: { deviceId: 'remote' } },
+    })(value);
+    expect(h.common.patchActiveTuplePrefs).toHaveBeenCalledWith(patch);
+  });
+
+  it('keeps the alternate draft speed current after a remote Fast edit', () => {
+    const h = harness();
+    const localAlternate = { fast: false, agentDevice: { deviceId: 'remote' } };
+    const setAlternateModel = vi.fn();
+    callback<(value: boolean) => void>('handleFastModeChange', {
+      ...h.common, localAlternate, setAlternateModel,
+    })(true);
+    expect(setAlternateModel).toHaveBeenCalledWith({ ...localAlternate, fast: true });
   });
 
   it('pins the source once the user picks a source explicitly', () => {
@@ -1582,6 +1901,9 @@ describe('the seed keeps a restored explicit choice', () => {
       dlSeedKeyRef: { current: null as string | null },
       dlSeedCapabilitiesRef: { current: null as unknown },
       dlSeedDefaultsRef: { current: null as unknown },
+      dlSeedProvidersRef: { current: null as unknown },
+      deviceProvidersError: null,
+      isCloudDeviceId,
       dlRuntimeTouchedRef,
       dlExplicitChoiceRef,
       setDlSel,
@@ -1633,4 +1955,411 @@ describe('the seed keeps a restored explicit choice', () => {
     expect(spy).toHaveBeenCalledTimes(1);
     expect(spy.mock.calls[0]?.[3]).toBe(true);
   });
+});
+
+it('applies a replacement for an unavailable saved model only to the current local draft', () => {
+  const setAlternateModel = vi.fn();
+  const switchVendor = vi.fn();
+  const patchVendorPrefs = vi.fn();
+  const select = callback<(selection: unknown) => void>('handleUnifiedDraftSelect', {
+    localModelIssue: 'engine', localAlternate: null, usesDeviceCatalog: false, isDeviceLinkDraft: false,
+    effectiveRemoteHostId: null, setAlternateModel, dataOwnerGeneration: 12, location: { key: 'draft-page' },
+    switchVendor, patchVendorPrefs, clearPendingLocalWorkdirModelRestore: vi.fn(), rememberLocalWorkdirModelChoice: vi.fn(),
+  });
+  select({
+    vendor: 'pi', providerId: 'xd', modelId: 'auto', effort: 'high', fast: false, favoriteUid: null,
+  });
+  expect(setAlternateModel).toHaveBeenCalledWith({
+    ownerGeneration: 12, pageKey: 'draft-page', agentDevice: null, vendor: 'pi', prefs: { providerId: 'xd', model: 'auto', effort: 'high' },
+    fast: false, favoriteUid: null,
+  });
+  expect(switchVendor).not.toHaveBeenCalled();
+  expect(patchVendorPrefs).not.toHaveBeenCalled();
+});
+
+// Minimal input: a missing local engine and an alternate on another computer.
+it('remembers an explicit remote replacement and applies the latest same-device selection', () => {
+  const setAlternateModel = vi.fn();
+  const switchVendor = vi.fn();
+  const patchDraft = vi.fn();
+  const setDlSel = vi.fn();
+  const dlExplicitChoiceRef = { current: false };
+  const dlSeedKeyRef = { current: null };
+  const select = callback<(selection: unknown) => void>('handleUnifiedDraftSelect', {
+    localModelIssue: null, localAlternate: { agentDevice: { deviceId: 'other-computer' } }, usesDeviceCatalog: true,
+    effectiveRemoteHostId: null, setAlternateModel, dataOwnerGeneration: 12, location: { key: 'draft-page' },
+    switchVendor, patchDraft, normalizeDbAgentKind, dbToMakerAgentKind,
+    forgetRemoteAlternateDraftModel: vi.fn(),
+    getDraft: () => ({}), setRemoteDraftPluginEngine: vi.fn(), setDraftFavoriteAnchor: vi.fn(), effectiveAgentDeviceId: undefined,
+    clearPendingLocalWorkdirModelRestore: vi.fn(), rememberLocalWorkdirModelChoice: vi.fn(),
+    setDlSel, dlExplicitChoiceRef, dlSeedKeyRef, dlRuntimeTouchedRef: { current: false },
+    dlSeedCapabilitiesRef: { current: null }, isDeviceLinkDraft: false,
+    modelCatalogKey, controlledModelRoute: { catalogHostDeviceId: undefined },
+  });
+  const agentDevice = { deviceId: 'other-computer', name: 'Other computer' };
+  select({ vendor: 'pi', providerId: 'xd', modelId: 'auto', effort: 'high',
+    fast: false, favoriteUid: null, agentDevice });
+  expect(patchDraft).toHaveBeenCalledWith({
+    agentDeviceId: agentDevice.deviceId, agentDeviceName: agentDevice.name,
+    remoteModelChoice: { deviceId: agentDevice.deviceId, deviceName: agentDevice.name, vendor: 'pi', model: 'auto', providerId: 'xd', effort: 'high', fastMode: false, sourcePinned: true },
+  });
+  select({ vendor: 'pi', providerId: 'xd', modelId: 'other-model', effort: 'medium',
+    fast: true, favoriteUid: null, agentDevice });
+  expect(setDlSel).toHaveBeenLastCalledWith({
+    model: 'other-model', providerId: 'xd', effort: 'medium', fastMode: true,
+  });
+  expect(dlExplicitChoiceRef.current).toBe(true);
+  expect(dlSeedKeyRef.current).toBe('other-computer:pi');
+  select({ vendor: 'codex', providerId: 'openai', modelId: 'remote-codex', effort: 'high',
+    fast: false, favoriteUid: null, agentDevice });
+  expect(dlSeedKeyRef.current).toBe('other-computer:codex');
+  expect(setDlSel).toHaveBeenLastCalledWith({
+    model: 'remote-codex', providerId: 'openai', effort: 'high', fastMode: false,
+  });
+  select({ vendor: 'codex', providerId: 'openai', modelId: 'local-model', effort: 'high',
+    fast: false, favoriteUid: null, agentDevice: null });
+  expect(setDlSel).toHaveBeenLastCalledWith(null);
+  expect(dlSeedKeyRef.current).toBeNull();
+  expect(dlExplicitChoiceRef.current).toBe(false);
+  expect(switchVendor).toHaveBeenLastCalledWith('codex', { userSelected: true });
+});
+
+// 依据：PR #14634 第六轮复审 P2 回归（同账号远程 ACP 默认在目标电脑解除配对/关闭远程控制后须由生产清理 effect 清空并恢复原本机默认，普通断线与分享来源保持不变）。
+// 覆盖缺口：此前清理 effect 仅检查 effectiveAgentDeviceId，远程 ACP 存放在 draft.pluginEngine.deviceId（agentDeviceId 为空）导致解除配对后卡死新任务。
+// 最小失败输入（unit）：本机默认 Codex，经真实 setter 设为同账号远程 ACP，再走 NewMakerDraftRoute 清理 effect 分别验证普通断线、分享保留、解绑清理及主进程镜像与下次新任务路由。
+it('clears a same-account remote ACP default via production cleanup effect on unpair while keeping offline and share selections', async () => {
+  const storeMap = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => (storeMap.has(k) ? storeMap.get(k)! : null),
+    setItem: (k: string, v: string) => { storeMap.set(k, v); },
+    removeItem: (k: string) => { storeMap.delete(k); },
+  };
+  vi.stubGlobal('window', { localStorage: storage });
+  vi.stubGlobal('localStorage', storage);
+  try {
+    const ownerGen = await import('@/contexts/dataOwnerGeneration');
+    const draftStore = await import('@/state/newMakerDraft');
+    const providerMemory = await import('@/state/providerModelMemory');
+    const deviceMemory = await import('@/state/agentDeviceModelMemory');
+    const mirror = await import('@/state/appDefaultModelMirror');
+    const cache = await import('../../../../main/maker-host/newMakerDefaultsCache');
+    const { toSelectableDevices } = await import('@/hooks/useControllableDevices');
+
+    ownerGen.setDataOwnerGeneration('acp-cleanup-owner', 1);
+    draftStore.setNewMakerDraftOwner('acp-cleanup-owner');
+    providerMemory.setProviderModelMemoryOwner('acp-cleanup-owner');
+    deviceMemory.setAgentDeviceModelMemoryOwner('acp-cleanup-owner');
+    draftStore.patchVendorPrefs('codex', { model: 'luna', providerId: 'openai', effort: 'high' });
+    draftStore.switchVendor('codex');
+
+    const localCodex = {
+      harness: 'codex' as const,
+      providerId: 'openai',
+      model: 'luna',
+      effort: 'high',
+      fastMode: false,
+    };
+    const remoteAcp = {
+      harness: 'acp' as const,
+      providerId: 'acp-plugin:gemini:cli',
+      model: 'gemini-3-pro',
+      effort: 'high',
+      fastMode: false,
+      agentDeviceId: 'peer-b',
+    };
+    const ownerStamp = { dataOwnerId: 'acp-cleanup-owner', ownerGeneration: 1 };
+    const ownerScope = 'owner:acp-cleanup-owner';
+
+    expect(draftStore.applyAppDefaultModelSelection({
+      requestId: 'req-acp-1',
+      expectedRoute: localCodex,
+      route: remoteAcp,
+      ownerStamp,
+      expiresAt: Date.now() + 5000,
+    })).toBe(true);
+    expect(draftStore.getDraft().agentDeviceId).toBeNull();
+    expect(draftStore.getDraft().pluginEngine).toMatchObject({
+      providerId: 'acp-plugin:gemini:cli',
+      deviceId: 'peer-b',
+      modelId: 'gemini-3-pro',
+    });
+
+    const runAcpCleanup = (selectableDevices: Array<{ deviceId: string }>, loaded = true) => {
+      effect('selected plugin engine computer is no longer selectable', {
+        draft: draftStore.getDraft(),
+        selectableDevices,
+        selectableDevicesLoaded: loaded,
+        controlledModelRoute: { catalogHostDeviceId: undefined },
+        isProviderShareAgentDeviceId,
+        clearUnavailableRemotePluginEngine: draftStore.clearUnavailableRemotePluginEngine,
+        log: { warn: vi.fn() },
+      })();
+    };
+
+    // 1) Transient disconnect (peer-b offline but paired): remains in selectableDevices, ACP default is preserved.
+    const offlinePeerList = toSelectableDevices([{
+      deviceId: 'peer-b',
+      name: 'Peer B',
+      platform: 'darwin',
+      app: 'cindy',
+      appVersion: '1.0.0',
+      lastSeenAt: '2026-12-01T00:00:00Z',
+      busy: false,
+      isSelf: false,
+      online: false,
+      controlEnabled: true,
+      remoteControlEnabled: false,
+    }]);
+    runAcpCleanup(offlinePeerList);
+    expect(draftStore.readAppDefaultModelRoute(draftStore.getDraft())).toEqual(remoteAcp);
+
+    // 2) Share ACP target is never cleared by the device list (governed by share authorization path).
+    const shareAcp = { ...remoteAcp, agentDeviceId: 'share:s1' };
+    expect(draftStore.applyAppDefaultModelSelection({
+      requestId: 'req-acp-share',
+      expectedRoute: remoteAcp,
+      route: shareAcp,
+      ownerStamp,
+      expiresAt: Date.now() + 5000,
+    })).toBe(true);
+    runAcpCleanup([]);
+    expect(draftStore.readAppDefaultModelRoute(draftStore.getDraft())).toEqual(shareAcp);
+
+    // 3) Same-account remote ACP on peer-b after unpair / remote control revoked -> production cleanup clears ACP
+    //    and restores original local Codex in persisted draft, main mirror, and next new-task route.
+    expect(draftStore.applyAppDefaultModelSelection({
+      requestId: 'req-acp-2',
+      expectedRoute: shareAcp,
+      route: remoteAcp,
+      ownerStamp,
+      expiresAt: Date.now() + 5000,
+    })).toBe(true);
+    const revokedList = toSelectableDevices([{
+      deviceId: 'peer-b',
+      name: 'Peer B',
+      platform: 'darwin',
+      app: 'cindy',
+      appVersion: '1.0.0',
+      lastSeenAt: '2026-12-01T00:00:00Z',
+      busy: false,
+      isSelf: false,
+      online: true,
+      controlEnabled: true,
+      remoteControlEnabled: false,
+    }]);
+    runAcpCleanup(revokedList);
+
+    expect(draftStore.getDraft().pluginEngine).toBeNull();
+    expect(draftStore.getDraft().vendor).toBe('codex');
+    expect(draftStore.readAppDefaultModelRoute(draftStore.getDraft())).toEqual(localCodex);
+
+    const mirrored = mirror.buildNewMakerDraftMirrorPayload({ ownerStamp });
+    expect(mirrored).not.toBeNull();
+    cache.syncNewMakerDraftCache(mirrored!.payload, ownerStamp, ownerScope, false);
+    expect(cache.getSelectedAppDefaultRoute(ownerScope)).toEqual(localCodex);
+    expect(cache.getSelectedNewMakerRoute(ownerScope)).toEqual(localCodex);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+// 依据：PR #14634 第七轮复审 P2 回归（旧窗口滞后清理已解绑的远程 ACP 时，不得删掉另一窗口刚选并落盘的新可用 ACP 来源）。
+// 覆盖缺口：此前清理 effect 直接调用 patchDraft({ pluginEngine: null })，先 rebase 新来源后又无条件清空。
+// 最小失败输入（unit）：两个独立草稿 store 共用一份 localStorage，窗口 C 先切到可用电脑 C，窗口 A 对旧电脑 B 执行清理 effect，断言新选择与持久值保留。
+it('preserves a newer remote ACP selection saved in another window when a stale window runs its cleanup effect', async () => {
+  const storeMap = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => (storeMap.has(k) ? storeMap.get(k)! : null),
+    setItem: (k: string, v: string) => { storeMap.set(k, v); },
+    removeItem: (k: string) => { storeMap.delete(k); },
+  };
+  vi.stubGlobal('window', { localStorage: storage });
+  vi.stubGlobal('localStorage', storage);
+  try {
+    const ownerId = 'acp-two-window-owner';
+    const ownerStamp = { dataOwnerId: ownerId, ownerGeneration: 1 };
+    const localCodex = {
+      harness: 'codex' as const,
+      providerId: 'openai',
+      model: 'luna',
+      effort: 'high',
+      fastMode: false,
+    };
+    const remoteAcpOnB = {
+      harness: 'acp' as const,
+      providerId: 'acp-plugin:gemini:cli',
+      model: 'gemini-3-pro',
+      effort: 'high',
+      fastMode: false,
+      agentDeviceId: 'peer-b',
+    };
+    const remoteAcpOnC = {
+      harness: 'acp' as const,
+      providerId: 'acp-plugin:gemini:cli',
+      model: 'gemini-3-pro',
+      effort: 'high',
+      fastMode: false,
+      agentDeviceId: 'peer-c',
+    };
+
+    // reset-modules: two independent renderer windows own separate newMakerDraft module instances sharing localStorage.
+    vi.resetModules();
+    const ownerGenA = await import('@/contexts/dataOwnerGeneration');
+    const windowA = await import('@/state/newMakerDraft');
+    ownerGenA.setDataOwnerGeneration(ownerId, 1);
+    windowA.setNewMakerDraftOwner(ownerId);
+    windowA.patchVendorPrefs('codex', { model: 'luna', providerId: 'openai', effort: 'high' });
+    windowA.switchVendor('codex');
+    expect(windowA.applyAppDefaultModelSelection({
+      requestId: 'req-win-a-b',
+      expectedRoute: localCodex,
+      route: remoteAcpOnB,
+      ownerStamp,
+      expiresAt: Date.now() + 5000,
+    })).toBe(true);
+    const staleDraftInWindowA = windowA.getDraft();
+    expect(staleDraftInWindowA.pluginEngine?.deviceId).toBe('peer-b');
+
+    // Window C loads from the same shared localStorage and switches to still-available computer C.
+    // reset-modules: isolate Window C's in-memory newMakerDraft store from Window A.
+    vi.resetModules();
+    const ownerGenC = await import('@/contexts/dataOwnerGeneration');
+    const windowC = await import('@/state/newMakerDraft');
+    ownerGenC.setDataOwnerGeneration(ownerId, 1);
+    windowC.setNewMakerDraftOwner(ownerId);
+    expect(windowC.applyAppDefaultModelSelection({
+      requestId: 'req-win-c-c',
+      expectedRoute: remoteAcpOnB,
+      route: remoteAcpOnC,
+      ownerStamp,
+      expiresAt: Date.now() + 5000,
+    })).toBe(true);
+    expect(windowC.readAppDefaultModelRoute(windowC.getDraft())).toEqual(remoteAcpOnC);
+
+    // Window A's cleanup effect still sees stale peer-b missing from selectableDevices (only peer-c is selectable).
+    effect('selected plugin engine computer is no longer selectable', {
+      draft: staleDraftInWindowA,
+      selectableDevices: [{ deviceId: 'peer-c' }],
+      selectableDevicesLoaded: true,
+      controlledModelRoute: { catalogHostDeviceId: undefined },
+      isProviderShareAgentDeviceId,
+      clearUnavailableRemotePluginEngine: windowA.clearUnavailableRemotePluginEngine,
+      log: { warn: vi.fn() },
+    })();
+
+    // Window A converges to peer-c and does not wipe peer-c from memory or shared localStorage.
+    expect(windowA.getDraft().pluginEngine?.deviceId).toBe('peer-c');
+    expect(windowA.readAppDefaultModelRoute(windowA.getDraft())).toEqual(remoteAcpOnC);
+    const persisted = JSON.parse(storeMap.get(`${windowA.__STORAGE_KEY}:${encodeURIComponent(ownerId)}`) ?? '{}');
+    expect(persisted.pluginEngine?.deviceId).toBe('peer-c');
+
+    // A fresh window loading persisted storage still sees peer-c.
+    // reset-modules: verify persisted storage truth on reload after Window A's stale effect ran.
+    vi.resetModules();
+    const fresh = await import('@/state/newMakerDraft');
+    fresh.setNewMakerDraftOwner(ownerId);
+    expect(fresh.readAppDefaultModelRoute(fresh.getDraft())).toEqual(remoteAcpOnC);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+// Review #14634 P1 (unit): existing remote built-in removal tests only ran in a single window.
+// Minimal failure: Window 1 still shows removed remote built-in computer A while Window 2 has
+// already saved computer B as default; Window 1's removal effect must rebase first and skip
+// clearing when persisted storage already points to B.
+it('preserves a newer remote built-in selection saved in another window when a stale window runs its removal effect', async () => {
+  const storeMap = new Map<string, string>();
+  const fakeWindow = {
+    localStorage: {
+      getItem: (k: string) => storeMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storeMap.set(k, v); },
+      removeItem: (k: string) => { storeMap.delete(k); },
+    },
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  };
+  vi.stubGlobal('window', fakeWindow);
+  try {
+    const ownerId = 'owner-stale-remote-builtin';
+    const ownerStamp = { dataOwnerId: ownerId, ownerGeneration: 1 };
+    const remoteBuiltinOnA = {
+      harness: 'claude' as const,
+      providerId: 'openai',
+      model: 'claude-sonnet-5',
+      effort: 'high',
+      fastMode: false,
+      agentDeviceId: 'computer-a',
+    };
+    const remoteBuiltinOnB = {
+      harness: 'claude' as const,
+      providerId: 'openai',
+      model: 'claude-sonnet-5',
+      effort: 'high',
+      fastMode: false,
+      agentDeviceId: 'computer-b',
+    };
+
+    // reset-modules: simulate Window 1 with an isolated in-memory newMakerDraft store holding computer A.
+    vi.resetModules();
+    const ownerGen1 = await import('@/contexts/dataOwnerGeneration');
+    const window1 = await import('@/state/newMakerDraft');
+    ownerGen1.setDataOwnerGeneration(ownerId, 1);
+    window1.setNewMakerDraftOwner(ownerId);
+    expect(window1.applyAppDefaultModelSelection({
+      requestId: 'req-win1-a',
+      expectedRoute: window1.readAppDefaultModelRoute(window1.getDraft()),
+      route: remoteBuiltinOnA,
+      deviceName: 'Computer A',
+      ownerStamp,
+      expiresAt: Date.now() + 5000,
+    })).toBe(true);
+    const staleAgentDeviceInWindow1 = window1.getDraft().agentDeviceId;
+    expect(staleAgentDeviceInWindow1).toBe('computer-a');
+
+    // Window 2 loads from shared localStorage and saves computer B as the new default.
+    // reset-modules: isolate Window 2's in-memory newMakerDraft store from Window 1.
+    vi.resetModules();
+    const ownerGen2 = await import('@/contexts/dataOwnerGeneration');
+    const window2 = await import('@/state/newMakerDraft');
+    ownerGen2.setDataOwnerGeneration(ownerId, 1);
+    window2.setNewMakerDraftOwner(ownerId);
+    expect(window2.applyAppDefaultModelSelection({
+      requestId: 'req-win2-b',
+      expectedRoute: remoteBuiltinOnA,
+      route: remoteBuiltinOnB,
+      deviceName: 'Computer B',
+      ownerStamp,
+      expiresAt: Date.now() + 5000,
+    })).toBe(true);
+    expect(window2.readAppDefaultModelRoute(window2.getDraft())).toEqual(remoteBuiltinOnB);
+
+    // Window 1's removal effect still sees stale computer-a missing from selectableDevices (only computer-b is selectable).
+    effect('selected agent computer is no longer selectable', {
+      effectiveAgentDeviceId: staleAgentDeviceInWindow1,
+      selectableDevices: [{ deviceId: 'computer-b' }],
+      selectableDevicesLoaded: true,
+      controlledModelRoute: { catalogHostDeviceId: undefined },
+      isProviderShareAgentDeviceId,
+      localAlternate: null,
+      clearUnavailableRemoteAgentDevice: window1.clearUnavailableRemoteAgentDevice,
+      log: { warn: vi.fn() },
+    })();
+
+    // Window 1 converges to computer-b and does not wipe computer-b from memory or shared localStorage.
+    expect(window1.getDraft().agentDeviceId).toBe('computer-b');
+    expect(window1.getDraft().remoteModelChoice?.deviceId).toBe('computer-b');
+    expect(window1.readAppDefaultModelRoute(window1.getDraft())).toEqual(remoteBuiltinOnB);
+    const persisted = JSON.parse(storeMap.get(`${window1.__STORAGE_KEY}:${encodeURIComponent(ownerId)}`) ?? '{}');
+    expect(persisted.remoteModelChoice?.deviceId).toBe('computer-b');
+
+    // A fresh window loading persisted storage still sees computer-b.
+    // reset-modules: verify persisted storage truth on reload after Window 1's stale effect ran.
+    vi.resetModules();
+    const fresh = await import('@/state/newMakerDraft');
+    fresh.setNewMakerDraftOwner(ownerId);
+    expect(fresh.readAppDefaultModelRoute(fresh.getDraft())).toEqual(remoteBuiltinOnB);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

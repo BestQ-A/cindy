@@ -13,8 +13,11 @@ import { getDesktopMcpToolApprovalPolicy } from '../../maker-host/mcp-tool-appro
 import { withToolCallAuthority } from '../../../../../../packages/lizi-mcps/src/tool-call-authority.js';
 import { createOrcaMcpServer } from '../../../../../../packages/lizi-mcps/src/orca/server.js';
 import type { AgentInputQueuedMessage } from '../../../shared/agentInputQueue.js';
+import type { SupportedLocale } from '../../../shared/locale.js';
 import {
   assertTaskActionCurrent,
+  admitTaskAction,
+  TaskActionAuthorizationError,
   bindTaskActionInput,
   createTaskActionAuthorizer,
   taskActionInputGuard,
@@ -75,6 +78,32 @@ const input = (): AgentInputQueuedMessage => ({
 });
 
 describe('Host task action authorization', () => {
+  // PR #11126: automatic calls without a live runtime decision must not use
+  // project creation or a profile envelope to bypass exact-call admission.
+  it('admits project access once and refuses effects without a valid decision', async () => {
+    const changes = [
+      { ...call('create_project'), args: { repository_url: 'https://gitlab.com/team/private' } },
+      {
+        ...call('update_project_info'),
+        args: { field: 'profile', value: { directories: [{ path: '/private', access: 'write' }] } },
+      },
+    ];
+    for (const request of changes) {
+      const effects = vi.fn(async () => 'saved');
+      const unattended = fixture();
+      expect(await withToolCallAuthority(unattended.authorize, request, effects)).toMatchObject({
+        isError: true,
+      });
+      expect(effects).not.toHaveBeenCalled();
+      const user = fixture(true);
+      const decision = await user.authorize(request);
+      expect(user.confirm).toHaveBeenCalledWith('companion', request.tool, request.args);
+      if (!decision.ok || !decision.run) throw new Error('missing project admission');
+      await expect(decision.run(effects)).resolves.toBe('saved');
+      await expect(decision.run(effects)).rejects.toThrow('AUTHORIZATION_EXPIRED');
+      expect(effects).toHaveBeenCalledTimes(1);
+    }
+  });
   // Unit: Guide inspection cannot submit or save; save uses the same exact-call
   // admission and revocation checks as every other model configuration write.
   it('keeps Guide reads/validation read-only and admits saves through the task gate', async () => {
@@ -83,6 +112,49 @@ describe('Host task action authorization', () => {
       { ...call('manage_media_guide'), args: { change: { action } } }, async () => 'read')).toBe('read');
     const write = vi.fn();
     expect(await withToolCallAuthority(h.authorize, { ...call('manage_media_guide'), args: { change: { action: 'save' } } }, write)).toMatchObject({ isError: true });
+    expect(write).not.toHaveBeenCalled();
+  });
+  // Unit: provider group / provider switch reads stay free; every group save or
+  // delete and every switch change needs the same host admission as other settings writes.
+  it('keeps provider settings reads free and admits their writes through the task gate', async () => {
+    const h = fixture();
+    for (const [tool, action] of [['configure_provider_group', 'get'], ['configure_provider_group', 'candidates'], ['configure_provider_policy', 'get']]) {
+      expect(await withToolCallAuthority(h.authorize, { ...call(tool), args: { providerId: 'anthropic', change: { action } } },
+        async () => 'read')).toBe('read');
+    }
+    const write = vi.fn();
+    for (const [tool, action] of [['configure_provider_group', 'save'], ['configure_provider_group', 'delete'], ['configure_provider_policy', 'set'], ['configure_provider_policy', 'candidates']]) {
+      expect(await withToolCallAuthority(h.authorize, { ...call(tool), args: { providerId: 'anthropic', change: { action } } }, write))
+        .toMatchObject({ isError: true });
+    }
+    expect(write).not.toHaveBeenCalled();
+  });
+  // Unit (2026-12-06): smart routes can now be created, edited and deleted by the AI; reading them
+  // stays free while every route write (including the older setNote) needs the same host admission.
+  it('keeps smart route reads free and admits every route write through the task gate', async () => {
+    const h = fixture();
+    for (const action of ['list', 'get']) {
+      expect(await withToolCallAuthority(h.authorize, { ...call('manage_custom_routes'), args: { change: { action } } },
+        async () => 'read')).toBe('read');
+    }
+    const write = vi.fn();
+    for (const action of ['create', 'update', 'delete', 'setNote', 'createMerged', 'updateMerged', 'deleteMerged']) {
+      expect(await withToolCallAuthority(h.authorize, { ...call('manage_custom_routes'), args: { change: { action } } }, write))
+        .toMatchObject({ isError: true });
+    }
+    expect(write).not.toHaveBeenCalled();
+  });
+  // #10568: a background turn without a current runtime permission cannot leave
+  // future disk-move intent without the same host admission used by task writes.
+  it('admits workspace relocation mutations while keeping preview and status read-only', async () => {
+    const h = fixture();
+    for (const action of ['preview', 'status']) {
+      expect(await withToolCallAuthority(h.authorize, { ...call('teammate_workspace_migration'), args: { action } }, async () => 'read')).toBe('read');
+    }
+    const write = vi.fn();
+    for (const action of ['request', 'cancel']) {
+      expect(await withToolCallAuthority(h.authorize, { ...call('teammate_workspace_migration'), args: { action } }, write)).toMatchObject({ isError: true });
+    }
     expect(write).not.toHaveBeenCalled();
   });
   it('permits observation and notification, but rejects every alternate task-write entrance before effects', async () => {
@@ -143,6 +215,16 @@ describe('Host task action authorization', () => {
       expect(operation).not.toHaveBeenCalled();
     },
   );
+
+  // Unit: temporary host transitions and proven revocation both deny admission,
+  // but only the latter can tell a caller its authorization expired.
+  it.each([
+    [new Error('HOST_NOT_READY'), 'HOST_NOT_READY', 'The host is not ready to check this action yet.'],
+    [new TaskActionAuthorizationError('The active input changed.'), 'TASK_ACTION_AUTHORIZATION_EXPIRED', 'The active input changed.'],
+  ] as const)('preserves the host diagnosis when admission fails: %s', async (error, errorCode, message) => {
+    expect(await admitTaskAction(call(), { key: 'input', ownerInput: true, delegated: false,
+      assertCurrent: async () => { throw error; } })).toEqual({ ok: false, errorCode, message });
+  });
 
   it('does not let approval racing with revocation execute', async () => {
     const h = fixture(true);
@@ -217,7 +299,7 @@ const releases: Array<() => void> = [];
 afterEach(() => {
   releases.splice(0).forEach((release) => release());
 });
-function desktopFixture(kind: 'private' | 'group' | 'automatic' = 'group') {
+function desktopFixture(kind: 'private' | 'group' | 'automatic' = 'group', getUiLocale?: () => SupportedLocale) {
   const caller = {
     source: 'bot',
     role: kind === 'group' ? 'group' : 'canonical',
@@ -279,7 +361,7 @@ function desktopFixture(kind: 'private' | 'group' | 'automatic' = 'group') {
   };
   const getSession = vi.fn((): typeof runtime | undefined => runtime);
   const authorize = createDesktopTaskActionAuthorizer({
-    input: () => ({ ...activeInput }), confirm, getSession,
+    input: () => ({ ...activeInput }), confirm, getSession, getUiLocale,
   });
   return { authorize, confirm, activeInput, caller, rows, runtime, getSession };
 }
@@ -602,18 +684,18 @@ describe('Owner-delegated scheduled task actions', () => {
     expect(isTaskActionRevoked(error)).toBe(revoked);
   });
 
-  it.each(['permission', 'account', 'turn'] as const)('does not act or prompt if %s changes during review', async changed => {
+  it.each(['permission', 'account-transition', 'turn'] as const)('does not act or prompt if %s changes during review', async changed => {
     const h = scheduledFixture();
     h.runtime.reviewHostPermissionAction.mockImplementation(async () => {
       if (changed === 'permission') h.runtime.stablePermissionModeState.generation++;
-      if (changed === 'account') hostFacts.boundaryPending.mockReturnValue(true);
+      if (changed === 'account-transition') hostFacts.boundaryPending.mockReturnValue(true);
       if (changed === 'turn') h.runtime.getCurrentTurnOrigin = () => ({ kind: 'scheduler', runId: 'run-2' });
       return { verdict: 'ask' };
     });
     const effect = vi.fn(async () => 'sent');
     const result = await withToolCallAuthority(h.authorize, scheduledSend(), effect);
     expect(result).toMatchObject({ isError: true });
-    expect(JSON.stringify(result)).toContain('TASK_ACTION_AUTHORIZATION_EXPIRED');
+    expect(JSON.stringify(result)).toContain(changed === 'account-transition' ? 'HOST_NOT_READY' : 'TASK_ACTION_AUTHORIZATION_EXPIRED');
     expect(effect).not.toHaveBeenCalled();
     expect(h.confirm).not.toHaveBeenCalled();
   });
@@ -687,27 +769,61 @@ describe('Desktop owner input task actions', () => {
   // #6399, unit: the action-set loop cannot detect a missing tool. Invoke the
   // registered DirectToolSink handler: an automatic focus request must not reach
   // the Host callback that persists focus/resumes an idle Worker; owner input can.
-  it('guards switch_focus through the registered Orca entry without adding an owner confirmation', async () => {
-    const h = desktopFixture('automatic');
+  function orcaServer(h: ReturnType<typeof desktopFixture>) {
     const switchFocus = vi.fn(async () => ({ ok: true as const, workerId: 'worker' }));
     const unused = async (): Promise<never> => { throw new Error('Unexpected Orca operation'); };
+    const sendToWorker = vi.fn(unused);
     const server = createOrcaMcpServer(
       {
         authorizeCall: h.authorize, switchFocus,
         startTeam: unused, createWorker: unused, listWorkers: unused,
-        sendToWorker: unused, interruptWorker: unused, listWorkerQueuedMessages: unused,
+        sendToWorker, interruptWorker: unused, listWorkerQueuedMessages: unused,
         updateWorkerQueuedMessage: unused, cancelWorkerQueuedMessage: unused,
         mergeWorkerQueuedMessages: unused, steerWorkerQueuedMessage: unused,
-        moveWorkerQueuedMessage: unused, idleWorker: unused, endTeam: unused,
-        archiveWorker: unused, updateWorker: unused, listAvailableModels: unused,
+        moveWorkerQueuedMessage: unused,
+        holdWorkerQueuedMessage: unused, releaseOwnQueueHold: unused,
+        idleWorker: unused, endTeam: unused,
+        archiveWorker: unused, updateWorker: unused, setWorkerRuntime: unused, listAvailableModels: unused,
         getWorkspaceInfo: unused,
         getWorkerStatus: unused, readWorker: unused,
       },
       { sessionId: 'companion', agentKind: 'codex', workingDir: '/tmp/test' },
     );
-    const handler = (server as unknown as {
-      _registeredTools: Record<string, { handler(args: unknown): Promise<unknown> }>;
-    })._registeredTools.switch_focus.handler;
+    const handlers = (server as unknown as {
+      _registeredTools: Record<string, { handler(args: unknown): Promise<{ content: { text: string }[] }> }>;
+    })._registeredTools;
+    return { server, handlers, sendToWorker, switchFocus };
+  }
+
+  // #15707, unit: a failed host check before dispatch must report the outcome and
+  // recovery through the MCP payload. Checking the decision code alone misses the old owner hint.
+  it.each([
+    [undefined, /not sent.*new turn/is],
+    ['ja', /not sent.*new turn/is],
+    ['zh-CN', /未发送.*新回合/s],
+    ['zh-TW', /未送出.*新回合/s],
+    ['zh-Hans-x-lzh', /未发送.*新回合/s],
+    ['zh-Hant-x-lzh', /未送出.*新回合/s],
+  ] as const)(
+    'explains an unadmitted send_to_worker using the host locale %s', async (locale, hint) => {
+      const h = desktopFixture('private', locale && (() => locale));
+      const { server, handlers, sendToWorker } = orcaServer(h);
+      const db = hostFacts.getDb();
+      hostFacts.getDb.mockReturnValueOnce(db).mockImplementationOnce(() => { throw new Error('check unavailable'); });
+      try {
+        const result = await handlers.send_to_worker.handler({ worker_id: 'worker', message: 'hello' });
+        expect(JSON.parse(result.content[0].text)).toMatchObject({
+          ok: false, errorCode: 'TASK_ACTION_AUTHORIZATION_EXPIRED', data: { hint: expect.stringMatching(hint) },
+        });
+        expect(sendToWorker).not.toHaveBeenCalled();
+      } finally { await server.close(); }
+    },
+  );
+
+  it('guards switch_focus through the registered Orca entry without adding an owner confirmation', async () => {
+    const h = desktopFixture('automatic');
+    const { server, handlers, switchFocus } = orcaServer(h);
+    const handler = handlers.switch_focus.handler;
     try {
       expect(await handler({ worker_id_or_label: 'worker' })).toMatchObject({ isError: true });
       expect(switchFocus).not.toHaveBeenCalled();

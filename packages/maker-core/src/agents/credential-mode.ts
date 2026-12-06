@@ -37,7 +37,6 @@ export function resolveAgentCredentialMode(
   if (providerId === 'xd') return 'gateway-key';
   if (options.agentKind === 'claude-code' && providerId === 'anthropic') return 'oauth-bearer';
   if (options.agentKind === 'codex' && providerId === 'openai') return 'oauth-bearer';
-  if (options.agentKind === 'antigravity' && providerId === 'antigravity') return 'oauth-bearer';
   if (providerId) return 'provider-oauth';
 
   const model = options.model?.trim() ?? '';

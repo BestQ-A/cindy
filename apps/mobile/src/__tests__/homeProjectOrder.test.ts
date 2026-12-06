@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { startHostProjectOrderLoad } from '@/session/remoteProjectOrder';
+import {
+  applyRemoteProjectOrderPush,
+  fetchHostProjectOrder,
+  HOST_PROJECT_ORDER_FRESH_MS,
+  resetRemoteProjectOrderPushFence,
+  startHostProjectOrderLoad,
+} from '@/session/remoteProjectOrder';
 import {
   mergeVisibleReorder,
   moveVisibleProjectOrder,
@@ -154,4 +160,63 @@ describe('host project order refresh completion', () => {
     expect(attempt).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
   });
+});
+
+// Unit regression: Home and the drawer used to issue the same sidebar read while
+// reconnecting. An old completion must not release the new connection's read.
+it('joins pending order reads only until device or account evidence changes', async () => {
+  const replies: (() => void)[] = [];
+  const invoke = vi.fn(() => new Promise<unknown>(resolve => replies.push(() => resolve({}))));
+  const read = (owner: number) => fetchHostProjectOrder(invoke, 'pc', owner, 1);
+  const first = read(1);
+  expect(read(1)).toBe(first);
+  const nextOwner = read(2);
+  resetRemoteProjectOrderPushFence('pc');
+  const current = read(2);
+  expect(invoke).toHaveBeenCalledTimes(3);
+  replies[0]!(); replies[1]!();
+  await Promise.all([first, nextOwner]);
+  expect(read(2)).toBe(current);
+  replies[2]!();
+  await current;
+  resetRemoteProjectOrderPushFence('pc');
+});
+
+it('reuses a settled order read inside the freshness window and invalidates on push or TTL expiry', async () => {
+  vi.useFakeTimers();
+  try {
+    resetRemoteProjectOrderPushFence('pc');
+    const invoke = vi.fn(async () => ({ projectOrder: 'custom', manualProjectOrder: ['/a'] }));
+    const first = await fetchHostProjectOrder(invoke, 'pc', 1, 1);
+    const second = await fetchHostProjectOrder(invoke, 'pc', 1, 1);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(second).toEqual(first);
+    // Live push invalidates the fresh cache immediately.
+    expect(applyRemoteProjectOrderPush('pc', { projectOrder: 'activity', manualProjectOrder: [] }, {
+      controllerDataOwnerId: 'owner-1',
+    })).toBe(true);
+    await fetchHostProjectOrder(invoke, 'pc', 1, 1);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    // Advancing past TTL triggers a fresh read.
+    vi.advanceTimersByTime(HOST_PROJECT_ORDER_FRESH_MS + 1);
+    await fetchHostProjectOrder(invoke, 'pc', 1, 1);
+    expect(invoke).toHaveBeenCalledTimes(3);
+  } finally {
+    resetRemoteProjectOrderPushFence('pc');
+    vi.useRealTimers();
+  }
+});
+
+it('bypasses a settled order read for manual refresh but shares the pending request', async () => {
+  const invoke = vi.fn().mockResolvedValueOnce({ projectOrder: 'activity', manualProjectOrder: [] })
+    .mockResolvedValueOnce({ projectOrder: 'custom', manualProjectOrder: ['local:/fresh'] });
+  try {
+    await fetchHostProjectOrder(invoke, 'pc', 1, 1);
+    const manual = fetchHostProjectOrder(invoke, 'pc', 1, 1, { force: true });
+    expect(fetchHostProjectOrder(invoke, 'pc', 1, 1, { force: true })).toBe(manual);
+    expect(await manual).toMatchObject({ kind: 'ok', snapshot: { manualProjectOrder: ['local:/fresh'] } });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  } finally {
+    resetRemoteProjectOrderPushFence('pc');
+  }
 });

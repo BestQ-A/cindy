@@ -4,7 +4,7 @@ import { createCatalogCache } from './catalogCache.js';
 import { isModelContextLimitCustomized, readModelContextLimits } from './model-context-limit-store.js';
 import { requestCodexApiModelProbe } from './codex-api-model-capabilities.js';
 import { readModelPriceOverrideView } from '../usage/modelPriceOverrideStore.js';
-import { readProviderPresentation } from './provider-presentation-store.js';
+import { readProviderPresentation, readProviderConnectionIcons } from './provider-presentation-store.js';
 import { projectSubscriptionFastPolicy } from './subscription-fast-policy.js';
 import { filterLegacyGptContextProfiles } from './legacy-context-profiles.js';
 import { subscriptionAccountState, isXaiSubscriptionProviderId, resetSubscriptionAccountCaches } from './subscription-account-auth.js';
@@ -29,21 +29,27 @@ import { subscriptionAccountState, isXaiSubscriptionProviderId, resetSubscriptio
 import { app, net } from 'electron';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 
-import { subscriptionProviderAccountKeys, hasConnectedSubscriptionPool, hasUnavailableSubscriptionPoolAccount, refreshSubscriptionPool,
-  refreshSubscriptionPoolCodexModels, readSubscriptionPoolCodexModels,
-  refreshSubscriptionPoolClaudeModels, readSubscriptionPoolClaudeModels,
+import { subscriptionProviderAccountKeys, hasConnectedSubscriptionPool, hasUnavailableSubscriptionPoolAccount, isSubscriptionPoolReadUnreachable, lastConfirmedSubscriptionModelsAt, refreshSubscriptionPool,
+  refreshSubscriptionPoolCodexModels,
+  readSubscriptionPoolCodexModels,
+  readSubscriptionPoolClaudeModels,
+  refreshSubscriptionPoolClaudeModels, isStandaloneApiKeyPoolConnection,
   resetDefaultSubscriptionCodexDiscovery } from '../subscription-accounts/runtime.js';
-import { readPool, readProviderBoundAccountIds } from '../subscription-accounts/store.js';
+import { readPool } from '../subscription-accounts/store.js';
+import { apiKeyPoolMembers } from '../subscription-accounts/apiKeyMembers.js';
+import { subscriptionProviderContainerName } from '../../shared/subscriptionProviderName.js';
 import {
   accountProviderId,
+  providerAccounts,
   readCreatedSubscriptionProviders,
   readCreatedSubscriptionProvidersIfReadable,
   readMergedProviderAccount,
   restoreAutoMergedLegacyCodexAccounts,
-  restoreUnplacedSubscriptionAccounts,
   resolveSubscriptionPoolProvider,
 } from '../subscription-accounts/placement.js';
+import { setMergedProviderPoolResolver } from './mergedProviderPool.js';
 import {
   BUNDLED_CATALOG,
   compareModelRegistryRevisions,
@@ -55,6 +61,7 @@ import {
   isModelDisabled,
   isProviderDisabled,
   storedCustomProviderId,
+  xaiAccountKey,
   type Catalog,
   type CatalogCapabilityEvidence,
   type CatalogIO,
@@ -67,7 +74,9 @@ import { codexAccountState, codexAccountHome } from './codex-account-auth.deskto
 import { codexAccountDisplayKey } from './codex-auth-identity.js';
 import { readNativeCodexTokens } from '../subscription-accounts/nativeCli.js';
 import { getCodexHome } from './codex-home-path.js';
-import { projectSubscriptionPoolCatalog as projectSubscriptionPoolCatalogWith, publishSubscriptionPoolProviders as publishSubscriptionPoolProvidersWith } from './subscriptionPoolCatalog.js';
+import { publishSubscriptionPoolProviders as publishSubscriptionPoolProvidersWith } from './subscriptionPoolCatalog.js';
+import { getDesktopProviderModelAccessCatalog, projectDesktopSubscriptionPoolCatalog as projectSubscriptionPoolCatalog } from './subscriptionPoolCatalog.desktop.js';
+import { setGuestProviderModelCatalogReader } from './guest-provider-route-store.js';
 import { listReadyProviderMediaModels } from '../cindy-media/providerMediaRuntime.js';
 import { speechModels } from '../voice-conversation/models.js';
 import { effectiveXdGatewayBaseUrl } from '../model-access/effectiveEndpoint.js';
@@ -83,8 +92,6 @@ import {
   commitActiveCatalogSnapshot,
   clearDiscoveredProviderModels,
   getActiveCatalog,
-  getActiveCatalogWithCodexModels,
-  getActiveCatalogWithClaudeModels,
   getXdGatewayModels,
   getModelPlaneWarnings,
   setActiveCatalog,
@@ -110,13 +117,8 @@ import {
   loadXaiModelsFromDiskCache,
   refreshXaiModelsFromHttp,
 } from './model-discovery/xai.js';
-import {
-  clearAntigravityHostState,
-  hasAntigravityConnection,
-  loadAntigravityModelsFromDiskCache,
-} from './antigravity-host.js';
-import { createProviderService, type ProviderService } from './provider-service.js';
-import { copyProviderDisableOverrides, readModelDisableOverrides, setProviderDisabled } from './model-disable-store.js';
+import { createProviderService, type ConnectionReadOptions, type ProviderService } from './provider-service.js';
+import { readModelDisableOverrides, setProviderDisabled } from './model-disable-store.js';
 import { listCustomProvidersWithSecureHeaders } from './custom-provider-header-secrets.js';
 import { updateCustomProviderIfUnchanged } from './custom-provider-store.js';
 import { migrateManagedOllamaProvider } from '../local-model-runtime/managedOllamaProvider.js';
@@ -147,7 +149,7 @@ import {
   readCustomProviderKey,
 } from '../secrets/providerSecretStore.js';
 import { hasClaudeNativeLogin, hasClaudeNativeLoginUnbound } from './claude-native-auth.js';
-import { readClaudeNativeLogin } from './claude-native-connection.js';
+import { peekClaudeCliLoginStatus } from './claude-native-cli-status.js';
 import { readClaudeCliLoginStatus } from './claude-native-cli.desktop.js';
 import {
   getGrokAccessToken,
@@ -164,7 +166,7 @@ import { clearXaiMediaModels } from './model-discovery/xai-media.js';
 import { organizationProviderLogoKind } from '../organizationProviderLogo.js';
 import { getAuthState } from '../authManager.js';
 import { getCindyAiProviderName, getCindyAiProviderLogoKind } from '../cindyAiProviderName.js';
-import { getActiveAppSession, activeOwnerScopeKey } from '../appSessionState.js';
+import { getActiveAppSession, activeOwnerScopeKey, isAppSessionBoundaryPending } from '../appSessionState.js';
 import { filterProviderCatalogForAccount } from './provider-access-policy.js';
 import { getAppCapabilities } from '../appCapabilities.js';
 import {
@@ -175,7 +177,7 @@ import {
   migrateLegacyNativeProviderAuthBindings,
 } from './nativeProviderAuthBinding.js';
 import { hasLegacyOwnerNamespaceClaim } from '../ownerNamespaceMigration.js';
-import { broadcastReferenceModelPricing } from '../usage/referenceModelPricing.js';
+import { broadcastReferenceModelPricing, setReferencePricingDisplayProviders } from '../usage/referenceModelPricing.js';
 
 const log = createLogger('provider-service');
 
@@ -194,6 +196,7 @@ function fetchText(url: string, timeoutMs: number): Promise<string> {
     try {
       const request = net.request(url);
       request.setHeader('Cache-Control', 'no-cache');
+      const decoder = new StringDecoder('utf8');
       let body = '';
       const timer = setTimeout(() => {
         request.abort();
@@ -213,11 +216,11 @@ function fetchText(url: string, timeoutMs: number): Promise<string> {
           return;
         }
         response.on('data', (chunk) => {
-          body += chunk.toString();
+          body += decoder.write(chunk);
         });
         response.on('end', () => {
           clearTimeout(timer);
-          settle(() => resolve(body));
+          settle(() => resolve(body + decoder.end()));
         });
       });
       request.on('error', (err) => {
@@ -322,13 +325,12 @@ function handleProviderSecretsCleared(): void {
   clearDiscoveredProviderModels();
   clearXaiDiscoveredModels();
   clearXaiMediaModels();
-  clearAntigravityHostState();
   notifyOpenAiMediaCredentialChanged();
 }
 
 /**
  * 启动期（splash）await 一次：加载远端目录写入 active-catalog。幂等 + 并发去重。
- * loadCatalog 永不抛（最差回落 bundled），故本函数也不会抛。
+ * loadCatalog 永不抛（最差回落 bundled），加载后的 Claude 账号池预热失败也只记日志，故本函数也不会抛。
  * 调用点：bootstrap-electron 的 registerMakerIpcsAfterSplash，第一次 getMaker() 构造之前。
  */
 export function ensureActiveCatalogLoaded(): Promise<Catalog> {
@@ -417,7 +419,14 @@ export function ensureActiveCatalogLoaded(): Promise<Catalog> {
         // 让首次 maker 构建的 availableModels 派生就包含它。gate 读的是 CLI 登录态:只有
         // 已连接 Claude 订阅的用户才等一次 `claude auth status`(约 0.1–0.3s),其余用户的
         // 启动不等 CLI 进程(未绑定时缓存加载本就早退)。此后由会话 init 的 SDK 捕获刷新。
-        if (readPool('anthropic')) await refreshSubscriptionPool('anthropic');
+        // 账号池读取只是预热:启动时账号边界(未登录 → 已登录)尚未提交完会让它抛
+        // `Subscription account owner changed`。splash 的 check-environment 会 await 本函数,
+        // 抛出就把启动打成「环境初始化失败」;这里只记日志,之后的 provider 读取按新 owner 重读。
+        if (readPool('anthropic')) {
+          await refreshSubscriptionPool('anthropic').catch((err: unknown) => {
+            log.warn('Claude subscription pool warm-up skipped during catalog load', { error: String(err) });
+          });
+        }
         if (isNativeProviderAuthBound('anthropic') || hasConnectedSubscriptionPool('anthropic')) {
           await readClaudeCliLoginStatus();
           await loadAnthropicModelsFromDiskCache();
@@ -425,7 +434,6 @@ export function ensureActiveCatalogLoaded(): Promise<Catalog> {
         // xAI 账号成员同样先恢复当前 owner 的成功 LKG，再后台读官方账号清单。
         // 无 LKG / 刷新失败时 active-catalog 才继续使用 server Catalog → bundled 救急。
         await loadXaiModelsFromDiskCache();
-        await loadAntigravityModelsFromDiskCache();
         void refreshXaiModelsFromHttp();
         void refreshOpenAiMediaModels();
         activeLoaded = true;
@@ -666,6 +674,12 @@ export async function refreshDiscoveredCodexModels(
 // the in-memory routing catalog until the next full app restart.
 let customProviderCatalogRefreshGeneration = 0;
 
+let upgradeSplitRepair: (() => Promise<void>) | null = null;
+/** Installed by subscription-accounts/upgradeSplitRepair.desktop.ts (window process only; Host never writes). */
+export function setUpgradeSplitRepair(repair: (() => Promise<void>) | null): void {
+  upgradeSplitRepair = repair;
+}
+
 export async function refreshCustomProvidersIntoCatalog(
   shouldApply: () => boolean = () => true,
 ): Promise<void> {
@@ -735,15 +749,15 @@ export async function refreshCustomProvidersIntoCatalog(
           isCurrent,
         },
       );
-      await restoreUnplacedSubscriptionAccounts({
-        prepare: copyProviderDisableOverrides,
-        disable: providerId => setProviderDisabled(providerId, true),
-        isCurrent,
-      });
     } catch {
       // The merged view stays as it was; the next refresh retries.
       log.warn('restoring pooled subscription accounts did not complete');
     }
+    // Old pooled accounts stay in their built-in provider (2026-11-18, subscription-account-pools.md
+    // 升级不再自动拆分). Where the 0.1.137–0.1.139 split left the built-in provider without a usable
+    // account, the desktop wiring merges the untouched split provider back. Not awaited: a merge
+    // reads account snapshots, which must not hold up provider readiness; it never rejects.
+    if (isCurrent()) void upgradeSplitRepair?.();
     if (!isCurrent()) return;
     publishSubscriptionPoolProviders();
     requestCodexApiModelProbe();
@@ -895,7 +909,20 @@ function getDesktopSelectableBaseCatalog(): Catalog {
  * stay in the catalog so old tasks keep resolving; the provider view marks them as merged.
  */
 export function publishSubscriptionPoolProviders(): void {
-  publishSubscriptionPoolProvidersWith({ readCreatedSubscriptionProvidersIfReadable, setSubscriptionPoolProviders, log });
+  publishSubscriptionPoolProvidersWith({
+    readCreatedSubscriptionProvidersIfReadable,
+    setSubscriptionPoolProviders,
+    poolMembership: (kind, providerId) => {
+      const pool = readPool(kind);
+      const native = pool ? providerAccounts(kind, pool.accounts, providerId) : [];
+      const api = kind === 'openai' ? apiKeyPoolMembers(providerId).length : 0;
+      return {
+        count: native.length + api,
+        identities: native.map((account) => account.lastConfirmedIdentity),
+      };
+    },
+    log,
+  });
 }
 
 /**
@@ -903,7 +930,7 @@ export function publishSubscriptionPoolProviders(): void {
  * Their connection state comes from these reads; reading only the built-in left a created provider
  * "not connected" (missing from the model picker) until its settings page was opened.
  */
-async function refreshSubscriptionPoolsOfKind(kind: 'openai' | 'anthropic'): Promise<void> {
+function subscriptionProvidersOfKind(kind: 'openai' | 'anthropic'): string[] {
   let created: string[] = [];
   try {
     created = Object.entries(readCreatedSubscriptionProviders())
@@ -911,20 +938,84 @@ async function refreshSubscriptionPoolsOfKind(kind: 'openai' | 'anthropic'): Pro
   } catch {
     // Unreadable files return an empty list; thrown reads also skip created providers this round.
   }
-  await refreshSubscriptionPool(kind);
   const legacy = kind === 'openai' ? Object.keys(readPool(kind)?.legacyCodexAccounts ?? {}) : [];
-  await Promise.all([...new Set([...created, ...legacy])].map((id) => refreshSubscriptionPool(id).catch(() => undefined)));
+  return [...new Set([kind, ...created, ...legacy])];
 }
 
-/** Apply account membership to both selectable and full routing snapshots. */
-function projectSubscriptionPoolCatalog(catalog: Catalog, routingCatalog = false): Catalog {
-  return projectSubscriptionPoolCatalogWith(catalog, { readPool, codexAccountState, readSubscriptionPoolCodexModels,
-    getActiveCatalogWithCodexModels, readSubscriptionPoolClaudeModels, getActiveCatalogWithClaudeModels,
-    readMergedProviderAccount, accountProviderId, readProviderBoundAccountIds }, routingCatalog);
+// Directory reads never own upstream liveness. One flight per owner/provider supplies
+// local cold discovery and background revalidation alike. Runtime commits already publish
+// catalog changes and reject stale owners; check again before starting each next phase.
+let poolRefreshOwner = '';
+const poolRefreshes = new Map<string, { flight?: Promise<void>; retryAt: number; failures: number }>();
+function refreshProviderPool(providerId: string, wait: boolean): Promise<void> {
+  const owner = activeOwnerScopeKey();
+  if (poolRefreshOwner !== owner) {
+    poolRefreshOwner = owner;
+    poolRefreshes.clear();
+  }
+  const ref = resolveSubscriptionPoolProvider(providerId);
+  if (!ref || !readPool(ref.kind)) return Promise.resolve();
+  // Entries belong only to configured providers, rather than accumulating removed IDs.
+  for (const id of poolRefreshes.keys()) if (!resolveSubscriptionPoolProvider(id)) poolRefreshes.delete(id);
+  let entry = poolRefreshes.get(providerId);
+  if (entry?.flight) return wait ? entry.flight : Promise.resolve();
+  if (!wait && entry && Date.now() < entry.retryAt) return Promise.resolve();
+  entry ??= { retryAt: 0, failures: 0 };
+  poolRefreshes.set(providerId, entry);
+  const slot = entry;
+  const current = () => !isAppSessionBoundaryPending() && activeOwnerScopeKey() === owner
+    && poolRefreshes.get(providerId) === slot;
+  const flight = Promise.resolve().then(async () => {
+    if (!current()) return;
+    await refreshSubscriptionPool(providerId);
+    if (!current()) return;
+    if (ref.kind === 'openai') await refreshSubscriptionPoolCodexModels(false, providerId);
+    else await refreshSubscriptionPoolClaudeModels(false, providerId);
+    if (current()) {
+      slot.failures = 0;
+      // Account/model readers own freshness and auth invalidation. A second success
+      // TTL here would suppress discovery after a same-owner login or pool edit.
+      slot.retryAt = 0;
+    }
+  }).catch(() => {
+    if (!current()) return;
+    slot.failures = Math.min(slot.failures + 1, 6);
+    slot.retryAt = Date.now() + Math.min(60_000, 3_000 * 2 ** (slot.failures - 1));
+    log.warn('Subscription catalog refresh unavailable', { providerId });
+  }).finally(() => {
+    if (slot.flight === flight) {
+      slot.flight = undefined;
+      if (slot.failures === 0 && poolRefreshes.get(providerId) === slot) poolRefreshes.delete(providerId);
+    }
+  });
+  slot.flight = flight;
+  return wait ? flight : Promise.resolve();
 }
+
+function refreshProviderPools(providerIds: readonly string[], options: ConnectionReadOptions): Promise<void> {
+  if (options.snapshotOnly) return Promise.resolve();
+  return Promise.all(providerIds.map(id => {
+    const kind = resolveSubscriptionPoolProvider(id)?.kind;
+    const models = kind === 'openai' ? readSubscriptionPoolCodexModels(id) : readSubscriptionPoolClaudeModels(id);
+    const hasSnapshot = (hasConnectedSubscriptionPool(id) && !!models?.length)
+      || lastConfirmedSubscriptionModelsAt(id) !== undefined;
+    return refreshProviderPool(id, options.waitForDiscovery === true || (options.allowSideEffects && !hasSnapshot));
+  })).then(() => undefined);
+}
+
+// Reference prices shown beside models follow the same account-aware membership as the lists.
+setReferencePricingDisplayProviders(() => getDesktopProviderModelAccessCatalog().providers);
+
+// A connection merged into an account pool follows the pool's 「允许被远程调用」 (it has no switch on screen).
+setMergedProviderPoolResolver((providerId) => {
+  const merged = readMergedProviderAccount(providerId);
+  const ref = merged ? resolveSubscriptionPoolProvider(providerId) : null;
+  return ref && merged ? accountProviderId(ref.kind, merged) : undefined;
+});
 
 /** 进程内单例：注入 active-catalog（同步读）+ 实时连接状态读取器。 */
 export function getDesktopProviderService(options: { allowSideEffects?: boolean } = {}): ProviderService {
+  setGuestProviderModelCatalogReader(getDesktopProviderModelAccessCatalog);
   const authState = getAuthState();
   const ownerId = getActiveAppSession().dataOwnerId;
   if (
@@ -946,8 +1037,14 @@ export function getDesktopProviderService(options: { allowSideEffects?: boolean 
   singleton = createProviderService({
     getModelContextLimits: readModelContextLimits,
     projectProvider: provider => {
+      const xaiIdentity = provider.connected && (provider.id === 'xai' || provider.auth?.native === 'xai')
+        ? (provider.subscriptionAccount?.identity
+          ?? (provider.id === 'xai' ? (hasGrokOAuthLogin() ? grokAccountIdentity('xai') : undefined) : subscriptionAccountState(provider.id).identity))
+        : undefined;
+      const xaiKey = xaiIdentity ? xaiAccountKey(xaiIdentity) : undefined;
       const accountKeys = subscriptionProviderAccountKeys(provider.id)
-        ?? (provider.connected && provider.openAiAccount?.accountKey ? [provider.openAiAccount.accountKey] : undefined);
+        ?? (provider.connected && provider.openAiAccount?.accountKey ? [provider.openAiAccount.accountKey] : undefined)
+        ?? (xaiKey ? [xaiKey] : undefined);
       const projected = { ...projectSubscriptionFastPolicy(provider),
         ...(accountKeys ? { subscriptionAccountKeys: accountKeys } : {}) };
       // Only a provider whose own account belongs to another provider (and that has no accounts
@@ -959,9 +1056,26 @@ export function getDesktopProviderService(options: { allowSideEffects?: boolean 
           ...(ref ? { subscriptionPoolTarget: accountProviderId(ref.kind, mergedAccount) } : {}) };
       }
       // Clients manage this provider's accounts through the account pool (2026-11-13).
+      // A Key split out of a pool retains its historical member identity, but not the group UI.
       const pool = resolveSubscriptionPoolProvider(provider.id);
-      return pool && readPool(pool.kind) ? { ...projected, subscriptionAccountPool: pool.kind } : projected;
+      if (pool && readPool(pool.kind) && (!pool.apiKey || !isStandaloneApiKeyPoolConnection(provider.id))) {
+        const storedPool = readPool(pool.kind)!;
+        const native = providerAccounts(pool.kind, storedPool.accounts, provider.id);
+        const apiCount = pool.kind === 'openai' ? apiKeyPoolMembers(provider.id).length : 0;
+        const multiAccount = native.length + apiCount >= 2;
+        const withPool = { ...projected, subscriptionAccountPool: pool.kind };
+        if (multiAccount && !withPool.customName) {
+          const cleaned = subscriptionProviderContainerName(
+            withPool,
+            native.map((account) => account.lastConfirmedIdentity),
+          );
+          if (cleaned && cleaned !== withPool.name) return { ...withPool, name: cleaned };
+        }
+        return withPool;
+      }
+      return projected;
     },
+    getProviderConnectionIcons: readProviderConnectionIcons,
     getOrganizationProviderLogoKind: (provider) => {
       const state = getAuthState();
       return organizationProviderLogoKind(provider, state.mode === 'cloud' ? state.user : null);
@@ -977,23 +1091,19 @@ export function getDesktopProviderService(options: { allowSideEffects?: boolean 
       };
     },
     getCatalog: getDesktopSelectableBaseCatalog,
-    projectCatalog: (catalog, routingCatalog) => {
-      const projected = projectSubscriptionPoolCatalog(catalog, routingCatalog);
+    refreshPickerPools: (providers, options) => refreshProviderPools(providers.map(provider => provider.id), options),
+    projectCatalog: (catalog, routingCatalog, include, includeLastConfirmed) => {
+      const projected = projectSubscriptionPoolCatalog(catalog, routingCatalog, include, includeLastConfirmed);
       return routingCatalog ? projected : filterLegacyGptContextProfiles(projected);
     },
     connection: {
       xd: () => getAppCapabilities().canUseCindyGateway && readClaudeApiKey() != null,
       // Claude/Codex 是原生 Harness，可继承本机 CLI 凭证；xAI 是下游 provider，
       // 只能读取已经由 Cindy OAuth 明确绑定的 token，禁止在连接态读取时自动认领。
-      anthropic: async ({ allowSideEffects, waitForDiscovery, snapshotOnly, includeBoundAccounts }) => {
+      anthropic: async ({ allowSideEffects, waitForDiscovery, snapshotOnly, includeBoundAccounts, pickerPoolsReady }) => {
         if (readPool('anthropic')) {
-          if (!snapshotOnly) {
-            await refreshSubscriptionPoolsOfKind('anthropic');
-            const discovery = refreshSubscriptionPoolClaudeModels();
-            // Ordinary provider reads also serve Codex/API/remote tasks. Do not make
-            // them wait for Claude's SDK subprocess; explicit discovery may wait.
-            if (waitForDiscovery) await discovery;
-            else void discovery.catch(() => log.warn('Background Claude model discovery unavailable'));
+          if (!snapshotOnly && !pickerPoolsReady) {
+            await refreshProviderPools(subscriptionProvidersOfKind('anthropic'), { allowSideEffects, waitForDiscovery });
           }
           return hasConnectedSubscriptionPool('anthropic', { includeBoundAccounts });
         }
@@ -1005,7 +1115,8 @@ export function getDesktopProviderService(options: { allowSideEffects?: boolean 
         if (!isNativeProviderAuthBound('anthropic') && isNativeProviderAuthRevoked('anthropic')) return false;
         // 列表类读取不等 CLI 进程:用缓存(过期则后台重读,变化经登录态监听广播)。
         // 需要结论的读取(waitForDiscovery,如刚登录后的目录补拉)才等待。
-        await readClaudeCliLoginStatus({ maxAgeMs: 30_000, staleWhileRevalidate: waitForDiscovery !== true });
+        await readClaudeCliLoginStatus({ maxAgeMs: 30_000,
+          staleWhileRevalidate: !waitForDiscovery && (!allowSideEffects || peekClaudeCliLoginStatus() !== null) });
         if (!allowSideEffects) return hasClaudeNativeLogin();
         await claimNativeProviderAuthOnRead(
           'anthropic',
@@ -1028,12 +1139,11 @@ export function getDesktopProviderService(options: { allowSideEffects?: boolean 
       // hasCodexOAuthLogin() 经 getAccessToken 触发 reconcileWithSystemCodex,它会把本机 CLI
       // 凭证硬链进 codex-home 并为首个 owner 补写绑定 —— 判据不是「有没有发上游请求」,而是
       // 「不受信 sender 能不能引发特权状态变更」,建硬链和写绑定都在其内(PR #548 review)。
-      openai: async ({ allowSideEffects, snapshotOnly, includeBoundAccounts }) => {
+      openai: async ({ allowSideEffects, waitForDiscovery, snapshotOnly, includeBoundAccounts, pickerPoolsReady }) => {
         if (readPool('openai')) {
-          if (!snapshotOnly) {
+          if (!snapshotOnly && !pickerPoolsReady) {
             // Created providers of the kind are read with it (their connection state comes from it).
-            await refreshSubscriptionPoolsOfKind('openai');
-            await refreshSubscriptionPoolCodexModels();
+            await refreshProviderPools(subscriptionProvidersOfKind('openai'), { allowSideEffects, waitForDiscovery });
           }
           return hasConnectedSubscriptionPool('openai', { includeBoundAccounts });
         }
@@ -1043,19 +1153,21 @@ export function getDesktopProviderService(options: { allowSideEffects?: boolean 
       // only reflects a Cindy OAuth binding (or the explicit legacy migration above);
       // reading the provider list must never auto-claim an arbitrary local token.
       xai: () => hasGrokOAuthLogin(),
-      antigravity: (opts) => hasAntigravityConnection(opts),
     },
     // 通用 OAuth 供应商（目录 auth.oauth 描述符驱动）：连接态 = 本机凭证 blob 是否存在。
     genericOAuthConnected: (providerId) => hasGenericOAuthLogin(storedCustomProviderId(providerId)),
     codexAccountConnected: (providerId, options) => resolveSubscriptionPoolProvider(providerId)
       ? hasConnectedSubscriptionPool(providerId, options) : codexAccountState(providerId).authenticated,
-    subscriptionPoolConnected: (providerId, options) => hasConnectedSubscriptionPool(providerId, options),
+    subscriptionPoolConnected: hasConnectedSubscriptionPool,
     subscriptionAccountConnected: (providerId) => subscriptionAccountState(providerId).authenticated,
+    subscriptionModelsConfirmedAt: lastConfirmedSubscriptionModelsAt,
     subscriptionReadUnavailable: (providerId) => !!resolveSubscriptionPoolProvider(providerId)
       && hasUnavailableSubscriptionPoolAccount(providerId),
+    subscriptionReadUnreachable: (providerId) => !!resolveSubscriptionPoolProvider(providerId)
+      && isSubscriptionPoolReadUnreachable(providerId),
     subscriptionAccountInfo: async (providerId) => {
       if (providerId === 'anthropic') {
-        const login = await readClaudeNativeLogin();
+        const login = hasClaudeNativeLogin() ? peekClaudeCliLoginStatus() : null;
         const source = getNativeProviderAuthSource('anthropic');
         return {
           source: source === 'native-harness-inherited' ? 'local'
@@ -1152,4 +1264,9 @@ export const __testing = {
   selectCatalogLkgSnapshot,
   serializeCatalogLkgWrite,
   writeCatalogLkg,
+  /** Return to the state of a fresh app start, so the next ensureActiveCatalogLoaded runs the startup load again. */
+  resetStartupCatalogLoad: (): void => {
+    activeLoaded = false;
+    activeInflight = null;
+  },
 };

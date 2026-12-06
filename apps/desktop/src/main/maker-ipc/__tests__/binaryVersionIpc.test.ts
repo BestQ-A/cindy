@@ -260,32 +260,4 @@ describe('maker:agent:binary-version', () => {
     await expect(invoke('codex', { checkLatest: 'yes' })).rejects.toThrow();
     await expect(invoke('codex', 'checkLatest')).rejects.toThrow();
   });
-
-  it('supports antigravity binary version probing without hitting the CDN manifest', async () => {
-    const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
-    const os = await import('node:os');
-    const path = await import('node:path');
-    const dir = mkdtempSync(path.join(os.tmpdir(), 'cindy-binary-version-agy-'));
-    const fakeAgy = path.join(dir, 'agy');
-    writeFileSync(fakeAgy, '');
-    const prevEnv = process.env.CINDY_ANTIGRAVITY_BIN;
-    process.env.CINDY_ANTIGRAVITY_BIN = fakeAgy;
-    try {
-      h.versions.set(fakeAgy, 'agy 1.5.0');
-      h.fetchManifest.mockReturnValue(new Promise(() => {}));
-      await expect(invoke('antigravity', { checkLatest: true })).resolves.toEqual({
-        kind: 'antigravity',
-        binaryPath: fakeAgy,
-        version: 'agy 1.5.0',
-        latestVersion: null,
-        updateAvailable: false,
-        latestCheckFailed: false,
-      });
-      expect(h.fetchManifest).not.toHaveBeenCalled();
-    } finally {
-      if (prevEnv === undefined) delete process.env.CINDY_ANTIGRAVITY_BIN;
-      else process.env.CINDY_ANTIGRAVITY_BIN = prevEnv;
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 });

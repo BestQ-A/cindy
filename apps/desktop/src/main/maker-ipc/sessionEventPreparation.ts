@@ -1,31 +1,38 @@
-import { parseOutputLimitDetails } from '@cindy/maker-shared';
+import { beginCompanyTurn } from '../usage/companyTokenFacts.js';
+import { NATIVE_HISTORY_CHECKPOINT } from '../remote-agent/nativeHistoryTransfer.js';
 import { NATIVE_SUBSCRIPTION_ACCOUNT } from '@cindy/maker-core';
 import { taskResultClientIdForInput } from '../../shared/botCollaboration.js';
 import { readChannelToolScope } from '../im/shared/channelToolScope.js';
 import { isQuietScheduledOutput, revealScheduledOutput } from '../scheduler-host/silent-output.js';
+import {
+  stampTurnCompletionPolicy,
+  type TurnNotificationRegistry,
+} from './turnNotificationState.js';
+import { sessionHostProjectKey } from '../projectNotificationMuteStore.js';
 import { captureTurnUsageContext, type TurnUsageContext } from './turnUsageContext.js';
+import { isUserProviderSession } from '../maker-host/provider-route.js';
 import { contextSnapshotForStatus, isContextCompactionSnapshot } from './sessionContextSnapshot.js';
 import type { BotCompactRuntimeRefreshCoordinator } from './botCompactRuntimeRefresh.js';
-import type {
-  AgentEvent,
-  InteractionDecision,
-  InteractionRequest,
-  SendOrigin,
-  Session,
-} from '@cindy/maker-core';
+import type { AgentEvent, SendOrigin, Session } from '@cindy/maker-core';
 
 import { isTurnContinuationBoundaryEvent } from '@cindy/maker-shared/turn-continuation';
 
 import type { AgentMeta } from '../../renderer/lib/ccAgent.types';
-import { parseAgentInputToolLoopDetails } from '../../shared/agentInputQueue.js';
+import { readTerminalTurnErrorSignals } from './terminalTurnErrorSignals.js';
 import { noteSubagentObservationTurnStarted } from '../subagentObservationRewindFence.js';
 
 import { createLogger } from '../logger.js';
 import { t } from '../i18n.desktop.js';
 import type { GitSnapshotCoordinator } from '../git-snapshot/gitSnapshotCoordinator.js';
 import { markSessionTurnStarted } from '../localDb/sessionActiveTurn.js';
+import { isSuccessfulAssistantReplyDoneData } from '../cindy-brain/assistantReplyHook.js';
+import {
+  markLocalCapacityTurnInFlight,
+  settleLocalCapacityTurn,
+} from '../usage/subscriptionCapacityQuota.js';
 import {
   backgroundTurnPredatesSessionClear,
+  isSuccessfulCodexDoneEventData,
   noteAgentMeta,
   noteTurnStarted,
   onStandaloneTextEvent,
@@ -33,11 +40,10 @@ import {
 import { isCcMgrUpgradeInFlight } from '../remote-ssh/index.js';
 import { AgentInputCoordinator } from './agent-input-coordinator.desktop.js';
 import { clearPromptPredictionSessionStopped } from './promptPredictionStopLedger.js';
-import { MAKER_PUSH } from './channels.js';
 import { finalizeTurnChangeSet } from '../turn-change-set/store.js';
 import { type OrcaTeamService } from './orcaTeamService.js';
 import { noteClaudeSessionTurnState } from '../maker-host/claude-session-background-activity.js';
-import { consumeClaudeOpusPlanMismatch } from '../maker-host/claude-gateway-error-observer.js';
+import { getSessionProvider } from '../maker-host/session-provider-store.js';
 import {
   isTerminalTurnErrorEvent,
   SessionTurnActivityTracker,
@@ -46,7 +52,7 @@ import {
 import { SilentStopTurnLeaseGate } from './sessionTurnLease.js';
 import { ProductTurnUsageTargetTracker, ProductTurnWallClockTracker } from './turnWallClock.js';
 import { createWorkerTurnStartSequencer } from './workerTurnStartSequencer.js';
-import { SilentStopAutoResumeGuard } from './silentStopAutoResume.js';
+import { SILENT_STOP_DECISION_DELAY_MS, SilentStopAutoResumeGuard } from './silentStopAutoResume.js';
 import { AutoResumeBookkeeping } from './autoResumeBookkeeping.js';
 import {
   endsForegroundTurnByStatus,
@@ -60,16 +66,17 @@ import {
   InterruptedTurnAutoResumeGuard,
 } from './interruptedTurnAutoResume.js';
 import type { UsageLimitAutoResume } from './usageLimitAutoResume.js';
+import type { NetworkRecoveryAutoResume } from './networkRecoveryAutoResume.js';
 import { isBotGroupClientId } from '../../shared/botGroupChat.js';
+import {
+  claudeOpusPlanTerminalErrorData,
+  handleInteractionDismissedEvent,
+  localizeRuntimeRecoveryEvent,
+  routeStandaloneTextEvent,
+  type InteractionDismissedDeps,
+} from './sessionEventPreparationSteps.js';
 
-interface DismissedInteraction {
-  kind: InteractionRequest['kind'];
-  resolve: (decision: InteractionDecision) => void;
-  request: InteractionRequest;
-  persistId?: string;
-}
-
-export interface PrepareSessionEventDeps {
+export interface PrepareSessionEventDeps extends InteractionDismissedDeps {
   readonly sessionListActivityTracker: SessionListActivityTracker;
   readonly botCompactRuntimeRefreshCoordinator: Pick<BotCompactRuntimeRefreshCoordinator, 'noteBoundary'>;
   readonly isFencedStaleSessionTerminal: (sessionId: string, event: AgentEvent) => boolean;
@@ -77,24 +84,12 @@ export interface PrepareSessionEventDeps {
   readonly interruptedTurnAutoResumeGuard: Pick<
     InterruptedTurnAutoResumeGuard,
     'noteAttemptEvent' | 'noteTurnStarted' | 'noteAttemptSettled' | 'noteProgress'
-  >;
+  > & Partial<Pick<InterruptedTurnAutoResumeGuard, 'hasObservedProgress'>>;
   /** 限额自动继续：有实质产出时重算连续自动继续次数。 */
   readonly usageLimitAutoResume?: Pick<UsageLimitAutoResume, 'noteProgress'>;
+  /** 断网恢复自动继续：有实质产出时清空连续在线重试计数，并确认连通已恢复。 */
+  readonly networkRecoveryAutoResume?: Pick<NetworkRecoveryAutoResume, 'noteProgress'>;
   readonly redactEventForRenderer: (event: AgentEvent) => AgentEvent;
-  readonly handleAgentIslandInteractionDismissed: (sessionId: string, requestId: string) => void;
-  readonly clearPendingInteraction: (requestId: string) => DismissedInteraction | null;
-  readonly defaultDecisionForPending: (
-    kind: InteractionRequest['kind'],
-    reason: string,
-  ) => InteractionDecision;
-  readonly persistInteractionDecision: (
-    sessionId: string,
-    persistId: string | undefined,
-    kind: InteractionRequest['kind'],
-    request: InteractionRequest,
-    decision: InteractionDecision | Record<string, unknown>,
-  ) => void;
-  readonly broadcastToAllWindows: (channel: string, payload: unknown) => void;
   /** Starts live delivery; resolves with the tool events it published (never rejects). */
   readonly deliverCodexGeneratedImage: (sessionId: string, event: AgentEvent) => Promise<readonly AgentEvent[]>;
   readonly autoResumeBookkeeping: Pick<
@@ -126,7 +121,7 @@ export interface PrepareSessionEventDeps {
   readonly agentInputCoordinatorHolder: Pick<
     AgentInputCoordinator,
     'onTurnEvent' | 'noteSuppressedTerminalError' | 'getActiveInputClientId' | 'getActiveInputClientIds' | 'getAcceptedInputProvenance' | 'isActiveTaskCoordination'
-  > & Partial<Pick<AgentInputCoordinator, 'isActiveInputOwnerAuthored'>> | null;
+  > & Partial<Pick<AgentInputCoordinator, 'isActiveInputOwnerAuthored' | 'reclaimDiscardedSteers'>> | null;
   readonly handleSilentStopTurnEnd: (
     session: Session,
     doneAt: number,
@@ -143,12 +138,18 @@ export interface PrepareSessionEventDeps {
    * 下一轮要整体重发一次;缺省(未注入)不去重,行为同旧版。
    */
   readonly wireNoteMemory?: { reset(sessionId: string): void };
+  /** Unified per-turn notification policy registry (stamps `silentCompletion` / `quietArchivePending` on terminal `done`). */
+  readonly turnNotificationRegistry?: Pick<
+    TurnNotificationRegistry,
+    'isSilenced' | 'hasQuietArchivePending' | 'bindTurnGeneration'
+  > & Partial<Pick<TurnNotificationRegistry, 'bindProjectKey' | 'getActiveRecord'>> | null;
 }
 
 export function prepareSessionEvent(
   deps: PrepareSessionEventDeps,
   session: Session,
   event: AgentEvent,
+  admitUsage?: () => boolean,
 ) {
   // Host projections (Session.holdEventStream follow-ups) were already persisted
   // and published to renderers by the host that requested the hold.
@@ -174,45 +175,14 @@ export function prepareSessionEvent(
     });
     return;
   }
-  // Post-terminal Host recovery bypasses the model. Localize before both
-  // persistence and renderer delivery, without mutating the internal receipt.
-  if (event.runtimeRecovery && event.source === 'pi' && event.type === 'text') {
-    event = {
-      ...event,
-      data: {
-        ...(event.data as Record<string, unknown>),
-        text: t('settings.piPackages.failure.runtimeRetirementFailed'),
-      },
-    };
-  }
+  event = localizeRuntimeRecoveryEvent(event, t);
   if (event.turnScope !== 'background'
     && deps.agentInputCoordinatorHolder?.isActiveInputOwnerAuthored?.(session.id, event.sessionTurnGeneration)) {
     revealScheduledOutput(event.turnOrigin);
   }
   const taskCoordination = event.turnScope !== 'background'
     && (deps.agentInputCoordinatorHolder?.isActiveTaskCoordination?.(session.id, event.sessionTurnGeneration) ?? false);
-  if (event.type === 'text' && event.standaloneText === true) {
-    if (isQuietScheduledOutput(event) && !event.runtimeRecovery) return;
-    // Deliver through the existing persisted-row channel only. Sending a text
-    // event as well would let older renderers adopt the notice as their active
-    // assistant stream and overwrite/misdate the next model reply.
-    const redacted = deps.redactEventForRenderer(event);
-    const text = (redacted.data as { text?: unknown } | null)?.text;
-    const inputId = deps.agentInputCoordinatorHolder?.getActiveInputClientId(session.id, event.sessionTurnGeneration);
-    // Private-message visibility is still owned by the accepted input, even
-    // though the notice is independent of the model's reply/usage state.
-    const inputProvenance = deps.agentInputCoordinatorHolder?.getAcceptedInputProvenance(session.id);
-    const replyInputId = inputId && inputProvenance?.clientId === inputId && inputProvenance.autoResume
-      ? inputProvenance.retrySourceClientId ?? inputId : inputId;
-    const privateReply = inputId
-      ? isBotGroupClientId(inputId) || (!!replyInputId?.startsWith('bot-dm:') && !event.runtimeRecovery)
-      : event.agentMeta?.botPrivateReply;
-    if (typeof text === 'string') {
-      onStandaloneTextEvent(session.id, text,
-        typeof privateReply === 'boolean' ? { botPrivateReply: privateReply } : null);
-    }
-    return;
-  }
+  if (routeStandaloneTextEvent(deps, session, event, onStandaloneTextEvent)) return;
   // 自动续跑的 pending 不能只靠 status(isRunning=true) 清理：Pi/Claude 的
   // terminal-only 路径可能首个事件就是 error。Session 已把 host-owned token
   // 盖到事件上，首个匹配 token 的事件即视为 provider accepted。
@@ -264,54 +234,46 @@ export function prepareSessionEvent(
       ...attributedEvent, agentMeta: { ...attributedEvent.agentMeta, replyToClientId: inputClientId },
     };
   }
-  if (event.type === 'error' && isTerminalTurnErrorEvent(event)) {
-    const reason =
-      !session.remoteHostId && session.agentKind === 'claude-code'
-        ? consumeClaudeOpusPlanMismatch(session.id)
-        : null;
-    if (reason) {
-      const eventData =
-        event.data && typeof event.data === 'object' && !Array.isArray(event.data)
-          ? (event.data as Record<string, unknown>)
-          : {};
-      attributedEvent = { ...attributedEvent, data: { ...eventData, reason } };
-      deps.log.warn('Claude Opus plan error normalized for renderer', {
-        sessionId: session.id,
-        model: session.model,
-        reason,
-      });
+  if (
+    event.type === 'status' &&
+    event.turnScope !== 'background' &&
+    (event.data as { isRunning?: unknown } | null)?.isRunning === true &&
+    !(event.source === 'codex' && (event.data as { manualCompact?: boolean } | null)?.manualCompact === true)
+  ) {
+    deps.turnNotificationRegistry?.bindProjectKey?.(
+      session.id,
+      sessionHostProjectKey({
+        workingDir: session.workDir,
+        projectDir: session.projectDir,
+        workspaceKind: session.workspaceKind,
+        remoteHostId: session.remoteHostId,
+      }),
+    );
+    if (typeof event.sessionTurnGeneration === 'number') {
+      deps.turnNotificationRegistry?.bindTurnGeneration(session.id, event.sessionTurnGeneration);
     }
+  }
+  const opusPlanErrorData = claudeOpusPlanTerminalErrorData(deps, session, event);
+  if (opusPlanErrorData) attributedEvent = { ...attributedEvent, data: opusPlanErrorData };
+  const isFinalNonErrorDoneForSilence =
+    event.type === 'done' &&
+    event.turnScope !== 'background' &&
+    !isTurnContinuationBoundaryEvent(event) &&
+    !isTerminalTurnErrorEvent(event) &&
+    !deps.pendingFailedTurnAssistantPersistId.has(session.id) &&
+    isSuccessfulAssistantReplyDoneData(event.data) &&
+    (event.source !== 'codex' || isSuccessfulCodexDoneEventData(event.data)) &&
+    (event.data as { silentStop?: boolean } | null)?.silentStop !== true;
+  if (isFinalNonErrorDoneForSilence) {
+    attributedEvent = stampTurnCompletionPolicy(deps.turnNotificationRegistry, session.id, attributedEvent, event);
   }
   const broadcastEvent = deps.redactEventForRenderer(attributedEvent);
-  if (event.type === 'interaction_dismissed') {
-    const data = event.data as { requestId?: unknown; reason?: unknown; withdrawalReason?: unknown };
-    if (typeof data.requestId === 'string') {
-      deps.handleAgentIslandInteractionDismissed(session.id, data.requestId);
-      const entry = deps.clearPendingInteraction(data.requestId);
-      if (entry) {
-        const decision = deps.defaultDecisionForPending(
-          entry.kind,
-          typeof data.reason === 'string' ? data.reason : 'dismissed',
-        );
-        const persistedDecision = data.reason === 'question_withdrawn' && entry.kind === 'ask_user_question'
-          && typeof data.withdrawalReason === 'string'
-          ? { ...decision, withdrawalReason: data.withdrawalReason } : decision;
-        entry.resolve(decision);
-        deps.persistInteractionDecision(
-          session.id,
-          entry.persistId,
-          entry.kind,
-          entry.request,
-          persistedDecision,
-        );
-      }
-    }
-    deps.broadcastToAllWindows(MAKER_PUSH.INTERACTION_DISMISSED, {
-      sessionId: session.id,
-      ...(event.data as object),
-    });
-    return;
+  if (event.type === 'done' && broadcastEvent.data && typeof broadcastEvent.data === 'object'
+    && NATIVE_HISTORY_CHECKPOINT in broadcastEvent.data) {
+    const { [NATIVE_HISTORY_CHECKPOINT]: _checkpoint, ...data } = broadcastEvent.data as Record<string, unknown>;
+    broadcastEvent.data = data;
   }
+  if (handleInteractionDismissedEvent(deps, session, event)) return;
   if (event.type === 'image' && event.source === 'codex') {
     if (!isQuietScheduledOutput(event)) {
       // Hold the stream until the stored result is published so IM / hook
@@ -332,6 +294,10 @@ export function prepareSessionEvent(
   let shouldMarkTurnStatusIdleAfterBroadcast = false;
   let shouldMarkTurnTerminalIdleAfterBroadcast = false;
   let completedTurnWallClockMs: number | undefined;
+  let finalCapacityBooking = false;
+  const capacityGeneration = !session.remoteHostId && !session.agentDeviceId && event.turnScope !== 'background'
+    && (event.sessionInstanceId === undefined || event.sessionInstanceId === session.instanceId)
+    ? event.sessionTurnGeneration : undefined;
   const isContinuationBoundary = isTurnContinuationBoundaryEvent(event);
   // 探针:continuation 边界命中会跳过 status idle / ended 写 / tracker idle,
   // 若 claim 悬挂会导致 UI 永久「正在生成」。区分「claim 悬挂」与「done 未到达」。
@@ -343,8 +309,22 @@ export function prepareSessionEvent(
     });
   }
   if (event.type === 'account_usage' && event.source === 'codex' && !session.remoteHostId && !session.agentDeviceId
+      && (event.data as { type?: unknown } | undefined)?.type !== 'codex/usage_receipt'
       && !(event.data as { [NATIVE_SUBSCRIPTION_ACCOUNT]?: boolean })?.[NATIVE_SUBSCRIPTION_ACCOUNT]) {
     pendingCodexAccountUsageSnapshot = event.data;
+  }
+  if (event.type === 'status' || event.type === 'done') {
+    const rawDiscardedSteers = (
+      event.data as { discardedSteerMessageUuids?: unknown } | null | undefined
+    )?.discardedSteerMessageUuids;
+    if (Array.isArray(rawDiscardedSteers)) {
+      const discardedUuids = rawDiscardedSteers.filter(
+        (value): value is string => typeof value === 'string' && value.length > 0,
+      );
+      if (discardedUuids.length > 0) {
+        deps.agentInputCoordinatorHolder?.reclaimDiscardedSteers?.(session.id, discardedUuids);
+      }
+    }
   }
   if (event.type === 'status') {
     const data = event.data as {
@@ -353,14 +333,16 @@ export function prepareSessionEvent(
       contextTokens?: number;
       contextWindow?: number;
       contextSnapshotAuthoritative?: boolean;
+      manualCompact?: boolean;
     };
     // Remote event and state records can arrive in different poll chunks. Use
     // the confirmed status payload, never the proxy cache at compact_boundary.
     // A replayed boundary alone therefore cannot write an older watermark.
     const isCompactionSnapshot = isContextCompactionSnapshot(session, event, data);
-    // Idle compact / late background work may still send isRunning for UI
-    // copy. It must not latch the product turn tracker or idle bookkeeping.
-    if (isForegroundRunningStatus(data, event)) {
+    // Codex manual compact stays running in the composer so Stop is available.
+    // Its busy status must not open a product turn or start an Orca Worker.
+    const isManualCompact = event.source === 'codex' && data.manualCompact === true;
+    if (!isManualCompact && isForegroundRunningStatus(data, event)) {
       noteForegroundTurnStarted(deps, session, event, { noteTurnStarted, noteSubagentObservationTurnStarted });
       const wasInTurn = deps.sessionTurnActivityTracker.isSessionInTurn(session.id);
       if (!wasInTurn || event.sessionTurnGeneration !== undefined) {
@@ -378,7 +360,14 @@ export function prepareSessionEvent(
       noteClaudeSessionTurnState(session.id, true);
       if (!wasInTurn) {
         if (!deps.gitSnapshotCoordinator?.hasPendingTurnStart(session.id)) {
-          void deps.gitSnapshotCoordinator?.onTurnStart(session.id);
+          // 兜底 onTurnStart 会在记录 dispatch intent 前因会话关闭/中止而 reject（如 Snapshot cancelled）；
+          // 此处为 fire-and-forget，必须接住 rejection 避免主进程打出 unhandledRejection。
+          void Promise.resolve(deps.gitSnapshotCoordinator?.onTurnStart(session.id)).catch((error) => {
+            deps.log.debug('fallback git snapshot turn-start failed or cancelled', {
+              sessionId: session.id,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
         }
         deps.workerTurnStartSequencer.start(session.id, async () => {
           await deps.orcaTeamServiceForEvents?.handleWorkerTurnStarted(session.id);
@@ -391,20 +380,37 @@ export function prepareSessionEvent(
         markSessionTurnStarted(session.id);
       }
       if (
-        (event.source === 'claude-code' ||
-          event.source === 'codex' ||
-          event.source === 'pi' ||
-          event.source === 'antigravity') &&
-        !deps.turnModelPromiseBySession.has(session.id)
+        (event.source === 'claude-code' || event.source === 'codex' || event.source === 'pi') &&
+        admitUsage?.() !== false && !deps.turnModelPromiseBySession.has(session.id)
       ) {
         deps.turnModelPromiseBySession.set(session.id, deps.readSessionModelForUsage(session.id));
       }
-      if ((event.source === 'pi' || event.source === 'codex' || event.source === 'claude-code' || event.source === 'antigravity')
-        && (!wasInTurn || !deps.turnUsageContextBySession.has(session.id))) {
-        deps.turnUsageContextBySession.set(session.id, captureTurnUsageContext(session.id));
+      if (session.agentKind === 'acp' && !wasInTurn && !session.remoteHostId && !session.agentDeviceId
+        && admitUsage?.() !== false) {
+        beginCompanyTurn(session, getSessionProvider(session.id), 'acp', event.sessionTurnGeneration ?? session.getTurnGeneration());
+      }
+      if ((event.source === 'pi' || event.source === 'codex' || event.source === 'claude-code')
+        && admitUsage?.() !== false && (!wasInTurn || !deps.turnUsageContextBySession.has(session.id))) {
+        const context = captureTurnUsageContext(session.id, undefined, event.source, session.model);
+        if (!session.remoteHostId && !session.agentDeviceId) beginCompanyTurn(context, context.providerId, event.source);
+        deps.turnUsageContextBySession.set(session.id, context);
+      }
+      // Quota readings taken while this turn runs must not book its own consumption as external use.
+      if (capacityGeneration !== undefined && capacityGeneration === session.getTurnGeneration() && admitUsage?.() !== false) {
+        const providerId = getSessionProvider(session.id);
+        markLocalCapacityTurnInFlight(
+          session.id,
+          providerId,
+          session.model,
+          session.agentKind,
+          session.agentKind === 'claude-code' && (deps.turnUsageContextBySession.get(session.id)?.isUserProviderRoute
+            ?? isUserProviderSession(session.id, providerId)),
+          capacityGeneration,
+        );
       }
     } else if (endsForegroundTurnByStatus(data, isContinuationBoundary, event)) {
       shouldMarkTurnStatusIdleAfterBroadcast = true;
+      settleLocalCapacityTurn(session.id, capacityGeneration);
     }
     const contextSnapshot = contextSnapshotForStatus(isCompactionSnapshot, data);
     if (contextSnapshot) pendingContextSnapshot = contextSnapshot;
@@ -475,7 +481,12 @@ export function prepareSessionEvent(
           silentStopTurnLeaseId!,
           silentStopTurnOrigin,
         );
-      }, 1_500);
+      }, SILENT_STOP_DECISION_DELAY_MS);
+    }
+    // The turn is about to be recorded; until then a quota rise may be its own consumption.
+    if (event.turnScope !== 'background' && !isContinuationBoundary) {
+      finalCapacityBooking = !isSilentStopDone;
+      settleLocalCapacityTurn(session.id, capacityGeneration);
     }
   }
   // 提前声明在终止型 error 块与 done/terminal 边界块两处均需使用的持久化条件标志。
@@ -483,43 +494,25 @@ export function prepareSessionEvent(
   let isRemoteAuthRetry = false;
   let isGatewayProxyTokenRecovery = false;
   if (isTerminalTurnErrorEvent(event)) {
+    settleLocalCapacityTurn(session.id, capacityGeneration);
     finalizeTurnChangeSet(session.id, null, 'partial');
     settleAutoResumeAttemptOnTerminalError(deps, session, event);
     // 终止型 error 可能没有后续 status/done（SDK/event loop crash 等），需要在
     // EVENT broadcast 后结束逻辑 turn，并保留 terminal grace 给 renderer 收尾；
     // 可重试 error 保持 running。
     shouldMarkTurnTerminalIdleAfterBroadcast = true;
-    if (
-      event.source === 'claude-code' ||
-      event.source === 'codex' ||
-      event.source === 'pi' ||
-      event.source === 'antigravity'
-    ) {
+    if (admitUsage?.() !== false && (event.source === 'claude-code' || event.source === 'codex' || event.source === 'pi')) {
       deps.turnModelPromiseBySession.delete(session.id);
       // A paired done may still carry usage after this error. Retain its billing
       // identity until done; a new product turn overwrites it using wasInTurn.
     }
-    const errData =
-      attributedEvent.type === 'error'
-        ? (attributedEvent.data as
-            | {
-                message?: unknown;
-                reason?: unknown;
-                sdkError?: unknown;
-                errorStatus?: unknown;
-                toolLoop?: unknown;
-                outputLimit?: unknown;
-                usageLimit?: unknown;
-                usageResetAt?: unknown;
-                codexErrorInfo?: unknown;
-              }
-            | undefined)
-        : undefined;
-    // Terminal error details cross the coordinator/device-link boundary as untrusted data.
-    // Keep only the bounded tool-loop shape; never let a provider-controlled object become
-    // live projection state or renderer interpolation.
-    const toolLoop = parseAgentInputToolLoopDetails(errData?.toolLoop);
-    const outputLimit = parseOutputLimitDetails(errData?.outputLimit);
+    const { errData, message: terminalErrorMessage, signals: terminalErrorSignals } =
+      readTerminalTurnErrorSignals(attributedEvent, broadcastEvent, {
+        providerId: getSessionProvider(session.id),
+        hasRecoverableSessionContext:
+          session.resumedFromNativeSession === true ||
+          deps.interruptedTurnAutoResumeGuard.hasObservedProgress?.(session.id) === true,
+      });
     // 计划内 cc-mgr 升级窗口的 daemon 关闭(reason='remote_daemon_closed')是
     // 预期噪音: renderer 事件路径按同语义静默 banner, 这里同样不给 coordinator
     // 记 error —— 否则 paired-done 保留会让升级后的 projection 复现
@@ -545,27 +538,8 @@ export function prepareSessionEvent(
       deps.agentInputCoordinatorHolder?.onTurnEvent(
         session.id,
         'error',
-        typeof broadcastEvent.data === 'object' &&
-          broadcastEvent.data !== null &&
-          typeof (broadcastEvent.data as { message?: unknown }).message === 'string'
-          ? (broadcastEvent.data as { message: string }).message
-          : undefined,
-        // 结构化信号:自动续跑的判据靠它们收紧(见 isInterruptedTurnError),不靠文本猜。
-        {
-          ...(typeof errData?.sdkError === 'string' ? { sdkError: errData.sdkError } : {}),
-          ...(typeof errData?.reason === 'string' ? { reason: errData.reason } : {}),
-          ...(typeof errData?.errorStatus === 'number' ? { errorStatus: errData.errorStatus } : {}),
-          ...(toolLoop ? { toolLoop } : {}),
-          ...(outputLimit ? { outputLimit } : {}),
-          // 账号限额信号:普通任务据此等额度重置后自动继续(见 usageLimitAutoResume.ts)。
-          ...(errData?.usageLimit === true ? { usageLimit: true } : {}),
-          ...(typeof errData?.usageResetAt === 'number' && Number.isFinite(errData.usageResetAt)
-            ? { usageResetAt: errData.usageResetAt }
-            : {}),
-          ...(typeof errData?.codexErrorInfo === 'string'
-            ? { codexErrorInfo: errData.codexErrorInfo }
-            : {}),
-        },
+        terminalErrorMessage,
+        terminalErrorSignals,
         {
           sessionTurnGeneration: event.sessionTurnGeneration,
           sessionInstanceId: event.sessionInstanceId,
@@ -596,6 +570,7 @@ export function prepareSessionEvent(
     attributedEvent,
     botTaskResultInputIds,
     pluginTargetInputIds,
+    activeInputId,
     groupLaneInputClientId,
     broadcastEvent,
     eventAgentMeta,
@@ -604,6 +579,8 @@ export function prepareSessionEvent(
     shouldMarkTurnStatusIdleAfterBroadcast,
     shouldMarkTurnTerminalIdleAfterBroadcast,
     completedTurnWallClockMs,
+    capacityGeneration,
+    finalCapacityBooking,
     isContinuationBoundary,
     isPlannedUpgradeClose,
     isRemoteAuthRetry,

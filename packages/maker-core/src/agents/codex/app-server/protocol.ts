@@ -143,6 +143,8 @@ export interface CodexModelListParams {
 export interface CodexMcpServerStatus {
   name: string;
   tools: Record<string, unknown>;
+  /** Native thread state; absent on older runtimes, null after config changes. */
+  runtimeStatus?: 'notStarted' | 'starting' | 'connected' | 'authenticationRequired' | 'failed' | 'cancelled' | 'disabled' | null;
   [k: string]: unknown;
 }
 
@@ -264,6 +266,7 @@ export interface ThreadStartResponse {
   cwd: string;
   runtimeWorkspaceRoots?: string[];
   activePermissionProfile?: { id: string; extends?: string | null };
+  reasoningEffort?: ReasoningEffort | null;
   serviceTier?: ServiceTier | null;
   [k: string]: unknown;
 }
@@ -424,6 +427,7 @@ export interface ThreadResumeResponse {
   activePermissionProfile?: { id: string; extends?: string | null };
   approvalPolicy: AskForApproval;
   sandbox: SandboxPolicy;
+  reasoningEffort?: ReasoningEffort | null;
   serviceTier?: ServiceTier | null;
   [k: string]: unknown;
 }
@@ -556,6 +560,7 @@ export type ThreadSettingsUpdateResponse = Record<string, unknown>;
 export interface ThreadSettings {
   serviceTier?: ServiceTier | null;
   model?: string;
+  modelProvider?: string;
   effort?: ReasoningEffort | null;
   [k: string]: unknown;
 }
@@ -872,9 +877,11 @@ export type CodexErrorInfo =
   | 'contextWindowExceeded'
   | 'sessionBudgetExceeded'
   | 'usageLimitExceeded'
+  | 'rateLimitExceeded'
   /** 上游临时过载: HTTP 503 + `server_is_overloaded` / `slow_down`。 */
   | 'serverOverloaded'
   | 'cyberPolicy'
+  | 'misalignmentPolicyViolation'
   | 'internalServerError'
   | 'unauthorized'
   | 'badRequest'

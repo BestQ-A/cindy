@@ -99,8 +99,8 @@ class FakeBridge {
   connectedClients() {
     return [];
   }
-  async act(action: unknown, payload: unknown) {
-    this.calls.push(['act', [action, payload]]);
+  async act(action: unknown, payload: unknown, ...rest: unknown[]) {
+    this.calls.push(['act', [action, payload, ...rest]]);
     return { ok: true, text: 'hello' };
   }
   setPolicy() {
@@ -148,6 +148,7 @@ async function makeSlot(
   }> = [];
   const sent: Array<[string, unknown]> = [];
   const deps: BrowserExtensionSlotDeps = {
+    assertAdmission: () => undefined,
     getGhost: (id) => ghosts.find((g) => g.instanceKey === id || g.manifest.id === id) ?? null,
     sendToGhost: vi.fn((ghostId, payload) => {
       sent.push([ghostId, payload]);
@@ -186,9 +187,9 @@ describe('browserExtensionSlot · 桥接随花名册启停', () => {
       extGhost({ id: 'plain', declare: false }),
       extGhost({ id: 'off', enabled: false }),
     ];
-    const { slot, bridges, natives, settle } = await makeSlot({}, ghosts);
+    const { slot, bridges, natives } = await makeSlot({}, ghosts);
     slot.reconcile(ghosts);
-    await settle();
+    expect(await slot.handleRequest('_root__my-browser', { kind: 'status' })).toMatchObject({ ok: true });
     expect(bridges).toHaveLength(1);
     expect(bridges[0].options).toMatchObject({
       ghostId: 'my-browser',
@@ -205,19 +206,19 @@ describe('browserExtensionSlot · 桥接随花名册启停', () => {
     });
     // 幂等:同一份花名册不重建。
     slot.reconcile(ghosts);
-    await settle();
     expect(bridges).toHaveLength(1);
     // 换版:关旧开新。
-    const upgraded = [extGhost({ version: '1.1.0' })];
-    slot.reconcile(upgraded);
-    await settle();
+    ghosts[0] = extGhost({ version: '1.1.0' });
+    slot.reconcile(ghosts);
+    expect(await slot.handleRequest('_root__my-browser', { kind: 'status' })).toMatchObject({ ok: true });
     expect(bridges[0].closed).toBe(true);
     expect(natives[0].close).toHaveBeenCalledOnce();
     expect(bridges).toHaveLength(2);
     expect(bridges[1].options.installedVersion).toBe('1.1.0');
     // 停用:关掉,不再提供页面控制。
-    slot.reconcile([extGhost({ version: '1.1.0', enabled: false })]);
-    await settle();
+    ghosts[0] = extGhost({ version: '1.1.0', enabled: false });
+    slot.reconcile(ghosts);
+    await vi.waitFor(() => expect(natives[1].close).toHaveBeenCalledOnce());
     expect(bridges[1].closed).toBe(true);
     expect(slot.getPageControl()).toBeNull();
   });
@@ -252,17 +253,19 @@ describe('browserExtensionSlot · 桥接随花名册启停', () => {
     expect(order.indexOf('close0')).toBeLessThan(order.indexOf('install1'));
   });
 
-  // Native hosts run outside the sandbox and share one registration per account, so a plugin that
-  // is not the official Cindy Chrome must not get one, even under the official name.
+  // Native hosts require the declared Node capability, not an official plugin identity.
   it('声明 node 的普通插件也可安装自己的 native host', async () => {
     const ghosts = [extGhost({ id: 'impostor' })];
-    const { slot, bridges, natives, settle } = await makeSlot({}, ghosts);
+    const { slot, bridges, natives } = await makeSlot({}, ghosts);
     slot.reconcile(ghosts);
-    await settle();
+    // PR #11114 Linux CI: restoring pairings from disk can outlast a fixed 25 ms wait.
+    // The public status request awaits startup, including native host registration.
+    expect(await slot.handleRequest('_root__impostor', { kind: 'status' })).toMatchObject({ ok: true });
     expect(bridges).toHaveLength(1);
     expect(bridges[0].started).toBe(true);
     expect(bridges[0].options.nativeToken).toBe('f'.repeat(64));
     expect(natives).toHaveLength(1);
+    expect(natives[0].install).toHaveBeenCalledExactlyOnceWith(18810, [CHROME_ID]);
   });
 
   it('没有 pageControl 的声明只做通道,不成为 Browser Use 执行端', async () => {
@@ -465,8 +468,195 @@ describe('browserExtensionSlot · 管子上行', () => {
     ).toBe(false);
   });
 
-  // Review 2026-10-30 (Codex P2): a native install that failed for a passing reason is retried on status.
-  it('原生连接程序安装失败后,status 请求按 30 秒节流重试', async () => {
+  // Regression 2026-11-16: EPERM during initial registration left Chrome disconnected until
+  // the user refreshed plugin settings. Existing tests only exercise status-triggered recovery.
+  // Unit: reconcile + failed native install, then time alone must restore registration;
+  // revocation before the retry must leave the registration untouched.
+  // Standalone file: 2.40 s on macOS (2026-11-16).
+  it.each(['recover', 'disable', 'owner-change', 'update', 'dispose'] as const)(
+    'failed native registration recovers without opening settings: %s', async scenario => {
+      let owner = 'owner-a';
+      let state: 'ready' | 'unavailable' = 'unavailable';
+      const install = vi.fn(async () => {
+        if (install.mock.calls.length > 1) state = 'ready';
+        return state === 'ready' ? { ok: true as const } : {
+          ok: false as const, error: 'NATIVE_BINDING_UNAVAILABLE' as const, reason: 'EPERM',
+        };
+      });
+      const { slot, ghosts } = await makeSlot({
+        ownerScopeKey: () => owner,
+        createNativeBinding: () => ({
+          token: 'f'.repeat(64), install, close: vi.fn(async () => undefined), status: () => state,
+        }),
+      });
+      vi.useFakeTimers();
+      try {
+        slot.reconcile(ghosts);
+        await vi.waitFor(() => expect(install).toHaveBeenCalledOnce());
+        if (scenario === 'disable') slot.reconcile([]);
+        if (scenario === 'owner-change') owner = 'owner-b';
+        if (scenario === 'update') await slot.prepareUpdate('_root__my-browser');
+        if (scenario === 'dispose') await slot.dispose();
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(install).toHaveBeenCalledTimes(scenario === 'recover' ? 2 : 1);
+        if (scenario === 'recover') {
+          expect(state).toBe('ready');
+          await vi.advanceTimersByTimeAsync(120_000);
+          expect(install).toHaveBeenCalledTimes(2);
+        }
+      } finally {
+        await slot.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('automatic native retries survive repeated failures and share in-flight work with status', async () => {
+    let state: 'ready' | 'unavailable' = 'unavailable';
+    let finish = () => undefined as void;
+    const install = vi.fn(async () => {
+      if (install.mock.calls.length >= 3) {
+        await new Promise<void>(resolve => { finish = resolve; });
+        state = 'ready';
+        return { ok: true as const };
+      }
+      return { ok: false as const, error: 'NATIVE_BINDING_UNAVAILABLE' as const, reason: 'EPERM' };
+    });
+    const { slot, ghosts } = await makeSlot({
+      createNativeBinding: () => ({
+        token: 'f'.repeat(64), install, close: vi.fn(async () => undefined), status: () => state,
+      }),
+    });
+    vi.useFakeTimers();
+    try {
+      slot.reconcile(ghosts);
+      await vi.waitFor(() => expect(install).toHaveBeenCalledOnce());
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(install).toHaveBeenCalledTimes(3);
+      const status = slot.handleRequest('_root__my-browser', { kind: 'status' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(install).toHaveBeenCalledTimes(3);
+      finish();
+      expect(await status).toMatchObject({ ok: true, nativeBinding: 'ready' });
+    } finally {
+      finish();
+      await slot.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  // Regression 2026-11-17: fixed retries waste writes for permanent failures; status polling
+  // must not bypass backoff. Unit entry: reconcile/handleRequest/activate, injected native install.
+  it.each([
+    { reason: 'NATIVE_HOST_IN_USE', recovery: 'activation' },
+    { reason: 'NATIVE_PATH_UNSAFE', recovery: 're-enable' },
+    { reason: 'NATIVE_BINARY_MISSING', recovery: 'update' },
+  ])(
+    'stops automatic/status retries for $reason and resumes on $recovery', async ({ reason, recovery }) => {
+      let state: 'ready' | 'unavailable' = 'unavailable';
+      const install = vi.fn(async () => state === 'ready' ? { ok: true as const } : {
+        ok: false as const, error: 'NATIVE_BINDING_UNAVAILABLE' as const, reason,
+      });
+      const { slot, ghosts } = await makeSlot({ createNativeBinding: () => ({
+        token: 'f'.repeat(64), install, close: vi.fn(async () => undefined), status: () => state,
+      }) });
+      vi.useFakeTimers();
+      try {
+        slot.reconcile(ghosts);
+        await vi.waitFor(() => expect(install).toHaveBeenCalledOnce());
+        await vi.advanceTimersByTimeAsync(3_600_000);
+        // #12633: plugins need the registration failure code to explain a blocked connection.
+        expect(await slot.handleRequest('_root__my-browser', { kind: 'status' }))
+          .toMatchObject({ ok: true, nativeBinding: 'unavailable', nativeBindingReason: reason });
+        expect(install).toHaveBeenCalledOnce();
+        state = 'ready';
+        if (recovery === 'activation') {
+          expect(await slot.activate('_root__my-browser')).toBe(true);
+        } else {
+          if (recovery === 're-enable') slot.reconcile([]);
+          else ghosts[0] = extGhost({ version: '2.0.0' });
+          slot.reconcile(ghosts);
+          await vi.waitFor(() => expect(install).toHaveBeenCalledTimes(2));
+        }
+        const restored = await slot.handleRequest('_root__my-browser', { kind: 'status' });
+        expect(restored).toMatchObject({ ok: true, nativeBinding: 'ready' });
+        expect(restored).not.toHaveProperty('nativeBindingReason');
+        expect(install).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(600_000);
+        expect(install).toHaveBeenCalledTimes(2);
+      } finally { await slot.dispose(); vi.useRealTimers(); }
+    },
+  );
+
+  // PR #10929: retry results could stop recovery while logs still showed only the initial error.
+  // Unit: reconcile + automatic retries + activate expose current failure reasons via the logger.
+  // Existing backoff tests cover scheduling, not diagnostic changes or duplicate log suppression.
+  it('logs changed native failure reasons and logs the same reason again after recovery', async () => {
+    let reason: string | undefined = 'EPERM';
+    const log = { info: vi.fn(), warn: vi.fn() };
+    const install = vi.fn(async () => reason ? {
+      ok: false as const, error: 'NATIVE_BINDING_UNAVAILABLE' as const, reason,
+    } : { ok: true as const });
+    const { slot, ghosts } = await makeSlot({ log, createNativeBinding: () => ({
+      token: 'f'.repeat(64), install, close: vi.fn(async () => undefined),
+      status: () => reason ? 'unavailable' : 'ready',
+    }) });
+    vi.useFakeTimers();
+    try {
+      slot.reconcile(ghosts);
+      await vi.waitFor(() => expect(log.warn).toHaveBeenCalledOnce());
+      await vi.advanceTimersToNextTimerAsync();
+      expect(install).toHaveBeenCalledTimes(2);
+      expect(log.warn).toHaveBeenCalledOnce();
+      reason = 'EBUSY';
+      await vi.advanceTimersToNextTimerAsync();
+      expect(log.warn).toHaveBeenLastCalledWith('browser extension native binding unavailable', {
+        instanceId: '_root__my-browser', reason: 'EBUSY', retryBlocked: false,
+      });
+      reason = 'NATIVE_BINARY_MISSING';
+      await vi.advanceTimersToNextTimerAsync();
+      expect(log.warn).toHaveBeenLastCalledWith('browser extension native binding unavailable', {
+        instanceId: '_root__my-browser', reason, retryBlocked: true,
+      });
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(install).toHaveBeenCalledTimes(4);
+      expect(log.warn).toHaveBeenCalledTimes(3);
+      reason = undefined;
+      expect(await slot.activate('_root__my-browser')).toBe(true);
+      reason = 'NATIVE_BINARY_MISSING';
+      expect(await slot.activate('_root__my-browser')).toBe(false);
+      expect(log.warn).toHaveBeenCalledTimes(4);
+      expect(log.warn).toHaveBeenLastCalledWith('browser extension native binding unavailable', {
+        instanceId: '_root__my-browser', reason, retryBlocked: true,
+      });
+    } finally { await slot.dispose(); vi.useRealTimers(); }
+  });
+
+  it('backs off transient failures up to five minutes without status polling accelerating them', async () => {
+    const attempts: number[] = [];
+    const install = vi.fn(async () => {
+      attempts.push(Date.now());
+      return { ok: false as const, error: 'NATIVE_BINDING_UNAVAILABLE' as const, reason: 'EPERM' };
+    });
+    const { slot, ghosts } = await makeSlot({ createNativeBinding: () => ({
+      token: 'f'.repeat(64), install, close: vi.fn(async () => undefined), status: () => 'unavailable',
+    }) });
+    vi.useFakeTimers();
+    try {
+      slot.reconcile(ghosts);
+      await vi.waitFor(() => expect(install).toHaveBeenCalledOnce());
+      for (const delay of [5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 300_000]) {
+        const count = install.mock.calls.length;
+        await slot.handleRequest('_root__my-browser', { kind: 'status' });
+        expect(install).toHaveBeenCalledTimes(count);
+        await vi.advanceTimersToNextTimerAsync();
+        expect(install).toHaveBeenCalledTimes(count + 1);
+        expect(attempts[count] - attempts[count - 1]).toBe(delay);
+      }
+    } finally { await slot.dispose(); vi.useRealTimers(); }
+  });
+
+  it('status 请求遵守注册退避,成功后不再安装', async () => {
     let now = 1_000_000;
     let installs = 0;
     let state: 'ready' | 'unavailable' = 'unavailable';
@@ -491,6 +681,10 @@ describe('browserExtensionSlot · 管子上行', () => {
     await vi.waitFor(() => expect(installs).toBe(1));
     // A manually paired bridge remains usable while optional native registration is unavailable.
     expect(slot.getPageControl()).toMatchObject({ bridge: bridges[0], instanceId: '_root__my-browser' });
+    expect(await slot.handleRequest('_root__my-browser', { kind: 'status' }))
+      .toMatchObject({ ok: true, nativeBinding: 'unavailable', nativeBindingReason: 'EBUSY' });
+    expect(installs).toBe(1);
+    now += 5_000;
     await slot.handleRequest('_root__my-browser', { kind: 'status' });
     expect(installs).toBe(2);
     expect(bridges).toHaveLength(1);
@@ -501,9 +695,11 @@ describe('browserExtensionSlot · 管子上行', () => {
   // Review 2026-10-30 (Codex P1): stopping waits for a native install retry, so it cannot write after the close.
   it('原生安装重试进行中停用插件时,等重试结束后才撤销注册', async () => {
     const order: string[] = [];
+    let now = 1_000_000;
     let finishRetry: () => void = () => undefined;
     let installs = 0;
-    const { slot, settle, ghosts } = await makeSlot({
+    const { slot, ghosts } = await makeSlot({
+      now: () => now,
       createNativeBinding: () => ({
         token: 'f'.repeat(64),
         install: vi.fn(async () => {
@@ -525,7 +721,12 @@ describe('browserExtensionSlot · 管子上行', () => {
       }),
     });
     slot.reconcile(ghosts);
-    await settle();
+    // CI run 46753252784: policy I/O or the first install can outlast settle's 25 ms.
+    // Status waits for startup and nativeInstallFinished to establish the retry deadline.
+    expect(await slot.handleRequest('_root__my-browser', { kind: 'status' }))
+      .toMatchObject({ ok: true, nativeBinding: 'unavailable', nativeBindingReason: 'EBUSY' });
+    expect(installs).toBe(1);
+    now += 5_000;
     const pending = slot.handleRequest('_root__my-browser', { kind: 'status' });
     await vi.waitFor(() => expect(installs).toBe(2));
     slot.reconcile([]);
@@ -956,4 +1157,128 @@ it('dispose waits for a transport already being retired by reconcile', async () 
   await disposing;
   expect(f.bridges[0].closed).toBe(true);
   expect(f.natives[0].close).toHaveBeenCalledOnce();
+});
+
+// Production entry: GhostBrowserExtensionSlot.reconcile + handleRequest(kind:'act').
+// Protects open-task-v1 wiring: slot forwards host onOpenTask to bridges and never forwards
+// plugin-supplied taskId through the untrusted plugin pipe. Unit tier.
+it('forwards onOpenTask to created bridges and keeps plugin act requests free of taskId', async () => {
+  const onOpenTask = vi.fn(async () => true);
+  const f = await makeSlot({ onOpenTask });
+  try {
+    f.slot.reconcile(f.ghosts);
+    await f.slot.handleRequest('_root__my-browser', {
+      kind: 'act',
+      action: 'text',
+      payload: { url: 'https://example.test/p' },
+      taskId: 'forged-task',
+    });
+    expect(await f.bridges[0].options.onOpenTask?.('real-task')).toBe(true);
+    expect(onOpenTask).toHaveBeenCalledWith('real-task');
+    expect(f.bridges[0].calls.find(([name]) => name === 'act')).toEqual([
+      'act',
+      ['text', { url: 'https://example.test/p' }],
+    ]);
+  } finally {
+    await f.slot.dispose();
+  }
+});
+
+// Regression (#2): activate 跨越 entry.ready / nativeRetry 之后才真正安装与写
+// .page-control.json。准入（owner/hold/取消）在每一步之前复核；拒绝时只清理
+// 本次自己的临时文件，不留下注册或页面控制选择。
+describe('browserExtensionSlot · 准入复核', () => {
+  it('准入撤销后既不注册 native，也不写页面控制选择', async () => {
+    let refuse = false;
+    let refuseInsideInstall = false;
+    const install = vi.fn(async () => {
+      if (refuseInsideInstall)
+        return { ok: false as const, error: 'NATIVE_BINDING_UNAVAILABLE' as const, reason: 'ADMISSION_REFUSED' };
+      return { ok: true as const };
+    });
+    const { slot, dir, settle } = await makeSlot({
+      assertAdmission: () => { if (refuse) throw new Error('profile held'); },
+      createNativeBinding: () => ({
+        token: 'f'.repeat(64),
+        install,
+        close: vi.fn(async () => undefined),
+        status: () => 'ready' as const,
+      }),
+    });
+    const ghosts = [extGhost()];
+    slot.reconcile(ghosts);
+    await settle();
+    expect(install).toHaveBeenCalledTimes(1);
+    const pageControl = path.join(dir, '.page-control.json');
+
+    refuse = true;
+    expect(await slot.activate('_root__my-browser')).toBe(false);
+    expect(install).toHaveBeenCalledTimes(1);
+    expect(await fs.stat(pageControl).catch(() => null)).toBeNull();
+
+    // The refusal lands after activate's own pre-check, inside the real install.
+    refuse = false;
+    refuseInsideInstall = true;
+    expect(await slot.activate('_root__my-browser')).toBe(false);
+    expect(install).toHaveBeenCalledTimes(2);
+    expect(await fs.stat(pageControl).catch(() => null)).toBeNull();
+
+    refuseInsideInstall = false;
+    const remove = fs.rm;
+    const cleanup = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+      await remove(file, options);
+      if (String(file).startsWith(pageControl + '.')) refuse = true;
+    });
+    try {
+      expect(await slot.activate('_root__my-browser')).toBe(true);
+    } finally {
+      cleanup.mockRestore();
+      await slot.dispose();
+    }
+    expect(JSON.parse(await fs.readFile(pageControl, 'utf8'))).toMatchObject({
+      instanceId: '_root__my-browser',
+    });
+  });
+
+  it.each(['blocked', 'ready'] as const)('临时拒绝后按退避重试，不自动接管（初始 %s）', async initial => {
+    let now = 1_000_000;
+    let held = false;
+    const installs: Array<{ takeover: boolean; at: number }> = [];
+    const { slot, ghosts } = await makeSlot({
+      now: () => now,
+      assertAdmission: () => { if (held) throw new Error('profile held'); },
+      createNativeBinding: ({ admit }) => ({
+        token: 'f'.repeat(64),
+        async install(_port, _ids, request) {
+          installs.push({ takeover: request?.takeover === true, at: now });
+          if (request?.takeover) {
+            held = true;
+            try { admit?.(); } catch {
+              return { ok: false as const, error: 'NATIVE_BINDING_UNAVAILABLE' as const, reason: 'ADMISSION_REFUSED' };
+            }
+          }
+          return initial === 'blocked' && now < 1_030_000
+            ? { ok: false as const, error: 'NATIVE_BINDING_UNAVAILABLE' as const, reason: 'NATIVE_HOST_IN_USE' }
+            : { ok: true as const };
+        },
+        close: vi.fn(async () => undefined),
+        status: () => initial === 'ready' ? 'ready' : 'unavailable',
+      }),
+    });
+    slot.reconcile(ghosts);
+    try {
+      expect(await slot.activate('_root__my-browser')).toBe(false);
+      expect(held).toBe(true);
+      held = false;
+      now += 29_999;
+      await slot.handleRequest('_root__my-browser', { kind: 'status' });
+      expect(installs).toEqual([{ takeover: false, at: 1_000_000 }, { takeover: true, at: 1_000_000 }]);
+      now++;
+      await slot.handleRequest('_root__my-browser', { kind: 'status' });
+      expect(installs).toHaveLength(3);
+      expect(installs[2]).toEqual({ takeover: false, at: 1_030_000 });
+    } finally {
+      await slot.dispose();
+    }
+  });
 });

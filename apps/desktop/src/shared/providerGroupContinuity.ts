@@ -7,7 +7,7 @@ export interface GroupContinuityGrant {
   group: string;
   controller: string;
   providerId: string;
-  agentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity';
+  agentKind: 'claude-code' | 'codex' | 'pi';
   model: string;
   fastPolicyRequired: boolean;
   remainingMs: number;
@@ -31,7 +31,7 @@ export function parseGroupContinuityRequest(value: unknown): GroupContinuityRequ
   if (row.action === 'continuity-prepare') {
     const grant = row.grant as GroupContinuityGrant | undefined;
     if (!grant || !text(grant.id, 128) || !text(grant.group, 128) || !ordinaryDevice(grant.controller)
-      || !text(grant.providerId, 128) || !['claude-code', 'codex', 'pi', 'antigravity'].includes(grant.agentKind)
+      || !text(grant.providerId, 128) || !['claude-code', 'codex', 'pi'].includes(grant.agentKind)
       || !text(grant.model) || typeof grant.fastPolicyRequired !== 'boolean'
       || !Number.isFinite(grant.remainingMs) || grant.remainingMs <= 0 || grant.remainingMs > GROUP_CONTINUITY_MS) return invalid();
     return { action: row.action, grant: { id: grant.id, group: grant.group, controller: grant.controller,

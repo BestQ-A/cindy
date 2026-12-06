@@ -1121,40 +1121,6 @@ describe('maker auth IPC handlers', () => {
     expect(logoutAgent).not.toHaveBeenCalled();
   });
 
-  it('accepts antigravity across maker:auth:* channels', async () => {
-    const harness = new IpcHarness();
-    const getAgentAuthState = vi.fn().mockResolvedValue({ authenticated: true, authSource: 'oauth' });
-    const triggerAgentLogin = vi.fn().mockResolvedValue({ authenticated: true, authSource: 'oauth' });
-    const cancelAgentLogin = vi.fn();
-    const logoutAgent = vi.fn().mockResolvedValue(undefined);
-    const broadcast = vi.fn();
-    registerMakerAuthHandlers(
-      harness,
-      createMakerStub({
-        getAgentAuthState,
-        triggerAgentLogin,
-        cancelAgentLogin,
-        logoutAgent,
-      }),
-      broadcast,
-      () => null,
-    );
-
-    await expect(harness.invoke(MAKER_INVOKE.AUTH_GET_STATE, 'antigravity')).resolves.toEqual({
-      authenticated: true,
-      authSource: 'oauth',
-    });
-    await expect(harness.invoke(MAKER_INVOKE.AUTH_TRIGGER_LOGIN, 'antigravity')).resolves.toEqual({
-      authenticated: true,
-      authSource: 'oauth',
-    });
-    await expect(harness.invoke(MAKER_INVOKE.AUTH_CANCEL_LOGIN, 'antigravity')).resolves.toBeUndefined();
-    await expect(harness.invoke(MAKER_INVOKE.AUTH_LOGOUT, 'antigravity')).resolves.toBeUndefined();
-    expect(getAgentAuthState).toHaveBeenCalledWith('antigravity');
-    expect(triggerAgentLogin).toHaveBeenCalledWith('antigravity', expect.objectContaining({ mode: 'browser' }));
-    expect(logoutAgent).toHaveBeenCalledWith('antigravity');
-  });
-
   it('reports api key presence without exposing the key material', async () => {
     const harness = new IpcHarness();
     registerMakerAuthHandlers(harness, createMakerStub({}), vi.fn(), () => 'sk-secret');
@@ -1233,6 +1199,9 @@ describe('maker status IPC handlers', () => {
       authReady: false,
     });
     expect(getAgentStatus).toHaveBeenCalledWith('codex');
+
+    await harness.invoke(MAKER_INVOKE.AGENT_STATUS, 'claude-code', { binaryOnly: true });
+    expect(getAgentStatus).toHaveBeenLastCalledWith('claude-code', { binaryOnly: true });
   });
 });
 

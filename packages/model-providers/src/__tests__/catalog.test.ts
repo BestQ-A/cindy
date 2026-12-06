@@ -171,20 +171,10 @@ describe("bundled catalog validity (dynamic-first contract)", () => {
       "xai",
       "xd",
       "gemini",
-      "antigravity",
     ]);
     expect(BUNDLED_CATALOG.providers.every((p) => p.source === "builtin")).toBe(
       true,
     );
-    expect(provider("antigravity")).toMatchObject({
-      id: "antigravity",
-      name: "Google Antigravity",
-      source: "builtin",
-      agents: ["antigravity"],
-      auth: { method: "oauth" },
-      access: { kind: "subscription", product: "Google Antigravity" },
-      models: { antigravity: [] },
-    });
   });
 
   it("dynamic providers keep Claude/Codex empty while Pi ships its independent native baseline", () => {
@@ -310,6 +300,8 @@ describe("bundled catalog validity (dynamic-first contract)", () => {
   it("xai ships the Grok Imagine subscription video model", () => {
     expect(provider("xai").videoModels).toEqual([
       { id: "xai/grok-imagine-video", name: "Grok Imagine Video", mode: "video_generation", nativeApi: "xai-videos", modalities: { input: ["text", "image"], output: ["video"] } },
+      { id: "xai/grok-imagine-video-1.5", name: "Grok Imagine Video 1.5", mode: "video_generation", nativeApi: "xai-videos",
+        officialDocs: "https://docs.x.ai/developers/model-capabilities/video/reference-to-video", modalities: { input: ["text", "image"], output: ["video"] } },
     ]);
   });
 

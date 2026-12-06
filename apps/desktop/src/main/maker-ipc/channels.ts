@@ -75,6 +75,8 @@ export const MAKER_INVOKE = {
   /** 整条内容替换(文本+附件+mentions),排队消息复用 composer 编辑的保存入口。 */
   INPUT_UPDATE_CONTENT: 'maker:input:update-content',
   INPUT_MOVE: 'maker:input:move',
+  /** 设置/清除队列停点: clientId = 挂起那一条, null = 恢复。 */
+  INPUT_SET_HOLD: 'maker:input:set-hold',
   INPUT_SET_EXPANDED: 'maker:input:set-expanded',
   INPUT_SET_INTERACTION_LOCK: 'maker:input:set-interaction-lock',
   INPUT_SET_EDIT_LOCK: 'maker:input:set-edit-lock',
@@ -296,9 +298,6 @@ export const MAKER_INVOKE = {
   /** 本机供应商是否允许同账号另一台电脑的远程 Agent 调用；仅本机可信 renderer 可写。 */
   PROVIDER_REMOTE_ACCESS_SET: 'maker:provider:remote-access:set',
   PROVIDER_RUN_LOCATION_SET: 'maker:provider:run-location:set',
-  /** 「远程连接」里的「让我的其他电脑用本机模型」。设置类：仅本机主页面可调，不进 device-link allowlist。 */
-  OWN_COMPUTER_MODEL_USE_GET: 'maker:own-computer-model-use:get',
-  OWN_COMPUTER_MODEL_USE_SET: 'maker:own-computer-model-use:set',
   /**
    * Owner-scoped provider display-order override.
    * Input = { dataOwnerId: string | null; ownerGeneration: number; providerIds: string[] }.
@@ -408,6 +407,8 @@ export const MAKER_INVOKE = {
   // 本机原始用量行 (daily_spend + daily_model_usage) — 仅供同账号其它电脑经 device-link
   // 拉取后合并进它们的用量历史; 本机 renderer 不调用。wire 契约见 usage/usageDeviceRows.ts
   USAGE_DEVICE_ROWS: 'maker:usage:device-rows',
+  // 本机订阅套餐容量估算（按 provider/session 返回非敏感本地估算值，只读）。
+  USAGE_SUBSCRIPTION_CAPACITY: 'maker:usage:subscription-capacity',
   // Memory 控制 — 走 Maker.{getAgentMemoryStatus/setAgentMemory/resetAgentMemory},
   // 各 agent 子类落地 (Claude 改 SDK Settings.autoMemoryEnabled, Codex 调 app-server
   // experimentalFeature/enablement/set + memory/reset RPC)。
@@ -431,21 +432,32 @@ export const MAKER_INVOKE = {
   /** 把旧 renderer/native memory 的关闭意图迁移为 main 端 maker:false override。 */
   MEMORY_PRESERVE_LEGACY_MAKER_DISABLED: 'maker:memory:preserve-legacy-maker-disabled',
   MEMORY_RESET_SETTINGS: 'maker:memory:reset-settings',
+  /** 统一全局记忆与技能整理（仅本机设置页控制频率与手动触发，不进远程白名单）。 */
+  MEMORY_TIDY_STATUS: 'maker:memory:tidy-status',
+  MEMORY_TIDY_SET_CADENCE: 'maker:memory:tidy-set-cadence',
+  MEMORY_TIDY_RUN: 'maker:memory:tidy-run',
   /** IM 普通会话默认 agent/model/effort/provider；仅影响新 IM session 和 Feishu `/new`。 */
   IM_DEFAULT_SETTINGS_GET: 'maker:im-default-settings:get',
   IM_DEFAULT_SETTINGS_SET: 'maker:im-default-settings:set',
   IM_DEFAULT_SETTINGS_RESET: 'maker:im-default-settings:reset',
+  /**
+   * 个人 IM 机器人的「群聊」总表（按群的项目、模型、权限、群成员也能提问）。仅本机设置页，
+   * 不进远程白名单。
+   */
+  IM_CHAT_SETTINGS_LIST: 'maker:im-chat-settings:list',
+  IM_CHAT_SETTINGS_SET: 'maker:im-chat-settings:set',
+  IM_CHAT_SETTINGS_RESUME_MEMBERS: 'maker:im-chat-settings:resume-members',
   /** Claude / Codex 子代理模型覆盖；null 表示沿用 agent 原生逻辑。 */
   SUBAGENT_MODEL_SETTINGS_GET: 'maker:subagent-model-settings:get',
   SUBAGENT_MODEL_SETTINGS_SET: 'maker:subagent-model-settings:set',
   SUBAGENT_MODEL_SETTINGS_RESET: 'maker:subagent-model-settings:reset',
   /** Global exact-model choices for short host-generated text tasks. */
   AUXILIARY_MODEL_SETTINGS_GET: 'maker:auxiliary-model-settings:get',
+  AUXILIARY_MODEL_ROUTE_HEALTH_GET: 'maker:auxiliary-model-route-health:get',
   AUXILIARY_MODEL_SETTINGS_SET: 'maker:auxiliary-model-settings:set',
-  /** 视觉桥设置（两个清单：目标模型 + 视觉后端）。 */
-  VISION_BRIDGE_SETTINGS_GET: 'maker:vision-bridge-settings:get',
-  VISION_BRIDGE_SETTINGS_SET: 'maker:vision-bridge-settings:set',
-  VISION_BRIDGE_SETTINGS_RESET: 'maker:vision-bridge-settings:reset',
+  AUXILIARY_MODEL_SETTINGS_TEST: 'maker:auxiliary-model-settings:test',
+  AUXILIARY_MODEL_HEALTH_DISMISS: 'maker:auxiliary-model-health:dismiss',
+  AUXILIARY_MODEL_HEALTH_GET: 'maker:auxiliary-model-health:get',
   SILENT_ENCRYPTED_RETRY_GET: 'maker:silent-encrypted-retry:get',
   SILENT_ENCRYPTED_RETRY_SET: 'maker:silent-encrypted-retry:set',
   SILENT_ENCRYPTED_RETRY_RESET: 'maker:silent-encrypted-retry:reset',
@@ -609,6 +621,7 @@ export const MAKER_INVOKE = {
    * 例外条款:renderer 需要 error 渲染分类文案与重试入口）。快照不含密钥材料;虽只读,
    * 但会把该供应商已存 key 发往其官方端点,不进 device-link 白名单（口径同 test-connection）。
    */
+  PROVIDER_BAILIAN_QUOTA_CONNECTION: 'maker:provider:bailian-quota-connection',
   PROVIDER_ACCOUNT_USAGE: 'maker:provider:account-usage',
   /**
    * 供应商「获取模型列表」—— 用表单值（baseUrl / modelsUrl / key / headers 内存透传）GET
@@ -683,6 +696,9 @@ export const MAKER_INVOKE = {
   /** script 任务能力选择器的运行时可用性探测(意识装入/唤醒态);只做提示,不过滤清单。 */
   SCHEDULE_SCRIPT_CAPABILITY_STATUS: 'maker:schedule:script-capability-status',
   SCHEDULE_WEBHOOK_STATUS: 'maker:schedule:webhook-status',
+  SCHEDULE_FEISHU_DELIVERY: 'maker:schedule:feishu-delivery',
+  SCHEDULE_GROUP_DELIVERY: 'maker:schedule:group-delivery',
+  SCHEDULE_GROUP_DELIVERY_TARGETS: 'maker:schedule:group-delivery-targets',
   /** 这台电脑现在能不能接收 Webhook：决定是否显示开关。 */
   SCHEDULE_WEBHOOK_RECEIVER: 'maker:schedule:webhook-receiver',
   SCHEDULE_WEBHOOK_SET_SECRET: 'maker:schedule:webhook-set-secret',
@@ -823,6 +839,10 @@ export const MAKER_INVOKE = {
   BOT_DIRECT_MESSAGE_THREAD_GET: 'maker:bot-direct-message-thread:get',
   /** 伙伴群聊：列表、详情、创建、修改、成员、删除、发言、继续讨论与停止。 */
   CHAT_SERVER_MANAGE: 'maker:chat-server:manage',
+  GROUP_BOT_SETTINGS_GET: 'maker:group-bot-settings:get',
+  GROUP_BOT_SETTINGS_LIST: 'maker:group-bot-settings:list',
+  GROUP_BOT_SETTINGS_SET: 'maker:group-bot-settings:set',
+  GROUP_BOT_SETTINGS_RESUME_GUESTS: 'maker:group-bot-settings:resume-guests',
   CHAT_SERVER_MASK: 'maker:chat-server:mask',
   CHAT_SERVER_MENTIONS: 'maker:chat-server:mentions',
   CHAT_SERVER_OWNEDBOTS: 'maker:chat-server:ownedBots',
@@ -943,6 +963,7 @@ export const MAKER_PUSH = {
   AGENTS_CHANGED: 'maker:agents:changed',
   TURN_CHANGE_SET_UPDATED: 'maker:turn-change-set:updated',
   STATUS_CHANGED: 'maker:status-changed',
+  AUXILIARY_MODEL_HEALTH_CHANGED: 'maker:auxiliary-model-health',
   /** 用户从独立 Computer Use 授权引导浮窗主动取消。 */
   COMPUTER_PERMISSION_GUIDE_CANCELLED: 'maker:computer:permission-guide-cancelled',
   /** Native Computer Use onboarding status changed while System Settings is open. */
@@ -980,9 +1001,10 @@ export const MAKER_PUSH = {
   PI_PACKAGES_CHANGED: 'maker:pi-packages:changed',
   /**
    * 自定义供应商上游错误的结构化广播(payload = ProviderUpstreamErrorEvent:
-   * { agent, providerId, code, retryable, status, detail?, errorType?, reqId? })。
-   * 仅「会话显式路由到 user 供应商」的 status≥400 响应触发,main 侧 30s/(providerId, code) 节流。
-   * renderer 据 code 显示 providerError.* i18n toast + 修复引导;errorType / reqId 供诊断详情。
+   * { agent, providerId, providerName, sessionId?, code, retryable, status, detail?, errorType?, reqId? })。
+   * 仅「会话显式路由到自定义(user/organization)供应商」的 status≥400 响应触发,
+   * main 侧按 (sessionId, providerId, code, 5xx/non5xx) 30s 节流。
+   * renderer 忽略可重试 5xx 与非当前前台可见会话,其余据 code 显示 providerError.* i18n toast。
    */
   PROVIDER_UPSTREAM_ERROR: 'maker:provider:upstream-error',
   /**

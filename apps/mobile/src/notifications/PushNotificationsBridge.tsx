@@ -1,3 +1,4 @@
+import { resolveResumeSource } from '@/session/mobileSessionResume';
 import { NotificationReconciliationBridge } from './NotificationReconciliationBridge';
 import { useGlobalSearchParams, usePathname, useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef } from 'react';
@@ -13,6 +14,7 @@ import { isNotificationRouteVisible } from './notificationBadge';
 import { notificationRecoveryRoute, parseNotificationResponseDeepLink } from './pushRegistrationModel';
 import { handleNotificationActionResponse } from './notificationActionRunner';
 import {
+  captureActivePushTokenRead,
   configureForegroundNotificationBehavior,
   registerNotificationActionCategories,
   isPushSupported,
@@ -37,6 +39,9 @@ type NotificationResponse = Parameters<
  */
 export function PushNotificationsBridge() {
   const auth = useAuth();
+  const pushAccountId = auth.user?.id;
+  const previousProfile = useRef(auth.user);
+  const onProfileRefresh = useRef<(() => void) | null>(null);
   const { i18n: { language } } = useTranslation();
   const router = useRouter();
   const pathname = usePathname();
@@ -75,23 +80,67 @@ export function PushNotificationsBridge() {
     void registerNotificationActionCategories().catch(() => undefined);
   }, [language]);
 
-  // 登录态就绪后同步注册状态(开关关闭 / 从未注册时是 no-op)
+  // 登录态就绪后同步注册状态；账号代次或路由改变时重新登记，同账号的资料刷新只用于失败恢复。
   useEffect(() => {
     if (!isPushSupported()) return;
-    if (!auth.initialized || !auth.isAuthenticated) return;
+    if (!auth.initialized || !auth.isAuthenticated || !pushAccountId) return;
     let cancelled = false;
-    void (async () => {
-      // 只用当前会话补偿当前区域的注销，再按本机开关同步注册状态。
-      await retryPendingUnregister(apiFetchRef.current).catch(() => undefined);
-      if (cancelled) return;
-      const enabled = await readPushEnabled();
-      if (cancelled || !enabled) return;
-      await syncPushRegistration({ enabled, apiFetch: apiFetchRef.current }).catch(() => undefined);
-    })();
+    let running = false;
+    let replay = false;
+    let profileRetryAvailable = true;
+    async function reconcile(skipConfirmed: boolean) {
+      if (running) { replay = true; return; }
+      running = true;
+      try {
+        const unregistered = await retryPendingUnregister(apiFetchRef.current);
+        if (cancelled) return;
+        const enabled = await readPushEnabled();
+        if (cancelled) return;
+        if (enabled) {
+          // When encrypted Agent-Net push is selected, wait for the Agent-Net trust scope
+          // to finish booting instead of firing a doomed AGENT_NET_NOT_READY registration at launch.
+          if (mobileAgentNetPushSelected() && !mobileAgentNetPushScope()) return;
+          const result = await syncPushRegistration({ enabled, apiFetch: apiFetchRef.current, skipConfirmed });
+          if (result === 'registered') profileRetryAvailable = true;
+        } else if (unregistered) {
+          profileRetryAvailable = true;
+        }
+      } catch {
+        // A profile-triggered failure waits for foreground before another retry.
+      } finally {
+        running = false;
+        if (replay && !cancelled) { replay = false; void reconcile(true); }
+      }
+    }
+    onProfileRefresh.current = () => {
+      if (!profileRetryAvailable) return;
+      profileRetryAvailable = false;
+      void reconcile(true);
+    };
+    const unsubscribeScope = subscribeMobileAgentNetPushScope(() => {
+      if (cancelled || !mobileAgentNetPushScope()) return;
+      void reconcile(true);
+    }, { reconcilesRegistration: true });
+    const foreground = AppState.addEventListener('change', state => {
+      if (state !== 'active') return;
+      profileRetryAvailable = true;
+      void reconcile(true);
+    });
+    void reconcile(false);
     return () => {
       cancelled = true;
+      onProfileRefresh.current = null;
+      unsubscribeScope();
+      foreground.remove();
     };
-  }, [auth.accountGeneration, auth.initialized, auth.isAuthenticated, auth.user, selfHostedRelay, agentNetPreferences.generation]);
+  }, [auth.accountGeneration, auth.initialized, auth.isAuthenticated, pushAccountId, selfHostedRelay, agentNetPreferences.generation]);
+
+  useEffect(() => {
+    if (previousProfile.current?.id === auth.user?.id && previousProfile.current !== auth.user) {
+      onProfileRefresh.current?.();
+    }
+    previousProfile.current = auth.user;
+  }, [auth.user]);
 
   // APNs token 轮换 → 重新上报(仅开关开启且已登录时)
   useEffect(() => {
@@ -100,6 +149,7 @@ export function PushNotificationsBridge() {
     let lastToken: string | undefined;
     let cancelled = false;
     const sub = Notifications.addPushTokenListener((deviceToken) => {
+      const tokenRead = captureActivePushTokenRead();
       if (typeof deviceToken.data !== 'string' || !deviceToken.data.trim()) return;
       const token = `${deviceToken.type}:${deviceToken.data}`;
       if (lastToken === token) return;
@@ -108,7 +158,13 @@ export function PushNotificationsBridge() {
         const enabled = await readPushEnabled();
         if (cancelled) return;
         if (!enabled) { if (lastToken === token) lastToken = undefined; return; }
-        const result = await syncPushRegistration({ enabled, apiFetch: apiFetchRef.current, deviceToken });
+        // Mirror reconcile(): when encrypted Agent-Net push is selected, wait for the trust
+        // scope to finish booting instead of firing a doomed AGENT_NET_NOT_READY registration.
+        if (mobileAgentNetPushSelected() && !mobileAgentNetPushScope()) {
+          if (lastToken === token) lastToken = undefined;
+          return;
+        }
+        const result = await syncPushRegistration({ enabled, apiFetch: apiFetchRef.current, deviceToken, tokenRead });
         if (result !== 'registered' && lastToken === token) lastToken = undefined;
       })().catch(() => { if (lastToken === token) lastToken = undefined; });
     });
@@ -134,10 +190,11 @@ export function PushNotificationsBridge() {
 
   // 通知点击路由:后台点击经 response listener,冷启动 / 回前台经 last response 补偿
   useEffect(() => {
-    if (!isPushSupported()) return;
+    if (!isPushSupported()) { resolveResumeSource('push', false); return; }
     const consumeResponse = (response: NotificationResponse): void => {
       // A button on the alert (allow / deny / reply) is carried out in the background;
       // only an ordinary tap navigates.
+      resolveResumeSource('push', true);
       if (handleNotificationActionResponse(response)) return;
       const deepLink = parseNotificationResponseDeepLink(response);
       if (!deepLink) return;
@@ -156,8 +213,9 @@ export function PushNotificationsBridge() {
       void Notifications.getLastNotificationResponseAsync()
         .then((response) => {
           if (response) consumeResponse(response);
+          else resolveResumeSource('push', false);
         })
-        .catch(() => undefined);
+        .catch(() => resolveResumeSource('push', true));
     };
 
     const sub = Notifications.addNotificationResponseReceivedListener((response) => {

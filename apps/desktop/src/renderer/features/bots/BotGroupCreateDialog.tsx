@@ -1,5 +1,5 @@
 /**
- * 新建群聊：云端群可选择同账号各设备的伙伴；本地群沿用本机伙伴。
+ * 新建群聊：云端群先填写群名，个人伙伴从群内邀请；本地群在建群时选择本机伙伴。
  *
  * 表单弹窗遵循 DESIGN.md §4 Dialog & Modal：无右上角 ×，点遮罩不关闭（误触不能丢掉
  * 填了一半的表单），Esc 与底部「取消」关闭，打开时聚焦群名称。成员数与群名长度由
@@ -7,7 +7,7 @@
  */
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import { Check, Folder, Search } from 'lucide-react';
+import { Folder, Search } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
@@ -27,6 +27,7 @@ import { useBotHierarchy } from './botHierarchyClientStore';
 import { botGroupApi, refreshBotGroups } from './botGroupStore';
 import { BOT_GROUP_MAX_MEMBERS, BOT_GROUP_MIN_MEMBERS, botGroupErrorKey } from './botGroupPresentation';
 import { useBotProfiles, type BotProfile } from './botStore';
+import { Checkbox } from '@/components/ui/checkbox';
 
 function pickableBots(bots: readonly BotProfile[]): BotProfile[] {
   return bots
@@ -46,20 +47,15 @@ export function BotGroupCreateDialog({
 }: {
   privateChatBotId?: string;
   onOpenChange: (open: boolean) => void;
-  onCreated: (groupId: string) => void;
+  onCreated: (groupId: string, serverBacked: boolean) => void;
 }) {
   const { t } = useTranslation();
   const bots = useBotProfiles();
   const { config: hierarchyConfig } = useBotHierarchy();
-  type Candidate = Pick<BotProfile, 'id' | 'name' | 'avatar' | 'status' | 'enabled'> & {
-    deviceId?: string;
-  };
-  const [cloudBots, setCloudBots] = useState<Candidate[]>([]);
-  const [loadingMembers, setLoadingMembers] = useState(!privateChatBotId);
-  const [membersLoadFailed, setMembersLoadFailed] = useState(false);
-  const [membersLoadAttempt, setMembersLoadAttempt] = useState(0);
-  const [serverBacked, setServerBacked] = useState(false);
-  const candidates = useMemo<readonly Candidate[]>(() => serverBacked ? cloudBots : pickableBots(bots), [bots, cloudBots, serverBacked]);
+  const [groupMode, setGroupMode] = useState<'loading' | 'shared' | 'local' | 'unavailable'>(privateChatBotId ? 'shared' : 'loading');
+  const [statusAttempt, setStatusAttempt] = useState(0);
+  const showMemberPicker = groupMode === 'local';
+  const candidates = useMemo(() => showMemberPicker ? pickableBots(bots) : [], [bots, showMemberPicker]);
   const selectableCount = candidates.filter(isSelectable).length;
   useEffect(() => {
     if (privateChatBotId) return;
@@ -68,32 +64,14 @@ export function BotGroupCreateDialog({
     const current = () => !disposed && isDataOwnerGenerationCurrent(owner);
     void (async () => {
       try {
-        const api = botGroupApi()?.chatServer;
-        const status = await api?.status();
-        if (!current()) return;
-        setServerBacked(status?.enabled === true);
-        if (status?.enabled && api) {
-          const result = await api.ownedBots();
-          if (!current()) return;
-          if (!result.ok) throw new Error(result.errorCode);
-          setCloudBots(result.bots.flatMap(bot => bot.botId ? [{
-            id: bot.botId,
-            name: bot.name,
-            avatar: bot.avatar ?? '',
-            status: 'active' as const,
-            enabled: true,
-            deviceId: bot.homeDeviceId ?? undefined,
-          }] : []));
-        }
+        const status = await botGroupApi()?.chatServer?.status();
+        if (current()) setGroupMode(status?.enabled ? 'shared' : 'local');
       } catch {
-        if (current()) setMembersLoadFailed(true);
-      } finally {
-        if (current()) setLoadingMembers(false);
+        if (current()) setGroupMode('unavailable');
       }
     })();
     return () => { disposed = true; };
-  }, [privateChatBotId, membersLoadAttempt]);
-  const minMembers = privateChatBotId ? 1 : serverBacked ? 0 : BOT_GROUP_MIN_MEMBERS;
+  }, [privateChatBotId, statusAttempt]);
   const [name, setName] = useState('');
   const [memberQuery, setMemberQuery] = useState('');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -103,14 +81,14 @@ export function BotGroupCreateDialog({
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const nameInputRef = useRef<HTMLInputElement>(null);
-  const firstMemberRef = useRef<HTMLButtonElement>(null);
+  const firstMemberRef = useRef<HTMLInputElement>(null);
 
   const folderOptions = useMemo(() => flattenFolderOptions(hierarchyConfig), [hierarchyConfig]);
   const hasHierarchy = folderOptions.length > 0;
   const ungroupedLabel = t('bots.hierarchy.ungrouped');
 
   type CandidateEntry = {
-    bot: Candidate;
+    bot: BotProfile;
     folderId: string | null;
     breadcrumbLabel: string;
     breadcrumbSlash: string;
@@ -130,12 +108,11 @@ export function BotGroupCreateDialog({
   const candidateEntries = useMemo<CandidateEntry[]>(() => {
     const assignments = hierarchyConfig.assignments ?? {};
     return candidates.map((bot, originalIndex) => {
-      const folderId = hasHierarchy ? resolveBotFolderId(hierarchyConfig, bot.id, bot.deviceId) : null;
+      const folderId = hasHierarchy ? resolveBotFolderId(hierarchyConfig, bot.id) : null;
       const breadcrumb = folderId ? getFolderBreadcrumb(hierarchyConfig, folderId) : [];
       const names = breadcrumb.map((folder) => folder.name);
-      const remoteKey = bot.deviceId ? botHierarchyItemKey(bot.id, bot.deviceId) : '';
       const canonicalKey = botHierarchyItemKey(bot.id);
-      const assignment = (remoteKey && assignments[remoteKey]) || assignments[canonicalKey];
+      const assignment = assignments[canonicalKey];
       return {
         bot,
         folderId,
@@ -158,7 +135,7 @@ export function BotGroupCreateDialog({
     for (const list of byFolder.values()) {
       list.sort((a, b) => a.order - b.order || a.originalIndex - b.originalIndex);
     }
-    const result: Candidate[] = [];
+    const result: BotProfile[] = [];
     for (const option of folderOptions) {
       const list = byFolder.get(option.id);
       if (list) {
@@ -281,12 +258,11 @@ export function BotGroupCreateDialog({
 
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
-    if (busyRef.current || loadingMembers || membersLoadFailed) return;
+    if (busyRef.current || groupMode === 'loading' || groupMode === 'unavailable') return;
     const trimmed = name.trim();
     const nameInvalid = trimmed.length === 0;
-    const membersInvalid =
-      orderedSelection.length < minMembers ||
-      orderedSelection.length > BOT_GROUP_MAX_MEMBERS;
+    const membersInvalid = showMemberPicker &&
+      (orderedSelection.length < BOT_GROUP_MIN_MEMBERS || orderedSelection.length > BOT_GROUP_MAX_MEMBERS);
     setNameError(nameInvalid);
     setMembersError(membersInvalid);
     if (nameInvalid) {
@@ -320,7 +296,7 @@ export function BotGroupCreateDialog({
         return;
       }
       refreshBotGroups();
-      onCreated(result.groupId);
+      onCreated(result.groupId, groupMode === 'shared');
     } catch {
       if (isDataOwnerGenerationCurrent(owner)) setSubmitError(t('bots.groupChat.create.failed'));
     } finally {
@@ -329,25 +305,18 @@ export function BotGroupCreateDialog({
     }
   };
 
-  const renderCandidateButton = (bot: Candidate, isFirst: boolean, paddingLeftPx?: number) => {
+  const renderCandidateRow = (bot: BotProfile, isFirst: boolean, paddingLeftPx?: number) => {
     const checked = selectedSet.has(bot.id);
     const selectable = isSelectable(bot);
     const disabled = busy || !selectable || (!checked && atLimit);
     return (
-      <button
+      <label
         key={bot.id}
-        ref={isFirst ? firstMemberRef : undefined}
-        type="button"
-        role="checkbox"
-        aria-checked={checked}
-        disabled={disabled}
-        onClick={() => toggle(bot.id)}
         style={paddingLeftPx !== undefined ? { paddingLeft: `${paddingLeftPx}px` } : undefined}
         className={cn(
-          'flex min-h-10 w-full items-center gap-2.5 rounded-lg py-1.5 text-left text-13 text-[var(--text-primary)] outline-none transition-colors',
+          'flex min-h-10 w-full items-center gap-2.5 rounded-lg py-1.5 text-left text-13 text-[var(--text-primary)] transition-colors',
           paddingLeftPx !== undefined ? 'pr-2.5' : 'px-2.5',
-          'focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)]',
-          'enabled:hover:bg-[var(--model-item-hover)] disabled:cursor-not-allowed',
+          disabled ? 'cursor-not-allowed' : 'cursor-pointer hover:bg-[var(--model-item-hover)]',
           !selectable && 'opacity-60',
         )}
       >
@@ -362,30 +331,26 @@ export function BotGroupCreateDialog({
             )}
           </span>
         ) : null}
-        <span
-          aria-hidden
-          className={cn(
-            'flex h-5 w-5 shrink-0 items-center justify-center rounded-full border',
-            checked
-              ? 'border-transparent bg-[var(--accent-cta-bg-pure)] text-[var(--accent-pure-cta-fg)]'
-              : 'border-[var(--text-tertiary)]',
-          )}
-        >
-          {checked ? <Check size={12} strokeWidth={3} /> : null}
-        </span>
-      </button>
+        {/* Shared Checkbox (DESIGN.md §4, B-10); the row label toggles it. */}
+        <Checkbox
+          ref={isFirst ? firstMemberRef : undefined}
+          checked={checked}
+          aria-checked={checked}
+          disabled={disabled}
+          onChange={() => toggle(bot.id)}
+        />
+      </label>
     );
   };
 
-  const membersHint =
-    membersLoadFailed ? t('bots.groupChat.create.failed') : selectableCount < minMembers
-      ? t('bots.groupChat.create.notEnoughBots', { min: BOT_GROUP_MIN_MEMBERS })
-      : undefined;
+  const membersHint = selectableCount < BOT_GROUP_MIN_MEMBERS
+    ? t('bots.groupChat.create.notEnoughBots', { min: BOT_GROUP_MIN_MEMBERS })
+    : undefined;
 
   return (
     <Dialog.Root open onOpenChange={(open) => !busyRef.current && onOpenChange(open)}>
       <Dialog.Portal>
-        <Dialog.Overlay className="modal-scrim fixed inset-0 z-[70]" />
+        <Dialog.Overlay className="modal-scrim fixed inset-0 z-modal" />
         <Dialog.Content
           onPointerDownOutside={(event) => event.preventDefault()}
           onEscapeKeyDown={(event) => {
@@ -396,14 +361,14 @@ export function BotGroupCreateDialog({
             event.preventDefault();
             nameInputRef.current?.focus();
           }}
-          className="modal-panel fixed inset-0 z-[71] m-auto flex h-fit max-h-[85vh] w-[min(460px,calc(100vw-32px))] flex-col p-4 outline-none"
+          className="modal-panel fixed inset-0 z-modal-raised m-auto flex h-fit max-h-[85vh] w-[min(460px,calc(100vw-32px))] flex-col p-4 outline-none"
         >
           <form className="flex min-h-0 flex-col" onSubmit={(event) => void submit(event)} noValidate>
             <Dialog.Title className="text-18 font-medium text-[var(--confirm-title)]">
               {t('bots.groupChat.create.title')}
             </Dialog.Title>
-            <Dialog.Description className={privateChatBotId ? 'sr-only' : 'mt-1 text-13 leading-normal text-[var(--confirm-desc)]'}>
-              {t(privateChatBotId || serverBacked ? 'bots.groupChat.server.createDescription' : 'bots.groupChat.create.description')}
+            <Dialog.Description className={showMemberPicker ? 'mt-1 text-13 leading-normal text-[var(--confirm-desc)]' : 'sr-only'}>
+              {t(showMemberPicker ? 'bots.groupChat.create.description' : 'bots.groupChat.server.createDescription')}
             </Dialog.Description>
 
             {/* Leave room for outer input rings inside the scroll container. */}
@@ -436,7 +401,7 @@ export function BotGroupCreateDialog({
                 )}
               </FormField>
 
-              {!privateChatBotId && <div className="flex min-w-0 flex-col gap-2">
+              {showMemberPicker && <div className="flex min-w-0 flex-col gap-2">
                 <div className="flex items-center justify-between gap-2">
                   <span
                     id="bot-group-create-members-label"
@@ -544,28 +509,19 @@ export function BotGroupCreateDialog({
                               {section.directEntries.map(({ bot }) => {
                                 const isFirst = !attachedFirstRef;
                                 if (isFirst) attachedFirstRef = true;
-                                return renderCandidateButton(bot, isFirst, rowIndentPx);
+                                return renderCandidateRow(bot, isFirst, rowIndentPx);
                               })}
                             </div>
                           );
                         });
                       })()
                     ) : (
-                      filteredEntries.map(({ bot }, index) => renderCandidateButton(bot, index === 0))
+                      filteredEntries.map(({ bot }, index) => renderCandidateRow(bot, index === 0))
                     )}
                   </div>
                 ) : null}
                 <div id="bot-group-create-members-feedback" className="text-12 leading-snug">
                   {membersHint ? <p className="text-[var(--form-field-hint)]">{membersHint}</p> : null}
-                  {membersLoadFailed ? (
-                    <Button type="button" variant="secondary" size="sm" onClick={() => {
-                      setMembersLoadFailed(false);
-                      setLoadingMembers(true);
-                      setMembersLoadAttempt(attempt => attempt + 1);
-                    }}>
-                      {t('commonUi.retry')}
-                    </Button>
-                  ) : null}
                   <p aria-live="polite" className="text-[var(--error-fg)]">
                     {membersError
                       ? t('bots.groupChat.create.minMembers', { min: BOT_GROUP_MIN_MEMBERS })
@@ -575,6 +531,17 @@ export function BotGroupCreateDialog({
               </div>}
             </div>
 
+            {groupMode === 'unavailable' && (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <p role="alert" className="text-12 text-[var(--error-fg)]">{t('bots.groupChat.errors.chatUnavailable')}</p>
+                <Button type="button" variant="secondary" size="sm" onClick={() => {
+                  setGroupMode('loading');
+                  setStatusAttempt(attempt => attempt + 1);
+                }}>
+                  {t('commonUi.retry')}
+                </Button>
+              </div>
+            )}
             {submitError ? (
               <p role="alert" className="mt-2 text-12 text-[var(--error-fg)]">
                 {submitError}
@@ -587,7 +554,7 @@ export function BotGroupCreateDialog({
                   {t('bots.cancel')}
                 </Button>
               </Dialog.Close>
-              <Button type="submit" variant="cta" palette="confirmation" size="lg" loading={busy} disabled={loadingMembers || membersLoadFailed}>
+              <Button type="submit" variant="cta" palette="confirmation" size="lg" loading={busy} disabled={groupMode === 'loading' || groupMode === 'unavailable'}>
                 {t('bots.groupChat.create.submit')}
               </Button>
             </div>

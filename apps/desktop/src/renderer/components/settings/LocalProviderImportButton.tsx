@@ -12,6 +12,7 @@ import type {
   LocalProviderImportItem,
   LocalProviderImportScan,
 } from '../../../shared/localProviderImport';
+import { Checkbox } from '@/components/ui/checkbox';
 
 const SOURCE_NAMES = {
   alma: 'Alma',
@@ -164,12 +165,14 @@ export function LocalProviderImportButton({ onImported }: { onImported: (ids: st
         type="button"
         variant="secondary"
         size="lg"
-        className="w-full"
+        compact
+        title={localImportSetting.title}
+        className="w-full min-w-0"
         disabled={busy}
         onClick={() => void start()}
       >
         <Monitor size={15} />
-        {localImportSetting.title}
+        <span className="min-w-0 truncate">{localImportSetting.title}</span>
       </Button>
       <ConfirmDialog
         open={open && !editing}
@@ -210,10 +213,8 @@ export function LocalProviderImportButton({ onImported }: { onImported: (ids: st
                     <li key={item.importId} className="space-y-2 py-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <label className="flex min-h-9 min-w-0 items-center gap-2 font-medium">
-                          <input
+                          <Checkbox
                             data-settings-search-action="Select a temporary local-import candidate for review"
-                            type="checkbox"
-                            className="size-4 shrink-0 accent-[var(--text-primary)]"
                             checked={selected.has(item.importId)}
                             disabled={busy || !!item.issue}
                             onChange={(e) =>
@@ -257,9 +258,7 @@ export function LocalProviderImportButton({ onImported }: { onImported: (ids: st
                             ? 'Claude Code'
                             : e.agent === 'codex'
                               ? 'Codex'
-                              : e.agent === 'antigravity'
-                                ? 'Antigravity'
-                                : 'Pi'}{' '}
+                              : 'Pi'}{' '}
                           · {e.baseUrl || t('settings.providers.import.local.missingUrl')}
                         </p>
                       ))}

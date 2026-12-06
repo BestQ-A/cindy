@@ -1,8 +1,44 @@
 import { isLoopbackProviderUrl, type AgentKind, type MediaCapability, type Provider, type ProviderMediaModel, type ProviderVideoApi } from '@cindy/model-providers';
 import { withProviderAppAttribution } from '../maker-host/provider-app-attribution.js';
 import { supportsMediaCapability } from '../cindy-media/mediaCapabilities.js';
+import { createHash } from 'node:crypto';
+import type { MediaGuideTarget } from '../cindy-media/localGuideStore.js';
+import { GEMINI_IMAGE_API_BASE } from './geminiImageClient.js';
 
-export interface CustomMediaConnection { agent: AgentKind; baseUrl: string; headers: Record<string, string>; videoApi?: ProviderVideoApi; }
+export function isCustomMediaGuideProvider(provider: Provider): boolean {
+  return provider.source === 'user' && !provider.auth.native && ['apiKey', 'none'].includes(provider.auth.method);
+}
+
+/** Native media belongs to its provider account, not a chat runtime. Keep one
+ * canonical key in the existing store; custom HTTP connections retain their keys. */
+export function mediaGuideTarget(provider: Provider | undefined, target: MediaGuideTarget): MediaGuideTarget {
+  return provider && !isCustomMediaGuideProvider(provider) ? { ...target, agent: 'pi' } : target;
+}
+
+export function mediaGuideModel(provider: Provider | undefined, target: MediaGuideTarget) {
+  if (!provider || provider.id === 'xd') return undefined;
+  const declared = provider.models[target.agent]?.find(model => model.id === target.modelId);
+  if (isCustomMediaGuideProvider(provider)) return declared;
+  const image = provider.imageModels?.find(model => model.id === target.modelId);
+  const video = provider.videoModels?.find(model => model.id === target.modelId);
+  const model = image ?? video;
+  return model ? { ...model, mode: image ? 'image_generation' as const : 'video_generation' as const,
+    modalities: model.modalities ?? { input: ['text', 'image'], output: [image ? 'image' : 'video'] } } : declared;
+}
+
+export function mediaGuideScope(provider: Provider | undefined, target: MediaGuideTarget): string | null {
+  const model = mediaGuideModel(provider, target);
+  if (!provider || !model || !['image_generation', 'video_generation'].includes(model.mode ?? '')) return null;
+  if (!isCustomMediaGuideProvider(provider))
+    return createHash('sha256').update(JSON.stringify(['native-media', provider.id, model.id, provider.auth])).digest('hex');
+  const route = provider.routing[target.agent];
+  const declared = provider.models[target.agent]?.find(candidate => candidate.id === target.modelId);
+  if (!route) return null;
+  return createHash('sha256').update(JSON.stringify([target, declared?.route?.baseUrl ?? route.upstream,
+    route.authStrategy, declared?.route?.wireProtocol ?? route.wireProtocol])).digest('hex');
+}
+
+export interface CustomMediaConnection { agent: AgentKind; baseUrl: string; headers: Record<string, string>; videoApi?: ProviderVideoApi; imageProtocol?: 'gemini'; }
 export interface CustomMediaConnectionOptions { getProvider(): Provider | undefined; readApiKey(agent: AgentKind): string | null; isOwnerBoundaryPending(): boolean; }
 
 export function customMediaAgents(provider: Provider, model: ProviderMediaModel, capabilities: readonly MediaCapability[] = []): AgentKind[] {
@@ -16,11 +52,19 @@ export function customMediaAgents(provider: Provider, model: ProviderMediaModel,
   });
 }
 
+function isGeminiImageModel(modelId: string): boolean {
+  return /^(?:gemini-|nano-banana(?:-|$))/.test(modelId.slice(modelId.lastIndexOf('/') + 1));
+}
+
 export function customMediaGuideProtocol(provider: Provider | undefined, modelId: string, agent: AgentKind): string | undefined {
   const route = provider?.routing[agent];
-  const mode = provider?.models[agent]?.find(model => model.id === modelId)?.mode;
-  if (mode === 'image_generation') return route?.imageApi === 'openai-images' ? 'openai' : undefined;
-  return mode === 'video_generation' ? route?.videoApi : undefined;
+  const model = provider?.models[agent]?.find(candidate => candidate.id === modelId);
+  if (model?.mode === 'image_generation') {
+    if (provider?.auth.method === 'apiKey' && route && isGeminiImageModel(modelId) &&
+        mediaBaseUrl(model.route?.baseUrl ?? route.upstream, true) === GEMINI_IMAGE_API_BASE) return 'gemini';
+    return route?.imageApi === 'openai-images' ? 'openai' : undefined;
+  }
+  return model?.mode === 'video_generation' ? route?.videoApi : undefined;
 }
 
 /** Preserve gateway path prefixes, accepting either an API origin or a /v1 base. */
@@ -87,6 +131,7 @@ export function resolveCustomMediaConnection(
   if (!baseUrl || !mediaBaseUrl(route.upstream)) return null;
   // Model overrides must stay within the credential owner's origin.
   if (new URL(upstream).origin !== new URL(route.upstream).origin) return null;
+  const nativeGeminiImage = guideDriven && kind === 'image' && baseUrl === GEMINI_IMAGE_API_BASE;
   const headers: Record<string, string> = {};
   for (const [name, value] of Object.entries(withProviderAppAttribution(baseUrl, route.headerOverride, {}, route.headerDelete))) {
     // Authentication belongs to this connection. Multipart boundaries, host and
@@ -119,8 +164,12 @@ export function resolveCustomMediaConnection(
     if (route.authStrategy !== 'api-key-header') return null;
     const key = opts.readApiKey(agent)?.trim();
     if (!key) return null;
-    headers.authorization = `Bearer ${key}`;
-    if (guideDriven) {
+    if (nativeGeminiImage) {
+      headers['x-goog-api-key'] = key;
+    } else {
+      headers.authorization = `Bearer ${key}`;
+    }
+    if (guideDriven && !nativeGeminiImage) {
       // Reuse only this runtime's existing managed authentication configuration.
       // A Guide can neither supply these values nor choose another key owner.
       const configured = new Headers(route.headerOverride);
@@ -130,7 +179,8 @@ export function resolveCustomMediaConnection(
       if (configured.has('x-goog-api-key') || protocol === 'google-generative-ai') headers['x-goog-api-key'] = key;
     }
   }
-  return { agent, baseUrl, headers, ...(kind === 'video' ? { videoApi: route.videoApi } : {}) };
+  return { agent, baseUrl, headers, ...(kind === 'video' ? { videoApi: route.videoApi } : {}),
+    ...(nativeGeminiImage && isGeminiImageModel(modelId) ? { imageProtocol: 'gemini' as const } : {}) };
 }
 
 export function isCustomVideoProvider(provider: Provider): boolean {

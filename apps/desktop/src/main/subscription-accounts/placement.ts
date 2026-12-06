@@ -13,9 +13,12 @@
 import { createHash } from 'node:crypto';
 import { activeOwnerScopeKey, ownerScopedUserDataPath } from '../appSessionState.js';
 import { createOverrideSettingsFile } from '../maker-host/override-settings-file.js';
+import { stageProviderOrderClear } from '../maker-host/provider-order-store.js';
 import { desktopMakerLogger } from '../maker-host/logger-adapter.js';
 import type { SubscriptionProvider } from '../../shared/subscriptionAccounts.js';
-import { PROVIDER_GROUP_STRATEGIES, type ProviderGroupStrategy } from '../../shared/providerGroup.js';
+import { isGeneratedSubscriptionProviderName } from '../../shared/subscriptionProviderName.js';
+import { knownRouteStrategy, type RouteStrategy } from '../../shared/routeStrategy.js';
+import { apiKeyMemberForConnection, apiKeyPoolMember, apiKeyPoolMembers } from './apiKeyMembers.js';
 import {
   accountIdValid,
   readLegacyCodexAccountId,
@@ -29,6 +32,11 @@ const PROVIDER_ID = /^[a-z0-9_-]{1,40}$/;
 const CREATED_PROVIDER_ID = /^(openai|anthropic)-sub-[a-f0-9]{8}$/;
 const MAX_PLACEMENTS = 1024;
 const MAX_PROVIDER_NAME = 64;
+// Selection and permission resolution may lag external edits by a minute; local writes
+// update the same store. Owner/generation changes still invalidate the cached image.
+const PLACEMENT_CACHE_MS = 60_000;
+/** The upgrade split counted past ids already taken by the owner's created providers. */
+const UPGRADE_SPLIT_ID_ATTEMPTS = 16;
 
 /** A provider Cindy created for one subscription account (2026-11-13), e.g. a separate account. */
 export interface CreatedSubscriptionProvider {
@@ -44,7 +52,9 @@ interface PlacementFile {
   /** Providers created for subscription accounts, by provider id. */
   providers: Record<string, CreatedSubscriptionProvider>;
   /** Assignment policy of providers other than the built-ins (those keep the pool's own policy). */
-  strategies: Record<string, ProviderGroupStrategy>;
+  strategies: Record<string, RouteStrategy>;
+  /** `${kind}:${accountId}` -> owner-chosen display label. Kept out of subscription-accounts.json for older-client compatibility. */
+  accountNames?: Record<string, string>;
 }
 
 const keyOf = (kind: SubscriptionProvider, accountId: string) => `${kind}:${accountId}`;
@@ -75,15 +85,34 @@ export function normalizePlacementFile(raw: unknown): PlacementFile {
       providers[providerId] = { kind, name: name.trim().slice(0, MAX_PROVIDER_NAME), account };
     }
   }
-  const strategies: Record<string, ProviderGroupStrategy> = {};
+  const strategies: Record<string, RouteStrategy> = {};
   const saved = value?.strategies;
   if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
     for (const [providerId, strategy] of Object.entries(saved).slice(0, MAX_PLACEMENTS)) {
-      if (PROVIDER_ID.test(providerId) && !isKind(providerId) && PROVIDER_GROUP_STRATEGIES.includes(strategy as ProviderGroupStrategy))
-        strategies[providerId] = strategy as ProviderGroupStrategy;
+      // 旧版存的四种分配方式换成对应的选法；认不出的不保留。
+      const known = knownRouteStrategy(strategy);
+      if (PROVIDER_ID.test(providerId) && !isKind(providerId) && known) strategies[providerId] = known;
     }
   }
-  return { accounts, providers, strategies };
+  const accountNames: Record<string, string> = {};
+  const names = value?.accountNames;
+  if (names && typeof names === 'object' && !Array.isArray(names)) {
+    for (const [key, label] of Object.entries(names).slice(0, MAX_PLACEMENTS)) {
+      const split = key.indexOf(':');
+      const kind = key.slice(0, split);
+      const accountId = key.slice(split + 1);
+      const trimmed = typeof label === 'string' ? label.trim() : '';
+      if (isKind(kind) && accountIdValid(accountId) && trimmed && trimmed.length <= MAX_PROVIDER_NAME
+        && !/[\u0000-\u001F\u007F]/.test(trimmed))
+        accountNames[key] = trimmed;
+    }
+  }
+  return {
+    accounts,
+    providers,
+    strategies,
+    ...(Object.keys(accountNames).length > 0 ? { accountNames } : {}),
+  };
 }
 
 const file = createOverrideSettingsFile<PlacementFile>({
@@ -100,7 +129,11 @@ const file = createOverrideSettingsFile<PlacementFile>({
 
 /** The provider an account belongs to; its built-in provider when nothing else was recorded. */
 export function accountProviderId(kind: SubscriptionProvider, accountId: string): string {
-  file.invalidateIfChanged();
+  if (kind === 'openai') {
+    const api = apiKeyPoolMember(accountId);
+    if (api) return api.providerId;
+  }
+  file.invalidateIfChanged(PLACEMENT_CACHE_MS);
   return file.read().accounts[keyOf(kind, accountId)] ?? kind;
 }
 
@@ -110,7 +143,16 @@ export function providerAccounts<T extends { id: string }>(
   accounts: readonly T[],
   providerId: string = kind,
 ): T[] {
-  return accounts.filter((account) => accountProviderId(kind, account.id) === providerId);
+  const providerOf = accountPlacementSnapshot(kind);
+  return accounts.filter((account) => providerOf(account.id) === providerId);
+}
+
+/** Same precedence as accountProviderId, with each file checked once for this batch. */
+function accountPlacementSnapshot(kind: SubscriptionProvider): (accountId: string) => string {
+  const api = kind === 'openai' ? new Map(apiKeyPoolMembers().map(member => [member.id, member.providerId])) : undefined;
+  file.invalidateIfChanged(PLACEMENT_CACHE_MS);
+  const placements = file.read().accounts;
+  return accountId => api?.get(accountId) ?? placements[keyOf(kind, accountId)] ?? kind;
 }
 
 /** The accounts that share a provider with `accountId` (itself included). */
@@ -119,7 +161,9 @@ export function accountSiblings<T extends { id: string }>(
   accounts: readonly T[],
   accountId: string,
 ): T[] {
-  return providerAccounts(kind, accounts, accountProviderId(kind, accountId));
+  const providerOf = accountPlacementSnapshot(kind);
+  const providerId = providerOf(accountId);
+  return accounts.filter((account) => providerOf(account.id) === providerId);
 }
 
 /**
@@ -144,12 +188,20 @@ export function readMergedProviderAccount(providerId: string): string | undefine
 
 /** Providers Cindy created for subscription accounts (the file's view; may include hidden ones). */
 export function readCreatedSubscriptionProviders(): Readonly<Record<string, CreatedSubscriptionProvider>> {
-  file.invalidateIfChanged();
+  file.invalidateIfChanged(PLACEMENT_CACHE_MS);
   return file.read().providers ?? {};
+}
+
+/** A drag can arrive after deletion commits but before the catalog republishes. */
+export function orderableProviderIds(providers: readonly { id: string; subscriptionPool?: SubscriptionProvider }[]): string[] {
+  const created = readCreatedSubscriptionProvidersIfReadable();
+  return providers.filter(provider => !provider.subscriptionPool || provider.id === provider.subscriptionPool
+    || created?.[provider.id]?.kind === provider.subscriptionPool).map(provider => provider.id);
 }
 
 /** Preserve an already-published list on an unreadable file; missing or valid empty files clear it. */
 export function readCreatedSubscriptionProvidersIfReadable(): Readonly<Record<string, CreatedSubscriptionProvider>> | null {
+  // Explicit catalog publication refreshes immediately, including external removal/damage.
   file.invalidateIfChanged();
   if (file.isUnreadable()) return null;
   return file.read().providers ?? {};
@@ -163,6 +215,7 @@ export interface SubscriptionPoolProviderRef {
   ownAccount?: string;
   /** Created by Cindy (not a built-in provider or a stored connection). */
   created?: true;
+  apiKey?: true;
 }
 
 /**
@@ -173,6 +226,8 @@ export interface SubscriptionPoolProviderRef {
 export function resolveSubscriptionPoolProvider(providerId: string | null | undefined): SubscriptionPoolProviderRef | null {
   if (!providerId) return null;
   if (isKind(providerId)) return { kind: providerId, providerId, ownAccount: 'default' };
+  const api = apiKeyMemberForConnection(providerId);
+  if (api) return { kind: 'openai', providerId, ownAccount: api.id, apiKey: true };
   const created = readCreatedSubscriptionProviders()[providerId];
   if (created) return { kind: created.kind, providerId, ownAccount: created.account, created: true };
   const legacy = readLegacyCodexAccountId(providerId);
@@ -185,10 +240,12 @@ export function resolveSubscriptionPoolProvider(providerId: string | null | unde
  */
 export function pinnedOwnAccount(ref: SubscriptionPoolProviderRef): string | undefined {
   if (!ref.ownAccount) return undefined;
+  if (ref.apiKey) return apiKeyMemberForConnection(ref.providerId)?.providerId === ref.providerId ? undefined : ref.ownAccount;
   const pool = readPool(ref.kind);
   // Only while that account still exists somewhere else: a removed account pins nothing, so its
   // provider is never hidden as merged (a removed legacy account is handled by the restore below).
   return pool && providerAccounts(ref.kind, pool.accounts, ref.providerId).length === 0
+    && (ref.kind !== 'openai' || !apiKeyPoolMembers(ref.providerId).length)
     && pool.accounts.some((account) => account.id === ref.ownAccount)
     ? ref.ownAccount : undefined;
 }
@@ -213,6 +270,7 @@ export async function placeSubscriptionAccount(
   kind: SubscriptionProvider,
   accountId: string | readonly string[],
   providerId: string,
+  assertCanMove?: () => void,
 ): Promise<void> {
   const ids = typeof accountId === 'string' ? [accountId] : accountId;
   if (ids.some(id => !accountIdValid(id)) || !PROVIDER_ID.test(providerId))
@@ -221,6 +279,7 @@ export async function placeSubscriptionAccount(
   const owner = activeOwnerScopeKey();
   await file.updateAtomic(({ value }) => {
     assertOwner(owner);
+    assertCanMove?.();
     const accounts = { ...value.accounts };
     // The built-in provider is the default; storing it explicitly records the user's choice so a
     // later load never mistakes this account for one the upgrade merged.
@@ -261,18 +320,49 @@ export async function discardUnusedSubscriptionAccountPlacement(kind: Subscripti
   const owner = activeOwnerScopeKey();
   await file.updateAtomic(({ value }) => {
     assertOwner(owner);
+    const key = keyOf(kind, accountId);
     const accounts = { ...value.accounts };
-    delete accounts[keyOf(kind, accountId)];
-    return { accounts };
+    delete accounts[key];
+    const accountNames = { ...(value.accountNames ?? {}) };
+    delete accountNames[key];
+    return { accounts, accountNames: Object.keys(accountNames).length > 0 ? accountNames : undefined };
   });
 }
 
-export function readProviderStrategy(providerId: string): ProviderGroupStrategy | undefined {
-  file.invalidateIfChanged();
+export function readSubscriptionAccountName(kind: SubscriptionProvider, accountId: string): string | undefined {
+  file.invalidateIfChanged(PLACEMENT_CACHE_MS);
+  return file.read().accountNames?.[keyOf(kind, accountId)];
+}
+
+export async function writeSubscriptionAccountName(
+  kind: SubscriptionProvider,
+  accountIds: readonly string[],
+  label: string | null,
+): Promise<void> {
+  if (accountIds.some(id => !accountIdValid(id))) throw new Error('Invalid subscription account');
+  if (accountIds.length === 0) return;
+  const trimmed = typeof label === 'string' ? label.trim().slice(0, MAX_PROVIDER_NAME) : '';
+  if (label !== null && (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)))
+    throw new Error('Invalid subscription account name');
+  const owner = activeOwnerScopeKey();
+  await file.updateAtomic(({ value }) => {
+    assertOwner(owner);
+    const accountNames = { ...(value.accountNames ?? {}) };
+    for (const id of accountIds) {
+      const key = keyOf(kind, id);
+      if (label === null) delete accountNames[key];
+      else accountNames[key] = trimmed;
+    }
+    return { accountNames: Object.keys(accountNames).length > 0 ? accountNames : undefined };
+  });
+}
+
+export function readProviderStrategy(providerId: string): RouteStrategy | undefined {
+  file.invalidateIfChanged(PLACEMENT_CACHE_MS);
   return file.read().strategies?.[providerId];
 }
 
-export async function writeProviderStrategy(providerId: string, strategy: ProviderGroupStrategy): Promise<void> {
+export async function writeProviderStrategy(providerId: string, strategy: RouteStrategy): Promise<void> {
   if (isKind(providerId) || !PROVIDER_ID.test(providerId)) throw new Error('Invalid subscription provider');
   const owner = activeOwnerScopeKey();
   await file.updateAtomic(({ value }) => {
@@ -287,26 +377,49 @@ export async function writeProviderStrategy(providerId: string, strategy: Provid
  */
 export async function deleteCreatedSubscriptionProvider(providerId: string): Promise<void> {
   const owner = activeOwnerScopeKey();
+  let restoreOrder: (() => boolean) | undefined;
   await file.updateAtomic(({ value }) => {
     assertOwner(owner);
     if (!value.providers?.[providerId]) return {};
+    restoreOrder = stageProviderOrderClear(providerId);
     const providers = { ...value.providers };
     delete providers[providerId];
     const strategies = { ...(value.strategies ?? {}) };
     delete strategies[providerId];
+    const removedKeys = new Set(Object.entries(value.accounts).filter(([, id]) => id === providerId).map(([key]) => key));
     const accounts = Object.fromEntries(Object.entries(value.accounts).filter(([, id]) => id !== providerId));
-    return { providers, strategies, accounts };
+    const accountNames = Object.fromEntries(Object.entries(value.accountNames ?? {}).filter(([key]) => !removedKeys.has(key)));
+    return {
+      providers,
+      strategies,
+      accounts,
+      accountNames: Object.keys(accountNames).length > 0 ? accountNames : undefined,
+    };
+  }).catch(error => {
+    if (restoreOrder && !restoreOrder()) {
+      throw new Error('Subscription provider order could not be restored', { cause: error });
+    }
+    throw error;
   });
 }
 
 /** Rename a created provider's default name (display overrides still apply on top). */
-export async function renameCreatedSubscriptionProvider(providerId: string, name: string): Promise<void> {
+export async function renameCreatedSubscriptionProvider(
+  providerId: string,
+  name: string,
+  options?: { onlyIfGenerated?: boolean; identities?: readonly (string | undefined)[] },
+): Promise<void> {
   const owner = activeOwnerScopeKey();
   await file.updateAtomic(({ value }) => {
     assertOwner(owner);
     const current = value.providers?.[providerId];
     if (!current) return {};
-    return { providers: { ...value.providers, [providerId]: { ...current, name: name.trim().slice(0, MAX_PROVIDER_NAME) || current.name } } };
+    const nextName = name.trim().slice(0, MAX_PROVIDER_NAME) || current.name;
+    if (nextName === current.name) return {};
+    if (options?.onlyIfGenerated && !isGeneratedSubscriptionProviderName(current.name, options.identities)) {
+      return {};
+    }
+    return { providers: { ...value.providers, [providerId]: { ...current, name: nextName } } };
   });
 }
 
@@ -318,19 +431,6 @@ export function readOpenAiMergedLegacyAccountsIfReadable(): Readonly<Record<stri
   return Object.fromEntries(
     Object.entries(aliases).filter(([providerId, accountId]) => accountProviderId('openai', accountId) !== providerId),
   );
-}
-
-/** Only current members of actually shared pools inherit the pool's revert grant.
- * Historical aliases survive a split for saved tasks; they are not sharing intent.
- */
-export function readSharedOpenAiLegacyAccountsIfReadable(sharedProviders: ReadonlySet<string>): Readonly<Record<string, string>> | null {
-  const aliases = readOpenAiLegacyAccountsIfReadable();
-  file.invalidateIfChanged();
-  if (!aliases || file.isUnreadable()) return null;
-  const members = new Set(readPool('openai')?.accounts.map(account => account.id));
-  return Object.fromEntries(Object.entries(aliases).filter(([providerId, accountId]) =>
-    members.has(accountId) && accountProviderId('openai', accountId) !== providerId
-    && sharedProviders.has(accountProviderId('openai', accountId))));
 }
 
 /**
@@ -424,74 +524,18 @@ export async function restoreAutoMergedLegacyCodexAccounts(
 }
 
 /**
- * Split old wizard/pool additions too (2026-11-14 user correction): an unplaced non-default
- * account was pooled before users could choose. Explicit additions/merges have a placement and
- * stay where chosen. Legacy Codex aliases are restored by the preceding legacy restoration;
- * an alias whose original connection is missing must not become a different provider here.
- * Only placement metadata changes; directories, task bindings, pauses and limits stay intact.
+ * Providers that the 0.1.137–0.1.139 upgrade split created for an old pooled account (PR #10461,
+ * superseded on 2026-11-18: upgrades no longer split pooled accounts, see
+ * subscription-account-pools.md「升级不再自动拆分」). That upgrade derived the id from the account
+ * key (`<kind>-sub-<sha256(key:n)>`, n counting past ids already taken), while providers the user
+ * creates get a random suffix, so only upgrade-made providers match.
  */
-export async function restoreUnplacedSubscriptionAccounts(options: {
-  prepare(kind: SubscriptionProvider, providerId: string): void;
-  disable(providerId: string): void;
-  isCurrent?: () => boolean;
-}): Promise<boolean> {
-  if (options.isCurrent?.() === false) return false;
-  file.invalidateIfChanged();
-  // Both kinds share the same pool file; this also checks that it is readable before any write.
-  const aliases = readOpenAiLegacyAccountsIfReadable();
-  if (!aliases || file.isUnreadable()) return false;
-  const legacy = new Set(Object.values(aliases));
-  const placed = file.read().accounts;
-  const candidates = (['openai', 'anthropic'] as const).flatMap(kind =>
-    (readPool(kind)?.accounts ?? []).filter(account => account.id !== 'default'
-      && !Object.hasOwn(placed, keyOf(kind, account.id))
-      && !(kind === 'openai' && legacy.has(account.id))).map(account => ({ kind, account })),
-  );
-  // Keep collision reservations and partially prepared settings stable even if the pool order changes.
-  candidates.sort((a, b) => {
-    const left = keyOf(a.kind, a.account.id);
-    const right = keyOf(b.kind, b.account.id);
-    return left < right ? -1 : left > right ? 1 : 0;
-  });
-  if (!candidates.length) return false;
-  const owner = activeOwnerScopeKey();
-  let changed = false;
-  await file.updateAtomic(({ value }) => {
-    assertOwner(owner);
-    if (options.isCurrent?.() === false) throw new Error('Subscription accounts changed');
-    const currentAliases = readOpenAiLegacyAccountsIfReadable();
-    if (!currentAliases) throw new Error('Subscription accounts are unreadable');
-    const accounts = { ...value.accounts };
-    const providers = { ...value.providers };
-    for (const { kind, account } of candidates) {
-      const key = keyOf(kind, account.id);
-      const pool = readPool(kind);
-      // Recheck inside the write lock: a concurrent move, removal or legacy registration wins.
-      if (Object.hasOwn(accounts, key) || !pool?.accounts.some(entry => entry.id === account.id)
-        || (kind === 'openai' && Object.values(currentAliases).includes(account.id))) continue;
-      let providerId = Object.entries(providers)
-        .find(([, entry]) => entry.kind === kind && entry.account === account.id)?.[0];
-      if (!providerId) {
-        // Preparing settings writes a separate file before placement commits. Retry the same IDs
-        // after either write fails, instead of accumulating orphan overrides under random IDs.
-        let collision = 0;
-        do {
-          const suffix = createHash('sha256').update(`${key}:${collision++}`).digest('hex').slice(0, 8);
-          providerId = `${kind}-sub-${suffix}`;
-        } while (providers[providerId]);
-      }
-      options.prepare(kind, providerId);
-      // Splitting a disconnected pool must not turn its accounts back on.
-      if (pool.disconnected) options.disable(providerId);
-      const brand = kind === 'openai' ? 'OpenAI' : 'Claude';
-      providers[providerId] ??= { kind, name: account.lastConfirmedIdentity
-        ? `${brand} · ${account.lastConfirmedIdentity}` : brand, account: account.id };
-      accounts[key] = providerId;
-      changed = true;
-    }
-    assertOwner(owner);
-    if (options.isCurrent?.() === false) throw new Error('Subscription accounts changed');
-    return { accounts, providers };
-  });
-  return changed;
+export function isUpgradeSplitProvider(providerId: string, entry: CreatedSubscriptionProvider): boolean {
+  const prefix = `${entry.kind}-sub-`;
+  if (!providerId.startsWith(prefix)) return false;
+  const key = keyOf(entry.kind, entry.account);
+  for (let collision = 0; collision < UPGRADE_SPLIT_ID_ATTEMPTS; collision++) {
+    if (providerId === prefix + createHash('sha256').update(`${key}:${collision}`).digest('hex').slice(0, 8)) return true;
+  }
+  return false;
 }

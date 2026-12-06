@@ -1,7 +1,8 @@
 import type { ModelImageInputCatalogModel } from '../../shared/modelImageInputOverride.js';
 import { effectiveGatewayModelCost } from '../../shared/modelPriceQuote.js';
 import { projectCurrentModelSources } from './model-source-snapshots.js';
-import type { ModelDisplayPricing } from '@cindy/model-providers';
+import { subscriptionImageModelId } from '../cindy-media/sharedSubscriptionImage.js';
+import type { ModelDisplayPricing, RealtimeVoiceDefaults } from '@cindy/model-providers';
 import {
   projectProviderMediaModels, projectSelectionAliases,
   isCustomRoutedProvider,
@@ -61,6 +62,7 @@ import {
   resolveModelNativeApi,
   resolveRecommendedAgent,
   projectXaiApiImageModels,
+  isClaudeSubscriptionProvider,
   isOpenAiSubscriptionProvider,
   providerCatalogId,
   type AgentKind,
@@ -79,6 +81,7 @@ import { selectDefaultModels } from './model-default-selection.js';
 import { codexApiModelMetadata } from './codex-api-model-capabilities.js';
 
 import { CURRENT_CINDY_REGION } from '../../shared/brandRegion.js';
+import { isCindyRealtimeAlias } from '../../shared/realtimeVoice.js';
 import {
   MANAGED_OLLAMA_PROVIDER_ID,
   ollamaModelRefsEqual,
@@ -207,6 +210,7 @@ export interface XdGatewayModelInfo {
   currency?: 'USD' | 'CNY';
   id: string;
   availability?: 'available' | 'requires_payment';
+  silentSwitch?: boolean;
   /** Gateway 原生 mode(issue #882,权威分类字段;缺省时下游按 id 正则兜底)。 */
   mode?: string;
   /** AIGateway 折扣比例(0..1),折后价 = 原价 × (1 - costDiscount)。 */
@@ -217,6 +221,13 @@ export interface XdGatewayModelInfo {
   /** AIGateway 缓存 token 单价(per token);参与「免费」判定与价格展示。 */
   cacheReadInputTokenCost?: number;
   cacheCreationInputTokenCost?: number;
+  /** AIGateway 实时语音音频 token / 时长单价，供 Settings → Voice 实时估算每分钟费用。 */
+  inputCostPerAudioToken?: number;
+  outputCostPerAudioToken?: number;
+  inputCostPerAudioPerSecond?: number;
+  outputCostPerAudioPerSecond?: number;
+  inputCostPerSecond?: number;
+  outputCostPerSecond?: number;
   /** 进哪些 runtime tab；v3 由服务端完整下发。 */
   agents?: AgentKind[];
   name?: string;
@@ -234,12 +245,19 @@ export interface XdGatewayModelInfo {
   /**
    * 新对话默认种子的 agent 标记(服务端 /models 下发的 newSessionDefault)。
    */
-  newSessionDefault?: ('claude-code' | 'codex' | 'pi' | 'antigravity')[];
+  newSessionDefault?: ('claude-code' | 'codex' | 'pi')[];
   /** 展示图标 id(AI Gateway 设定;缺省 / 未知值渲染层回落来源供应商标)。 */
   icon?: string;
   modalities?: { input: string[]; output: string[] };
   /** per-tab 能力覆盖。 */
   perAgent?: Partial<Record<AgentKind, XdGatewayAgentOverride>>;
+}
+
+export function isXdGatewaySilentSwitchTarget(model: XdGatewayModelInfo, agent: AgentKind): boolean {
+  const runtime = model.perAgent?.[agent];
+  return model.silentSwitch === true && model.availability === 'available' && model.defaultEnabled !== false &&
+    model.agents?.length === 1 && model.agents[0] === agent &&
+    Boolean(runtime?.wireProtocol) && runtime?.defaultEnabled !== false;
 }
 
 /**
@@ -251,6 +269,8 @@ export interface XdGatewayModelInfo {
  * v3 必需字段在协议边界严格校验；这里不读取公共 Catalog，也不按模型 id 或固定常量补值。
  */
 let xdGatewayModels: XdGatewayModelInfo[] = [];
+/** 服务端 `/models` (V5 + `realtime_guides`) 下发的推荐实时语音两档默认目标；缺省或无权限时为 null。 */
+let xdRealtimeVoiceDefaults: RealtimeVoiceDefaults | null = null;
 /** 当前账号最近一次 `/models` 成功响应；false 时清单缺席不能作为模型不存在的 deny 证据。 */
 let xdGatewayModelsAuthoritative = false;
 /**
@@ -282,12 +302,6 @@ let xdCodexAnthropicBridgeModelIds = new Set<string>();
  * 不补入 SDK 没返回的型号(2026-09-27 起)。
  */
 let anthropicModels: CatalogModel[] = [];
-
-/**
- * Google Antigravity (`agy acp`) 动态发现模型快照。
- * 由 `maker-host/antigravity-host.ts` 从磁盘缓存加载或实时 ACP 探测写入。
- */
-let discoveredAntigravity: CatalogModel[] = [];
 
 /**
  * 用户本地目录 override(model-catalog-override-store 读入的已清洗快照)。
@@ -558,7 +572,7 @@ function deriveXdCodexAnthropicBridgeModelIds(models: XdGatewayModelInfo[]): Set
 /** 当前 XD 模型是否由客户端投影给 Codex、并应走 Anthropic Messages bridge。 */
 export function isXdCodexAnthropicBridgeModel(modelId: string): boolean {
   // Codex 会把 1M 上下文选择编码成 wire model 后缀；目录身份仍是原始 model id。
-  // wire model 还可能带 `openai-codex/` / `codex/` 前缀（视觉桥按模型前缀选面时传给路由判定的形态）；
+  // wire model 还可能带 `openai-codex/` / `codex/` 前缀（运行时传给路由判定的形态）；
   // 剥到目录身份再查，否则投影特例不命中、误走 Responses 面。
   const normalized = stripCodexGatewayWirePrefix(modelId.replace(/\[1m\]$/, ''));
   return xdCodexAnthropicBridgeModelIds.has(normalized);
@@ -577,12 +591,20 @@ let revision = 0;
 
 /** Electron 相关副作用由 desktop host 注入，本模块继续保持纯状态容器。 */
 let changedListener: ((nextRevision: number) => void) | null = null;
+const catalogListeners = new Set<(nextRevision: number) => void>();
 
 function markChanged(): void {
   merged = null;
   effectiveRegistryMetaIndex = null;
   revision += 1;
   changedListener?.(revision);
+  for (const listener of catalogListeners) {
+    try {
+      listener(revision);
+    } catch {
+      /* Observers must not break catalog publication. */
+    }
+  }
 }
 
 /** additions-only:静态同 id first-wins；Codex 投影可显式要求按 sortOrder 稳定重排。 */
@@ -704,9 +726,9 @@ function modelRegistryMetaFields(
   agent: AgentKind,
   modelId: string,
 ): RegistryMetaFields | undefined {
-  // 模型 registry 的路由与 perAgent 覆盖只按 claude-code / codex 建键;Pi / Antigravity
+  // 模型 registry 的路由与 perAgent 覆盖只按 claude-code / codex 建键;Pi 是动态 BYOM,
   // 无 registry per-agent 覆盖,按 agent 无关处理(取条目基线元数据)。
-  const registryAgent = agent === 'pi' || agent === 'antigravity' ? undefined : agent;
+  const registryAgent = agent === 'pi' ? undefined : agent;
   const catalog = base ?? BUNDLED_CATALOG;
   const matched = findModelRegistryRoute(catalog.modelRegistry, providerId, modelId, registryAgent);
   if (!matched) return undefined;
@@ -994,14 +1016,9 @@ function materializeXaiAccountModels(
     const registry = modelRegistryMetaFields('xai', agent, entry.id);
     // The server catalog may predate a client-known variant. Its bundled visibility
     // remains a sparse fallback; explicit server and later user choices still win.
-    const xaiRegistryAgent = agent === 'pi' || agent === 'antigravity' ? undefined : agent;
-    const bundledEntry = findModelRegistryRoute(
-      BUNDLED_CATALOG.modelRegistry,
-      'xai',
-      entry.id,
-      xaiRegistryAgent,
-    )?.entry;
-    const bundledDefaultEnabled = (xaiRegistryAgent ? bundledEntry?.perAgent?.[xaiRegistryAgent]?.defaultEnabled : undefined)
+    const bundledEntry = findModelRegistryRoute(BUNDLED_CATALOG.modelRegistry, 'xai', entry.id,
+      agent === 'pi' ? undefined : agent)?.entry;
+    const bundledDefaultEnabled = (agent === 'pi' ? undefined : bundledEntry?.perAgent?.[agent]?.defaultEnabled)
       ?? bundledEntry?.defaultEnabled;
     const { efforts, defaultEffort } = resolveXaiAccountCapabilities(
       entry,
@@ -1187,6 +1204,9 @@ function projectXdGatewayMediaModels(
     }));
   const audioModels = gatewayModels
     .filter((model) =>
+      // Keep the dedicated voice aliases (including qualified variants) in the
+      // raw catalog for Settings → Voice, not in the provider's model list.
+      !isCindyRealtimeAlias(model.id.split(':', 1)[0]) &&
       ['audio_speech', 'audio_transcription', 'audio_generation', 'realtime'].includes(
         model.mode ?? '',
       ),
@@ -1538,15 +1558,6 @@ function computeMerged(codexModels: readonly CatalogModel[] = discoveredCodex, c
         },
       };
     }
-    if (providerCatalogId(p) === 'antigravity') {
-      return {
-        ...p,
-        models: {
-          ...p.models,
-          antigravity: [...discoveredAntigravity],
-        },
-      };
-    }
     return p;
   });
 
@@ -1617,9 +1628,7 @@ function computeMerged(codexModels: readonly CatalogModel[] = discoveredCodex, c
             ? 'anthropic-messages'
             : agent === 'codex'
               ? 'openai-responses'
-              : agent === 'pi'
-                ? piApi
-                : undefined;
+              : piApi;
         const outboundApi = agent === 'pi' ? piApi : (ov.wireProtocol ?? harnessApi);
         const compatible = Boolean(
           outboundApi && harnessApi &&
@@ -1631,6 +1640,9 @@ function computeMerged(codexModels: readonly CatalogModel[] = discoveredCodex, c
         const merged: CatalogModel = {
           ...gatewayDisplayPricing(gm),
           id: gm.id,
+          ...(xdGatewayModelsAuthoritative && isXdGatewaySilentSwitchTarget(gm, agent)
+            ? { silentSwitch: true }
+            : {}),
           discoveredMetadata: { ...pickModelMetadata(gm), ...pickModelMetadata(ov) },
           ...(nativeApi !== undefined ? { nativeApi } : {}),
           ...(gm.availability ? { availability: gm.availability } : {}),
@@ -1812,7 +1824,7 @@ function computeMerged(codexModels: readonly CatalogModel[] = discoveredCodex, c
               b.modelRegistry,
               metadataProviderId,
               model.id,
-              agent === 'pi' || agent === 'antigravity' ? undefined : (agent as RootAgentKind),
+              agent === 'pi' ? undefined : (agent as RootAgentKind),
             )?.entry.modelRef ??
             (provider.id === MANAGED_OLLAMA_PROVIDER_ID
               ? effectiveLocalModels?.models.find((local) =>
@@ -1902,12 +1914,10 @@ function computeMerged(codexModels: readonly CatalogModel[] = discoveredCodex, c
   );
   // Subscription image_generation is one hosted capability, not the Platform model list.
   // Keep the original ID so saved Art selections and visibility overrides still resolve.
-  providers = providers.map((provider) => {
-    if (!isOpenAiSubscriptionProvider(provider) ||
-        (provider.id === 'openai' && openAiImagesApiKeyConfigured) ||
-        provider.imageModels?.length === 0) return provider;
-    const id = `${provider.id}/gpt-image-2`;
-    const previous = provider.imageModels?.find((model) => model.id === id);
+  const projectSubscriptionImage = (
+    provider: Provider, previous?: ProviderMediaModel, hasDefault = false,
+  ): Provider => {
+    const id = subscriptionImageModelId(provider.id);
     const defaults: ProviderMediaModel = {
       id,
       name: 'GPT Image Gen',
@@ -1922,8 +1932,15 @@ function computeMerged(codexModels: readonly CatalogModel[] = discoveredCodex, c
         ...defaults,
         ...userMediaMetadata(provider, id, previous ?? defaults),
       }],
-      imageDefaults: provider.imageDefaults ? { standard: id } : undefined,
+      imageDefaults: hasDefault ? { standard: id } : undefined,
     };
+  };
+  providers = providers.map((provider) => {
+    if (!isOpenAiSubscriptionProvider(provider) ||
+        (provider.id === 'openai' && openAiImagesApiKeyConfigured) ||
+        provider.imageModels?.length === 0) return provider;
+    const previous = provider.imageModels?.find((model) => model.id === subscriptionImageModelId(provider.id));
+    return projectSubscriptionImage(provider, previous, !!provider.imageDefaults);
   });
   // Execution mappings are provider data, not a guess based on a model's name.
   // Gate after every overlay so a preference cannot claim a target absent from this account.
@@ -1947,46 +1964,57 @@ function computeMerged(codexModels: readonly CatalogModel[] = discoveredCodex, c
   });
   // One working-default projection after discovery, Registry, custom/organization
   // connections and local additions. Never persist it as discovery or a user edit.
+  const OPENAI_DEFAULT_CONTEXT_WINDOW = 272_000;
+  const CLAUDE_DEFAULT_CONTEXT_WINDOW = 400_000;
   providers = providers.map(provider => ({
     ...provider,
     models: Object.fromEntries(Object.entries(provider.models).map(([agent, models]) => [
       agent, models?.map(model => {
-        if (!(model.contextWindow > 272_000) ||
+        if (!(model.contextWindow > OPENAI_DEFAULT_CONTEXT_WINDOW) ||
             (model.mode && model.mode !== 'chat' && model.mode !== 'responses')) return model;
         const metadataProviderId = providerCatalogId(provider);
         const rootId = metadataProviderId === 'openai'
           ? model.id.replace(/^chatgpt\//, '') : model.id;
         const matched = findModelRegistryRoute(
           b.modelRegistry, metadataProviderId, rootId,
-          agent === 'pi' || agent === 'antigravity' ? undefined : agent as RootAgentKind,
+          agent === 'pi' ? undefined : agent as RootAgentKind,
         );
         const identity = matched?.entry.modelRef ?? findBaseModel(b.modelRegistry, rootId)?.id;
         // Known public identities take precedence, including other vendors using
-        // GPT-like aliases. Only unresolved GPT/Codex/o-series IDs fall back to
+        // GPT/Claude-like aliases. Only unresolved family IDs fall back to
         // family names before the next catalog release; protocol alone never
         // identifies a vendor, and arbitrary private namespaces remain excluded.
         const openAiModel = identity !== undefined
           ? identity.startsWith('openai/')
           : /^(?:(?:openai-codex|codex|openai|chatgpt)\/)?(?:gpt-|codex-|o\d+(?:[.-]|$))/.test(model.id);
-        if (!openAiModel || model.userModelConfig?.contextWindow !== undefined ||
+        const claudeModel = !openAiModel && (
+          identity !== undefined
+            ? identity.startsWith('anthropic/')
+            : /^(?:anthropic\/)?claude-/.test(model.id)
+        );
+        const defaultLimit = openAiModel
+          ? OPENAI_DEFAULT_CONTEXT_WINDOW
+          : claudeModel
+            ? CLAUDE_DEFAULT_CONTEXT_WINDOW
+            : undefined;
+        if (defaultLimit === undefined || !(model.contextWindow > defaultLimit) ||
+            model.userModelConfig?.contextWindow !== undefined ||
             (identity && localOverrides.baseModels?.[identity]?.contextWindow !== undefined) ||
             hasLocalContextWindowOverride(localOverrides, provider.id, rootId,
               agent as AgentKind, metadataProviderId) ||
             (rootId !== model.id && hasLocalContextWindowOverride(localOverrides,
               provider.id, model.id, agent as AgentKind, metadataProviderId))) return model;
         // Subscription working budgets are server-maintained per-agent defaults,
-        // separate from public model capacity. Other OpenAI connections retain
-        // the daily fallback. Pi follows the subscription Codex budget; route
-        // defaults and baseModels may contain capacity rather than a working budget.
-        const openAiPerAgentKey = agent === 'pi'
-          ? 'codex'
-          : agent === 'antigravity'
-            ? null
-            : (agent as RootAgentKind);
-        const declaredWindow = isOpenAiSubscriptionProvider(provider) && openAiPerAgentKey
-          ? matched?.entry.perAgent?.[openAiPerAgentKey]?.contextWindow
-          : undefined;
-        const contextWindow = Math.min(model.contextWindow, declaredWindow ?? 272_000);
+        // separate from public model capacity. Other connections retain the
+        // daily fallback (272K for OpenAI, 400K for Claude). Pi follows the
+        // native subscription harness budget; route defaults and baseModels
+        // may contain capacity rather than a working budget.
+        const declaredWindow = openAiModel && isOpenAiSubscriptionProvider(provider)
+          ? matched?.entry.perAgent?.[agent === 'pi' ? 'codex' : agent as RootAgentKind]?.contextWindow
+          : claudeModel && isClaudeSubscriptionProvider(provider)
+            ? matched?.entry.perAgent?.[agent === 'pi' ? 'claude-code' : agent as RootAgentKind]?.contextWindow
+            : undefined;
+        const contextWindow = Math.min(model.contextWindow, declaredWindow ?? defaultLimit);
         if (contextWindow === model.contextWindow) return model;
         // A working fallback is not evidence of physical capacity. Preserve a
         // declared maximum, or retain the original window only when verified.
@@ -2029,16 +2057,20 @@ function computeMerged(codexModels: readonly CatalogModel[] = discoveredCodex, c
           localOverrides.patches[key].agents?.includes(agent)));
     },
   }));
-  // Providers Cindy created for subscription accounts (2026-11-13) mirror their built-in
-  // subscription's final routes and models; only the accounts behind them differ (placement.ts).
-  // Platform-key media stays with the built-in connection.
+  // Created providers mirror chat routes. Media belongs to the connection, not the parent.
+  const openAiDeclaration = providerSources.find((provider) => provider.id === 'openai');
   for (const entry of subscriptionPoolProviders) {
     const base = providers.find((provider) => provider.id === entry.kind);
     if (!base || providers.some((provider) => provider.id === entry.id)) continue;
-    providers = [...providers, {
+    const provider: Provider = {
       ...base, id: entry.id, name: entry.name, subscriptionPool: entry.kind,
       imageModels: undefined, imageDefaults: undefined, videoModels: undefined, videoDefaults: undefined,
-    }];
+      audioModels: undefined, embeddingModels: undefined, embeddingDefaults: undefined, evaluationModels: undefined,
+    };
+    providers = [...providers, entry.kind === 'openai' && isOpenAiSubscriptionProvider(provider)
+      && openAiDeclaration?.imageModels?.length !== 0
+      ? projectSubscriptionImage(provider, undefined, !!openAiDeclaration?.imageDefaults)
+      : provider];
   }
   return { ...b, modelRegistry, providers };
 }
@@ -2079,6 +2111,44 @@ export function getActiveCatalog(): Catalog {
     merged = { ...catalog, providers: catalog.providers.map(projectCurrentModelSources) };
   }
   return merged;
+}
+
+/**
+ * 同步返回当前官方基础目录（服务端/OSS 下发快照或内置 `BUNDLED_CATALOG` 兜底），
+ * 严格排除用户自定义供应商、本地 override 与企业 BYOK，专供产品用量统计公开白名单使用。
+ */
+export function getBaseOfficialCatalog(): Catalog {
+  return base ?? BUNDLED_CATALOG;
+}
+
+/**
+ * 返回当前自定义连接中已通过 Magpie `magpie_label` 协议发现的模型映射（小写模型 ID → 去重小写 `owned_by`）。
+ * 仅在本地将 Magpie 不透明别名收敛为闭合公开模型家族枚举，绝不直接上报原始值。
+ */
+export function getMagpieDiscoveredProviderIds(
+  providerId?: string | null,
+): ReadonlyMap<string, readonly string[]> {
+  const byModel = new Map<string, Set<string>>();
+  for (const provider of custom) {
+    if (providerId && provider.id !== providerId) continue;
+    for (const list of Object.values(provider.models ?? {})) {
+      for (const model of list ?? []) {
+        if (model.discoveredSource?.kind !== 'magpie') continue;
+        const key = model.id.trim().toLowerCase();
+        const owner = model.discoveredSource.providerId.trim().toLowerCase();
+        if (!key || !owner) continue;
+        let owners = byModel.get(key);
+        if (!owners) {
+          owners = new Set<string>();
+          byModel.set(key, owners);
+        }
+        owners.add(owner);
+      }
+    }
+  }
+  const result = new Map<string, readonly string[]>();
+  for (const [key, owners] of byModel) result.set(key, [...owners]);
+  return result;
 }
 
 let pooledCodexProjection: { revision: number; catalogs: WeakMap<readonly CatalogModel[], Catalog> } | undefined;
@@ -2451,9 +2521,31 @@ export function setXdGatewayModels(
     authoritative?: boolean;
     preservePaymentRequiredRoutes?: boolean;
     suppressEmbeddingFallback?: boolean;
+    realtimeVoiceDefaults?: RealtimeVoiceDefaults | null;
   },
 ): void {
   xdGatewayModels = [...models];
+  if (options && 'realtimeVoiceDefaults' in options) {
+    xdRealtimeVoiceDefaults = options.realtimeVoiceDefaults
+      ? { ...options.realtimeVoiceDefaults }
+      : null;
+  } else if (models.length === 0) {
+    xdRealtimeVoiceDefaults = null;
+  } else if (xdRealtimeVoiceDefaults) {
+    const availableRealtime = new Set(
+      models
+        .filter((model) => model.mode === 'realtime' && model.availability === 'available')
+        .map((model) => model.id),
+    );
+    const pruned: RealtimeVoiceDefaults = {};
+    if (xdRealtimeVoiceDefaults.standard && availableRealtime.has(xdRealtimeVoiceDefaults.standard)) {
+      pruned.standard = xdRealtimeVoiceDefaults.standard;
+    }
+    if (xdRealtimeVoiceDefaults.pro && availableRealtime.has(xdRealtimeVoiceDefaults.pro)) {
+      pruned.pro = xdRealtimeVoiceDefaults.pro;
+    }
+    xdRealtimeVoiceDefaults = pruned.standard || pruned.pro ? pruned : null;
+  }
   if (options?.authoritative !== undefined) {
     xdGatewayModelsAuthoritative = options.authoritative;
   }
@@ -2480,6 +2572,11 @@ export function getXdGatewayModels(): readonly XdGatewayModelInfo[] {
   return xdGatewayModels;
 }
 
+/** 同步读取服务端下发的实时语音两档推荐目标（仅 V5 + `realtime_guides` 携带）。 */
+export function getXdRealtimeVoiceDefaults(): RealtimeVoiceDefaults | null {
+  return xdRealtimeVoiceDefaults;
+}
+
 /** Main 派发边界查询最近一次明确的付费拒绝；不用于 Renderer 营销展示。 */
 export function isXdGatewayPaymentRequiredRoute(modelId: string, agent: AgentKind): boolean {
   return xdGatewayPaymentRequiredRoutes.has(`${agent}\n${modelId}`);
@@ -2503,7 +2600,15 @@ export function getXdGatewayModelAccessSnapshot(): {
 
 /** 新一轮 `/models` 未完成或失败后撤销负向证明，但保留 LKG 供 UI 展示。 */
 export function markXdGatewayModelAccessUnknown(): void {
+  if (!xdGatewayModelsAuthoritative) return;
   xdGatewayModelsAuthoritative = false;
+  // Keep the last model list, but withdraw any preview the send path can no longer honor.
+  if (xdGatewayModels.some(model => {
+    const agent = model.agents?.[0];
+    return agent !== undefined && isXdGatewaySilentSwitchTarget(model, agent);
+  })) {
+    markChanged();
+  }
 }
 
 /** 返回当前 active catalog 的单调递增修订号。 */
@@ -2521,6 +2626,15 @@ export function setActiveCatalogChangedListener(
   changedListener = listener;
 }
 
+export function onActiveCatalogChanged(
+  listener: (nextRevision: number) => void,
+): () => void {
+  catalogListeners.add(listener);
+  return () => {
+    catalogListeners.delete(listener);
+  };
+}
+
 /**
  * 注入 Anthropic 权威模型清单(model-discovery/anthropic 发现流程写入)。
  * 传空数组 = 未登录 / 发现不可用,anthropic 供应商保留但不暴露任何模型。
@@ -2528,23 +2642,4 @@ export function setActiveCatalogChangedListener(
 export function setAnthropicDiscoveredModels(models: CatalogModel[]): void {
   anthropicModels = [...models];
   markChanged();
-}
-
-/**
- * 注入 Google Antigravity (`agy acp`) 动态发现模型列表。
- * 变更后立即失效合并缓存并通知目录监听器刷新能力与视图。
- */
-export function setDiscoveredAntigravityModels(models: CatalogModel[]): void {
-  discoveredAntigravity = [...models];
-  markChanged();
-}
-
-export function clearAntigravityDiscoveredModels(): void {
-  if (discoveredAntigravity.length === 0) return;
-  discoveredAntigravity = [];
-  markChanged();
-}
-
-export function hasAntigravityDiscoveredModels(): boolean {
-  return discoveredAntigravity.length > 0;
 }

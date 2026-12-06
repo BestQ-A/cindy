@@ -57,10 +57,9 @@ type CopyKey =
   | 'no-source'
   | 'cc-binary-missing'
   | 'codex-binary-missing'
-  | 'pi-binary-missing'
-  | 'antigravity-binary-missing';
+  | 'pi-binary-missing';
 
-function buildCopy(t: (key: string, opts?: Record<string, unknown>) => string): Record<CopyKey, DialogCopy> {
+function buildCopy(t: (key: string) => string): Record<CopyKey, DialogCopy> {
   return {
     // 无可用来源(cc / codex 同构):该 agent 一个已连接来源都没有 → 复用模型选择器同款
     // 「无可用来源 → 去连接」文案,跳供应商页。send 门禁与 agent 类型无关,两个 agent 共用这一条。
@@ -93,17 +92,6 @@ function buildCopy(t: (key: string, opts?: Record<string, unknown>) => string): 
       cancelText: t('logic.confirm.cancel'),
       settingsTab: 'about',
     },
-    'antigravity-binary-missing': {
-      title: t('logic.confirm.antigravityBinaryMissingTitle', {
-        defaultValue: 'Google Antigravity CLI not installed',
-      }),
-      description: t('logic.confirm.antigravityBinaryMissingDescription', {
-        defaultValue: 'Install and sign in to Google Antigravity (agy) to use Antigravity models.',
-      }),
-      confirmText: t('logic.confirm.goToSettings'),
-      cancelText: t('logic.confirm.cancel'),
-      settingsTab: 'providers',
-    },
   };
 }
 
@@ -115,9 +103,6 @@ function pickCopy(
   if (readiness === 'binary-missing' && vendor === 'cc') return copy['cc-binary-missing'];
   if (readiness === 'binary-missing' && vendor === 'codex') return copy['codex-binary-missing'];
   if (readiness === 'binary-missing' && vendor === 'pi') return copy['pi-binary-missing'];
-  if (readiness === 'binary-missing' && vendor === 'antigravity') {
-    return copy['antigravity-binary-missing'];
-  }
   if (readiness !== 'unauthenticated') return null;
   // 无可用来源:cc / codex 走同一条「连接来源」文案(send 门禁,与 agent 类型无关)。
   return copy['no-source'];
@@ -230,10 +215,12 @@ export function useVendorAuthGate(): UseVendorAuthGateReturn {
   const { confirm } = useConfirmDialog();
   const { t } = useTranslation();
   const copy = useMemo(() => buildCopy(t), [t]);
-  const cc = useVendorReadiness('cc');
-  const codex = useVendorReadiness('codex');
-  const pi = useVendorReadiness('pi');
-  const antigravity = useVendorReadiness('antigravity');
+  // Gate only reads target.revalidate(...) on demand; skip eager mount probes
+  // and unused readiness state updates so opening New Task / SessionView does
+  // not fan out 3x getStatus + 3x listProviders or re-render the route on send.
+  const cc = useVendorReadiness('cc', { eager: false, trackState: false });
+  const codex = useVendorReadiness('codex', { eager: false, trackState: false });
+  const pi = useVendorReadiness('pi', { eager: false, trackState: false });
 
   const checkAndConfirm = useCallback(
     async (
@@ -268,7 +255,8 @@ export function useVendorAuthGate(): UseVendorAuthGateReturn {
       // 必须 fail closed，否则模型选择器已经显示读取失败，发送门禁却仍会放行旧快照。
       const deviceId = options?.deviceId;
       if (deviceId) {
-        const providerAgent: ProviderAgentKind = vendor === 'cc' ? 'claude-code' : vendor;
+        const providerAgent: ProviderAgentKind =
+          vendor === 'codex' ? 'codex' : vendor === 'pi' ? 'pi' : 'claude-code';
         const includeSuspended = options?.existingSessionRoute === true;
         // 模型选择器已读到的来源快照(被控端来源变化推送会令其失效)显示已有可用来源时直接复用:
         // provider:list 经隧道实测 1–5 秒,重拉一遍会整段挡在远程新建任务的第一步。
@@ -330,15 +318,11 @@ export function useVendorAuthGate(): UseVendorAuthGateReturn {
         let title: string;
         let description: string;
         if (remoteReadiness === 'binary-missing') {
-          title = vendor === 'antigravity'
-            ? t('logic.confirm.remoteAntigravityBinaryMissingTitle', {
-                defaultValue: 'Google Antigravity CLI not installed',
-              })
-            : t(vendor === 'pi'
-              ? 'logic.confirm.remotePiBinaryMissingTitle'
-              : vendor === 'cc'
-                ? 'logic.confirm.remoteCcBinaryMissingTitle'
-                : 'logic.confirm.remoteCodexBinaryMissingTitle');
+          title = t(vendor === 'pi'
+            ? 'logic.confirm.remotePiBinaryMissingTitle'
+            : vendor === 'cc'
+              ? 'logic.confirm.remoteCcBinaryMissingTitle'
+              : 'logic.confirm.remoteCodexBinaryMissingTitle');
           description = t('logic.confirm.remoteAuthDescription', { device });
         } else if (vendor === 'codex') {
           title = t('logic.confirm.remoteCodexNoSourceTitle');
@@ -358,14 +342,7 @@ export function useVendorAuthGate(): UseVendorAuthGateReturn {
       }
 
       // 触发一次最新检查——避免 stale state 误放行。
-      const target =
-        vendor === 'codex'
-          ? codex
-          : vendor === 'pi'
-            ? pi
-            : vendor === 'antigravity'
-              ? antigravity
-              : cc;
+      const target = vendor === 'codex' ? codex : vendor === 'pi' ? pi : cc;
       // 已建会话的发送门禁计入 suspended 来源(见 useVendorReadiness 注释);草稿不传。
       const readiness = await target.revalidate({
         includeSuspended: options?.existingSessionRoute === true,
@@ -389,7 +366,7 @@ export function useVendorAuthGate(): UseVendorAuthGateReturn {
       }
       return { proceed: false };
     },
-    [antigravity, cc, codex, pi, confirm, copy, navigate, t],
+    [cc, codex, pi, confirm, copy, navigate, t],
   );
 
   return { checkAndConfirm };

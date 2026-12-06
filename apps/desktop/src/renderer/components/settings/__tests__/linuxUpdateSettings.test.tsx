@@ -14,19 +14,6 @@ vi.mock('@/lib/toast', () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }));
 
-vi.mock('@/hooks/useAutoUpdateSettings', () => ({
-  useAutoUpdateSettings: () => ({
-    state: {
-      autoRelaunchOnIdle: true,
-      isCustomized: false,
-      defaultAutoRelaunchOnIdle: true,
-      loading: false,
-    },
-    setAutoRelaunchOnIdle: vi.fn(),
-    reset: vi.fn(),
-  }),
-}));
-
 vi.mock('@/hooks/useExperimentalFeatures', () => ({
   EXPERIMENTAL_FEATURES: [],
   useExperimentalFlag: () => ({ enabled: false, setEnabled: vi.fn() }),

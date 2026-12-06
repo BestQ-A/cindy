@@ -11,6 +11,7 @@ export interface MessageClearRecoveryPorts<Scope> {
   collectCindyMediaHashes(content: string): string[];
   removeSessionAttachmentRefIfUnreferencedByLiveMessage(params: { sessionId: string; hash: string }, scope: Scope): Promise<unknown>;
   broadcastMessageDeleted(payload: { sessionId: string; clientId: string; clientIds: string[] }, scope: Scope): void;
+  recomputePrRefsForSession(sessionId: string, scope: Scope): Promise<void>;
   log: Pick<ReturnType<typeof createLogger>, 'warn'>;
 }
 
@@ -19,9 +20,11 @@ export interface MessageClearRecoveryPorts<Scope> {
 export function createMessageClearRecovery<Scope>(ports: MessageClearRecoveryPorts<Scope>) {
   const { captureOwnerBroadcastScope, isOwnerBroadcastScopeCurrent, getDbClient,
     removeMediaRefs, collectCindyMediaHashes, removeSessionAttachmentRefIfUnreferencedByLiveMessage,
-    broadcastMessageDeleted, log } = ports;
+    broadcastMessageDeleted, recomputePrRefsForSession, log } = ports;
   return async function rewindPersistedUserMessageAfterClear(
-    sessionId: string, clientId: string, options?: { discard?: boolean },
+    sessionId: string,
+    clientId: string,
+    options?: { discard?: boolean; keepSessionMediaRefs?: boolean },
   ): Promise<void> {
     const ownerScope = captureOwnerBroadcastScope();
     if (!isOwnerBroadcastScopeCurrent(ownerScope)) return;
@@ -66,21 +69,24 @@ export function createMessageClearRecovery<Scope>(ports: MessageClearRecoveryPor
         error: cleanup.reason instanceof Error ? cleanup.reason.message : String(cleanup.reason),
       });
     }
-    const mediaHashes = collectCindyMediaHashes(row.content);
-    const mediaHashCleanup = await Promise.allSettled(
-      mediaHashes.map((hash) =>
-        removeSessionAttachmentRefIfUnreferencedByLiveMessage({ sessionId, hash }, ownerScope),
-      ),
-    );
-    for (const [index, cleanup] of mediaHashCleanup.entries()) {
-      if (cleanup.status === 'fulfilled') continue;
-      log.warn('clear-race session media ref reconcile failed', {
-        sessionId,
-        clientId,
-        hash: mediaHashes[index],
-        error: cleanup.reason instanceof Error ? cleanup.reason.message : String(cleanup.reason),
-      });
+    if (!options?.keepSessionMediaRefs) {
+      const mediaHashes = collectCindyMediaHashes(row.content);
+      const mediaHashCleanup = await Promise.allSettled(
+        mediaHashes.map((hash) =>
+          removeSessionAttachmentRefIfUnreferencedByLiveMessage({ sessionId, hash }, ownerScope),
+        ),
+      );
+      for (const [index, cleanup] of mediaHashCleanup.entries()) {
+        if (cleanup.status === 'fulfilled') continue;
+        log.warn('clear-race session media ref reconcile failed', {
+          sessionId,
+          clientId,
+          hash: mediaHashes[index],
+          error: cleanup.reason instanceof Error ? cleanup.reason.message : String(cleanup.reason),
+        });
+      }
     }
     broadcastMessageDeleted({ sessionId, clientId, clientIds: [clientId] }, ownerScope);
+    void recomputePrRefsForSession(sessionId, ownerScope).catch(() => undefined);
   };
 }

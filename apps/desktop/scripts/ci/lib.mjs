@@ -5,7 +5,7 @@
 // 主流程逻辑由 build-* / publish-* 各自负责。
 // =============================================================================
 
-import { execSync, spawnSync } from 'node:child_process';
+import { execFileSync, execSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -53,6 +53,8 @@ export const SCRIPTS_DIR = path.resolve(__dirname, '..');
 const APP_EXTENSION_ENTITLEMENTS_PATH = path.resolve(
   __dirname, '../../native/agent-island/live-activity/extension.entitlements',
 );
+/** Desktop widget extension (native/desktop-widgets); its entitlements are generated at install. */
+const DESKTOP_WIDGETS_EXTENSION = 'CindyDesktopWidgets.appex';
 export const DESKTOP_ROOT = path.resolve(SCRIPTS_DIR, '..');
 export const PROJECT_ROOT = path.resolve(DESKTOP_ROOT, '../..');
 export const RELEASE_DIR = path.join(DESKTOP_ROOT, 'release');
@@ -848,6 +850,13 @@ export function signMacAppWithIdentity(
     exec(`find "${resourceToolsDir}" -depth -type d -name "*.app" -exec ${signBase} "{}" \\;`);
   }
 
+  // 0c. Agent-Net 原生模块通过 extraResource 放在独立目录，公证前需要单独签名。
+  const agentNetAddon = path.join(appPath, 'Contents', 'Resources', 'agent-net', 'cindy-agent-net.node');
+  if (fs.existsSync(agentNetAddon)) {
+    console.log('    Signing Agent-Net native module...');
+    exec(`${signBase} "${agentNetAddon}"`);
+  }
+
   // 1. 全部 Mach-O(库、chrome_crashpad_handler、ShipIt 等)
   console.log('    Signing all Mach-O binaries...');
   exec(`find "${frameworksDir}" -type f | while IFS= read -r f; do if file "$f" | grep -qE "Mach-O"; then ${signBase} "$f"; fi; done`);
@@ -860,12 +869,23 @@ export function signMacAppWithIdentity(
   console.log('    Signing frameworks...');
   exec(`find "${frameworksDir}" -maxdepth 1 -name "*.framework" -exec ${signBase} "{}" \\;`);
 
-  // 4. Contents/PlugIns/ 下的 app extension(如 macOS 实时活动的 WidgetKit 扩展)。必须在主 app 之前
+  // 4. Contents/PlugIns/ 下的 app extension(macOS 实时活动、桌面小组件的 WidgetKit 扩展)。必须在主 app 之前
   //    单独签,且带 App Sandbox entitlements:扩展没有沙盒无法加载;主 app 用 --deep 统一签会丢掉它。
+  //    桌面小组件的 entitlements 含按 app id 生成的只读数据目录,由 native/desktop-widgets/build.mjs
+  //    安装时写进临时签名,这里原样保留。
   const plugInsDir = path.join(appPath, 'Contents', 'PlugIns');
   if (fs.existsSync(plugInsDir)) {
     console.log('    Signing app extensions in Contents/PlugIns/...');
-    exec(`find "${plugInsDir}" -maxdepth 1 -name "*.appex" -exec ${signBase} --entitlements "${APP_EXTENSION_ENTITLEMENTS_PATH}" "{}" \\;`);
+    for (const name of fs.readdirSync(plugInsDir).filter((entry) => entry.endsWith('.appex'))) {
+      const appex = path.join(plugInsDir, name);
+      const entitlements = name === DESKTOP_WIDGETS_EXTENSION
+        ? ['--preserve-metadata=entitlements']
+        : ['--entitlements', APP_EXTENSION_ENTITLEMENTS_PATH];
+      // The name comes from the bundle (an unsigned build-stage zip on the signer), so no shell.
+      const args = ['--force', '--timestamp', '--options', 'runtime', '--sign', identity.signIdentity, ...entitlements, appex];
+      console.log(`    $ /usr/bin/codesign ${args.join(' ')}`);
+      execFileSync('/usr/bin/codesign', args, { stdio: 'inherit' });
+    }
   }
 
   // 5. 主 app bundle
@@ -1205,6 +1225,78 @@ export function createMacDMG(appPath, dmgPath, volumeName, identity) {
 
   console.log('    Signing DMG...');
   exec(`/usr/bin/codesign --force --timestamp --sign "${identity.signIdentity}" "${dmgPath}"`);
+}
+
+/** build-info.json 的 files[] 条目。 */
+export function fileEntry(role, filePath) {
+  return {
+    role,
+    name: path.basename(filePath),
+    sha256: sha256(filePath),
+    size: fs.statSync(filePath).size,
+  };
+}
+
+/** 用 lipo 确认 .app 主二进制是目标架构。 */
+export function verifyMacAppArch(appPath, arch) {
+  const exePath = path.join(appPath, 'Contents', 'MacOS', path.basename(appPath, '.app'));
+  const archInfo = execSync(`lipo -archs "${exePath}"`, { encoding: 'utf8' }).trim();
+  const want = arch === 'arm64' ? 'arm64' : 'x86_64';
+  if (!archInfo.includes(want)) {
+    throw new Error(`expected ${want} binary but lipo reports "${archInfo}" (${exePath})`);
+  }
+}
+
+/**
+ * Developer ID 签名 + 公证 + DMG + 热更 ZIP。单步打包(package-desktop.mjs)与分机签名
+ * (sign-desktop.mjs)共用:packagedDir 是 forge 产出的 `<appName>-darwin-<arch>` 目录
+ * 或签名机解开的同一份内容。只在 Team ID 已烘焙进包且给了描述文件时才开 WebAuthn。
+ * @returns {Array<{ role: string, name: string, sha256: string, size: number }>}
+ */
+export function signAndPackMacApp({
+  packagedDir,
+  appName,
+  arch,
+  artifactDir,
+  baseName,
+  identity,
+  webAuthnProvisioningProfile,
+}) {
+  const appPath = path.join(packagedDir, `${appName}.app`);
+  if (!fs.existsSync(appPath)) throw new Error(`${appPath} not found`);
+  fs.mkdirSync(RELEASE_DIR, { recursive: true });
+  const helperEntitlementsPath = path.join(RELEASE_DIR, 'build-helper.entitlements');
+  const mainEntitlementsPath = path.join(RELEASE_DIR, 'build-main.entitlements');
+  const bundleId = readMacBundleIdentifier(appPath);
+  const keychainAccessGroup = webAuthnProvisioningProfile
+    ? macWebAuthnKeychainAccessGroup(identity.teamId, bundleId)
+    : undefined;
+  writeMacEntitlements(helperEntitlementsPath);
+  writeMacEntitlements(mainEntitlementsPath, { appleEvents: true, keychainAccessGroup });
+  if (keychainAccessGroup) {
+    embedMacWebAuthnProvisioningProfile(appPath, webAuthnProvisioningProfile, {
+      teamId: identity.teamId,
+      bundleId,
+      keychainAccessGroup,
+    });
+  }
+  console.log('==> Signing (Developer ID)...');
+  signMacAppWithIdentity(appPath, helperEntitlementsPath, mainEntitlementsPath, identity, { keychainAccessGroup, arch });
+  console.log('==> Notarizing...');
+  notarizeMacApp(appPath, identity);
+  verifyMacAppArch(appPath, arch);
+
+  const dmgPath = path.join(artifactDir, `${baseName}-${arch}.dmg`);
+  console.log('==> Creating DMG...');
+  // DMG 卷名 = 安装窗口标题,走 '<appName> Installer'(cn/global 'Cindy Installer' /
+  // dev 'CindyDev Installer');版本号不进卷名,安装包文件名里已有。
+  createMacDMG(appPath, dmgPath, `${appName} Installer`, identity);
+
+  const hotfixZipPath = path.join(artifactDir, `${baseName}-${arch}-hotfix.zip`);
+  console.log('==> Creating hotfix ZIP...');
+  if (fs.existsSync(hotfixZipPath)) fs.unlinkSync(hotfixZipPath);
+  exec(`/usr/bin/ditto -c -k "${packagedDir}" "${hotfixZipPath}"`);
+  return [fileEntry('installer', dmgPath), fileEntry('hotfix', hotfixZipPath)];
 }
 
 // ── Smoke test (启动 packaged app) ──────────────────────────────────────────

@@ -23,7 +23,7 @@ export function persistSessionStreamEventCore(
     broadcastSubagentRunsChanged: typeof broadcastSubagentRunsChanged;
   },
   session: Session,
-  prepared: Pick<PreparedSessionEvent, 'event' | 'eventAgentMeta'>,
+  prepared: Pick<PreparedSessionEvent, 'event' | 'eventAgentMeta'> & Partial<Pick<PreparedSessionEvent, 'groupLaneInputClientId'>>,
 ) {
   const {
     enqueueDurableWrite,
@@ -40,8 +40,14 @@ export function persistSessionStreamEventCore(
   } = deps.persistence;
   const { broadcastSubagentRunsChanged } = deps;
   const { event, eventAgentMeta } = prepared;
+  const progressInput = prepared.groupLaneInputClientId ?? '';
+  const progressEligible = progressInput.startsWith('plugin-task:')
+    && event.turnScope !== 'background' && !event.runtimeRecovery && !eventAgentMeta?.parentUuid
+    && !eventAgentMeta?.botPrivateReply && !eventAgentMeta?.botTaskCoordination;
+  const deferredProgressEngine = event.source === 'claude-code' || session.agentKind === 'acp';
   let persistId: string | undefined;
   let resolvedContent: string | undefined;
+  let persistedOnly = false;
   if (
     event.source === 'codex' &&
     event.turnScope !== 'background' &&
@@ -77,6 +83,18 @@ export function persistSessionStreamEventCore(
         isFinal: td.isFinal === true,
       });
     }
+    const textPhase = (event.data as { phase?: unknown } | null)?.phase;
+    // Only a finished public assistant block can leave the task. The input snapshot
+    // comes from the coordinator before it applies steering or advances the queue.
+    const pluginProgress = progressEligible && td?.isFinal === true
+      && ((event.source === 'codex' && textPhase === 'commentary' && td.isFullText === true)
+        || (event.source === 'claude-code' && eventAgentMeta?.stopReason === 'tool_use')
+        || (event.source === 'pi' && eventAgentMeta?.stopReason === 'toolUse'));
+    const claudeExplicitNonToolStop = event.source === 'claude-code'
+      && typeof eventAgentMeta?.stopReason === 'string'
+      && eventAgentMeta.stopReason !== 'tool_use';
+    const deferredProgressInputId = progressEligible && !pluginProgress && deferredProgressEngine && !claudeExplicitNonToolStop
+      ? progressInput : undefined;
     persistId = onAssistantTextEvent(
       session.id,
       event.data as {
@@ -85,27 +103,52 @@ export function persistSessionStreamEventCore(
         isFullText?: unknown;
         agentMessageId?: unknown;
       },
-      eventAgentMeta,
+      pluginProgress ? { ...eventAgentMeta, pluginProgressInputId: progressInput } : eventAgentMeta,
       event.turnScope,
+      ...(deferredProgressInputId ? [deferredProgressInputId] as const : [] as const),
     );
-    // Pi message_end carries the authoritative whole assistant message. Commit
-    // its calibrated block now: agent_settled may arrive much later (or never),
-    // and a subsequent assistant message must not overwrite this one in memory.
+    // Codex commentary carries a complete item snapshot. Keep Claude's block
+    // confirmations buffered until tool_use so later blocks cannot be written twice.
+    // A late Codex snapshot must not flush a newer streaming answer.
+    if (pluginProgress && event.source === 'codex' && persistId &&
+        deps.persistence.getSessionTextSnapshot(session.id)?.persistId === persistId) {
+      flushAssistantBlock(session.id, eventAgentMeta);
+    }
+    // Pi message_end and ACP segment flushes (AcpUpdateTranslator.flushText,
+    // fired before thinking, tool updates, messageId changes, steering,
+    // background idle, or prompt end) each carry an authoritative whole
+    // assistant segment and reset the translator buffer. Commit the calibrated
+    // block now so a later segment in the same turn cannot reuse and overwrite
+    // it in memory, and background segments (which have no done) are durable.
     // This closes only the text block; turn completion/usage still waits for done.
-    if (event.source === 'pi' && td?.isFinal === true && td.isFullText === true) {
+    if (
+      td?.isFinal === true
+      && td.isFullText === true
+      && (event.source === 'pi' || (session.agentKind === 'acp' && persistId &&
+        deps.persistence.getSessionTextSnapshot(session.id)?.persistId === persistId))
+    ) {
       flushAssistantBlock(session.id, eventAgentMeta);
     }
   } else if (event.type === 'tool_use') {
     // tool_use 边界:先 flush 在飞 assistant(保证 assistant 行先于其 tool_use 入队
     // 落库),再落 tool_use 本身,拿回 persistId 盖进 payload。两者都只入队、不阻塞。
-    if (event.turnScope !== 'background') flushAssistantBlock(session.id, eventAgentMeta);
+    const data = event.data as { toolUseId?: unknown; toolName?: unknown; input?: unknown; acpInputPatch?: unknown };
+    const acpTool = session.agentKind === 'acp';
+    persistedOnly = acpTool && data.acpInputPatch === true;
+    if (!persistedOnly && event.turnScope !== 'background') {
+      if (progressEligible && deferredProgressEngine) {
+        deps.persistence.promotePluginProgress?.(session.id, progressInput);
+      }
+      flushAssistantBlock(session.id, eventAgentMeta);
+    }
     persistId = onToolUseEvent(
       session.id,
-      event.data as { toolUseId?: unknown; toolName?: unknown; input?: unknown },
+      data,
       eventAgentMeta,
       event.turnScope === 'background' ? 'background' : 'turn',
       event.backgroundTurnStartedAt,
       event.turnAttemptToken,
+      acpTool,
     );
   } else if (event.type === 'tool_result') {
     const r = onToolResultEvent(
@@ -140,6 +183,13 @@ export function persistSessionStreamEventCore(
       );
     }
   } else if (event.type === 'thinking') {
+    // ACP flushes an in-turn assistant segment right before starting a new thinking
+    // block for the next reasoning/tool step; promote it immediately so plugins do not
+    // wait through a long thinking block to relay progress.
+    if (session.agentKind === 'acp' && progressEligible &&
+      (event.data as { stage?: unknown } | null)?.stage === 'start') {
+      deps.persistence.promotePluginProgress?.(session.id, progressInput);
+    }
     // thinking final/redacted 落库收口 main;clientId=blockId(renderer 同源),无需
     // persistId 回传。start/delta 不落库。
     onThinkingEvent(
@@ -159,10 +209,7 @@ export function persistSessionStreamEventCore(
     // harness event into Cindy's durable record on the same FIFO as chat
     // messages. No launch/control path or provider payload is modified.
     const source =
-      event.source === 'claude-code' ||
-      event.source === 'codex' ||
-      event.source === 'pi' ||
-      event.source === 'antigravity'
+      event.source === 'claude-code' || event.source === 'codex' || event.source === 'pi'
         ? event.source
         : undefined;
     const observedAt = Date.now();
@@ -195,7 +242,7 @@ export function persistSessionStreamEventCore(
         });
       });
   }
-  return { persistId, resolvedContent };
+  return { persistId, resolvedContent, ...(persistedOnly ? { persistedOnly: true } : {}) };
 }
 
 export type SessionStreamResult = ReturnType<typeof persistSessionStreamEventCore>;

@@ -7,10 +7,13 @@ import { TEAMMATE_AVATAR } from '@cindy/maker-shared/teammate-status';
  * 伙伴与群聊的头像右下角共用实心状态点，待确认也通过预览前缀呈现。见 apps/mobile/docs/mobile-design-guide.md §3 的列表节奏例外。
  */
 import type { ReactElement, ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Pressable, StyleSheet, View } from 'react-native';
 import { Text } from '@/components/AppText';
 import { StatusDot } from '@/components/MobilePrimitives';
 import { fontWeight, lineHeight, radius, spacing, typeScale, useThemedStyles, type ThemeColors } from '@/theme';
+import { useMinuteNow } from '@/utils/useMinuteNow';
+import { formatRemoteSessionSidebarTime } from './sessionList';
 import { SessionRightSpinner } from './SessionRightSpinner';
 
 export const COMPANION_ROW_HEIGHT = 78;
@@ -19,15 +22,17 @@ export const COMPANION_ROW_AVATAR_SIZE = TEAMMATE_AVATAR.row;
 export const COMPANION_ROW_DOT_SIZE = TEAMMATE_AVATAR.dot;
 const LEFT_INSET = spacing.lg;
 
-export type CompanionRowTrailing = { kind: 'time'; text: string } | { kind: 'working' };
+export type CompanionRowTrailing = { kind: 'time'; timestamp?: number } | { kind: 'working' };
 
 export function CompanionListRow({
-  avatar, title, device, trailing, preview, previewTone = 'secondary', previewPrefix, previewPrefixTestID,
+  avatar, title, titleBadge, device, trailing, preview, previewTone = 'secondary', previewPrefix, previewPrefixTestID,
   unread = false, unreadCount, mentioned = false, unreadLabel, disabled = false, last = false, accessibilityLabel, onPress, testID,
 }: {
   /** Content of the 44pt avatar box (the caller draws the shared status dot). */
   avatar: ReactNode;
   title: string;
+  /** Compact inline badge beside the title (e.g. External group mark for enterprise viewers). */
+  titleBadge?: ReactNode;
   /** Computer name, only when two rows share a name. */
   device?: string;
   trailing: CompanionRowTrailing;
@@ -48,18 +53,23 @@ export function CompanionListRow({
   testID?: string;
 }) {
   const styles = useThemedStyles(makeStyles);
-  return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityState={{ disabled }}
+  const { i18n } = useTranslation();
+  const date = trailing.kind === 'time' && trailing.timestamp !== undefined ? new Date(trailing.timestamp) : undefined;
+  const validDate = date && Number.isFinite(date.getTime()) ? date : undefined;
+  const spokenLabel = validDate ? [accessibilityLabel, validDate.toLocaleString(i18n.language)].filter(Boolean).join(', ') : accessibilityLabel;
+  return <Pressable accessibilityRole="button" accessibilityLabel={spokenLabel} accessibilityState={{ disabled }}
     disabled={disabled} onPress={onPress} style={({ pressed }) => [styles.row, pressed && !disabled && styles.pressed]} testID={testID}>
     <View style={styles.avatar}>{avatar}</View>
     <View style={[styles.body, !last && styles.divider]}>
       <View style={styles.titleRow}>
         <Text numberOfLines={1} style={styles.title}>{title}</Text>
+        {titleBadge}
         {device ? <Text numberOfLines={1} style={styles.device}>{`· ${device}`}</Text> : null}
         <View style={styles.spacer} />
         <View style={styles.trailing}>
           {trailing.kind === 'working'
             ? <SessionRightSpinner testID="companion.row.working" />
-            : <Text numberOfLines={1} style={styles.time}>{trailing.text}</Text>}
+            : validDate ? <CompanionTime iso={validDate.toISOString()} /> : null}
         </View>
       </View>
       <View style={styles.previewRow}>
@@ -77,6 +87,14 @@ export function CompanionListRow({
       </View>
     </View>
   </Pressable>;
+}
+
+function CompanionTime({ iso }: { iso: string }) {
+  const styles = useThemedStyles(makeStyles);
+  useMinuteNow();
+  return <Text numberOfLines={1} style={styles.time}>
+    {formatRemoteSessionSidebarTime(iso)}
+  </Text>;
 }
 
 /** Presence dot on the avatar's bottom-right, ringed with the page surface (desktop BotConnectionStatus). */

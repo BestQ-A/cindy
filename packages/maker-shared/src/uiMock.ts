@@ -1,4 +1,5 @@
 import { UI_MOCK_SHOWCASE_PROJECTS, UI_MOCK_SHOWCASE_TASKS } from './uiMockShowcase';
+import { richAnswerText } from './richAnswer';
 import { UI_MOCK_BIDI_TASK } from './uiMockBidi';
 export { UI_MOCK_SHOWCASE_PROJECTS };
 
@@ -48,6 +49,23 @@ function prCardCall(card: keyof typeof UI_MOCK_PR_CARD_IDS, args: Record<string,
   };
 }
 
+/** GitHub 插件 Actions 进度卡的演示卡位(手机 mock 按这些 id 返回卡片内容)。 */
+export const UI_MOCK_ACTIONS_CARD_IDS = {
+  running: `${UI_MOCK_ID_PREFIX}actions-card-running`,
+  settings: `${UI_MOCK_ID_PREFIX}actions-card-settings`,
+  failed: `${UI_MOCK_ID_PREFIX}actions-card-failed`,
+  waiting: `${UI_MOCK_ID_PREFIX}actions-card-waiting`,
+} as const;
+
+function actionsCardCall(card: keyof typeof UI_MOCK_ACTIONS_CARD_IDS, args: Record<string, unknown>): UiMockMessage {
+  return {
+    role: 'tool',
+    name: 'mcp__cindy__ghost_call',
+    input: { ghost_id: 'cindy-github', namespace: null, tool: 'actions_card', args },
+    result: JSON.stringify({ ok: true, xdt_card_id: UI_MOCK_ACTIONS_CARD_IDS[card], xdt_card_turn_end: true }),
+  };
+}
+
 export interface UiMockProject {
   /** Directory name; Desktop creates it under the sandbox, Mobile shows it as a remote path. */
   name: string;
@@ -56,10 +74,10 @@ export interface UiMockProject {
 }
 
 export type UiMockMessage =
-  | { role: 'user'; text: string }
+  | { role: 'user'; text: string; content?: unknown; agentMeta?: Record<string, unknown> }
   | { role: 'assistant'; text: string }
   | { role: 'thinking'; text: string }
-  | { role: 'error'; text: string }
+  | { role: 'error'; text: string; reason?: string; silentStopFailureCause?: string }
   | { role: 'tool'; name: string; input: Record<string, unknown>; result: string }
   /** New task "Let a plugin choose": the one-line note under the first message. */
   | { role: 'plugin-route'; note: Record<string, unknown> };
@@ -124,6 +142,20 @@ const RICH_ANSWER = [
   '> 只改样式，不影响登录流程。',
 ].join('\n');
 
+// Android real-message regression: a user bubble must retain its intrinsic
+// width, and native/HTML selection must agree on spaces and line breaks.
+const TABLE_SELECTION_ANSWER = [
+  '表前开始：中文  spaces **粗体**  `inline  code`  [链接](https://example.test)。',
+  '同段第二行 two  spaces。',
+  '',
+  '| 名称 | 内容 | 结果 |',
+  '| --- | --- | --- |',
+  '| 项目甲 | 中文  双空格 | 正常 |',
+  '| 项目乙 | | 第二行 |',
+  '',
+  '表后结束：复制完整。',
+].join('\n');
+
 /**
  * Task ids starting with `visual-` keep Mobile's runtime state overlays
  * (running, waiting for permission, queued) working; Desktop shows them as
@@ -132,6 +164,109 @@ const RICH_ANSWER = [
 export const UI_MOCK_TASKS: readonly UiMockTask[] = [
   ...UI_MOCK_SHOWCASE_TASKS,
   UI_MOCK_BIDI_TASK,
+  {
+    id: 'ui-mock-my-questions',
+    title: '登录页白屏排查 · 我的提问',
+    project: 'cindy-demo',
+    agentKind: 'codex', model: 'gpt-6-astra', effort: 'medium',
+    status: 'active', source: 'desktop', minutesAgo: 0,
+    pinned: true,
+    messages: [
+      ...[
+        '能复现登录页的白屏吗？',
+        '先核对浏览器控制台和网络请求。',
+        '记录一下用户第一次发现问题的时间。',
+        '旧版本也会发生吗？',
+        '把错误堆栈和相关文件整理成列表。',
+        '检查冷启动和从后台恢复的差异。',
+        '把重现频率分机型记录一下。',
+        '这一轮只做排查，不要改代码。',
+      ].flatMap((text): UiMockMessage[] => [
+        { role: 'user', text },
+        { role: 'assistant', text: '已按要求记录，保留完整的复现步骤与排查结果。' },
+      ]),
+      ...[
+        '当网络很慢时，页面会不会先白一下？',
+        '先别改代码，把复现步骤和可疑的提交整理成清单发我，我下午和前端同学对一下。请分别列出 Android 和 iOS 的情况，以及窄屏和横屏的验证结果。',
+        '第二个提交是谁的？',
+        '检查登录成功后的跳转。',
+        '不要调整没有问题的布局。',
+        '再确认一次深色模式。',
+        '把回归范围缩到最小。',
+      ].flatMap((text): UiMockMessage[] => [
+        { role: 'user', text },
+        { role: 'assistant', text: '已核对。登录流程仍然保持一致，下一步继续确认异常处理。' },
+      ]),
+      { role: 'user', text: 'Worker 回报：已完成桌面侧回归，不应列入我的提问。',
+        content: { orcaSource: 'worker', content: '已完成桌面侧回归，不应列入我的提问。' },
+        agentMeta: { origin: { kind: 'orca', senderLabel: 'developer' } } },
+      { role: 'assistant', text: '收到 Worker 的回报。' },
+      { role: 'user', text: '', content: { text: '', images: [], files: [{ name: '登录页排查记录.md', path: '/Users/demo/Projects/cindy-demo/登录页排查记录.md' }] } },
+      { role: 'assistant', text: '这份附件记录了登录页面的复现步骤。' },
+      { role: 'user', text: '检查截图中的按钮和输入框是否对齐。' },
+      { role: 'assistant', text: '输入框在小屏设备上需要再检查一次。' },
+      { role: 'user', text: '', content: { text: '', files: [], images: [{ originalName: '白屏截图.png', url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+tm4YAAAAASUVORK5CYII=', mimeType: 'image/png' }] } },
+      { role: 'assistant', text: '收到截图。' },
+      { role: 'user', text: '定时检查登录页稳定性。', agentMeta: { origin: { kind: 'scheduler', scheduleId: 'mock-login-check', scheduleName: '登录页巡检' } } },
+      { role: 'assistant', text: '巡检已完成。' },
+      { role: 'user', text: '插件来信：这条不是本人提问。',
+        agentMeta: { sourcePlugin: { pluginId: 'demo-review', name: 'Demo Review' } } },
+      { role: 'assistant', text: '已收到插件结果。' },
+      ...[
+        '那就让它开个 PR，描述里写清楚复现步骤和验证结果。',
+        '评审说防抖时间太长会让动画卡一下，你怎么看？',
+        '按 50ms 改吧。',
+        'Android 那边有没有类似问题？顺便检查 WebView 的启动顺序。',
+        '最后把所有改动和未验证的地方汇总一下。',
+      ].flatMap((text): UiMockMessage[] => [
+        { role: 'user', text },
+        { role: 'assistant', text: '收到。已经整理好复现条件与验证结果，保留原有功能。' },
+      ]),
+    ],
+  },
+  {
+    id: 'ui-mock-questions-mixed', title: '另一个混合提问任务', project: 'cindy-demo',
+    agentKind: 'codex', model: 'gpt-6-astra', effort: 'medium', status: 'active', source: 'desktop', minutesAgo: 1,
+    messages: [
+      { role: 'user', text: '检查首页布局。' },
+      { role: 'assistant', text: '已检查。' },
+      { role: 'user', text: '插件报告首页加载正常。', agentMeta: { sourcePlugin: { pluginId: 'demo-review', name: 'Demo Review' } } },
+      { role: 'assistant', text: '收到。' },
+      { role: 'user', text: '汇总一下。' },
+      { role: 'assistant', text: '已汇总。' },
+    ],
+  },
+  {
+    id: 'ui-mock-questions-own', title: '只有本人提问的任务', project: 'cindy-demo',
+    agentKind: 'codex', model: 'gpt-6-astra', effort: 'medium', status: 'active', source: 'desktop', minutesAgo: 2,
+    messages: [
+      { role: 'user', text: '看一下登录页。' },
+      { role: 'assistant', text: '已检查。' },
+      { role: 'user', text: '把结果整理成清单。' },
+      { role: 'assistant', text: '已整理。' },
+    ],
+  },
+  {
+    id: 'ui-mock-silent-stop',
+    title: '空响应续跑暂停',
+    project: 'cindy-demo',
+    agentKind: 'codex', model: 'gpt-6-astra', effort: 'xhigh',
+    status: 'active', source: 'desktop', minutesAgo: 0,
+    messages: [
+      { role: 'user', text: '检查空响应后的暂停提示及诊断详情。' },
+      { role: 'assistant', text: '上一轮已正常完成，以下为不同停止原因的模拟记录。' },
+      ...[
+        ['budget', '本次自动续跑次数已用完。'],
+        ['rate-limit', '距上次自动续跑时间过短，已触发频率保护。'],
+        ['session-breaker', '本任务累计自动续跑次数已达上限。'],
+        ['dispatch-error', '派发自动续跑请求时发生错误。'],
+        ['dispatch-not-accepted', '自动续跑请求未派发。'],
+      ].map(([cause, detail]): UiMockMessage => ({
+        role: 'error', reason: 'silent-stop-exhausted', silentStopFailureCause: cause,
+        text: `检测到空响应，自动续跑已暂停。${detail}\nsilentStopFailureCause=${cause}`,
+      })),
+    ],
+  },
   {
     id: 'ui-mock-auto-review-model-unavailable',
     title: '自动审批模型不可用',
@@ -182,6 +317,17 @@ export const UI_MOCK_TASKS: readonly UiMockTask[] = [
     messages: [
       { role: 'user', text: '手机上反馈问题时，确认卡提示只能回电脑处理。' },
       { role: 'assistant', text: '已整理好反馈，请检查标题、正文和公开署名，确认后提交。' },
+    ],
+  },
+  {
+    id: 'visual-input-handoff',
+    title: 'Set up the Mac mail app',
+    project: 'cindy-demo',
+    agentKind: 'cc', model: 'claude-sonnet-5', effort: 'medium',
+    status: 'active', source: 'desktop', minutesAgo: 1,
+    messages: [
+      { role: 'user', text: 'Finish setting up the mail app on my Mac.' },
+      { role: 'assistant', text: 'The app is asking for your account. Please type it on your phone.' },
     ],
   },
   {
@@ -272,6 +418,23 @@ $$e\in\mathcal{E},\quad x^{12}+y_i$$` },
     ],
   },
   {
+    id: `${UI_MOCK_ID_PREFIX}table-selection`,
+    title: '表格连续选择验收',
+    project: 'cindy-demo',
+    agentKind: 'cc',
+    model: 'claude-opus-5',
+    effort: 'high',
+    status: 'active',
+    source: 'desktop',
+    minutesAgo: 26,
+    messages: [
+      { role: 'user', text: '短消息' },
+      { role: 'assistant', text: '请提供表格。' },
+      { role: 'user', text: TABLE_SELECTION_ANSWER },
+      { role: 'assistant', text: TABLE_SELECTION_ANSWER },
+    ],
+  },
+  {
     id: `${UI_MOCK_ID_PREFIX}rich-answer`,
     title: '登录页窄窗口错位排查',
     project: 'cindy-demo',
@@ -329,6 +492,31 @@ $$e\in\mathcal{E},\quad x^{12}+y_i$$` },
       { role: 'user', text: '合并了吗？' },
       prCardCall('merged', { card_id: UI_MOCK_PR_CARD_IDS.ask, pr: 'https://github.com/cindy-demo/web/pull/42' }),
       { role: 'assistant', text: '#42 已合并，跟进已结束。' },
+    ],
+  },
+  {
+    id: `${UI_MOCK_ID_PREFIX}actions-card`,
+    title: 'Actions 进度卡各状态',
+    project: 'cindy-demo',
+    agentKind: 'cc',
+    model: 'claude-sonnet-5',
+    effort: 'medium',
+    status: 'active',
+    source: 'desktop',
+    minutesAgo: 50,
+    messages: [
+      { role: 'user', text: '把 Release 跑起来，看下进度。' },
+      actionsCardCall('running', { repo: 'cindy-demo/web', run_id: 6201 }),
+      { role: 'assistant', text: 'Lint 已通过，Unit tests 正在跑测试，Publish 排队中。' },
+      { role: 'user', text: '通知只要最终结果。' },
+      actionsCardCall('settings', { card_id: UI_MOCK_ACTIONS_CARD_IDS.running }),
+      { role: 'assistant', text: '在卡片设置里把「通知时机」切到「仅最终结果」即可。' },
+      { role: 'user', text: '验证那次怎么样了？' },
+      actionsCardCall('failed', { repo: 'cindy-demo/web', run_id: 6202 }),
+      { role: 'assistant', text: 'Verify 失败在 Run tests，点「查看失败日志」直接打开那个作业。' },
+      { role: 'user', text: '部署那步呢？' },
+      actionsCardCall('waiting', { repo: 'cindy-demo/web', run_id: 6203 }),
+      { role: 'assistant', text: '部署在等 production 环境审批，批准后会继续。' },
     ],
   },
   {
@@ -562,7 +750,7 @@ function taskMessageRows(task: UiMockTask, endsAt: number): UiMockMessageRow[] {
   task.messages.forEach((message, index) => {
     switch (message.role) {
       case 'user':
-        push('user', { text: message.text, images: [], files: [] });
+        push('user', message.content ?? { text: message.text, images: [], files: [] }, null, message.agentMeta);
         break;
       case 'assistant':
         push('assistant', message.text);
@@ -574,7 +762,11 @@ function taskMessageRows(task: UiMockTask, endsAt: number): UiMockMessageRow[] {
         push('thinking', { kind: 'thinking', text: message.text, durationMs: 1_500, isRedacted: false });
         break;
       case 'error':
-        push('error', { message: message.text });
+        push('error', {
+          message: message.text,
+          ...(message.reason ? { reason: message.reason } : {}),
+          ...(message.silentStopFailureCause ? { silentStopFailureCause: message.silentStopFailureCause } : {}),
+        });
         break;
       case 'tool': {
         const toolUseId = `${UI_MOCK_ID_PREFIX}${task.id}-tool-${index + 1}`;
@@ -590,5 +782,6 @@ function taskMessageRows(task: UiMockTask, endsAt: number): UiMockMessageRow[] {
 function previewOf(task: UiMockTask): string {
   const last = [...task.messages].reverse().find((message) => message.role === 'assistant' || message.role === 'user');
   const text = last && 'text' in last ? last.text : task.title;
-  return text.replace(/[#>*`|\-]/g, '').replace(/\s+/g, ' ').trim().slice(0, 140);
+  const readable = last?.role === 'assistant' ? richAnswerText(text) : text;
+  return readable.replace(/[#>*`|\-]/g, '').replace(/\s+/g, ' ').trim().slice(0, 140);
 }

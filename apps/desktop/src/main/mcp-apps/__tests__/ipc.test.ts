@@ -23,6 +23,8 @@ const state = vi.hoisted(() => ({
     clearedAt: null as number | null,
     permissionMode: 'default',
     planModeEnabled: false,
+    agentDeviceId: null as string | null,
+    remoteHostId: null as string | null,
   },
   row: null as Record<string, unknown> | null,
   updateResult: [] as Record<string, unknown>[],
@@ -32,8 +34,12 @@ const state = vi.hoisted(() => ({
   broadcast: vi.fn(),
   create: vi.fn(),
   trusted: vi.fn(),
+  redeem: vi.fn(),
+  handleDrop: undefined as undefined | ((event: unknown, payload: unknown) => Promise<void>),
   invoke: vi.fn(),
   open: vi.fn(),
+  openResource: vi.fn(),
+  allowCindyLinks: vi.fn(),
   dispatch: vi.fn(),
   action: vi.fn(),
   plugin: undefined as { host: GhostHostUi; config: AppServerConfig } | undefined,
@@ -44,10 +50,13 @@ const state = vi.hoisted(() => ({
 }));
 vi.mock('electron', () => ({
   app: { getPath: () => state.userData },
+  webContents: { fromId: vi.fn() },
+  BrowserWindow: { fromWebContents: vi.fn() },
   ipcMain: {
     removeHandler: vi.fn(),
     handle: (_name: string, handler: typeof state.handle) => {
-      state.handle = handler;
+      if (_name === 'maker:redeem-composer-attachment-drag') state.handleDrop = handler as typeof state.handleDrop;
+      else state.handle = handler;
     },
   },
   shell: { openExternal: vi.fn() },
@@ -60,8 +69,14 @@ vi.mock('@cindy/mcps', () => ({
 }));
 vi.mock('../host.js', () => ({
   appServerRevision: (config: unknown) => JSON.stringify(config),
+  validateComposerAttachment: (_bytes: Uint8Array, mimeType: string) =>
+    ({ category: mimeType.startsWith('image/') ? 'image' : mimeType === 'application/pdf' ? 'pdf' : 'text', mimeType }),
   McpAppsHost: class {
+    redeemComposerAttachmentDrag = state.redeem;
     open = state.open;
+    openResource = state.openResource;
+    serverRevision = () => 'rev';
+    allowCindyLinks = state.allowCindyLinks;
     dispatch = state.dispatch;
     callPluginAction = state.action;
     constructor(deps: McpAppsHostDeps) {
@@ -69,7 +84,8 @@ vi.mock('../host.js', () => ({
     }
   },
 }));
-vi.mock('../../mcp-integrations/plugin-app-registry.js', () => ({ readPluginHostUi: () => state.plugin }));
+vi.mock('../../cindy-media/chatAttachments.js', () => ({ ingestChatImageBuffer: async () => ({ url: 'cindy-media://blobs/preview' }) }));
+vi.mock('../../mcp-integrations/plugin-app-registry.js', () => ({ readPluginHostUi: () => state.plugin, runPluginSurfaceTool: vi.fn() }));
 vi.mock('../runtime.js', () => ({ setMcpAppsHost: vi.fn(), readAppServer: vi.fn(), replacePluginAppServers: vi.fn() }));
 vi.mock('../../secrets/providerSecretStore.js', () => ({ getMcpAppRevisionKey: state.revisionKey }));
 vi.mock('../sandboxProtocol.js', () => ({
@@ -106,6 +122,7 @@ import { sessions } from '../../localDb/schema.js';
 import { readAppServer } from '../runtime.js';
 import { pagePermissionGrants, pagePermissionSessionChanged } from '../pagePermissions.js';
 import { registerMcpAppsIpc } from '../ipc.js';
+import { nativePluginUi } from '../nativeRuntime.js';
 import { mountRemoteAppDocument } from '../sandboxProtocol.js';
 const { McpAppsHost: NativeHost } = await vi.importActual<typeof import('../host.js')>('../host.js');
 const record = {
@@ -127,7 +144,7 @@ beforeEach(() => {
   state.predicates = [];
   state.duringUpdate = () => {};
   state.beforePublish = () => {};
-  state.session = { id: 'task', status: 'active', clearedAt: null, permissionMode: 'default', planModeEnabled: false };
+  state.session = { id: 'task', status: 'active', clearedAt: null, permissionMode: 'default', planModeEnabled: false, agentDeviceId: null, remoteHostId: null };
   state.row = {
     id: 'row',
     sessionId: 'task',
@@ -140,6 +157,7 @@ beforeEach(() => {
   };
   state.updateResult = [state.row];
   state.owner = {
+    userId: 'owner-a',
     client: {
       drizzle: {
         select: () => ({
@@ -179,6 +197,171 @@ beforeEach(() => {
   registerMcpAppsIpc(async () => {}, request);
 });
 describe('MCP App persistence and IPC wiring', () => {
+  // Unit: dynamic labels never carry new authority. Main accepts only IDs in
+  // this caller's currently published collection and retains the declared tool.
+  it('dispatches only visible enabled items from a declared dynamic action', async () => {
+    state.plugin = { host: { contributions: [{ id: 'actions', title: 'Actions', position: 'composer.header',
+      dynamicItems: true, visible: true, tool: 'apply', arguments: { scope: 'fixed' } }] },
+      config: { id: 'plugin', url: 'in-process://plugin', transport: 'in-process', plugin: { assertCurrent() {} } as AppServerConfig['plugin'] } };
+    const snapshot = vi.spyOn(nativePluginUi, 'snapshot');
+    const event = { sender: { id: 1, isDestroyed: () => false } };
+    const input = { op: 'plugin-action', instanceId: 'local__demo', id: 'actions', value: 'two' };
+    try {
+      for (const current of [undefined, { visible: true, items: [] },
+        { visible: true, items: [{ id: 'two', title: 'Two', visible: false }] },
+        { visible: true, items: [{ id: 'two', title: 'Two', disabled: true }] }]) {
+        snapshot.mockReturnValue(current);
+        await expect(state.handle!(event, 'task', input)).rejects.toThrow('MCP_APP_INVALID_REQUEST');
+      }
+      expect(state.action).not.toHaveBeenCalled();
+      snapshot.mockReturnValue({ items: [{ id: 'two', title: 'Two' }] });
+      await expect(state.handle!(event, null, input)).rejects.toThrow('MCP_APP_SESSION_UNAVAILABLE');
+      await expect(state.handle!(event, null, { ...input, value: undefined })).rejects.toThrow('MCP_APP_SESSION_UNAVAILABLE');
+      await expect(state.handle!(event, 'task', { ...input, value: undefined })).rejects.toThrow('MCP_APP_INVALID_REQUEST');
+      expect(state.action).not.toHaveBeenCalled();
+      await state.handle!(event, 'task', input);
+      expect(snapshot).toHaveBeenLastCalledWith('renderer:1', { instanceId: 'local__demo', id: 'actions', sessionId: 'task' });
+      expect(state.action.mock.calls[0][3]).toBe('apply');
+      expect(state.action.mock.calls[0][4]).toEqual({ scope: 'fixed', value: 'two' });
+      snapshot.mockReturnValue({ visible: false, items: [{ id: 'two', title: 'Two' }] });
+      await expect(state.action.mock.calls[0][2].assertCurrent()).rejects.toThrow('MCP_APP_INVALID_REQUEST');
+    } finally { snapshot.mockRestore(); }
+  });
+
+  // Unit at the Main IPC boundary: a local session whose Agent executes remotely
+  // still owns its local draft editor, while SSH remoteHostId sessions remain blocked.
+  // Minimal failing inputs: agentDeviceId set (must allow) vs remoteHostId set (must reject).
+  it('allows dynamic and inline composer actions on remote-agent local sessions while rejecting SSH sessions', async () => {
+    const { webContents, BrowserWindow } = await import('electron');
+    const mainWindow = { isDestroyed: () => false, webContents: { id: 1 } };
+    vi.mocked(webContents.fromId).mockReturnValue({ isDestroyed: () => false, id: 1 } as never);
+    vi.mocked(BrowserWindow.fromWebContents).mockReturnValue(mainWindow as never);
+    state.plugin = {
+      host: {
+        views: [{ id: 'polish', title: 'Polish', resourceUri: 'ui://polish', scope: 'task' }],
+        contributions: [
+          { id: 'actions', title: 'Actions', position: 'composer.header', dynamicItems: true, visible: true, tool: 'apply' },
+          { id: 'polish', title: 'Polish', position: 'composer.toolbar', view: 'polish', composerAction: 'inline', visible: true },
+        ],
+        capabilities: ['draft'],
+      },
+      config: { id: 'plugin', url: 'in-process://plugin', transport: 'in-process', plugin: { assertCurrent() {} } as AppServerConfig['plugin'] },
+    };
+    state.openResource.mockResolvedValue({ viewId: 'v-inline', resourceUri: 'ui://polish', prefersBorder: false });
+    const snapshot = vi.spyOn(nativePluginUi, 'snapshot').mockReturnValue({ visible: true, items: [{ id: 'two', title: 'Two' }] });
+    const event = { sender: { id: 1, isDestroyed: () => false } };
+    const dynamicInput = { op: 'plugin-action', instanceId: 'local__demo', id: 'actions', value: 'two' };
+    const inlineInput = {
+      op: 'open-resource',
+      openId: 'open-1',
+      source: {
+        instanceId: 'local__demo',
+        viewId: 'polish',
+        composerAction: { id: '00000000-0000-4000-8000-000000000001', contributionId: 'polish' },
+      },
+    };
+    try {
+      state.session.agentDeviceId = 'remote-agent-computer';
+      await state.handle!(event, 'task', dynamicInput);
+      expect(state.action).toHaveBeenCalledTimes(1);
+      await expect(state.action.mock.calls[0][2].assertCurrent()).resolves.toBeUndefined();
+
+      await state.handle!(event, 'task', inlineInput);
+      expect(state.openResource).toHaveBeenCalledTimes(1);
+      const binding = state.openResource.mock.calls[0][2] as { assertOperation: () => Promise<void> };
+      state.session.agentDeviceId = 'another-remote-agent';
+      await expect(binding.assertOperation()).resolves.toBeUndefined();
+
+      state.session.remoteHostId = 'ssh-host';
+      await expect(state.handle!(event, 'task', dynamicInput)).rejects.toThrow('MCP_APP_SESSION_UNAVAILABLE');
+      await expect(state.handle!(event, 'task', inlineInput)).rejects.toThrow('MCP_APP_OWNER_ONLY');
+      await expect(binding.assertOperation()).rejects.toThrow('MCP_APP_SESSION_UNAVAILABLE');
+    } finally { snapshot.mockRestore(); }
+  });
+
+  // Unit: the AppBridge tests bypass Electron. A subframe calling the drop IPC
+  // must fail before any ticket lookup, and only Electron supplies the window ID.
+  it('binds drag redemption to the trusted top-level IPC sender', async () => {
+    const payload = { sessionId: 'task', ticket: 'ab'.repeat(24), caller: 'renderer:9' };
+    const event = { sender: { id: 7 } };
+    state.trusted.mockImplementationOnce(() => { throw new Error('untrusted frame'); });
+    await expect(state.handleDrop!(event, payload)).rejects.toThrow('untrusted frame');
+    expect(state.redeem).not.toHaveBeenCalled();
+    await state.handleDrop!(event, payload);
+    expect(state.redeem).toHaveBeenCalledWith('renderer:7', 'task', payload.ticket);
+  });
+
+  // Unit at the Main IPC boundary. Only Main can map a renderer to its window.
+  // A card in the detached sidebar was offered the composer and staged files into
+  // a renderer without ChatInput. Minimal failing input: a sidebar window caller.
+  it('offers the composer only to renderers in a task composer window', async () => {
+    const { webContents, BrowserWindow } = await import('electron');
+    const main = { isDestroyed: () => false };
+    const sidebar = { isDestroyed: () => false };
+    vi.mocked(webContents.fromId).mockImplementation(id => ({ isDestroyed: () => false, id }) as never);
+    vi.mocked(BrowserWindow.fromWebContents).mockImplementation(contents =>
+      ((contents as unknown as { id: number }).id === 1 ? main : sidebar) as never);
+    registerMcpAppsIpc(async () => {}, vi.fn(), undefined, undefined, window => window === (main as never));
+    expect(state.deps!.composerCaller!('renderer:1')).toBe(true);
+    expect(state.deps!.composerCaller!('renderer:2')).toBe(false);
+    expect(state.deps!.composerCaller!('device:phone')).toBe(false);
+  });
+
+  // Tier: unit at the production Main IPC boundary. A local MCP App resource
+  // must be staged and delivered back to the renderer, using the same owner
+  // identity as the active DB snapshot. The previous code read a nonexistent
+  // `dataOwnerId` field and rejected every request with MCP_APP_OWNER_ONLY.
+  it('stages a local composer attachment with the DB snapshot user id', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-composer-ipc-'));
+    state.userData = root;
+    const send = vi.fn();
+    const target = { isDestroyed: () => false, send };
+    const { webContents } = await import('electron');
+    vi.mocked(webContents.fromId).mockReturnValue(target as never);
+    try {
+      await state.deps!.sendComposerAttachment!({
+        caller: 'renderer:1', sessionId: 'task', viewId: 'view', resourceKey: 'card-resource', name: 'sample.txt',
+        mimeType: 'text/plain', size: 3, bytes: new Uint8Array([97, 98, 99]),
+        assertCurrent: async () => {},
+      });
+      expect(send).toHaveBeenCalledWith('maker:mcp-apps:composer-attachment', expect.objectContaining({
+        sessionId: 'task', viewId: 'view',
+        attachment: expect.objectContaining({ name: 'sample.txt', size: 3, mimeType: 'text/plain' }),
+      }));
+      const stagedPath = send.mock.calls[0]![1].attachment.path as string;
+      expect(await fs.readFile(stagedPath)).toEqual(Buffer.from('abc'));
+    } finally {
+      state.userData = '';
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  // Unit at the Main IPC boundary. Sending treats `.gif` as a file, so the
+  // extension must follow the validated bytes, not the page-supplied name.
+  // Minimal failing inputs: a GIF without `.gif`, a PNG named `.gif`.
+  it.each([
+    { name: 'animation', mimeType: 'image/gif', ext: '.gif' },
+    { name: 'photo.gif', mimeType: 'image/png', ext: '.png' },
+    { name: 'scan', mimeType: 'image/jpeg', ext: '.jpg' },
+    { name: 'report.txt', mimeType: 'application/pdf', ext: '.pdf' },
+  ])('derives the staged extension from validated content: $name as $mimeType', async ({ name, mimeType, ext }) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-composer-ext-'));
+    state.userData = root;
+    const send = vi.fn();
+    const { webContents } = await import('electron');
+    vi.mocked(webContents.fromId).mockReturnValue({ isDestroyed: () => false, send } as never);
+    try {
+      await state.deps!.sendComposerAttachment!({
+        caller: 'renderer:1', sessionId: 'task', viewId: 'view', resourceKey: `ext-${name}`, name,
+        mimeType, size: 3, bytes: new Uint8Array([1, 2, 3]), assertCurrent: async () => {},
+      });
+      expect(send.mock.calls[0]![1].attachment).toEqual(expect.objectContaining({ name, ext }));
+    } finally {
+      state.userData = '';
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   // Security regression #10649, unit: a trusted renderer's path is not proof
   // that the user supplied its bytes. Reject it before any provider dispatch.
   it.each([false, true])('rejects a renderer-supplied absolute attachment path before dispatch (with bytes: %s)', async withBytes => {
@@ -411,7 +594,7 @@ describe('MCP App persistence and IPC wiring', () => {
     state.updateResult = [state.row!];
     await state.deps!.writeCard('task', 'card', full);
     expect(state.broadcast.mock.calls[0]![1].content).toEqual({
-      mcpAppHistory: { version: 1, title: 'form', text: 'Saved result' },
+      mcpAppHistory: { version: 1, customMcp: true, title: 'form', text: 'Saved result' },
     });
     expect(await state.deps!.readCard('task', 'card')).toEqual(full);
     expect(JSON.parse(state.row!.content as string)).toEqual({ mcpApp: full });
@@ -451,15 +634,20 @@ describe('MCP App persistence and IPC wiring', () => {
     await state.deps!.authorizeTool('task', record.tool, {}, new AbortController().signal);
     expect(request).not.toHaveBeenCalled();
   });
-  it('checks a real local sender, refuses shared-task guests, and returns only public errors', async () => {
+  it('checks a real local sender and keeps ordinary cards owner-only for shared-task guests', async () => {
     await expect(
       state.handle!({ sender: { id: 1 } }, 'task', { op: 'unknown', secret: 'must-not-return' }),
     ).rejects.toThrow('[PRECONDITION_FAILED] MCP_APP_INVALID_REQUEST');
     expect(state.trusted).toHaveBeenCalledOnce();
-    state.remote = { controllerDeviceId: 'guest', sharedTask: {} };
+    state.remote = { controllerDeviceId: 'guest', sharedTask: {
+      author: { sessionId: 'task' },
+      isCurrent: () => true,
+      authorize: (operation: string) => operation === 'history.read',
+    } };
     await expect(state.handle!({}, 'task', { op: 'open', clientId: 'card' })).rejects.toThrow(
-      'MCP_APP_OWNER_ONLY',
+      '[PERMISSION_DENIED] SharedTask task access denied',
     );
+    expect(state.open).not.toHaveBeenCalled();
   });
   it('routes remote cards through the dedicated Main control boundary and forbids remote relay pivots', async () => {
     const event = { sender: { id: 1 } };
@@ -503,8 +691,10 @@ describe('MCP App persistence and IPC wiring', () => {
     state.open.mockResolvedValue(document);
     expect(await state.handle!({}, 'task', { op: 'open', clientId: 'card' })).toEqual(document);
     expect(state.open).toHaveBeenLastCalledWith('device:phone', 'task', 'card', {}, undefined, undefined);
-    expect(await state.handle!({}, 'task', { op: 'open', clientId: 'card', sdkCacheHashes })).toEqual(document);
+    expect(await state.handle!({}, 'task', { op: 'open', clientId: 'card', sdkCacheHashes,
+      context: { 'cindy/open-link': true } })).toEqual(document);
     expect(state.open).toHaveBeenLastCalledWith('device:phone', 'task', 'card', {}, undefined, expect.any(Function));
+    expect(state.allowCindyLinks).toHaveBeenLastCalledWith('device:phone', 'task', 'remote-view', expect.any(Function));
     await state.handle!({}, 'task', { op: 'message', viewId: 'remote-view', message });
     expect(state.dispatch).toHaveBeenCalledWith('device:phone', 'task', 'remote-view', message);
   });
@@ -524,6 +714,19 @@ it.each(['allow', 'block', 'ask'] as const)('routes page approval through Auto (
     { name: record.tool.name, description: undefined, inputSchema: record.tool.inputSchema });
   expect(request).toHaveBeenCalledTimes(verdict === 'ask' ? 1 : 0);
   if (verdict === 'ask') expect(request).toHaveBeenCalledWith('task', expect.objectContaining({ metadata: expect.objectContaining({ mcpApp: { clientId: 'card', serverId: 'custom', title: 'Planner', scope: 'once' } }) }), expect.any(AbortSignal));
+});
+
+// #8706 unit: this page-specific approval path builds its own metadata.
+it('retains a safe quota cause while requiring page confirmation', async () => {
+  state.session.permissionMode = 'auto';
+  const review = vi.fn(async () => ({ verdict: 'ask' as const, unavailable: true,
+    unavailableReason: 'quota_exhausted' as const, reason: 'Safe host guidance' }));
+  registerMcpAppsIpc(async () => {}, request, review);
+  await state.deps!.authorizeTool('task', record.tool, {}, new AbortController().signal,
+    { clientId: 'card', serverId: 'custom', title: 'Planner' });
+  expect(request).toHaveBeenCalledExactlyOnceWith('task', expect.objectContaining({
+    metadata: expect.objectContaining({ autoReviewUnavailable: true, autoReviewUnavailableReason: 'quota_exhausted' }),
+  }), expect.any(AbortSignal));
 });
 
 // unit: page-only task grants were absent. Minimum input is two page calls with one

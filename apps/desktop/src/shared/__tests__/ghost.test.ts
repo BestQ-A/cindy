@@ -1,5 +1,37 @@
 import { describe, expect, it } from 'vitest';
-import { validateGhostManifest as validateProtocolManifest, type GhostHostUi } from '@cindy/plugin-protocol';
+import {
+  GHOST_CONNECTION_SOURCES as PROTOCOL_CONNECTION_SOURCES,
+  GHOST_RUNTIME_DEFAULT_ON_HOOKS as PROTOCOL_RUNTIME_DEFAULT_ON_HOOKS,
+  GHOST_SECRET_SOURCES as PROTOCOL_SECRET_SOURCES,
+  GHOST_SUBSCRIBE_TOPICS as PROTOCOL_SUBSCRIBE_TOPICS,
+  validateGhostManifest as validateProtocolManifest,
+  validateStoredGhostManifest as validateStoredProtocolManifest,
+  type GhostHostUi,
+} from '@cindy/plugin-protocol';
+import { createGhostPageBridge } from '../ghostPageBridge';
+
+// 测试价值：validateGhostManifest 的主视图图标提示须在安装解析后保留，
+// 依据 plugin-security-and-authoring §6 的双解析器契约；既有 icon 用例未覆盖 preferredIcon。
+// 最小输入：mainView.preferredIcon='future-icon'；非字符串应忽略而保留兼容 icon。
+// tier=unit，纯内存解析，无新增资源。单文件实测耗时 1.01s。
+it.each([2, 3])('preserves preferred navigation icons and ignores malformed hints in schema v%s', schemaVersion => {
+  const base = {
+    schemaVersion, minCindyVersion: '0.1.61', id: 'icon-hint', name: 'Icon hint',
+    version: '1.0.0', entry: 'index.js',
+    ...(schemaVersion === 2 ? { slots: ['main-view'] } : {}),
+  };
+  for (const preferredIcon of ['podcast', 'future-icon', undefined, 42, null, {}]) {
+    const mainView = { html: 'view.html', icon: 'globe', preferredIcon };
+    const result = validateGhostManifest({ ...base, mainView });
+    expect(result).toMatchObject({ ok: true, manifest: { mainView: { html: 'view.html', icon: 'globe' } } });
+    if (!result.ok) throw new Error(result.reason);
+    if (typeof preferredIcon === 'string') {
+      expect(result.manifest.mainView?.preferredIcon).toBe(preferredIcon);
+    } else {
+      expect(result.manifest.mainView).not.toHaveProperty('preferredIcon');
+    }
+  }
+});
 
 // Host groups are separate install permissions; unknown groups never become permissions.
 it('validates and projects each host tool group independently in both manifest readers', () => {
@@ -18,6 +50,53 @@ it('validates and projects each host tool group independently in both manifest r
   // A command-capable plugin must not be described as unable to access local files.
   expect(ghostPermissionItems(after.manifest).find(item => item.kind === 'code')?.detailKey).toBe('codeDetailTerminal');
   expect(diffGhostPermissionItems(before.manifest, after.manifest).added.map(item => item.key)).toEqual(['agent:host-tools:scheduler', 'agent:host-tools:terminal', 'code']);
+});
+
+// User decision 2026-11-18: `imEntrance` only lists a plugin on the IM bots page. Both manifest readers
+// must agree, it needs the task/target declarations it relies on, and adding it in an update must not
+// add a permission prompt (existing installs keep working). Minimal inputs: with/without tasks+targets.
+it('accepts imEntrance only with tasks and targets, in both readers, without a new permission', () => {
+  const base = { schemaVersion: 3, minCindyVersion: '0.1.0', id: 'im-plugin', name: 'IM plugin', version: '1.0.0', entry: 'main.js',
+    agent: { tasks: true, targets: true } };
+  for (const validate of [validateGhostManifest, validateProtocolManifest]) {
+    expect(validate({ ...base, imEntrance: true })).toMatchObject({ ok: true, manifest: { imEntrance: true } });
+    for (const invalid of [{ imEntrance: 'yes' }, { imEntrance: true, agent: { tasks: true } }])
+      expect(validate({ ...base, ...invalid }).ok).toBe(false);
+  }
+  for (const validate of [validateInstalledGhostManifest, validateStoredGhostManifest, validateStoredProtocolManifest]) {
+    // PR #11208 unit regression: former extension values survive stored validation.
+    const historical = { internal: 'legacy' };
+    expect(validate({ ...base, imEntrance: historical })).toMatchObject({ ok: true, manifest: { imEntrance: historical } });
+    expect(validate({ ...base, imEntrance: true, agent: { tasks: true } })).toMatchObject({ ok: true, manifest: { imEntrance: true } });
+  }
+  const before = validateGhostManifest(base);
+  const after = validateGhostManifest({ ...base, imEntrance: true });
+  if (!before.ok || !after.ok) throw new Error('invalid fixture');
+  expect(before.manifest).not.toHaveProperty('imEntrance');
+  expect(diffGhostPermissionItems(before.manifest, after.manifest).added).toEqual([]);
+});
+
+// 测试价值：协议正本与 Desktop 镜像对网络凭证预算必须同步（plugin-security §6）；
+// 网页搜索插件接入第 5 个自备 provider 时靠这次上限调整放行。
+// 最小输入：同一清单分别声明 4/6/7 条 secrets；tier=unit，纯内存解析。
+it('keeps the Desktop and protocol network secret budgets in sync', () => {
+  const secrets = (count: number) => Array.from({ length: count }, (_, index) => ({
+    key: `provider_key_${index}`,
+    label: `Provider ${index}`,
+    inject: { header: 'X-Api-Key', format: '{value}', hosts: ['api.example.com'] },
+  }));
+  const base = {
+    schemaVersion: 3, minCindyVersion: '0.1.64', id: 'secret-budget', name: 'Secret budget',
+    version: '1.0.0', kind: 'chip', entry: 'main.js', settingsHtml: 'settings.html',
+  };
+  for (const count of [4, 6]) {
+    const manifest = { ...base, network: { hosts: ['api.example.com'], secrets: secrets(count) } };
+    expect(validateGhostManifest(manifest), String(count)).toMatchObject({ ok: true });
+    expect(validateProtocolManifest(manifest), String(count)).toMatchObject({ ok: true });
+  }
+  const over = { ...base, network: { hosts: ['api.example.com'], secrets: secrets(7) } };
+  expect(validateGhostManifest(over)).toMatchObject({ ok: false, reason: expect.stringContaining('1–6 条') });
+  expect(validateProtocolManifest(over)).toMatchObject({ ok: false, reason: expect.stringContaining('1–6 条') });
 });
 
 // 第23项：HTTPS 域名旧批准不能变成 HTTP 或自定义端口批准；双 validator 与权限 diff 共用真实入口。
@@ -42,10 +121,15 @@ import {
   GHOST_CARD_ACTION_ID_RE,
   GHOST_CINDY_DEPOSIT_QUOTA_BYTES,
   GHOST_CINDY_EMBED_MAX_TEXTS,
+  GHOST_CONNECTION_SOURCES,
   GHOST_MANIFEST_SUMMARY_MAX_CHARS,
   GHOST_MAIN_VIEW_ICONS,
+  GHOST_RUNTIME_DEFAULT_ON_HOOKS,
+  GHOST_SECRET_SOURCES,
+  GHOST_SUBSCRIBE_TOPICS,
   changedBuiltinOauthClientSecretKeys,
   deriveGhostSessionContext,
+  toGhostSessionContextSnapshot,
   diffGhostPermissionItems,
   ghostAppContextLocale,
   ghostAppContextLanguages,
@@ -934,6 +1018,206 @@ describe('ghost · 清单校验', () => {
     ).toBe(false);
   });
 
+  // 依据: RFC 6901 JSON Pointer 寻址与 validateGhostManifestLocaleResource / resolveGhostManifestLocale
+  // 的全量 schema 关键字遍历契约(GLOBAL-54SD-M26R 性能优化回归保护)。
+  // 覆盖缺口: 既有单测仅覆盖 properties 与 oneOf,未覆盖全部 MAP / SINGLE / ARRAY 关键字、
+  // 布尔/空子节点跳过、以及含 `~` / `/` / `~/` 组合键的转义与顺序不变量。
+  // 最小失败输入: 含 `'a~b/c~1'` 属性键(先 `/` 后 `~` 会二次转义)、或漏遍历任一关键字类别、
+  // 或 `additionalProperties: false` 误收集为可本地化节点、或 `title`/`description` 字段越界误放行。
+  // Tier: unit
+  it('locale schema 校验与解析完整覆盖 MAP/SINGLE/ARRAY 关键字、非对象子节点与 ~/ 转义', () => {
+    const parsed = validateGhostManifest({
+      schemaVersion: 3,
+      id: 'localized-schema-keywords',
+      name: 'Schema Base',
+      version: '1.0.0',
+      minCindyVersion: '0.1.0',
+      entry: 'main.js',
+      tools: [
+        {
+          name: 'full',
+          description: 'Base full',
+          parameters: {
+            type: 'object',
+            title: 'Root title',
+            properties: {
+              plain: { type: 'string', description: 'Base plain desc' },
+              'only~tilde': { type: 'string', title: 'Base tilde' },
+              'only/slash': { type: 'string', description: 'Base slash' },
+              'mix~a/b~1': {
+                type: 'string',
+                title: 'Base mix title',
+                description: 'Base mix desc',
+              },
+              boolChild: true,
+            },
+            patternProperties: {
+              '^x/y~z$': { type: 'string', description: 'Base pattern desc' },
+            },
+            $defs: {
+              'ref/item': { type: 'string', title: 'Base $defs title' },
+            },
+            definitions: {
+              'legacy~def': { type: 'string', description: 'Base definitions desc' },
+            },
+            dependentSchemas: {
+              depKey: { type: 'object', title: 'Base dependent title' },
+            },
+            additionalProperties: { type: 'string', description: 'Base additional desc' },
+            unevaluatedProperties: { type: 'string', title: 'Base unevaluated title' },
+            propertyNames: { type: 'string', description: 'Base propertyNames desc' },
+            items: { type: 'string', title: 'Base items title' },
+            contains: { type: 'string', description: 'Base contains desc' },
+            not: { type: 'null', title: 'Base not title' },
+            if: { type: 'object', description: 'Base if desc' },
+            then: { type: 'object', title: 'Base then title' },
+            else: { type: 'object', description: 'Base else desc' },
+            allOf: [{ type: 'object', title: 'Base allOf 0' }, false],
+            anyOf: [{ type: 'string', description: 'Base anyOf 0' }],
+            oneOf: [{ type: 'number', title: 'Base oneOf 0' }],
+            prefixItems: [{ type: 'boolean', description: 'Base prefixItems 0' }],
+          },
+        },
+        {
+          name: 'empty_containers',
+          description: 'Base empty containers',
+          parameters: {
+            type: 'object',
+            properties: {},
+            additionalProperties: false,
+            allOf: [],
+          },
+        },
+      ],
+    });
+    expect(parsed.ok, JSON.stringify(parsed)).toBe(true);
+    if (!parsed.ok) return;
+
+    const localizedParams = {
+      '': { title: 'Loc Root' },
+      '/properties/plain': { description: 'Loc plain desc' },
+      '/properties/only~0tilde': { title: 'Loc tilde' },
+      '/properties/only~1slash': { description: 'Loc slash' },
+      '/properties/mix~0a~1b~01': { title: 'Loc mix title', description: 'Loc mix desc' },
+      '/patternProperties/^x~1y~0z$': { description: 'Loc pattern desc' },
+      '/$defs/ref~1item': { title: 'Loc $defs title' },
+      '/definitions/legacy~0def': { description: 'Loc definitions desc' },
+      '/dependentSchemas/depKey': { title: 'Loc dependent title' },
+      '/additionalProperties': { description: 'Loc additional desc' },
+      '/unevaluatedProperties': { title: 'Loc unevaluated title' },
+      '/propertyNames': { description: 'Loc propertyNames desc' },
+      '/items': { title: 'Loc items title' },
+      '/contains': { description: 'Loc contains desc' },
+      '/not': { title: 'Loc not title' },
+      '/if': { description: 'Loc if desc' },
+      '/then': { title: 'Loc then title' },
+      '/else': { description: 'Loc else desc' },
+      '/allOf/0': { title: 'Loc allOf 0' },
+      '/anyOf/0': { description: 'Loc anyOf 0' },
+      '/oneOf/0': { title: 'Loc oneOf 0' },
+      '/prefixItems/0': { description: 'Loc prefixItems 0' },
+    };
+
+    const validated = validateGhostManifestLocaleResource(
+      {
+        tools: {
+          full: { description: 'Loc full', parameters: localizedParams },
+          empty_containers: { description: 'Loc empty containers' },
+        },
+      },
+      parsed.manifest,
+    );
+    expect(validated.ok, JSON.stringify(validated)).toBe(true);
+    if (!validated.ok) return;
+
+    const resolved = resolveGhostManifestLocale(parsed.manifest, validated.resource);
+    expect(resolved.tools?.[0]?.parameters).toMatchObject({
+      title: 'Loc Root',
+      properties: {
+        plain: { description: 'Loc plain desc' },
+        'only~tilde': { title: 'Loc tilde' },
+        'only/slash': { description: 'Loc slash' },
+        'mix~a/b~1': { title: 'Loc mix title', description: 'Loc mix desc' },
+        boolChild: true,
+      },
+      patternProperties: { '^x/y~z$': { description: 'Loc pattern desc' } },
+      $defs: { 'ref/item': { title: 'Loc $defs title' } },
+      definitions: { 'legacy~def': { description: 'Loc definitions desc' } },
+      dependentSchemas: { depKey: { title: 'Loc dependent title' } },
+      additionalProperties: { description: 'Loc additional desc' },
+      unevaluatedProperties: { title: 'Loc unevaluated title' },
+      propertyNames: { description: 'Loc propertyNames desc' },
+      items: { title: 'Loc items title' },
+      contains: { description: 'Loc contains desc' },
+      not: { title: 'Loc not title' },
+      if: { description: 'Loc if desc' },
+      then: { title: 'Loc then title' },
+      else: { description: 'Loc else desc' },
+      allOf: [{ title: 'Loc allOf 0' }, false],
+      anyOf: [{ description: 'Loc anyOf 0' }],
+      oneOf: [{ title: 'Loc oneOf 0' }],
+      prefixItems: [{ description: 'Loc prefixItems 0' }],
+    });
+    expect(resolved.tools?.[1]?.parameters).toEqual({
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+      allOf: [],
+    });
+
+    // 错误路径等价校验: 未转义 `/`、字段越界(原节点无 title 却传 title)、以及无文案 schema 传 parameters 均按原口径拒绝。
+    expect(
+      validateGhostManifestLocaleResource(
+        {
+          tools: {
+            full: {
+              description: 'Loc full',
+              parameters: { '/properties/only/slash': { description: 'Unescaped' } },
+            },
+          },
+        },
+        parsed.manifest,
+      ),
+    ).toEqual({
+      ok: false,
+      reason: 'locale.tools["full"].parameters 含未知路径 "/properties/only/slash"',
+    });
+
+    expect(
+      validateGhostManifestLocaleResource(
+        {
+          tools: {
+            full: {
+              description: 'Loc full',
+              parameters: { '/properties/plain': { title: 'Unexpected title' } },
+            },
+          },
+        },
+        parsed.manifest,
+      ),
+    ).toEqual({
+      ok: false,
+      reason: 'locale.tools["full"].parameters["/properties/plain"] 含未知字段 "title"',
+    });
+
+    expect(
+      validateGhostManifestLocaleResource(
+        {
+          tools: {
+            empty_containers: {
+              description: 'Loc empty',
+              parameters: { '/additionalProperties': { description: 'Bool schema' } },
+            },
+          },
+        },
+        parsed.manifest,
+      ),
+    ).toEqual({
+      ok: false,
+      reason: 'locale.tools["empty_containers"].parameters 不应存在：原参数 schema 没有 title / description',
+    });
+  });
+
   it('locale 资源覆盖宿主持有的面板、凭证、连接与 setup 标签;标签可部分提供', () => {
     const parsed = validateGhostManifest({
       schemaVersion: 2,
@@ -1218,6 +1502,7 @@ describe('ghost · Manifest v3 直接能力声明', () => {
       agent: {},
       notify: true,
       library: true,
+      form: true,
       futureCapability: { mode: 'example' },
     });
     expect(result.ok).toBe(true);
@@ -1228,6 +1513,9 @@ describe('ghost · Manifest v3 直接能力声明', () => {
     expect(result.manifest.notify).toBe(true);
     expect(result.manifest.library).toBe(true);
     expect(ghostPermissionItems(result.manifest).map((item) => item.key)).toContain('library');
+    // form 是独立权限项:已装插件新增表单弹窗时,更新的扩权确认要能拦下。
+    expect(result.manifest.form).toBe(true);
+    expect(ghostPermissionItems(result.manifest).map((item) => item.key)).toContain('form');
     expect(result.manifest.futureCapability).toEqual({ mode: 'example' });
     expect(result.unsupportedLegacySlots).toEqual([]);
     expect(ghostPermissionItems(result.manifest).map((item) => item.key)).not.toContain(
@@ -2355,10 +2643,71 @@ describe('ghost · subscribe 订阅详单校验(卡槽①,2026-07-12)', () => {
     ...extra,
   });
 
+  // Unit / installation disclosure: the new content topic needs its own visible
+  // capability row; the legacy turn-only manifest must retain its original row.
+  it('discloses tool execution content separately while retaining legacy topic permissions', () => {
+    const result = validateGhostManifest(withSub({ topics: ['turn', 'tool-execution'] }));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(ghostPermissionItems(result.manifest)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: 'subscribe:topics', labelKey: 'subscribeTopics' }),
+      expect.objectContaining({ key: 'subscribe:topics:tool-execution', labelKey: 'subscribeToolExecution', detailKey: 'subscribeToolExecutionDetail' }),
+    ]));
+    const old = validateGhostManifest(withSub({ topics: ['turn'] }));
+    expect(old.ok && ghostPermissionItems(old.manifest).some(item => item.key === 'subscribe:topics:tool-execution')).toBe(false);
+  });
+
   it('topics 合法值放行并归一化进清单', () => {
     const r = validateGhostManifest(withSub({ topics: ['turn', 'session', 'activity'] }));
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.manifest.subscribe).toEqual({ topics: ['turn', 'session', 'activity'] });
+  });
+
+  // Installation disclosure: applying to every task of this computer is its own permission row,
+  // shown only when the manifest declares it, and only pure optimisation controls may declare it.
+  it('defaultOn 只接受纯优化节点,并单列一项权限', () => {
+    const hooks = ['will-model-request', 'did-tool-result'];
+    const result = validateGhostManifest(withSub({ hooks, defaultOn: true }));
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.manifest.subscribe).toEqual({ hooks, defaultOn: true });
+      expect(ghostPermissionItems(result.manifest)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ key: 'runtime-default-on', labelKey: 'runtimeDefaultOn' }),
+      ]));
+    }
+    expect(validateGhostManifest(withSub({ hooks: ['will-model-request', 'will-start-turn'], defaultOn: true })).ok).toBe(false);
+    expect(validateGhostManifest(withSub({ hooks, defaultOn: false })).ok).toBe(false);
+    const plain = validateGhostManifest(withSub({ hooks }));
+    expect(plain.ok && ghostPermissionItems(plain.manifest).some(item => item.key === 'runtime-default-on')).toBe(false);
+  });
+
+  // Compatibility: Hosts that predate this field never validated it, so installed snapshots may
+  // carry `defaultOn: false` or a non-optimisation hook set. Such a snapshot must keep every other
+  // capability and merely lose default-on; only newly installed packages are rejected.
+  it('installed snapshots keep a historical defaultOn declaration usable but never default-on', () => {
+    const hooks = ['will-model-request', 'did-tool-result'];
+    for (const subscribe of [
+      { hooks, defaultOn: false },
+      { hooks, defaultOn: 'true' },
+      { hooks: ['will-model-request', 'will-start-turn'], defaultOn: true },
+    ]) {
+      const installed = validateInstalledGhostManifest(withSub(subscribe));
+      expect(installed.ok).toBe(true);
+      if (!installed.ok) continue;
+      expect(installed.manifest.subscribe?.defaultOn).toBeUndefined();
+      expect(ghostPermissionItems(installed.manifest).some(item => item.key === 'runtime-default-on')).toBe(false);
+    }
+    const legacy = withSub({ defaultOn: false });
+    for (const read of [validateInstalledGhostManifest, validateStoredGhostManifest]) {
+      const result = read(legacy);
+      expect(result.ok).toBe(true);
+      if (result.ok) expect(result.manifest.subscribe).toBeUndefined();
+      expect(read(withSub({})).ok).toBe(false);
+    }
+    expect(validateGhostManifest(legacy).ok).toBe(false);
+    const valid = validateInstalledGhostManifest(withSub({ hooks, defaultOn: true }));
+    expect(valid.ok).toBe(true);
+    if (valid.ok) expect(valid.manifest.subscribe).toEqual({ hooks, defaultOn: true });
   });
 
   it('hooks 必须搭配 launch:"resident",否则拒装', () => {
@@ -4378,6 +4727,96 @@ describe('ghost · 2026-07-23 通用能力四件套(session-context / pick / pre
       workdir_is_local: false,
       workdir_is_read_only: false,
     });
+    // 依据：活跃 /goal 需由宿主通过 session_context 只读透出，插件据此自动解耦独立跟进任务；
+    // 既有断言未覆盖 goalActive；最小失败输入：goalActive=true 透出 goal_active:true，false/缺省省略。tier: unit。
+    expect(
+      deriveGhostSessionContext('s1', null, {
+        workingDir: '/proj',
+        remoteHostId: null,
+        workdirIsReadOnly: false,
+        goalActive: true,
+      }),
+    ).toEqual({
+      session_id: 's1',
+      workdir: '/proj',
+      workdir_is_local: true,
+      workdir_is_read_only: false,
+      goal_active: true,
+    });
+    expect(
+      deriveGhostSessionContext('s1', null, {
+        workingDir: '/proj',
+        remoteHostId: null,
+        workdirIsReadOnly: false,
+        goalActive: false,
+      }),
+    ).toEqual({
+      session_id: 's1',
+      workdir: '/proj',
+      workdir_is_local: true,
+      workdir_is_read_only: false,
+    });
+    // 依据：docs/host-capabilities-plan.md Phase 1 统一只读任务快照与 SSOT 校验；
+    // 最小输入：完整原始快照经 toGhostSessionContextSnapshot 转换后应一次性透出低敏感状态位；
+    // 协议枚举与 @cindy/plugin-protocol 必须零漂移；cindy.host.capabilities() 走 host-request kind:'capabilities'。tier: unit。
+    expect(
+      deriveGhostSessionContext(
+        's1',
+        null,
+        toGhostSessionContextSnapshot(
+          {
+            workingDir: '/proj',
+            remoteHostId: null,
+            workspaceKind: 'project',
+            status: 'active',
+            source: 'desktop',
+            orcaRole: null,
+            titleSource: 'user',
+            pinnedAt: null,
+            hiddenAt: null,
+            worktreePath: '/proj/.wt',
+            hasTags: true,
+            isCompanion: false,
+          },
+          { workdirIsReadOnly: false, goalActive: false },
+        ),
+      ),
+    ).toEqual({
+      session_id: 's1',
+      workdir: '/proj',
+      workdir_is_local: true,
+      workdir_is_read_only: false,
+      workspace_kind: 'project',
+      task_kind: 'chat',
+      has_tags: true,
+      title_customized: true,
+      pinned: false,
+      archived: false,
+      hidden: false,
+      has_worktree: true,
+    });
+  });
+
+  it('keeps Desktop manifest enums strictly aligned with @cindy/plugin-protocol SSOT and routes host.capabilities()', async () => {
+    expect([...GHOST_SUBSCRIBE_TOPICS]).toEqual([...PROTOCOL_SUBSCRIBE_TOPICS]);
+    expect([...GHOST_RUNTIME_DEFAULT_ON_HOOKS]).toEqual([...PROTOCOL_RUNTIME_DEFAULT_ON_HOOKS]);
+    // Historical exemption: `login-feishu-token` was retired on Desktop (2026-07-17) while retained in
+    // plugin-protocol for legacy catalog compatibility; every active secret source must stay in sync.
+    expect(new Set(GHOST_SECRET_SOURCES)).toEqual(
+      new Set(PROTOCOL_SECRET_SOURCES.filter((source) => source !== 'login-feishu-token')),
+    );
+    expect([...GHOST_CONNECTION_SOURCES]).toEqual([...PROTOCOL_CONNECTION_SOURCES]);
+
+    const sent: unknown[] = [];
+    const bridge = createGhostPageBridge({
+      ping: async () => ({ ok: true, id: 'demo' }),
+      send: async (payload) => {
+        sent.push(payload);
+        return { ok: true, protocolVersion: 1 };
+      },
+    });
+    await bridge.api.host.capabilities();
+    expect(sent).toEqual([{ type: 'host-request', kind: 'capabilities' }]);
   });
 });
 
@@ -5332,6 +5771,56 @@ describe('liveScreen declaration', () => {
   });
 });
 
+/*
+ * 测试价值
+ * - 生产入口与可观察结果：Desktop validateGhostManifest / validateStoredGhostManifest /
+ *   validateInstalledGhostManifest 对 `harnesses` 的结论与协议正本一致，并投影出独立的 `harnesses` 权限项。
+ * - Bug／规则依据：plugin-security-and-authoring.md §6（两份 validator 同步）、§5 红线（已装快照不因新校验
+ *   失效）、§3.1（独立 key，权限变多可识别）。
+ * - 现有覆盖缺口：新字段；协议侧 manifest.test.ts 只覆盖正本。
+ * - 最小失败输入：entry 指向 node.entry；已装快照里不合新规则的 harnesses。
+ * - tier：unit。实测耗时：随本文件整体约 1–2s。
+ */
+describe('harnesses declaration', () => {
+  const base = { schemaVersion: 3, minCindyVersion: '0.1.61', id: 'dsh', name: 'DSH', version: '1.0.0', entry: 'main.js',
+    node: { entry: 'worker.js', protocol: 'json-rpc-stdio', entries: ['engine.js', 'other.js'] } };
+  const harness = { id: 'dsh', name: 'DeepSeek Harness', protocol: 'acp', entry: 'engine.js' };
+
+  it.each<[string, unknown, boolean]>([
+    ['valid', [harness], true],
+    ['unknown protocol kept as data', [{ ...harness, protocol: 'acp/2' }], true],
+    ['four engines', ['a', 'b', 'c', 'd'].map(id => ({ ...harness, id })), true],
+    ['five engines', ['a', 'b', 'c', 'd', 'e'].map(id => ({ ...harness, id })), false],
+    ['main node entry', [{ ...harness, entry: 'worker.js' }], false],
+    ['undeclared entry', [{ ...harness, entry: 'missing.js' }], false],
+    ['id with uppercase', [{ ...harness, id: 'Dsh' }], false],
+    ['description over 200', [{ ...harness, description: 'x'.repeat(201) }], false],
+  ])('agrees with the protocol for %s, and installed snapshots never fail on it', (_label, harnesses, ok) => {
+    const raw = { ...base, harnesses };
+    const desktop = validateGhostManifest(raw);
+    expect(desktop.ok).toBe(ok);
+    expect(validateProtocolManifest(raw).ok).toBe(ok);
+    for (const validate of [validateStoredGhostManifest, validateInstalledGhostManifest]) {
+      const lenient = validate(raw);
+      expect(lenient.ok).toBe(true);
+      if (lenient.ok) expect(lenient.manifest.harnesses).toEqual(ok ? harnesses : undefined);
+    }
+  });
+
+  it('lists engines this Host can run as their own permission and diffs added engines as more permissions', () => {
+    const one = validateGhostManifest({ ...base, harnesses: [harness] });
+    const two = validateGhostManifest({ ...base, harnesses: [harness, { ...harness, id: 'fast', name: 'Fast', entry: 'other.js' }] });
+    const inactive = validateGhostManifest({ ...base, harnesses: [{ ...harness, protocol: 'acp/2' }] });
+    if (!one.ok || !two.ok || !inactive.ok) throw new Error('invalid fixture');
+    expect(ghostPermissionItems(one.manifest)).toContainEqual({ key: 'harnesses', kind: 'agent', labelKey: 'harnesses',
+      labelArgs: { names: 'DeepSeek Harness', ids: 'dsh' }, detailKey: 'harnessesDetail' });
+    expect(ghostPermissionItems(inactive.manifest).some(item => item.key === 'harnesses')).toBe(false);
+    expect(diffGhostPermissionItems(one.manifest, two.manifest).added.map(item => item.key)).toEqual(['harnesses']);
+    expect(diffGhostPermissionItems(two.manifest, one.manifest).added.map(item => item.key)).toEqual(['harnesses']);
+    expect(diffGhostPermissionItems(one.manifest, one.manifest).added).toEqual([]);
+  });
+});
+
 describe('ghost · readme 详细介绍声明', () => {
   // protocol-compatibility §3:Desktop 运行时 validator 与协议正本对同一 fixture 结论一致;
   // 两边漂移会让 Forge 能打包、市场或安装却拒收(或反之)。
@@ -5351,4 +5840,39 @@ describe('ghost · readme 详细介绍声明', () => {
     expect(validateProtocolManifest(raw).ok).toBe(ok);
     if (desktop.ok) expect(desktop.manifest.readme).toEqual(readme);
   });
+});
+
+/*
+ * 测试价值
+ * - 生产入口与可观察结果：validateGhostManifest / validateInstalledGhostManifest / ghostPermissionItems /
+ *   diffGhostPermissionItems / unreviewedGhostPermissionItems 对 fileOpener 的结果：装入确认单列一条
+ *   权限、更新新增该能力算权限变多、市场真实包只能收窄扩展名、已装快照里不合规的历史值只丢弃。
+ * - 规则依据：plugin-security-and-authoring.md §1.2、§3.1、§5（存量插件升级必须无感）。
+ * - 现有覆盖缺口：新字段，此前作为未知字段原样保留。
+ * - 最小失败输入：真实包比审核清单多一个 .pdf；已装快照里声明了 fileOpener 却没有 node。
+ * - tier：unit（纯函数）。实测耗时：随本文件整体运行。
+ */
+it('lists fileOpener as its own permission, caps it to reviewed extensions and keeps old installs usable', () => {
+  const base = {
+    schemaVersion: 3, minCindyVersion: '0.1.145', id: 'office', name: 'Office', version: '1.0.0', kind: 'chip',
+    entry: 'main.js', node: { entry: 'node/worker.cjs', protocol: 'json-rpc-stdio' },
+  };
+  const reviewed = validateGhostManifest({ ...base, fileOpener: { extensions: ['.docx', '.xlsx'] } });
+  const narrower = validateGhostManifest({ ...base, fileOpener: { extensions: ['.docx'] } });
+  const wider = validateGhostManifest({ ...base, fileOpener: { extensions: ['.docx', '.xlsx', '.pdf'] } });
+  const without = validateGhostManifest(base);
+  if (!reviewed.ok || !narrower.ok || !wider.ok || !without.ok) throw new Error('invalid fixture');
+
+  expect(ghostPermissionItems(reviewed.manifest).find((item) => item.key === 'file-opener')).toMatchObject({
+    kind: 'file-opener', labelKey: 'fileOpener', detailKey: 'fileOpenerDetail', detail: '.docx .xlsx',
+  });
+  expect(ghostPermissionItems(without.manifest).some((item) => item.key === 'file-opener')).toBe(false);
+  expect(diffGhostPermissionItems(without.manifest, reviewed.manifest).added.map((item) => item.key)).toEqual(['file-opener']);
+  expect(unreviewedGhostPermissionItems(reviewed.manifest, undefined, narrower.manifest)).toEqual([]);
+  expect(unreviewedGhostPermissionItems(reviewed.manifest, undefined, wider.manifest).map((item) => item.key)).toEqual(['file-opener']);
+
+  // 存量：Host 认识该字段之前写下的不合规声明只丢弃，插件其余能力照常可用。
+  const installed = validateInstalledGhostManifest({ ...base, node: undefined, fileOpener: { extensions: ['.docx'] } });
+  expect(installed.ok).toBe(true);
+  if (installed.ok) expect(installed.manifest.fileOpener).toBeUndefined();
 });

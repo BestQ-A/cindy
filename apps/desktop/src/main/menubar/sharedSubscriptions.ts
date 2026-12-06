@@ -66,6 +66,7 @@ export class SharedQuotaReader {
   private pending: Promise<void> | null = null;
   private readings: SharedQuotaReading[] = [];
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastReadAtMs: number | null = null;
   constructor(private readonly deps: SharedQuotaDeps) {}
 
   private currentIdentity(): string {
@@ -124,6 +125,7 @@ export class SharedQuotaReader {
 
   private clear(): void {
     this.invalidateRead();
+    this.lastReadAtMs = null;
     this.clearReadings();
   }
 
@@ -149,6 +151,25 @@ export class SharedQuotaReader {
     this.identity = identity;
     this.directoryIdentity = this.currentDirectoryIdentity();
     this.startRead(this.revision);
+  }
+
+  /** A panel opened or closed: the poll already waiting follows the new cadence from now. */
+  repace(): void {
+    if (!this.timer) return;
+    clearTimeout(this.timer);
+    const revision = this.revision;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.startRead(revision);
+    }, this.deps.pollMs());
+  }
+
+  /** True when active online received shares have not been read within `maxAgeMs`. */
+  isStale(maxAgeMs: number): boolean {
+    if (!this.open || maxAgeMs <= 0) return false;
+    const hasTargets = this.deps.shares().some((share) => share.status === 'active' && share.hostOnline && share.hostCapable);
+    if (!hasTargets) return false;
+    return this.lastReadAtMs === null || Date.now() - this.lastReadAtMs >= maxAgeMs;
   }
 
   /** Resolves when the batch now being read has been published; at once when none is. */
@@ -193,6 +214,7 @@ export class SharedQuotaReader {
       }));
     }
     if (!current()) return;
+    this.lastReadAtMs = Date.now();
     this.readings = results.filter(reading => this.isCurrentReading(reading));
     this.publishReadings();
     if (!current()) return;

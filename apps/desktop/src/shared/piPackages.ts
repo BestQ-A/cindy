@@ -151,7 +151,7 @@ export function listPiRuntimePaletteCommands(
 
 /** Runtime-confirmed Pi package commands belong only to the Pi command palette. */
 export function mergePiPackageCommands(
-  agentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity',
+  agentKind: 'claude-code' | 'codex' | 'pi',
   builtins: PiPackageSlashCommand[],
   packageCommands: Array<{ name: string; description: string }>,
 ): PiPackageSlashCommand[] {
@@ -169,10 +169,11 @@ export function mergePiPackageCommands(
 }
 
 export function shouldListPiPackageCommands(
-  requestedAgentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity',
+  requestedAgentKind: 'claude-code' | 'codex' | 'pi',
   sessionIdProvided: boolean,
   session: {
-    agentKind: 'claude-code' | 'codex' | 'pi' | 'antigravity';
+    /** 'acp' is a plugin-engine task; it never lists Pi package commands. */
+    agentKind: 'claude-code' | 'codex' | 'pi' | 'acp';
     reviewMode?: true;
     remoteHostId?: string;
   } | null,

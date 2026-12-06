@@ -523,6 +523,7 @@ describe('orca_worker_bridge MCP helpers', () => {
       leadSessionId: 'lead-1',
       fromMs: 123,
       limit: 50,
+      order: 'asc',
       cursor: { createdAt: 234, id: 'previous', rowid: 9 },
     });
     expect(result).toMatchObject({
@@ -531,13 +532,21 @@ describe('orca_worker_bridge MCP helpers', () => {
       has_more: true,
       next_cursor: { created_at_ms: 456, id: 'message-1', rowid: 17 },
     });
+    await server._registeredTools.read_lead_history.handler({
+      worker_id: 'worker-1', limit: 8, order: 'desc',
+      cursor: { created_at_ms: 456, id: 'message-1', rowid: 17 },
+    });
+    expect(readLeadHistory).toHaveBeenLastCalledWith({
+      leadSessionId: 'lead-1', fromMs: null, limit: 8, order: 'desc',
+      cursor: { createdAt: 456, id: 'message-1', rowid: 17 },
+    });
     expect(base.createSessionCalls).toEqual([]);
 
     expect(expectToolError(await server._registeredTools.read_lead_history.handler({
       worker_id: 'forged-worker',
       limit: 50,
     }))).toMatchObject({ error: 'worker identity mismatch' });
-    expect(readLeadHistory).toHaveBeenCalledTimes(1);
+    expect(readLeadHistory).toHaveBeenCalledTimes(2);
   });
 
   function makeWorkerBridgeLeadHarness(
@@ -691,6 +700,19 @@ describe('orca_worker_bridge MCP helpers', () => {
     expect(h.finishReport).toHaveBeenCalledExactlyOnceWith(true, {
       delivered: false, queuedMessageId: 'report-1',
     });
+  });
+
+  // Unit: the production Worker tool must not report a rejected or delivered
+  // receipt after the Host's write has begun. Both could trigger a duplicate.
+  it('keeps an uncertain report out of automatic retry without claiming delivery', async () => {
+    const dispatch = vi.fn<NonNullable<OrcaBridgeMcpDeps['dispatchInterAgentMessage']>>(async () => ({
+      ok: false, dispatchOutcome: { kind: 'host-send', code: 'DELIVERY_UNKNOWN' },
+    }));
+    const h = makeWorkerBridgeLeadHarness(makeSession('lead-1'), dispatch);
+    const result = await h.server._registeredTools.send_to_lead.handler({ worker_id: 'worker-1', message: 'Review complete' });
+    expect(expectToolError(result)).toMatchObject({ code: 'DELIVERY_UNKNOWN', lead_session_id: 'lead-1' });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(h.finishReport).toHaveBeenCalledExactlyOnceWith(true, { delivered: false });
   });
 
   it.each([false, true])('captures the host-owned Lead reply before the first read, cold=%s', async cold => {
@@ -1865,6 +1887,73 @@ describe('orca_worker_bridge MCP helpers', () => {
     const result = await server._registeredTools.lead_status.handler({});
 
     expect(JSON.stringify(result)).toContain('not an orca worker session');
+  });
+
+  // Unit: send_to_lead forwards optional silent=true to dispatchInterAgentMessage and echoes it in the receipt.
+  it('send_to_lead forwards silent=true to dispatchInterAgentMessage', async () => {
+    const { maker } = makeProvider();
+    const dispatchInterAgentMessage = vi.fn(async () => ({
+      ok: true as const,
+      mode: 'queued' as const,
+      clientId: 'silent-report-1',
+    }));
+    const provider = createOrcaWorkerBridgeMcpProvider({
+      getMaker: () => maker as unknown as Maker,
+      logger: makeLogger() as never,
+      persistUserMessage: async () => undefined,
+      wireSession: () => undefined,
+      orcaTeamStore: {
+        async getWorkerLink() {
+          return {
+            workerId: 'worker-1',
+            workflowId: 'wf-1',
+            workerSessionId: 'worker-sess-1',
+            leadSessionId: 'lead-1',
+            leadSession: {
+              sessionId: 'lead-1',
+              agentKind: 'codex',
+              workingDir: '/repo',
+              model: 'gpt-5',
+            },
+          };
+        },
+        async updateWorkerStatus() {
+          return undefined;
+        },
+      },
+      dispatchInterAgentMessage,
+    });
+    const server = getServer(provider, {
+      agentKind: 'codex',
+      workingDir: '/repo',
+      sessionId: 'worker-sess-1',
+      mcpCallerAttested: true,
+      mcpCallerKind: 'root',
+      vendorOptions: {
+        orcaRole: 'worker',
+        orcaWorkerId: 'worker-1',
+        orcaLeadSessionId: 'lead-1',
+        orcaWorkerSessionId: 'worker-sess-1',
+      },
+    });
+
+    const result = await server._registeredTools.send_to_lead.handler({
+      worker_id: 'worker-1',
+      message: 'routine heartbeat',
+      silent: true,
+    });
+    expect(parseToolJson(result)).toMatchObject({
+      ok: true,
+      queued: true,
+      silent: true,
+      worker_id: 'worker-1',
+      lead_session_id: 'lead-1',
+    });
+    expect(dispatchInterAgentMessage).toHaveBeenCalledWith(expect.objectContaining({
+      targetSessionId: 'lead-1',
+      rawContent: 'routine heartbeat',
+      silent: true,
+    }));
   });
 });
 

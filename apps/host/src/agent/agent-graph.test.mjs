@@ -188,7 +188,7 @@ test('every engine the Host assembles resolves per-model context the way the des
  *   Skill 清单（内置与插件提供，放行表第 2b 行），三个引擎拿到的是同一个函数。
  * - 规则依据：桌面三个构造点都注入 readDisabledSkillPaths（maker-host/index.ts、pi-host.ts）；
  *   Host 之前没有注入，用户在桌面禁用的 Skill 在 Host 任务里仍会被加载。
- * - 最小失败输入：任一引擎缺这个依赖。
+ * - 最小失败输入：任一引擎缺这个依赖，或宿主把已安装的 cua-driver Skill 强制停用在 Pi 上。
  * - tier：unit（只构造实例，偏好写进临时 profile）。
  */
 test('every engine the Host assembles skips the Skills the user disabled and gets the plugin roster and managed Skills', { timeout: TEST_TIMEOUT_MS }, async t => {
@@ -204,6 +204,16 @@ test('every engine the Host assembles skips the Skills the user disabled and get
   fs.mkdirSync(skill, { recursive: true });
   fs.writeFileSync(path.join(skill, 'SKILL.md'), '---\nname: fixture-skill\n---\n');
   await setCindySkillEnabled(skill, false);
+  const fakeCuaHome = path.join(profile, 'cua-home');
+  const cuaSkill = path.join(fakeCuaHome, 'skills', 'cua-driver');
+  fs.mkdirSync(cuaSkill, { recursive: true });
+  fs.writeFileSync(path.join(cuaSkill, 'SKILL.md'), '---\nname: cua-driver\n---\n');
+  const prevCuaHome = process.env.CUA_DRIVER_RS_HOME;
+  process.env.CUA_DRIVER_RS_HOME = fakeCuaHome;
+  t.after(() => {
+    if (prevCuaHome === undefined) delete process.env.CUA_DRIVER_RS_HOME;
+    else process.env.CUA_DRIVER_RS_HOME = prevCuaHome;
+  });
   const mcp = createHostMcpRuntime({ appServerIds: () => [], getRemoteMcpBridgeToken: () => null });
   t.after(() => mcp.close());
   const rosterPrompt = ({ workingDir }) => `roster for ${workingDir}`;
@@ -224,7 +234,9 @@ test('every engine the Host assembles skips the Skills the user disabled and get
   const disabled = skillActivationKey(skill);
   for (const [kind, agent] of [['claude-code', graph.agent], ['codex', graph.codex], ['pi', graph.pi]]) {
     assert.equal(typeof agent.deps.getDisabledSkillPaths, 'function', kind);
-    assert.ok(agent.deps.getDisabledSkillPaths().includes(disabled), `${kind} sees the disabled Skill`);
+    const disabledList = await agent.deps.getDisabledSkillPaths();
+    assert.ok(disabledList.includes(disabled), `${kind} sees the disabled Skill`);
+    assert.equal(disabledList.includes(cuaSkill), kind !== 'pi', `${kind} driver Skill routing`);
     // The desktop gives all three engines the plugin roster (maker-host/index.ts, pi-host.ts).
     assert.equal(agent.deps.getGhostRosterPrompt, rosterPrompt, `${kind} plugin roster`);
     // The desktop gives all three engines listCindyManagedSkills (maker-host/index.ts, pi-host.ts).
@@ -293,6 +305,8 @@ test('every engine the Host assembles gets the desktop runtime config: product p
   const claudeFlags = claude.behaviorFlags({ credentialMode: 'gateway-key', sessionProviderId: 'xd', spawnMode: 'local' });
   assert.equal(claudeFlags.CLAUDE_CODE_ATTRIBUTION_HEADER, '0');
   assert.ok('ENABLE_TOOL_SEARCH' in claudeFlags);
+  // Host 与桌面共用 runtimeConfigsCore;计划工具必须同样到位(#11024)。
+  assert.equal(claudeFlags.CLAUDE_CODE_ENABLE_TODO_TOOLS, '1');
   assert.equal(claude.autoCompactThresholdPct, DEFAULT_MODEL_COMPACTION_PCT);
   assert.equal(pi.piAutoCompactThresholdPct, DEFAULT_MODEL_COMPACTION_PCT);
   assert.equal(typeof claude.shouldHandoffAfterContextAssessment, 'function');
@@ -382,62 +396,4 @@ test('with the loopback proxy, Claude and Pi use its endpoint and Pi registers i
   assert.equal(graph.agent.deps.runtimeConfig.endpoint, endpoint);
   assert.equal(graph.pi.deps.runtimeConfig.endpoint, endpoint);
   assert.equal(graph.pi.deps.registerPiProxySession, registerPiProxySession);
-});
-
-test('createHostAgentGraph registers AntigravityAgent when agy is present and omits it cleanly when absent', { timeout: TEST_TIMEOUT_MS }, async t => {
-  t = lifoCleanup(t);
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-host-agent-graph-agy-'));
-  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
-  configureHostOwner({ userDataDir: profile, ownerId: 'agent-graph-antigravity' });
-  const mcp = createHostMcpRuntime({ appServerIds: () => [], getRemoteMcpBridgeToken: () => null });
-  t.after(() => mcp.close());
-  const providerConfig = {
-    grok: { hasGrokOAuthLogin: () => false, grokAccountIdentity: () => null },
-    list: async () => [],
-    readKey: () => null,
-    oauth: { readCachedGenericOAuthAccessToken: () => null },
-    codexAccounts: { setCodexAccountRetirement: () => {}, isCodexAccountProvider: () => false },
-  };
-
-  const absent = createHostAgentGraph({
-    userDataDir: profile,
-    harnessRoot: fixtureHarnessRoot(profile),
-    gateway: null,
-    antigravityBinaryPath: null,
-    mcpRuntime: mcp,
-    mcpProviders: [],
-    storage: {},
-    providerConfig,
-  });
-  assert.equal(absent.antigravity, null);
-  assert.equal(absent.instances.antigravity, undefined);
-  assert.equal(absent.agents.includes('antigravity'), false);
-
-  const fakeAgy = path.join(profile, process.platform === 'win32' ? 'agy.exe' : 'agy');
-  fs.writeFileSync(fakeAgy, '');
-  const prevEnv = process.env.CINDY_ANTIGRAVITY_BIN;
-  process.env.CINDY_ANTIGRAVITY_BIN = fakeAgy;
-  t.after(() => {
-    if (prevEnv === undefined) delete process.env.CINDY_ANTIGRAVITY_BIN;
-    else process.env.CINDY_ANTIGRAVITY_BIN = prevEnv;
-  });
-
-  const present = createHostAgentGraph({
-    userDataDir: profile,
-    harnessRoot: fixtureHarnessRoot(profile),
-    gateway: null,
-    mcpRuntime: mcp,
-    mcpProviders: [],
-    storage: {},
-    providerConfig,
-  });
-  assert.ok(present.antigravity, 'AntigravityAgent assembled via resolveAntigravityBinaryPath()');
-  assert.equal(present.instances.antigravity, present.antigravity);
-  assert.equal(present.agents.includes('antigravity'), true);
-  assert.equal(present.antigravity.deps.binaryPath, fakeAgy);
-  assert.equal(typeof present.antigravity.deps.resolveModelContextLimit, 'function');
-  assert.equal(typeof present.antigravity.deps.resolveModelCompactionPct, 'function');
-  assert.equal(typeof present.antigravity.deps.preparePiExtraSpawnConfig, 'function');
-  assert.equal(typeof present.antigravity.deps.getMcpToolApprovalPolicy, 'function');
-  assert.equal(present.antigravity.deps.runtimeConfig.userDataPath, profile);
 });

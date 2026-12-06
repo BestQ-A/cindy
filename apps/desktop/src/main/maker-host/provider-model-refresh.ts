@@ -31,7 +31,6 @@ export interface BuiltinProviderModelRefreshDeps {
   refreshOpenAiMedia(): Promise<boolean>;
   refreshXai(): Promise<boolean>;
   refreshXaiMedia(): Promise<boolean>;
-  refreshAntigravity?: () => Promise<boolean>;
 }
 
 export async function refreshBuiltinProviderModels(
@@ -66,11 +65,6 @@ export async function refreshBuiltinProviderModels(
       }
       if (!(await deps.refreshXaiMedia())) {
         throw new Error('xAI media model discovery did not produce a current snapshot');
-      }
-      return;
-    case 'antigravity':
-      if (!deps.refreshAntigravity || !(await deps.refreshAntigravity())) {
-        throw new Error('Antigravity model discovery did not produce a current snapshot');
       }
       return;
   }

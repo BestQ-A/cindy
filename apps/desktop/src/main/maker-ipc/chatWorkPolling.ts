@@ -3,6 +3,9 @@ export interface WorkActor { id: string; busy: boolean; ready: boolean }
 export interface WorkAvailability { botId: string; pending: boolean; enabled: boolean }
 export interface WorkError { status?: number; retryAt?: number; transient?: boolean }
 
+const MAX_PARALLEL_ACTIONS = 4;
+const RATE_LIMIT_RECOVERY_MS = 15_000;
+
 export class WorkRequestDeferred extends Error {
   constructor(readonly retryAt: number) { super('CHAT_WORK_DEFERRED'); }
 }
@@ -10,15 +13,20 @@ export class WorkRequestDeferred extends Error {
 export const WORK_TRANSIENT_BACKOFF_BASE_MS = 2_000;
 export const WORK_TRANSIENT_BACKOFF_MAX_MS = 60_000;
 
+export function chatWorkBackoffMs(failures: number): number {
+  return Math.min(WORK_TRANSIENT_BACKOFF_MAX_MS, WORK_TRANSIENT_BACKOFF_BASE_MS * 2 ** Math.min(failures - 1, 5));
+}
+
 /** Account/endpoint-wide admission. Observed restrictions take effect immediately. */
 export function createWorkRequestGate(errorInfo: (error: unknown) => WorkError) {
-  let rateLimitUntil = 0, transientUntil = 0, transientFailures = 0, holds = 0;
+  let until = 0, holds = 0, rateLimitUntil = 0, transientUntil = 0, transientFailures = 0;
   const observedTransientErrors = new WeakSet<object>();
   // A refresh is an in-flight auth barrier, not a failed request. Keep a finite
   // wake deadline while held; the regular tick resumes promptly after release.
-  const deadline = () => Math.max(rateLimitUntil, transientUntil, holds ? Date.now() + 60_000 : 0);
+  const deadline = () => Math.max(until, transientUntil, holds ? Date.now() + 60_000 : 0);
   return {
     get until() { return deadline(); },
+    get recoveringFromRateLimit() { return rateLimitUntil > 0 && Date.now() < rateLimitUntil + RATE_LIMIT_RECOVERY_MS; },
     hold() {
       holds++;
       let held = true;
@@ -27,18 +35,16 @@ export function createWorkRequestGate(errorInfo: (error: unknown) => WorkError) 
     observe(error: unknown) {
       const info = errorInfo(error);
       if (info.status === 401 || info.status === 429) {
-        rateLimitUntil = Math.max(rateLimitUntil, Date.now() + 60_000, info.retryAt ?? 0);
+        const restriction = Math.max(Date.now() + 60_000, info.retryAt ?? 0);
+        until = Math.max(until, restriction);
+        if (info.status === 429) rateLimitUntil = Math.max(rateLimitUntil, restriction);
       } else if (info.transient) {
         if (error && typeof error === 'object') {
           if (observedTransientErrors.has(error)) return;
           observedTransientErrors.add(error);
         }
         transientFailures += 1;
-        const backoffMs = Math.min(
-          WORK_TRANSIENT_BACKOFF_MAX_MS,
-          WORK_TRANSIENT_BACKOFF_BASE_MS * 2 ** Math.min(transientFailures - 1, 5),
-        );
-        transientUntil = Math.max(transientUntil, Date.now() + backoffMs);
+        transientUntil = Math.max(transientUntil, Date.now() + chatWorkBackoffMs(transientFailures));
       }
     },
     observeSuccess() {
@@ -49,7 +55,7 @@ export function createWorkRequestGate(errorInfo: (error: unknown) => WorkError) 
   };
 }
 
-type State = { revision: number; direct: boolean; wakeAt: number; next: number; misses: number;
+type State = { revision: number; direct: boolean; available: boolean; wakeAt: number; next: number; misses: number;
   actionAfter: number; actionFailures: number; probeAfter: number; probeFailures: number };
 
 export function createChatWorkPolling<E>(deps: {
@@ -79,7 +85,7 @@ export function createChatWorkPolling<E>(deps: {
   const state = (id: string) => {
     let value = states.get(id);
     if (!value) {
-      value = { revision: 0, direct: false, wakeAt: 0, next: 0, misses: 0,
+      value = { revision: 0, direct: false, available: false, wakeAt: 0, next: 0, misses: 0,
         actionAfter: 0, actionFailures: 0, probeAfter: 0, probeFailures: 0 };
       states.set(id, value);
     }
@@ -108,16 +114,17 @@ export function createChatWorkPolling<E>(deps: {
     const value = state(id);
     if (error instanceof WorkRequestDeferred) return;
     const count = phase === 'probe' ? ++value.probeFailures : ++value.actionFailures;
-    const after = Date.now() + Math.min(60_000, 2_000 * 2 ** Math.min(count - 1, 5));
+    const after = Date.now() + chatWorkBackoffMs(count);
     if (phase === 'probe') value.probeAfter = after;
     else value.actionAfter = after;
     if (opts.notify !== false) deps.failed(error, phase);
   }
   function act(actor: WorkActor) {
     if (!current() || acting.has(actor.id) || Date.now() < deps.gate.until) return;
+    if (deps.gate.recoveringFromRateLimit ? acting.size + probes >= 1 : acting.size >= MAX_PARALLEL_ACTIONS) return;
     const value = state(actor.id), revision = value.revision;
     const phase = actor.busy ? 'scan' : 'claim';
-    acting.add(actor.id); value.direct = false;
+    acting.add(actor.id); value.direct = false; value.available = false;
     void (async () => {
       deps.gate.check();
       if (actor.busy) {
@@ -152,7 +159,12 @@ export function createChatWorkPolling<E>(deps: {
         value.probeFailures = 0; value.probeAfter = 0;
         if (!item.enabled) { value.next = Date.now() + 2_000; deps.disabled(actor.id); }
         else if (!item.pending) idle(actor.id, value.revision, true);
-        else if (Date.now() >= value.actionAfter) act(actor);
+        else if (Date.now() >= value.actionAfter) {
+          // A confirmed actor stays ready while the account's action budget is full.
+          value.available = true;
+          value.next = 0;
+          act(actor);
+        }
       }
     })().catch(error => {
       if (!current()) return;
@@ -182,10 +194,11 @@ export function createChatWorkPolling<E>(deps: {
         nextWake = Math.min(nextWake, Math.max(value.wakeAt, value.actionAfter)); continue;
       }
       if (Date.now() < value.actionAfter || (!value.direct && Date.now() < value.next)) continue;
-      if (actor.busy || value.direct || !deps.canProbe()) act(actor);
+      if (actor.busy || value.direct || value.available || !deps.canProbe()) act(actor);
       else if (!probing.has(actor.id) && Date.now() >= value.probeAfter) candidates.push(actor.id);
     }
-    for (let offset = 0; probes < 4 && offset < candidates.length; offset += 128) probe(candidates.slice(offset, offset + 128));
+    const probeLimit = deps.gate.recoveringFromRateLimit ? Math.max(0, 1 - acting.size) : 4;
+    for (let offset = 0; probes < probeLimit && offset < candidates.length; offset += 128) probe(candidates.slice(offset, offset + 128));
     if (Number.isFinite(nextWake)) schedule(nextWake);
   }
   return {
@@ -203,7 +216,7 @@ export function createChatWorkPolling<E>(deps: {
     /** Registry/connection changes invalidate stale probes without inventing work. */
     reset() {
       for (const value of states.values()) {
-        value.revision++; value.misses = 0;
+        value.revision++; value.misses = 0; value.available = false;
         value.next = deps.canProbe() ? 0 : Date.now() + 250;
       }
       if (deps.canProbe()) schedule();

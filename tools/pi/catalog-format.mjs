@@ -38,6 +38,16 @@ function withCopilotCarbon(models) {
  * confined to execution.pi. Never copy credentials or arbitrary headers into a public catalog. */
 export function toCindyProviderModel(row) {
   row = correctCopilotAstraApi(row);
+  // Pi 1.7.0, earendil-works/pi#12110. Correct the stale Chat records when
+  // importing older bundles, including the Carbon fallback synthesized above.
+  if (row.provider === 'github-copilot' && row.baseUrl === 'https://api.individual.githubcopilot.com' &&
+      row.api === 'openai-completions' && row.compat?.supportsReasoningEffort === false &&
+      ['gemini-3.8-flash', 'gemini-4-argon', 'gemini-4-carbon', 'kimi-k3'].includes(row.id)) {
+    const kimi = row.id === 'kimi-k3';
+    row = { ...row, reasoning: true, compat: { ...row.compat, supportsReasoningEffort: true },
+      thinkingLevelMap: { off: null, minimal: null, low: 'low', medium: kimi ? null : 'medium',
+        high: 'high', xhigh: null, max: kimi ? 'max' : null } };
+  }
   // Exact known routes only: Gemini 3.8 Flash rejects minimal. Keep the correction
   // in the import path so both online refreshes and bundle imports retain it.
   // https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash
@@ -57,7 +67,20 @@ export function toCindyProviderModel(row) {
       thinkingLevelMap: { ...row.thinkingLevelMap, minimal: null },
     };
   }
-  const efforts = piSupportedEfforts(row);
+  // MiMo's high is Pi's internal enabled level, not a user-facing intensity.
+  // Keep its native map intact; both online refresh and bundled import use this
+  // correction. https://mimo.mi.com/docs/zh-CN/quick-start/usage-guide/text-generation/deep-thinking
+  const mimoEndpoints = {
+    xiaomi: 'https://api.xiaomimimo.com/v1',
+    'xiaomi-token-plan-cn': 'https://token-plan-cn.xiaomimimo.com/v1',
+    'xiaomi-token-plan-ams': 'https://token-plan-ams.xiaomimimo.com/v1',
+    'xiaomi-token-plan-sgp': 'https://token-plan-sgp.xiaomimimo.com/v1',
+  };
+  const mimoThinkingRoute = Object.hasOwn(mimoEndpoints, row.provider) &&
+    mimoEndpoints[row.provider] === row.baseUrl && row.api === 'openai-completions' &&
+    ['mimo-v2.6-pro', 'mimo-v2.6-flash', 'mimo-v2.6-pro-ultraspeed'].includes(row.id);
+  const thinkingToggle = mimoThinkingRoute && row.reasoning === true;
+  const efforts = thinkingToggle ? [] : piSupportedEfforts(row);
   const { id, provider, baseUrl, api } = row;
   if (
     typeof id !== 'string' || !id.trim() || id.length > 256 ||
@@ -112,6 +135,7 @@ export function toCindyProviderModel(row) {
       supportsImageInput: row.input.includes("image"),
     } : {}),
     ...(typeof row.reasoning === "boolean" ? { reasoning: row.reasoning, efforts } : {}),
+    ...(mimoThinkingRoute && typeof row.reasoning === 'boolean' ? { thinkingToggle } : {}),
     ...Object.fromEntries(["supportsFastMode", "supportsToolCalls", "reasoningRequired"]
       .filter(key => typeof row[key] === "boolean").map(key => [key, row[key]])),
     ...(['anthropic-messages', 'openai-responses', 'openai-completions', 'google-generative-ai'].includes(row.nativeApi)

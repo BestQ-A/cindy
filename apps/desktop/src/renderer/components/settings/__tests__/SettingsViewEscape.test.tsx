@@ -31,8 +31,22 @@ vi.mock('react-i18next', async (importOriginal) => ({
     'settings.appearance.wallpaper.motionDynamic': 'Dynamic wallpaper',
   }[key] ?? key) }),
 }));
+const auth = vi.hoisted(() => ({
+  mode: 'local' as 'local' | 'cloud',
+  user: null as { name: string; membershipKind: 'personal' } | null,
+  cloudAccess: 'hidden',
+}));
+vi.mock('@/features/cloud-settings/CloudInstanceAccess', () => ({
+  useCloudInstanceAccess: () => auth.cloudAccess,
+}));
 vi.mock('@/contexts/AuthContext', () => ({
-  useAuth: () => ({ mode: 'local', dataOwnerId: null, user: null }),
+  useAuth: () => ({ mode: auth.mode, dataOwnerId: null, user: auth.user }),
+}));
+vi.mock('@/components/ui/confirm-dialog-provider', () => ({
+  useConfirmDialog: () => ({ confirm: vi.fn().mockResolvedValue(false) }),
+}));
+vi.mock('@/features/device-link/useDeviceLinkDeviceList', () => ({
+  useDeviceLinkDeviceList: () => [],
 }));
 vi.mock('@/lib/useCindyVersions', () => ({
   useCindyVersions: () => ({ state: 'idle' }),
@@ -42,7 +56,9 @@ const { Stub, voicePage, slowSection } = vi.hoisted(() => ({
   Stub: () => null, voicePage: { real: false },
   slowSection: { promise: null as Promise<void> | null, attempts: 0 },
 }));
+vi.mock('../VoiceConversationGlobalSettingsCard', () => ({ VoiceConversationGlobalSettingsCard: Stub }));
 vi.mock('../VoiceSpeakerFilterCard', () => ({ VoiceSpeakerFilterCard: Stub }));
+vi.mock('../VoiceOfflineAsrCard', () => ({ VoiceOfflineAsrCard: Stub }));
 vi.mock('../UserProfileCard', () => ({ UserProfileCard: Stub }));
 vi.mock('../VoiceInputSection', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../VoiceInputSection')>();
@@ -63,10 +79,28 @@ vi.mock('../AppearanceSection', () => ({ AppearanceSection: () => {
 } }));
 vi.mock('../SubagentModelSection', () => ({ SubagentModelSection: Stub }));
 vi.mock('../AuxiliaryModelSection', () => ({ AuxiliaryModelSection: Stub }));
-vi.mock('../VisionBridgeSection', () => ({ VisionBridgeSection: Stub }));
-vi.mock('../ProvidersSection', () => ({ ProvidersSection: Stub }));
+const providersStub = vi.hoisted(() => ({
+  mounts: 0,
+  cachedSmartRoutes: false,
+  beforeRoutingRender: undefined as (() => void) | undefined,
+}));
+vi.mock('@/features/model-groups/modelGroupsClient', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/features/model-groups/modelGroupsClient')>(),
+  hasCachedSmartRoutes: () => providersStub.cachedSmartRoutes,
+}));
+vi.mock('../ProvidersSection', async () => {
+  const { useEffect } = await import('react');
+  // 记下挂载次数，并像真实左栏那样在「智能路由」和供应商之间来回切换。
+  function ProvidersSection({ routing, onRoutingChange }: { routing?: boolean; onRoutingChange?: (next: boolean) => void }) {
+    useEffect(() => { providersStub.mounts += 1; }, []);
+    if (routing) providersStub.beforeRoutingRender?.();
+    return <button type="button" data-testid="providers-stub" data-routing={String(!!routing)} onClick={() => onRoutingChange?.(!routing)} />;
+  }
+  return { ProvidersSection };
+});
 vi.mock('../McpServersSection', () => ({ McpServersSection: Stub }));
 vi.mock('../RemoteControlSection', () => ({ RemoteControlSection: Stub }));
+vi.mock('../LocalAgentSection', () => ({ LocalAgentSection: Stub }));
 vi.mock('@/features/device-link/SharedTaskDialog', () => ({ SharedTaskDialog: Stub }));
 vi.mock('../NotificationSection', () => ({ NotificationSection: Stub }));
 vi.mock('../WindowBehaviorSection', () => ({ WindowBehaviorSection: Stub }));
@@ -98,7 +132,11 @@ vi.mock('../BuiltinToolsSection', () => ({ BuiltinToolsSection: Stub }));
 vi.mock('../ComputerUseSection', () => ({ ComputerUseSection: Stub }));
 vi.mock('../CindyMakeSection', () => ({ CindyMakeSection: Stub }));
 vi.mock('../SettingsCatalogPanel', () => ({ SettingsCatalogPanel: Stub }));
-vi.mock('@/features/billing/BillingPage', () => ({ BillingSettingsSection: Stub }));
+vi.mock('@/features/billing/BillingPage', () => ({
+  BillingSettingsSection: ({ accountName }: { accountName?: string | null }) => (
+    <p data-testid="billing-account-name">{accountName ?? 'none'}</p>
+  ),
+}));
 vi.mock('@/features/bots/BotsGlobalSettingsSection', () => ({ BotsGlobalSettingsSection: Stub }));
 vi.mock('../usage/UsageHistorySection', () => ({ UsageHistorySection: Stub }));
 vi.mock('../ImBotSection', () => ({
@@ -168,6 +206,9 @@ const location = () => screen.getByTestId('location').textContent;
 
 beforeEach(() => {
   voicePage.real = false;
+  providersStub.cachedSmartRoutes = false;
+  auth.mode = 'local';
+  auth.user = null;
   vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
   vi.stubGlobal('ResizeObserver', class {
     observe() {}
@@ -180,12 +221,16 @@ beforeEach(() => {
     onDataChanged: () => () => {},
   } });
   // jsdom 没有元素滚动；设置页切分区时会把内容列滚回顶部。
-  Element.prototype.scrollTo = () => {};
+  Element.prototype.scrollTo = function (options?: ScrollToOptions | number, y?: number) {
+    this.scrollTop = typeof options === 'number' ? y ?? 0 : options?.top ?? 0;
+  };
 });
 
 afterEach(() => {
   localStorage.clear();
   vi.unstubAllGlobals();
+  auth.mode = 'local';
+  auth.cloudAccess = 'hidden';
 });
 
 describe('SettingsView Escape', () => {
@@ -230,10 +275,11 @@ describe('SettingsView Escape', () => {
     await waitFor(() => expect(screen.queryByText(cannotRefine)).toBeNull());
     expect(screen.getByText('settings.voiceInput.serviceSource.refiner.followHint')).toBeTruthy();
     expect(screen.queryByText(missingCredential)).toBeNull();
-  });
-  // Unit wiring regression (#8481): static context tests cannot prove status
-  // pushes update search before the voice page is mounted.
-  it('updates speaker-filter search after capability and enrollment status pushes', async () => {
+  }, 15_000);
+  // Unit wiring regression (#8481 + Linux parity): static context tests cannot prove status
+  // pushes update search before the voice page is mounted, including on Linux.
+  it.each(['darwin', 'linux'] as const)('updates speaker-filter search after capability and enrollment status pushes on %s', async (platform) => {
+    window.electronAPI.platform = platform;
     let publish!: (status: VoiceSpeakerFilterStatus) => void;
     const status: VoiceSpeakerFilterStatus = {
       supported: false, enrolled: false, modelState: 'missing', downloadedBytes: 0, totalBytes: 0,
@@ -310,6 +356,23 @@ describe('SettingsView Escape', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Use English locale' }));
     expect(result()).toBeNull();
   });
+  // Unit through the real provider: a single selection must leave the current
+  // language visible and the window interactive until the host confirms its write.
+  it('applies a language selection only after the profile store confirms it', async () => {
+    let finishSave!: (saved: boolean) => void;
+    window.electronAPI.saveDisplayLanguage = vi.fn(() => new Promise<boolean>(resolve => { finishSave = resolve; }));
+    await act(async () => { renderSettings('/settings'); });
+    fireEvent.click(screen.getByRole('button', { name: 'Use classical locale' }));
+    expect(window.electronAPI.saveDisplayLanguage).toHaveBeenCalledWith('zh-Hans-x-lzh', false);
+    expect(localStorage.getItem('language')).toBeNull();
+    expect(document.documentElement.lang).toBe('en');
+
+    await act(async () => finishSave(true));
+
+    expect(localStorage.getItem('language')).toBe('zh-Hans-x-lzh');
+    expect(document.documentElement.lang).toBe('zh-Hans-x-lzh');
+  });
+
   // Unit regression (#8481): the real preference setter must update search before
   // opening Agent Island, without a native side effect just from searching.
   it('updates mascot search results when Agent Island is enabled and disabled', async () => {
@@ -405,6 +468,135 @@ describe('SettingsView Escape', () => {
     }
   });
 
+  // The instance's remote desktop must not offer keep-awake or quit.
+  it.each([false, true])('shows app behavior only outside a managed cloud instance (%s)', (hostOwned) => {
+    Object.assign(window.electronAPI, { platform: 'linux', hostSettings: { hostOwned } });
+    renderSettings('/settings');
+    expect(!!document.getElementById('settings-window-behavior')).toBe(!hostOwned);
+    expect(document.getElementById('settings-search-target-general-language')).toBeTruthy();
+  });
+  // Unit regression: the direct-link test cannot detect losing General's position after a round trip.
+  it.each(['back', 'escape'])('restores the scrolled General page after returning with %s', async (action) => {
+    renderSettings('/settings');
+    const entry = await screen.findByRole('button', { name: /settings.piPackages.manageLabel/ });
+    const viewport = entry.closest<HTMLElement>('.overflow-y-auto')!;
+    viewport.scrollTop = 640;
+    fireEvent.click(entry);
+    const back = await screen.findByRole('button', { name: 'settings.piPackages.backToGeneral' });
+    const detailViewport = back.closest<HTMLElement>('.overflow-y-auto')!;
+    expect(detailViewport).not.toBe(viewport);
+    expect(detailViewport.scrollTop).toBe(0);
+    detailViewport.scrollTop = 80;
+    if (action === 'escape') pressEscape();
+    else fireEvent.click(back);
+    expect(await screen.findByRole('button', { name: /settings.piPackages.manageLabel/ })).toBe(entry);
+    expect(viewport.scrollTop).toBe(640);
+  });
+
+  // 2026-11-26 用户反馈 / unit：从「智能路由」点下面的供应商，整页重新挂载——列表闪一下加载，刚点的供应商丢了，落回第一个。
+  // 两者是同一个页面里的两栏(tab=model-groups / providers)，切换不能换掉面板。最小输入：在两栏之间来回切一次。
+  it('keeps the providers page mounted when switching between smart routing and a provider', async () => {
+    renderSettings('/settings?tab=model-groups');
+    const stub = await screen.findByTestId('providers-stub');
+    const mounted = providersStub.mounts;
+    expect(stub.getAttribute('data-routing')).toBe('true');
+    fireEvent.click(stub);
+    await waitFor(() => expect(screen.getByTestId('providers-stub').getAttribute('data-routing')).toBe('false'));
+    fireEvent.click(screen.getByTestId('providers-stub'));
+    await waitFor(() => expect(screen.getByTestId('providers-stub').getAttribute('data-routing')).toBe('true'));
+    expect(providersStub.mounts).toBe(mounted);
+    expect(screen.getByTestId('providers-stub')).toBe(stub);
+  });
+
+  // 2026-12-04 用户反馈：点左侧「供应商」默认落到智能路由后，再点一次左侧「供应商」不能切回首个供应商（如 Cindy AI）。
+  it('stays on smart routing when clicking the Providers sidebar tab again', async () => {
+    providersStub.cachedSmartRoutes = true;
+    renderSettings('/settings');
+
+    const providersTab = screen.getByRole('tab', { name: 'settings.tabs.providers' });
+    fireEvent.click(providersTab);
+
+    await waitFor(() => expect(location()).toBe('/settings?tab=model-groups'));
+    expect((await screen.findByTestId('providers-stub')).getAttribute('data-routing')).toBe('true');
+    expect(providersTab.getAttribute('aria-selected')).toBe('true');
+
+    // 再次点击左侧「供应商」：保持在智能路由，不切到 tab=providers。
+    fireEvent.click(providersTab);
+    expect(location()).toBe('/settings?tab=model-groups');
+    expect(screen.getByTestId('providers-stub').getAttribute('data-routing')).toBe('true');
+
+    // 即使缓存状态未命中，只要当前已在智能路由，再点左侧「供应商」也不应跳走。
+    providersStub.cachedSmartRoutes = false;
+    fireEvent.click(providersTab);
+    expect(location()).toBe('/settings?tab=model-groups');
+    expect(screen.getByTestId('providers-stub').getAttribute('data-routing')).toBe('true');
+
+    // 页内显式切到具体供应商仍正常工作；即使此时智能路由有缓存，再点左侧「供应商」也保持在当前供应商。
+    providersStub.cachedSmartRoutes = true;
+    fireEvent.click(screen.getByTestId('providers-stub'));
+    await waitFor(() => expect(location()).toBe('/settings?tab=providers'));
+    expect(screen.getByTestId('providers-stub').getAttribute('data-routing')).toBe('false');
+    fireEvent.click(providersTab);
+    expect(location()).toBe('/settings?tab=providers');
+    expect(screen.getByTestId('providers-stub').getAttribute('data-routing')).toBe('false');
+  });
+
+  it('preserves smart routing route query when re-clicking the Providers sidebar tab', async () => {
+    renderSettings('/settings?tab=model-groups&route=work-main');
+    expect((await screen.findByTestId('providers-stub')).getAttribute('data-routing')).toBe('true');
+
+    const providersTab = screen.getByRole('tab', { name: 'settings.tabs.providers' });
+    fireEvent.click(providersTab);
+
+    expect(location()).toBe('/settings?tab=model-groups&route=work-main');
+    expect(screen.getByTestId('providers-stub').getAttribute('data-routing')).toBe('true');
+  });
+
+  it('finishes switching from a provider to smart routing after clicking the Providers sidebar tab mid-switch', async () => {
+    renderSettings('/settings?tab=providers');
+    const provider = await screen.findByTestId('providers-stub');
+    let releaseRouting!: () => void;
+    const routingReady = new Promise<void>((resolve) => { releaseRouting = resolve; });
+    const suspendRouting = vi.fn(() => { throw routingReady; });
+    providersStub.beforeRoutingRender = suspendRouting;
+    try {
+      fireEvent.click(provider);
+      await waitFor(() => expect(suspendRouting).toHaveBeenCalled());
+      expect(location()).toBe('/settings?tab=providers');
+      expect(provider.getAttribute('data-routing')).toBe('false');
+
+      fireEvent.click(screen.getByRole('tab', { name: 'settings.tabs.providers' }));
+    } finally {
+      providersStub.beforeRoutingRender = undefined;
+      await act(async () => { releaseRouting(); });
+    }
+
+    expect(location()).toBe('/settings?tab=model-groups');
+    expect(screen.getByTestId('providers-stub').getAttribute('data-routing')).toBe('true');
+  });
+
+  it('keeps the smart routing detail when the Providers sidebar tab cancels a pending switch away', async () => {
+    const routingDetail = '/settings?tab=model-groups&route=work-main';
+    let resolveSlow!: () => void;
+    slowSection.promise = new Promise<void>((resolve) => { resolveSlow = resolve; });
+    slowSection.attempts = 0;
+    try {
+      renderSettings(routingDetail);
+      expect((await screen.findByTestId('providers-stub')).getAttribute('data-routing')).toBe('true');
+
+      fireEvent.click(screen.getByRole('tab', { name: 'settings.tabs.appearance' }));
+      await waitFor(() => expect(slowSection.attempts).toBeGreaterThan(0));
+      expect(location()).toBe(routingDetail);
+      fireEvent.click(screen.getByRole('tab', { name: 'settings.tabs.providers' }));
+    } finally {
+      slowSection.promise = null;
+      await act(async () => { resolveSlow(); });
+    }
+
+    expect(location()).toBe(routingDetail);
+    expect(screen.getByTestId('providers-stub').getAttribute('data-routing')).toBe('true');
+  });
+
   it('returns from the Pi extensions page to General before leaving Settings', async () => {
     renderSettings('/settings?openPanel=pi-extensions');
     expect(await screen.findByText('PI packages')).toBeTruthy();
@@ -431,4 +623,12 @@ describe('SettingsView Escape', () => {
     pressEscape();
     expect(location()).toBe('/');
   });
+});
+
+// 设置页「计费」是账单的主入口：要把账号昵称交给计费分区，购买礼品卡时署名才能默认填昵称。
+it('passes the account nickname into the billing section', async () => {
+  auth.mode = 'cloud';
+  auth.user = { name: '小鱼', membershipKind: 'personal' };
+  await act(async () => { renderSettings('/settings?tab=billing'); });
+  expect((await screen.findByTestId('billing-account-name')).textContent).toBe('小鱼');
 });

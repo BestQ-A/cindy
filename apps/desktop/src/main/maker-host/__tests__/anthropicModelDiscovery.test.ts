@@ -39,6 +39,17 @@ vi.mock('../claude-native-auth.js', () => ({
   hasClaudeNativeLoginUnbound: () => authState.loggedIn,
 }));
 
+// Unit, #11880 review: prior probe tests only exercised successful wrapping; the pool
+// must receive a typed network failure rather than null. Capture the real wrapper's port.
+const poolProbe = vi.hoisted(() => ({ set: vi.fn() }));
+vi.mock('../../subscription-accounts/runtime.js', () => ({
+  hasConnectedSubscriptionPool: () => false,
+  refreshSubscriptionPoolClaudeModels: vi.fn(async () => false),
+  resetDefaultSubscriptionClaudeDiscovery: vi.fn(),
+  setSubscriptionPoolClaudeModelProbe: poolProbe.set,
+}));
+import { AccountServiceUnreachableError } from '../../subscription-accounts/accountServiceError.js';
+
 import {
   isDegenerateModelListShrink,
   mapAnthropicSdkModels,
@@ -56,6 +67,12 @@ import {
   setActiveCatalog,
   setAnthropicDiscoveredModels,
 } from '../active-catalog.js';
+import {
+  onClaudeCliLoginStatusChange,
+  peekClaudeCliLoginStatus,
+  publishClaudeCliLoginStatus,
+  resetClaudeCliLoginStatusForTest,
+} from '../claude-native-cli-status.js';
 
 function anthropicIds(): string[] {
   const p = getActiveCatalog().providers.find((x) => x.id === 'anthropic');
@@ -422,6 +439,20 @@ describe('noteAnthropicSdkSupportedModels(登录态门控 + 合并纪律)', () =
 
   // unit 回归：2.1.321 实报 resolvedModel，description 不再带版本；旧用例只有带版本说明。
   // 经主动发现入口验证活动目录，避免内核支持 5.2 而选择器仍只显示 5.1。
+  it.each([
+    ['Connection error', true],
+    ['Request timed out: supportedModels probe', true],
+    ['cli exited', false],
+  ])('preserves the pool probe failure category: %s', async (message, unreachable) => {
+    const failure = new Error(message);
+    setAnthropicModelProbe(async () => { throw failure; });
+    const wrapped = poolProbe.set.mock.calls.at(-1)![0];
+    const result = wrapped({}, []);
+    if (unreachable) await expect(result).rejects.toBeInstanceOf(AccountServiceUnreachableError);
+    else await expect(result).rejects.toBe(failure);
+    setAnthropicModelProbe(null);
+  });
+
   it('主动探测接受 SDK resolvedModel 并保留 Fable 5.2 的 Fast 能力', async () => {
     setAnthropicModelProbe(async (onModels) => {
       onModels([
@@ -519,6 +550,60 @@ describe('noteAnthropicSdkSupportedModels(登录态门控 + 合并纪律)', () =
     await waitForAnthropicDiscoveryIdleForTest();
     expect(anthropicIds()).toEqual(['claude-sonnet-4-5']);
     setAnthropicModelProbe(null);
+  });
+
+  // Standard / #11036 review: the existing status test checked display notifications,
+  // but not their model-discovery side effects. Ultra -> missing -> Ultra must
+  // update the public status without launching another model probe; a real tier,
+  // identity or logout change must still update the available model catalog.
+  it('keeps display-name changes out of model discovery while preserving login changes', async () => {
+    resetClaudeCliLoginStatusForTest();
+    const display = vi.fn();
+    const stopDisplay = onClaudeCliLoginStatusChange(display);
+    const stopModels = onClaudeCliLoginStatusChange(syncAnthropicModelsWithClaudeLogin, {
+      includeDisplayNameChanges: false,
+    });
+    let modelId = 'claude-opus-4-8';
+    const probe = vi.fn(async (onModels: (models: unknown[]) => void) => {
+      onModels([{ value: modelId }]);
+      return true;
+    });
+    setAnthropicModelProbe(probe);
+    const status = { loggedIn: true, email: 'a@example.test', subscriptionType: 'pro',
+      planTier: 'pro', authMethod: 'claude.ai', planDisplayName: 'Ultra' };
+    try {
+      publishClaudeCliLoginStatus(status);
+      await waitForAnthropicDiscoveryIdleForTest();
+      expect(anthropicIds()).toEqual(['claude-opus-4-8']);
+      for (const planDisplayName of [undefined, 'Ultra']) {
+        publishClaudeCliLoginStatus({ ...status, planDisplayName });
+        await waitForAnthropicDiscoveryIdleForTest();
+        expect(peekClaudeCliLoginStatus()?.planDisplayName).toBe(planDisplayName);
+        expect(anthropicIds()).toEqual(['claude-opus-4-8']);
+      }
+      expect(display).toHaveBeenCalledTimes(3);
+      expect(probe).toHaveBeenCalledTimes(1);
+
+      const upgraded = { ...status, subscriptionType: 'max', planTier: 'max_20x' };
+      publishClaudeCliLoginStatus(upgraded);
+      await waitForAnthropicDiscoveryIdleForTest();
+      expect(probe).toHaveBeenCalledTimes(2);
+
+      modelId = 'claude-sonnet-4-5';
+      publishClaudeCliLoginStatus({ ...upgraded, email: 'b@example.test' });
+      await vi.waitFor(() => expect(anthropicIds()).toEqual(['claude-sonnet-4-5']));
+      expect(probe).toHaveBeenCalledTimes(3);
+
+      authState.loggedIn = false;
+      publishClaudeCliLoginStatus({ loggedIn: false });
+      await waitForAnthropicDiscoveryIdleForTest();
+      expect(anthropicIds()).toEqual([]);
+    } finally {
+      stopDisplay();
+      stopModels();
+      resetClaudeCliLoginStatusForTest();
+      setAnthropicModelProbe(null);
+    }
   });
 
   it('同一账号的重复登录态变化不清空清单', async () => {
@@ -726,9 +811,13 @@ describe('noteAnthropicSdkSupportedModels(登录态门控 + 合并纪律)', () =
     expect(anthropicModel('claude-fable-5')?.name).toBe('Fable 5');
 
     // explicitWindows / explicitEffort 记账按归一化 id 跟随:后续 SDK 捕获(注册表仍报
-    // [1m] 变体)归一化后能命中记账——精确窗口不被打回猜测值,已精化档位不被抹掉。
+    // [1m] 变体)归一化后能命中记账——精确窗口保留在 contextWindowMax(不被打回猜测值),
+    // 工作默认按 Claude 400K 投影,已精化档位不被抹掉。
     noteAnthropicSdkSupportedModels([{ value: 'claude-fable-5[1m]', displayName: 'Fable 5' }]);
-    expect(anthropicModel('claude-fable-5')?.contextWindow).toBe(800_000);
+    expect(anthropicModel('claude-fable-5')).toMatchObject({
+      contextWindow: 400_000,
+      contextWindowMax: 800_000,
+    });
     expect(anthropicModel('claude-fable-5')?.efforts).toEqual(['low', 'medium', 'high']);
   });
 
@@ -1031,13 +1120,18 @@ describe('noteAnthropicSdkSupportedModels(登录态门控 + 合并纪律)', () =
       'utf-8',
     );
     await loadAnthropicModelsFromDiskCache();
-    expect(anthropicModel('claude-opus-4-8')?.contextWindow).toBe(900_000);
+    expect(anthropicModel('claude-opus-4-8')).toMatchObject({
+      contextWindow: 400_000,
+      contextWindowMax: 900_000,
+    });
     noteAnthropicSdkSupportedModels([
       { value: 'claude-opus-4-8', displayName: 'Opus 4.8', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
     ]);
-    // SDK 覆盖能力字段,但窗口保留旧缓存里 HTTP 明说的 900k,不回退 contextWindowFor 的 1M。
+    // SDK 覆盖能力字段,但上游容量保留旧缓存里 HTTP 明说的 900k(contextWindowMax),
+    // 不回退 contextWindowFor 的 1M;工作默认保持 Claude 400K。
     expect(anthropicModel('claude-opus-4-8')).toMatchObject({
-      contextWindow: 900_000,
+      contextWindow: 400_000,
+      contextWindowMax: 900_000,
       efforts: ['low', 'high'],
     });
   });
@@ -1110,7 +1204,8 @@ describe('noteAnthropicSdkSupportedModels(登录态门控 + 合并纪律)', () =
     );
     await loadAnthropicModelsFromDiskCache();
     expect(anthropicModel('claude-brandnew-9')).toMatchObject({
-      contextWindow: 640_000,
+      contextWindow: 400_000,
+      contextWindowMax: 640_000,
       contextWindowVerified: true,
     });
 
@@ -1118,7 +1213,8 @@ describe('noteAnthropicSdkSupportedModels(登录态门控 + 合并纪律)', () =
       { value: 'claude-brandnew-9', displayName: 'Brand New 9', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
     ]);
     expect(anthropicModel('claude-brandnew-9')).toMatchObject({
-      contextWindow: 640_000,
+      contextWindow: 400_000,
+      contextWindowMax: 640_000,
       // 关键:标记必须一起恢复,不能只留数值。
       contextWindowVerified: true,
       efforts: ['low', 'high'],
