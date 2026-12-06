@@ -286,6 +286,7 @@ export function resolveMainBaseline(repoRoot, env = process.env) {
     githubPullRequestBase(env),
     'origin/main',
     'main',
+    'upstream/main',
   ].filter(Boolean);
   for (const candidate of candidates) {
     try {
