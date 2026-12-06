@@ -68,10 +68,21 @@ export interface TaskFlowNode {
   updatedAtMs: number;
   isCrossDevice?: boolean;
   isPlaceholder?: boolean;
+  isOfflineCached?: boolean;
   internalSteps?: TaskFlowInternalStep[];
   latestActivitySummary?: string;
   lastErrorSummary?: string;
   queuedInputCount?: number;
+}
+
+export interface TaskFlowPeerStatus {
+  deviceId: string;
+  deviceName: string;
+  transport: 'tailscale' | 'device-link' | 'cache';
+  online: boolean;
+  cachedAtMs?: number;
+  tailscaleIp?: string;
+  error?: string;
 }
 
 export interface TaskFlowEdge {
@@ -92,6 +103,7 @@ export interface TaskFlowSnapshot {
   selfDeviceName?: string | null;
   observedAt: number;
   hiddenScheduledCount: number;
+  peers?: TaskFlowPeerStatus[];
 }
 
 export interface TaskFlowFilterOptions {
@@ -216,36 +228,87 @@ export function canonicalizeBotNodeId(
   return `bot:${deviceId ?? 'local'}:${botId}`;
 }
 
+function mergePreferredNode(
+  winner: TaskFlowNode,
+  fallback: TaskFlowNode,
+  opts?: { clearPlaceholder?: boolean },
+): TaskFlowNode {
+  const folderId = winner.folderId ?? fallback.folderId;
+  const folderBreadcrumb = winner.folderBreadcrumb?.length
+    ? winner.folderBreadcrumb
+    : fallback.folderBreadcrumb;
+  const internalSteps = winner.internalSteps?.length
+    ? winner.internalSteps
+    : fallback.internalSteps;
+  const latestActivitySummary =
+    winner.latestActivitySummary ?? fallback.latestActivitySummary;
+  const lastErrorSummary = winner.lastErrorSummary ?? fallback.lastErrorSummary;
+  const queuedInputCount = winner.queuedInputCount ?? fallback.queuedInputCount;
+  const deviceName = winner.deviceName ?? fallback.deviceName;
+  const botId = winner.botId ?? fallback.botId;
+  const botName = winner.botName ?? fallback.botName;
+  const botAvatar = winner.botAvatar ?? fallback.botAvatar;
+  const parentNodeId = winner.parentNodeId ?? fallback.parentNodeId;
+  const progressPct = winner.progressPct ?? fallback.progressPct;
+  const stepCounts = winner.stepCounts ?? fallback.stepCounts;
+  const isCrossDevice = winner.isCrossDevice || fallback.isCrossDevice;
+
+  const merged: TaskFlowNode = {
+    ...winner,
+    ...(deviceName !== undefined ? { deviceName } : {}),
+    ...(botId !== undefined ? { botId } : {}),
+    ...(botName !== undefined ? { botName } : {}),
+    ...(botAvatar !== undefined ? { botAvatar } : {}),
+    ...(parentNodeId !== undefined ? { parentNodeId } : {}),
+    ...(progressPct !== undefined ? { progressPct } : {}),
+    ...(stepCounts !== undefined ? { stepCounts } : {}),
+    ...(folderId !== undefined ? { folderId } : {}),
+    ...(folderBreadcrumb !== undefined ? { folderBreadcrumb } : {}),
+    ...(internalSteps !== undefined ? { internalSteps } : {}),
+    ...(latestActivitySummary !== undefined ? { latestActivitySummary } : {}),
+    ...(lastErrorSummary !== undefined ? { lastErrorSummary } : {}),
+    ...(queuedInputCount !== undefined ? { queuedInputCount } : {}),
+    ...(isCrossDevice !== undefined ? { isCrossDevice } : {}),
+  };
+
+  if (
+    opts?.clearPlaceholder ||
+    (winner.isPlaceholder === undefined && fallback.isPlaceholder === false)
+  ) {
+    merged.isPlaceholder = false;
+  }
+  if (winner.isOfflineCached !== true) {
+    if (winner.isOfflineCached === false) {
+      merged.isOfflineCached = false;
+    } else {
+      delete merged.isOfflineCached;
+    }
+  }
+  return merged;
+}
+
 function chooseRicherNode(existing: TaskFlowNode, incoming: TaskFlowNode): TaskFlowNode {
   const existingReal = existing.isPlaceholder !== true;
   const incomingReal = incoming.isPlaceholder !== true;
   if (!existingReal && incomingReal) {
-    return {
-      ...existing,
-      ...incoming,
-      isPlaceholder: false,
-      isCrossDevice: existing.isCrossDevice || incoming.isCrossDevice,
-    };
+    return mergePreferredNode(incoming, existing, { clearPlaceholder: true });
   }
   if (existingReal && !incomingReal) {
-    return {
-      ...existing,
-      isCrossDevice: existing.isCrossDevice || incoming.isCrossDevice,
-    };
+    return mergePreferredNode(existing, incoming);
+  }
+  if (existingReal && incomingReal) {
+    const existingLive = existing.isOfflineCached !== true;
+    const incomingLive = incoming.isOfflineCached !== true;
+    if (!existingLive && incomingLive) {
+      return mergePreferredNode(incoming, existing);
+    }
+    if (existingLive && !incomingLive) {
+      return mergePreferredNode(existing, incoming);
+    }
   }
   return incoming.updatedAtMs >= existing.updatedAtMs
-    ? {
-        ...existing,
-        ...incoming,
-        folderId: incoming.folderId ?? existing.folderId,
-        folderBreadcrumb: incoming.folderBreadcrumb?.length
-          ? incoming.folderBreadcrumb
-          : existing.folderBreadcrumb,
-        internalSteps: incoming.internalSteps?.length
-          ? incoming.internalSteps
-          : existing.internalSteps,
-      }
-    : existing;
+    ? mergePreferredNode(incoming, existing)
+    : mergePreferredNode(existing, incoming);
 }
 
 /**
@@ -259,16 +322,25 @@ export function mergeTaskFlowSnapshots(
     deviceId: string;
     deviceName?: string | null;
     snapshot: TaskFlowSnapshot;
+    isOfflineCached?: boolean;
   }>,
+  peers?: TaskFlowPeerStatus[],
 ): TaskFlowSnapshot {
   const nodeMap = new Map<string, TaskFlowNode>();
   const rawIdToCanonical = new Map<string, string>();
   const localDev = local.selfDeviceId ?? null;
+  const peerStatusById = new Map<string, TaskFlowPeerStatus>();
+  if (peers) {
+    for (const peer of peers) {
+      peerStatusById.set(peer.deviceId, peer);
+    }
+  }
 
   const normalizeNode = (
     node: TaskFlowNode,
     homeDeviceId: string | null,
     homeDeviceName?: string | null,
+    fromOfflineCache = false,
   ): TaskFlowNode => {
     const dev = node.deviceId !== undefined ? node.deviceId : homeDeviceId;
     const devName = node.deviceName ?? (dev === homeDeviceId ? (homeDeviceName ?? null) : null);
@@ -279,16 +351,19 @@ export function mergeTaskFlowSnapshots(
       canonicalId = canonicalizeBotNodeId(dev, node.botId);
     }
     rawIdToCanonical.set(node.id, canonicalId);
-    return {
+    const isOfflineCached = fromOfflineCache || node.isOfflineCached === true;
+    const normalized: TaskFlowNode = {
       ...node,
       id: canonicalId,
       deviceId: dev,
       ...(devName ? { deviceName: devName } : {}),
+      ...(isOfflineCached ? { isOfflineCached: true } : {}),
     };
+    return normalized;
   };
 
   for (const node of local.nodes) {
-    const normalized = normalizeNode(node, localDev, local.selfDeviceName);
+    const normalized = normalizeNode(node, localDev, local.selfDeviceName, false);
     const prev = nodeMap.get(normalized.id);
     nodeMap.set(normalized.id, prev ? chooseRicherNode(prev, normalized) : normalized);
   }
@@ -299,11 +374,18 @@ export function mergeTaskFlowSnapshots(
   for (const remote of remotes) {
     observedAt = Math.max(observedAt, remote.snapshot.observedAt ?? 0);
     hiddenScheduledCount += remote.snapshot.hiddenScheduledCount ?? 0;
+    const peerStatus = peerStatusById.get(remote.deviceId);
+    const remoteIsCached =
+      remote.isOfflineCached === true ||
+      (remote.isOfflineCached === undefined &&
+        peerStatus !== undefined &&
+        (!peerStatus.online || peerStatus.transport === 'cache'));
     for (const node of remote.snapshot.nodes) {
       const normalized = normalizeNode(
         node,
         remote.deviceId,
         remote.deviceName ?? remote.snapshot.selfDeviceName,
+        remoteIsCached,
       );
       const prev = nodeMap.get(normalized.id);
       nodeMap.set(normalized.id, prev ? chooseRicherNode(prev, normalized) : normalized);
@@ -349,6 +431,9 @@ export function mergeTaskFlowSnapshots(
     for (const edge of remote.snapshot.edges) addEdge(edge);
   }
 
+  const resolvedPeers =
+    peers !== undefined ? [...peers] : local.peers !== undefined ? [...local.peers] : undefined;
+
   return {
     nodes: [...nodeMap.values()],
     edges: [...edgeMap.values()],
@@ -356,6 +441,7 @@ export function mergeTaskFlowSnapshots(
     selfDeviceName: local.selfDeviceName,
     observedAt,
     hiddenScheduledCount,
+    ...(resolvedPeers !== undefined ? { peers: resolvedPeers } : {}),
   };
 }
 

@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TaskFlowSnapshot } from '../../../../shared/taskFlowGraph';
+import { findLiveNodeForGoalTarget } from '../taskFlowFormat';
 import { TaskFlowPage } from '../TaskFlowPage';
 
 const mocks = vi.hoisted(() => ({
@@ -498,5 +499,302 @@ describe('TaskFlowPage', () => {
       fireEvent.click(toggleArchivedBtn);
     });
     expect(screen.getByTestId('goal-overview-list').textContent).toContain('已归档历史目标 11/18');
+  });
+
+  it('renders cross-device peer status pill and device filter when peers/multiple devices exist, and filters graph by computer', async () => {
+    mocks.snapshotFn.mockResolvedValue({
+      ...sampleSnapshot,
+      peers: [
+        {
+          deviceId: 'mac-mini',
+          deviceName: 'Mac Mini 节点',
+          transport: 'tailscale',
+          online: true,
+          tailscaleIp: '100.64.0.12',
+        },
+        {
+          deviceId: 'studio-box',
+          deviceName: 'Studio 渲染机',
+          transport: 'cache',
+          online: false,
+          cachedAtMs: now - 120_000,
+        },
+      ],
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/cc-agent/task-flow']}>
+        <TaskFlowPage />
+        <LocationEcho />
+      </MemoryRouter>,
+    );
+
+    const badge = await screen.findByTestId('task-flow-cross-device-badge');
+    expect(badge.textContent).toContain('1/2 远端在线');
+    expect(badge.textContent).toContain('Tailscale');
+    expect(badge.textContent).toContain('离线缓存');
+    expect(badge.getAttribute('title')).toContain('Mac Mini 节点');
+    expect(badge.getAttribute('title')).toContain('Studio 渲染机');
+    expect(badge.getAttribute('title')).toContain('Tailscale');
+    expect(badge.getAttribute('title')).toContain('离线缓存');
+
+    const deviceSelect = screen.getByTestId('task-flow-device-filter') as HTMLSelectElement;
+    const optionLabels = Array.from(deviceSelect.options).map((o) => o.textContent);
+    expect(optionLabels).toContain('全部电脑');
+    expect(optionLabels).toContain('主控电脑');
+    expect(optionLabels).toContain('Mac Mini 节点');
+    expect(optionLabels).toContain('Studio 渲染机');
+
+    // Filter to Mac Mini only -> local node disappears, remote node stays
+    await act(async () => {
+      fireEvent.change(deviceSelect, { target: { value: 'mac-mini' } });
+    });
+
+    const gantt = screen.getByTestId('task-flow-gantt');
+    expect(gantt.textContent).toContain('远端性能分析');
+    expect(gantt.textContent).not.toContain('主控调度会话');
+  });
+
+  it('shows remote origin/offline-cached badges, pins remote session origin on open, disables cached writes, and blocks local openPath for remote artifacts', async () => {
+    const openPathMock = vi.fn(async () => ({ ok: true }));
+    const transitionMock = vi.fn(async () => ({ ok: true }));
+    const clipboardWriteMock = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: clipboardWriteMock },
+    });
+
+    mocks.snapshotFn.mockResolvedValue({
+      ...sampleSnapshot,
+      nodes: [
+        ...sampleSnapshot.nodes,
+        {
+          id: 'session:local-pc:s-m01-local',
+          kind: 'session',
+          title: '本地｜制作人（M01）',
+          status: 'running',
+          deviceId: 'local-pc',
+          deviceName: '主控电脑',
+          botName: '本地｜制作人（M01）',
+          sessionId: 's-m01-local',
+          latestActivitySummary: 'local-m01-activity',
+          createdAtMs: now - 30_000,
+          updatedAtMs: now - 2_000,
+        },
+        {
+          id: 'session:mac-mini:s-m01-mac',
+          kind: 'session',
+          title: '远端｜制作人（M01）',
+          status: 'waiting',
+          deviceId: 'mac-mini',
+          deviceName: 'Mac Mini 节点',
+          botName: '远端｜制作人（M01）',
+          sessionId: 's-m01-mac',
+          latestActivitySummary: 'mac-m01-activity',
+          isCrossDevice: true,
+          isOfflineCached: true,
+          createdAtMs: now - 30_000,
+          updatedAtMs: now - 4_000,
+        },
+      ],
+      peers: [
+        {
+          deviceId: 'mac-mini',
+          deviceName: 'Mac Mini 节点',
+          transport: 'cache',
+          online: false,
+          cachedAtMs: now - 60_000,
+        },
+      ],
+    });
+
+    const goalGetMock = vi.fn(async () => ({
+      ownerId: 'owner-1',
+      config: {
+        version: 1 as const,
+        updatedAtMs: now,
+        goals: [
+          {
+            id: 'mac-mini::goal-remote',
+            title: 'Mac Mini 离线构建目标',
+            objective: '远端缓存目标只读展示',
+            originDeviceId: 'mac-mini',
+            originDeviceName: 'Mac Mini 节点',
+            isRemote: true,
+            isOfflineCached: true,
+            cachedAtMs: now - 60_000,
+            pmRole: 'M01',
+            pmSessionId: 'mac-mini::s-pm-mac',
+            status: 'active' as const,
+            exitCriteria: [],
+            items: [
+              {
+                id: 'R1',
+                title: '远端构建任务',
+                status: 'in_progress' as const,
+                blockedBy: [],
+                ownerRole: 'M01',
+                ownerSessionId: 'mac-mini::s-remote-r1',
+                ownerDeviceId: 'mac-mini',
+                reviewerRole: 'Q01',
+                reviewerSessionId: 's-remote-q01',
+                reviewerDeviceId: 'mac-mini',
+                artifactPaths: ['/Users/dev/builds/report.md'],
+                wave: 0,
+                isCriticalPath: true,
+                updatedAtMs: now - 10_000,
+              },
+            ],
+            createdAtMs: now - 40_000,
+            updatedAtMs: now - 5_000,
+          },
+          {
+            id: 'goal-local',
+            title: '本机目标',
+            objective: '本机目标用于触发选择器药丸',
+            originDeviceId: 'local-pc',
+            originDeviceName: '主控电脑',
+            isRemote: false,
+            status: 'active' as const,
+            exitCriteria: [],
+            items: [],
+            createdAtMs: now - 50_000,
+            updatedAtMs: now - 20_000,
+          },
+        ],
+      },
+    }));
+
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        openPath: openPathMock,
+        localDb: {
+          taskFlow: {
+            snapshot: mocks.snapshotFn,
+          },
+          goalBoard: {
+            get: goalGetMock,
+            transitionItem: transitionMock,
+          },
+        },
+      },
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/cc-agent/task-flow']}>
+        <TaskFlowPage />
+        <LocationEcho />
+      </MemoryRouter>,
+    );
+
+    const goalTab = await screen.findByRole('tab', { name: /目标看板/ });
+    await act(async () => {
+      fireEvent.click(goalTab);
+    });
+
+    const board = await screen.findByTestId('task-flow-goal-board');
+    expect(screen.getByTestId('active-goal-origin-device').textContent).toContain('Mac Mini 节点');
+    expect(screen.getByTestId('active-goal-offline-badge').textContent).toContain('离线缓存');
+
+    const r1Card = board.querySelector('[data-goal-item-id="R1"]') as HTMLElement;
+    expect(r1Card).toBeTruthy();
+
+    // Write button is disabled when goal is offline-cached
+    const submitReviewBtn = Array.from(r1Card.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('提交验收'),
+    ) as HTMLButtonElement;
+    expect(submitReviewBtn).toBeTruthy();
+    expect(submitReviewBtn.disabled).toBe(true);
+    await act(async () => {
+      fireEvent.click(submitReviewBtn);
+    });
+    expect(transitionMock).not.toHaveBeenCalled();
+
+    // Clicking "打开会话" on remote goal item pins remote deviceId and strips <dev>:: prefix
+    const openSessionBtn = Array.from(r1Card.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('打开会话'),
+    ) as HTMLButtonElement;
+    expect(openSessionBtn).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(openSessionBtn);
+    });
+    expect(mocks.pinSessionOrigin).toHaveBeenCalledWith('mac-mini', 's-remote-r1');
+    expect(screen.getByTestId('router-location').textContent).toBe('/cc-agent/s-remote-r1');
+
+    // Open L3 GoalItemInspector for R1
+    await act(async () => {
+      fireEvent.click(r1Card);
+    });
+    const inspector = screen.getByTestId('goal-item-inspector');
+    expect(screen.getByTestId('inspector-origin-device').textContent).toContain('Mac Mini 节点');
+    expect(screen.getByTestId('inspector-offline-cache-notice').textContent).toContain('离线缓存');
+
+    // Inspector transition button is also disabled for offline-cached goal
+    const inspectorSubmitBtn = Array.from(inspector.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('提交验收'),
+    ) as HTMLButtonElement;
+    expect(inspectorSubmitBtn.disabled).toBe(true);
+
+    // Remote goal artifact must NOT call local window.electronAPI.openPath
+    const remoteArtifactBtn = inspector.querySelector(
+      'button[data-remote-artifact-path="/Users/dev/builds/report.md"]',
+    ) as HTMLButtonElement;
+    expect(remoteArtifactBtn).toBeTruthy();
+    expect(remoteArtifactBtn.textContent).toContain('Mac Mini 节点');
+    await act(async () => {
+      fireEvent.click(remoteArtifactBtn);
+    });
+    expect(openPathMock).not.toHaveBeenCalled();
+    expect(clipboardWriteMock).toHaveBeenCalledWith('/Users/dev/builds/report.md');
+
+    // Clicking reviewer session in inspector also pins remote device origin
+    mocks.pinSessionOrigin.mockClear();
+    const reviewerBtn = Array.from(inspector.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Q01'),
+    ) as HTMLButtonElement;
+    expect(reviewerBtn).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(reviewerBtn);
+    });
+    expect(mocks.pinSessionOrigin).toHaveBeenCalledWith('mac-mini', 's-remote-q01');
+    expect(screen.getByTestId('router-location').textContent).toBe('/cc-agent/s-remote-q01');
+  });
+
+  it('findLiveNodeForGoalTarget disambiguates same role across computers and handles <deviceId>::<sessionId>', () => {
+    const nodes = [
+      {
+        id: 'session:local-pc:s-1',
+        kind: 'session' as const,
+        title: '制作人（M01）',
+        status: 'running' as const,
+        deviceId: 'local-pc',
+        botName: '制作人（M01）',
+        sessionId: 's-1',
+        createdAtMs: now - 10_000,
+        updatedAtMs: now,
+      },
+      {
+        id: 'session:mac-mini:s-1',
+        kind: 'session' as const,
+        title: '制作人（M01）',
+        status: 'waiting' as const,
+        deviceId: 'mac-mini',
+        botName: '制作人（M01）',
+        sessionId: 's-1',
+        createdAtMs: now - 10_000,
+        updatedAtMs: now,
+      },
+    ];
+
+    expect(
+      findLiveNodeForGoalTarget(nodes, { role: 'M01', deviceId: 'mac-mini' })?.id,
+    ).toBe('session:mac-mini:s-1');
+    expect(
+      findLiveNodeForGoalTarget(nodes, { role: 'M01', deviceId: 'local-pc' })?.id,
+    ).toBe('session:local-pc:s-1');
+    expect(
+      findLiveNodeForGoalTarget(nodes, { sessionId: 'mac-mini::s-1' })?.id,
+    ).toBe('session:mac-mini:s-1');
   });
 });

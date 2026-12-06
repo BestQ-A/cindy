@@ -1,10 +1,11 @@
 import { formatDuration } from '@cindy/maker-shared/message-render';
 import type { GoalStatus, GoalWorkItemStatus } from '../../../shared/goalBoard';
-import type {
-  TaskFlowEdgeKind,
-  TaskFlowNode,
-  TaskFlowNodeKind,
-  TaskFlowNodeStatus,
+import {
+  parseSessionTarget,
+  type TaskFlowEdgeKind,
+  type TaskFlowNode,
+  type TaskFlowNodeKind,
+  type TaskFlowNodeStatus,
 } from '../../../shared/taskFlowGraph';
 
 export type TaskFlowTimeWindow = '1h' | '6h' | '24h' | '7d' | 'all';
@@ -211,41 +212,87 @@ export function formatRelativeAge(ms: number | null | undefined, nowMs: number):
   return `${Math.floor(diff / 86_400_000)}d前`;
 }
 
+function nodeMatchesSessionId(node: TaskFlowNode, targetSessionId: string): boolean {
+  if (!node.sessionId) return false;
+  if (node.sessionId === targetSessionId) return true;
+  return parseSessionTarget(node.sessionId, node.deviceId).sessionId === targetSessionId;
+}
+
+function nodeMatchesRole(node: TaskFlowNode, roleUpper: string): boolean {
+  const name = (node.botName ?? node.title ?? '').toUpperCase();
+  return (
+    name === roleUpper ||
+    name.includes(`（${roleUpper}）`) ||
+    name.includes(`(${roleUpper})`)
+  );
+}
+
 export function findLiveNodeForGoalTarget(
   nodes: readonly TaskFlowNode[],
-  target: { sessionId?: string | null; botId?: string | null; role?: string | null },
+  target: {
+    sessionId?: string | null;
+    botId?: string | null;
+    role?: string | null;
+    deviceId?: string | null;
+  },
 ): TaskFlowNode | null {
   if (nodes.length === 0) return null;
-  if (target.sessionId) {
-    const exactSess = nodes.find(
-      (n) => n.kind === 'session' && n.sessionId === target.sessionId,
-    );
-    if (exactSess) return exactSess;
-    const anyBySess = nodes.find((n) => n.sessionId === target.sessionId);
-    if (anyBySess) return anyBySess;
+
+  const explicitDeviceId = target.deviceId?.trim() || null;
+  const parsedSession = target.sessionId?.trim()
+    ? parseSessionTarget(target.sessionId, explicitDeviceId)
+    : null;
+  const resolvedSessionId = parsedSession?.sessionId || null;
+  const resolvedDeviceId = parsedSession?.deviceId || explicitDeviceId;
+
+  const pickPreferred = (
+    predicates: ReadonlyArray<(node: TaskFlowNode) => boolean>,
+  ): TaskFlowNode | null => {
+    if (resolvedDeviceId) {
+      for (const predicate of predicates) {
+        const deviceMatched = nodes.find(
+          (n) => n.deviceId === resolvedDeviceId && predicate(n),
+        );
+        if (deviceMatched) return deviceMatched;
+      }
+      for (const predicate of predicates) {
+        const unattributed = nodes.find((n) => !n.deviceId && predicate(n));
+        if (unattributed) return unattributed;
+      }
+    }
+    for (const predicate of predicates) {
+      const anyMatch = nodes.find(predicate);
+      if (anyMatch) return anyMatch;
+    }
+    return null;
+  };
+
+  if (resolvedSessionId) {
+    const matched = pickPreferred([
+      (n) => n.kind === 'session' && nodeMatchesSessionId(n, resolvedSessionId),
+      (n) => nodeMatchesSessionId(n, resolvedSessionId),
+    ]);
+    if (matched) return matched;
   }
+
   if (target.botId) {
-    const byBotSession = nodes.find(
-      (n) => n.kind === 'session' && n.botId === target.botId,
-    );
-    if (byBotSession) return byBotSession;
-    const byBotAnchor = nodes.find(
-      (n) => n.kind === 'companion' && n.botId === target.botId,
-    );
-    if (byBotAnchor) return byBotAnchor;
+    const botId = target.botId;
+    const matched = pickPreferred([
+      (n) => n.kind === 'session' && n.botId === botId,
+      (n) => n.kind === 'companion' && n.botId === botId,
+    ]);
+    if (matched) return matched;
   }
-  if (target.role) {
+
+  if (target.role?.trim()) {
     const roleUpper = target.role.trim().toUpperCase();
-    const matchByRole = nodes.find((n) => {
-      const name = (n.botName ?? n.title ?? '').toUpperCase();
-      return (
-        name === roleUpper ||
-        name.includes(`（${roleUpper}）`) ||
-        name.includes(`(${roleUpper})`)
-      );
-    });
-    if (matchByRole) return matchByRole;
+    const matched = pickPreferred([
+      (n) => n.kind === 'session' && nodeMatchesRole(n, roleUpper),
+      (n) => nodeMatchesRole(n, roleUpper),
+    ]);
+    if (matched) return matched;
   }
+
   return null;
 }
 

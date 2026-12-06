@@ -6,6 +6,7 @@ import {
   filterTaskFlowGraph,
   layoutTaskFlowDag,
   mergeTaskFlowSnapshots,
+  type TaskFlowPeerStatus,
   type TaskFlowSnapshot,
 } from '../taskFlowGraph';
 
@@ -192,5 +193,292 @@ describe('taskFlowGraph engine', () => {
     expect(byId.get('side-1')?.row).toBeGreaterThanOrEqual(1);
     expect(byId.get('solo')?.role).toBe('isolated');
     expect(byId.get('solo')!.y).toBeGreaterThan(byId.get('side-1')!.y);
+  });
+
+  it('prefers live nodes over offline-cached nodes in both merge orders and attaches peer statuses', () => {
+    const localSnapshot: TaskFlowSnapshot = {
+      selfDeviceId: 'dev-local',
+      selfDeviceName: 'Local-PC',
+      observedAt: 1_000,
+      hiddenScheduledCount: 0,
+      nodes: [
+        {
+          id: canonicalizeSessionNodeId('dev-remote', 's-shared'),
+          kind: 'session',
+          title: 'Remote placeholder',
+          status: 'waiting',
+          deviceId: 'dev-remote',
+          sessionId: 's-shared',
+          isCrossDevice: true,
+          isPlaceholder: true,
+          createdAtMs: 100,
+          updatedAtMs: 100,
+        },
+      ],
+      edges: [],
+    };
+
+    const cachedRemoteSnapshot: TaskFlowSnapshot = {
+      selfDeviceId: 'dev-remote',
+      selfDeviceName: 'Remote-Mac',
+      observedAt: 1_500,
+      hiddenScheduledCount: 0,
+      nodes: [
+        {
+          id: 'raw-shared',
+          kind: 'session',
+          title: 'Cached version (newer clock)',
+          status: 'waiting',
+          deviceId: 'dev-remote',
+          sessionId: 's-shared',
+          latestActivitySummary: 'cached activity',
+          lastErrorSummary: 'cached warning',
+          queuedInputCount: 4,
+          createdAtMs: 100,
+          updatedAtMs: 9_999,
+        },
+        {
+          id: 'raw-cached-only',
+          kind: 'session',
+          title: 'Only in offline cache',
+          status: 'paused',
+          deviceId: 'dev-remote',
+          sessionId: 's-cached-only',
+          createdAtMs: 200,
+          updatedAtMs: 800,
+        },
+      ],
+      edges: [],
+    };
+
+    const liveRemoteSnapshot: TaskFlowSnapshot = {
+      selfDeviceId: 'dev-remote',
+      selfDeviceName: 'Remote-Mac',
+      observedAt: 1_600,
+      hiddenScheduledCount: 0,
+      nodes: [
+        {
+          id: 'raw-shared',
+          kind: 'session',
+          title: 'Live authoritative version',
+          status: 'running',
+          deviceId: 'dev-remote',
+          sessionId: 's-shared',
+          queuedInputCount: 0,
+          createdAtMs: 100,
+          updatedAtMs: 1_200,
+        },
+      ],
+      edges: [],
+    };
+
+    const peers: TaskFlowPeerStatus[] = [
+      {
+        deviceId: 'dev-remote',
+        deviceName: 'Remote-Mac',
+        transport: 'tailscale',
+        online: true,
+        tailscaleIp: '100.64.0.12',
+      },
+      {
+        deviceId: 'dev-offline',
+        deviceName: 'Offline-Box',
+        transport: 'cache',
+        online: false,
+        cachedAtMs: 1_400,
+        error: 'timeout',
+      },
+    ];
+
+    // Order 1: cached remote before live remote
+    const cachedThenLive = mergeTaskFlowSnapshots(
+      localSnapshot,
+      [
+        {
+          deviceId: 'dev-remote',
+          deviceName: 'Remote-Mac',
+          snapshot: cachedRemoteSnapshot,
+          isOfflineCached: true,
+        },
+        {
+          deviceId: 'dev-remote',
+          deviceName: 'Remote-Mac',
+          snapshot: liveRemoteSnapshot,
+          isOfflineCached: false,
+        },
+      ],
+      peers,
+    );
+
+    expect(cachedThenLive.peers).toEqual(peers);
+    const shared1 = cachedThenLive.nodes.find((n) => n.sessionId === 's-shared');
+    expect(shared1?.title).toBe('Live authoritative version');
+    expect(shared1?.status).toBe('running');
+    expect(shared1?.isPlaceholder).toBe(false);
+    expect(shared1?.isCrossDevice).toBe(true);
+    expect(shared1?.isOfflineCached).not.toBe(true);
+    // Live node keeps explicit 0 and inherits missing telemetry summaries from cached node
+    expect(shared1?.queuedInputCount).toBe(0);
+    expect(shared1?.latestActivitySummary).toBe('cached activity');
+    expect(shared1?.lastErrorSummary).toBe('cached warning');
+
+    const cachedOnly = cachedThenLive.nodes.find((n) => n.sessionId === 's-cached-only');
+    expect(cachedOnly?.isOfflineCached).toBe(true);
+
+    // Order 2: live remote before cached remote
+    const liveThenCached = mergeTaskFlowSnapshots(localSnapshot, [
+      {
+        deviceId: 'dev-remote',
+        deviceName: 'Remote-Mac',
+        snapshot: liveRemoteSnapshot,
+        isOfflineCached: false,
+      },
+      {
+        deviceId: 'dev-remote',
+        deviceName: 'Remote-Mac',
+        snapshot: cachedRemoteSnapshot,
+        isOfflineCached: true,
+      },
+    ]);
+
+    expect(liveThenCached.peers).toBeUndefined();
+    const shared2 = liveThenCached.nodes.find((n) => n.sessionId === 's-shared');
+    expect(shared2?.title).toBe('Live authoritative version');
+    expect(shared2?.status).toBe('running');
+    expect(shared2?.isOfflineCached).not.toBe(true);
+    expect(shared2?.queuedInputCount).toBe(0);
+    expect(shared2?.latestActivitySummary).toBe('cached activity');
+    expect(shared2?.lastErrorSummary).toBe('cached warning');
+  });
+
+  it('preserves telemetry fields cleanly when merging equal-freshness nodes in either timestamp direction', () => {
+    const baseLocal: TaskFlowSnapshot = {
+      selfDeviceId: 'dev-local',
+      observedAt: 2_000,
+      hiddenScheduledCount: 0,
+      nodes: [
+        {
+          id: canonicalizeSessionNodeId('dev-remote', 's-newer-incoming'),
+          kind: 'session',
+          title: 'Older node with telemetry',
+          status: 'running',
+          deviceId: 'dev-remote',
+          sessionId: 's-newer-incoming',
+          latestActivitySummary: 'running tests',
+          lastErrorSummary: 'flaky timeout',
+          queuedInputCount: 3,
+          createdAtMs: 100,
+          updatedAtMs: 500,
+        },
+        {
+          id: canonicalizeSessionNodeId('dev-remote', 's-newer-existing'),
+          kind: 'session',
+          title: 'Newer existing missing telemetry',
+          status: 'running',
+          deviceId: 'dev-remote',
+          sessionId: 's-newer-existing',
+          latestActivitySummary: 'existing activity',
+          createdAtMs: 100,
+          updatedAtMs: 900,
+        },
+      ],
+      edges: [],
+    };
+
+    const remoteSnap: TaskFlowSnapshot = {
+      selfDeviceId: 'dev-remote',
+      observedAt: 2_100,
+      hiddenScheduledCount: 0,
+      nodes: [
+        {
+          id: 'r1',
+          kind: 'session',
+          title: 'Newer incoming partial telemetry',
+          status: 'completed',
+          deviceId: 'dev-remote',
+          sessionId: 's-newer-incoming',
+          latestActivitySummary: 'all green',
+          createdAtMs: 100,
+          updatedAtMs: 800,
+        },
+        {
+          id: 'r2',
+          kind: 'session',
+          title: 'Older incoming carrying missing fields',
+          status: 'waiting',
+          deviceId: 'dev-remote',
+          sessionId: 's-newer-existing',
+          latestActivitySummary: 'stale activity',
+          lastErrorSummary: 'disk full',
+          queuedInputCount: 2,
+          createdAtMs: 100,
+          updatedAtMs: 400,
+        },
+      ],
+      edges: [],
+    };
+
+    const merged = mergeTaskFlowSnapshots(baseLocal, [
+      { deviceId: 'dev-remote', snapshot: remoteSnap },
+    ]);
+
+    const newerIncoming = merged.nodes.find((n) => n.sessionId === 's-newer-incoming');
+    expect(newerIncoming?.title).toBe('Newer incoming partial telemetry');
+    expect(newerIncoming?.latestActivitySummary).toBe('all green');
+    expect(newerIncoming?.lastErrorSummary).toBe('flaky timeout');
+    expect(newerIncoming?.queuedInputCount).toBe(3);
+
+    const newerExisting = merged.nodes.find((n) => n.sessionId === 's-newer-existing');
+    expect(newerExisting?.title).toBe('Newer existing missing telemetry');
+    expect(newerExisting?.latestActivitySummary).toBe('existing activity');
+    expect(newerExisting?.lastErrorSummary).toBe('disk full');
+    expect(newerExisting?.queuedInputCount).toBe(2);
+  });
+
+  it('stamps isOfflineCached when peer status indicates offline cache even if remote flag is omitted', () => {
+    const local: TaskFlowSnapshot = {
+      selfDeviceId: 'dev-local',
+      observedAt: 1_000,
+      hiddenScheduledCount: 0,
+      nodes: [],
+      edges: [],
+    };
+    const remote: TaskFlowSnapshot = {
+      selfDeviceId: 'dev-peer',
+      observedAt: 900,
+      hiddenScheduledCount: 0,
+      nodes: [
+        {
+          id: 'raw-1',
+          kind: 'session',
+          title: 'Cached peer task',
+          status: 'waiting',
+          deviceId: 'dev-peer',
+          sessionId: 's1',
+          createdAtMs: 100,
+          updatedAtMs: 900,
+        },
+      ],
+      edges: [],
+    };
+    const peers: TaskFlowPeerStatus[] = [
+      {
+        deviceId: 'dev-peer',
+        deviceName: 'Peer-Box',
+        transport: 'cache',
+        online: false,
+        cachedAtMs: 950,
+      },
+    ];
+
+    const merged = mergeTaskFlowSnapshots(
+      local,
+      [{ deviceId: 'dev-peer', deviceName: 'Peer-Box', snapshot: remote }],
+      peers,
+    );
+
+    expect(merged.nodes).toHaveLength(1);
+    expect(merged.nodes[0].isOfflineCached).toBe(true);
+    expect(merged.peers).toEqual(peers);
   });
 });

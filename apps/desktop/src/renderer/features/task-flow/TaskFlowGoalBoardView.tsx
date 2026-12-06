@@ -8,6 +8,7 @@ import {
   Columns3,
   ExternalLink,
   FileText,
+  Globe,
   Layers,
   ListTree,
   QrCode,
@@ -26,7 +27,8 @@ import type {
   GoalStatus,
   GoalWorkItem,
 } from '../../../shared/goalBoard';
-import type { TaskFlowNode } from '../../../shared/taskFlowGraph';
+import { parseSessionTarget, type TaskFlowNode } from '../../../shared/taskFlowGraph';
+import { remoteProjectsStore } from '@/features/device-link/remoteProjectsStore';
 import { cn } from '@/lib/utils';
 import {
   computeGoalLiveStats,
@@ -51,6 +53,7 @@ export interface TaskFlowGoalBoardViewProps {
   nextActions: GoalNextActionsSummary | null;
   error: string | null;
   snapshotNodes?: readonly TaskFlowNode[];
+  selfDeviceId?: string | null;
   nowMs?: number;
   selectedItemId?: string | null;
   onSelectItem?: (itemId: string | null) => void;
@@ -70,6 +73,7 @@ export function TaskFlowGoalBoardView({
   nextActions,
   error,
   snapshotNodes = [],
+  selfDeviceId = null,
   nowMs = Date.now(),
   selectedItemId = null,
   onSelectItem,
@@ -113,6 +117,7 @@ export function TaskFlowGoalBoardView({
           sessionId: item.ownerSessionId,
           botId: item.ownerBotId,
           role: item.ownerRole,
+          deviceId: item.ownerDeviceId ?? activeGoal.originDeviceId,
         }),
       );
     }
@@ -188,17 +193,31 @@ export function TaskFlowGoalBoardView({
     [activeGoal, snapshotNodes],
   );
 
-  const handleOpenSession = (sessionId: string | undefined) => {
+  const handleOpenSession = (sessionId: string | undefined, deviceId?: string | null) => {
     if (!sessionId) return;
-    navigate(`/cc-agent/${encodeURIComponent(sessionId)}`);
+    const parsed = parseSessionTarget(sessionId, deviceId);
+    const rawSessionId = parsed.sessionId;
+    if (!rawSessionId) return;
+    const targetDeviceId = parsed.deviceId;
+    if (targetDeviceId && targetDeviceId !== selfDeviceId) {
+      remoteProjectsStore.pinSessionOrigin(targetDeviceId, rawSessionId);
+    }
+    navigate(`/cc-agent/${encodeURIComponent(rawSessionId)}`);
   };
 
   const handleOpenPath = (filePath: string) => {
+    if (activeGoal?.isRemote) return;
     const openFn = window.electronAPI?.openPath;
     if (typeof openFn === 'function') {
       void openFn(filePath);
     }
   };
+
+  const formatOriginDeviceLabel = (goal: GoalRecord): string =>
+    goal.originDeviceName ||
+    (goal.originDeviceId
+      ? goal.originDeviceId.slice(0, 8)
+      : safeTaskFlowTr(t, 'taskFlow.remoteDevice', '远端电脑'));
 
   if (!activeGoal || !nextActions) {
     return (
@@ -224,8 +243,15 @@ export function TaskFlowGoalBoardView({
   const renderItemCard = (item: GoalWorkItem, compactBoardMode: boolean) => {
     const liveNode = liveNodeByItemId.get(item.id) ?? null;
     const targetSessionId = item.ownerSessionId ?? liveNode?.sessionId ?? item.reviewerSessionId;
+    const targetSessionDeviceId = item.ownerSessionId
+      ? (item.ownerDeviceId ?? liveNode?.deviceId ?? activeGoal.originDeviceId ?? null)
+      : liveNode?.sessionId
+        ? (liveNode.deviceId ?? item.ownerDeviceId ?? activeGoal.originDeviceId ?? null)
+        : (item.reviewerDeviceId ?? activeGoal.originDeviceId ?? null);
     const isSelected = selectedItemId === item.id;
     const isManualGoal = activeGoal.source !== 'workspace_tasks';
+    const isOfflineCached = Boolean(activeGoal.isOfflineCached);
+    const offlineWriteHint = '来源电脑离线，当前为只读离线缓存，上线后可变更状态';
     const previewSnippet =
       liveNode?.lastErrorSummary
         ? `异常: ${liveNode.lastErrorSummary}`
@@ -240,7 +266,10 @@ export function TaskFlowGoalBoardView({
         key={item.id}
         data-goal-item-id={item.id}
         tabIndex={0}
-        onClick={() => onSelectItem?.(isSelected ? null : item.id)}
+        onClick={(e) => {
+          if ((e.target as HTMLElement | null)?.closest('button')) return;
+          onSelectItem?.(isSelected ? null : item.id);
+        }}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
@@ -339,15 +368,18 @@ export function TaskFlowGoalBoardView({
             {isManualGoal && onTransitionItem && item.status === 'ready' && (
               <button
                 type="button"
+                disabled={isOfflineCached}
+                title={isOfflineCached ? offlineWriteHint : undefined}
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (isOfflineCached) return;
                   void onTransitionItem({
                     goalId: activeGoal.id,
                     itemId: item.id,
                     status: 'in_progress',
                   });
                 }}
-                className="rounded border border-[var(--border-default)] bg-[var(--surface-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                className="rounded border border-[var(--border-default)] bg-[var(--surface-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {safeTaskFlowTr(t, 'taskFlow.goalBoard.markStart', '标记开始')}
               </button>
@@ -355,15 +387,18 @@ export function TaskFlowGoalBoardView({
             {isManualGoal && onTransitionItem && item.status === 'in_progress' && (
               <button
                 type="button"
+                disabled={isOfflineCached}
+                title={isOfflineCached ? offlineWriteHint : undefined}
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (isOfflineCached) return;
                   void onTransitionItem({
                     goalId: activeGoal.id,
                     itemId: item.id,
                     status: 'in_review',
                   });
                 }}
-                className="rounded border border-[var(--border-default)] bg-[var(--surface-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                className="rounded border border-[var(--border-default)] bg-[var(--surface-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {safeTaskFlowTr(t, 'taskFlow.goalBoard.submitReview', '提交验收')}
               </button>
@@ -371,8 +406,11 @@ export function TaskFlowGoalBoardView({
             {isManualGoal && onTransitionItem && item.status === 'in_review' && (
               <button
                 type="button"
+                disabled={isOfflineCached}
+                title={isOfflineCached ? offlineWriteHint : undefined}
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (isOfflineCached) return;
                   void onTransitionItem({
                     goalId: activeGoal.id,
                     itemId: item.id,
@@ -380,7 +418,7 @@ export function TaskFlowGoalBoardView({
                     verdict: 'PASS',
                   });
                 }}
-                className="rounded border border-[var(--border-default)] bg-[var(--surface-elevated)] px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--surface-hover)]"
+                className="rounded border border-[var(--border-default)] bg-[var(--surface-elevated)] px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                 style={{ color: 'var(--card-status-done)' }}
               >
                 {safeTaskFlowTr(t, 'taskFlow.goalBoard.approvePass', '验收通过')}
@@ -391,7 +429,7 @@ export function TaskFlowGoalBoardView({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  handleOpenSession(targetSessionId);
+                  handleOpenSession(targetSessionId, targetSessionDeviceId);
                 }}
                 className="inline-flex items-center gap-1 rounded bg-[var(--text-primary)] px-2 py-0.5 text-[11px] font-medium text-[var(--surface)] hover:opacity-90"
               >
@@ -528,6 +566,29 @@ export function TaskFlowGoalBoardView({
                       <span className="rounded-full border border-[var(--border-default)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                         {currentStageLabel}
                       </span>
+                      {(goal.originDeviceName || goal.isRemote) && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full border border-[var(--border-default)] bg-[var(--panel-bg)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]"
+                          data-testid="goal-origin-device-badge"
+                        >
+                          <Globe className="h-2.5 w-2.5 shrink-0" />
+                          <span>{formatOriginDeviceLabel(goal)}</span>
+                        </span>
+                      )}
+                      {goal.isOfflineCached && (
+                        <span
+                          className="rounded-full bg-[var(--surface-chip)] px-2 py-0.5 text-[10px] font-medium"
+                          style={{ color: 'var(--warning-accent)' }}
+                          data-testid="goal-offline-cached-badge"
+                          title={
+                            goal.cachedAtMs
+                              ? `离线缓存 · 上次同步 ${formatRelativeAge(goal.cachedAtMs, nowMs)}`
+                              : '来源电脑离线，展示本地只读缓存'
+                          }
+                        >
+                          离线缓存
+                        </span>
+                      )}
                       <h3 className="truncate text-sm font-medium text-[var(--text-primary)]">{goal.title}</h3>
                     </div>
                     <p className="mt-1 truncate text-xs text-[var(--text-secondary)]">{goal.objective}</p>
@@ -546,7 +607,7 @@ export function TaskFlowGoalBoardView({
                     {goal.pmSessionId && (
                       <button
                         type="button"
-                        onClick={() => handleOpenSession(goal.pmSessionId)}
+                        onClick={() => handleOpenSession(goal.pmSessionId, goal.originDeviceId)}
                         className="rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
                       >
                         PM 会话
@@ -555,10 +616,17 @@ export function TaskFlowGoalBoardView({
                     {isManual && onSetGoalStatus && (
                       <button
                         type="button"
-                        onClick={() =>
-                          void onSetGoalStatus(goal, goal.status === 'archived' ? 'active' : 'archived')
+                        disabled={Boolean(goal.isOfflineCached)}
+                        title={
+                          goal.isOfflineCached
+                            ? '来源电脑当前离线（离线缓存只读），上线后可修改状态'
+                            : undefined
                         }
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
+                        onClick={() => {
+                          if (goal.isOfflineCached) return;
+                          void onSetGoalStatus(goal, goal.status === 'archived' ? 'active' : 'archived');
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         {goal.status === 'archived' ? (
                           <>
@@ -642,6 +710,20 @@ export function TaskFlowGoalBoardView({
                     )}
                   >
                     <span className="max-w-[240px] truncate">{g.title}</span>
+                    {(g.originDeviceName || g.isRemote) && (
+                      <span className="inline-flex items-center gap-0.5 rounded-full bg-[var(--surface-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                        <Globe className="h-2.5 w-2.5 shrink-0" />
+                        <span className="max-w-[96px] truncate">{formatOriginDeviceLabel(g)}</span>
+                      </span>
+                    )}
+                    {g.isOfflineCached && (
+                      <span
+                        className="rounded-full bg-[var(--surface-elevated)] px-1.5 py-0.5 text-[10px] font-medium"
+                        style={{ color: 'var(--warning-accent)' }}
+                      >
+                        离线缓存
+                      </span>
+                    )}
                     <span className="font-mono text-[10px] text-[var(--text-tertiary)]">
                       {g.items.filter((i) => i.status === 'completed').length}/{g.items.length}
                     </span>
@@ -659,6 +741,29 @@ export function TaskFlowGoalBoardView({
                   <span className="rounded-full border border-[var(--border-default)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
                     {activeGoal.source === 'workspace_tasks' ? '工单实时投影' : '手工目标'}
                   </span>
+                  {(activeGoal.originDeviceName || activeGoal.isRemote) && (
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full border border-[var(--border-default)] bg-[var(--panel-bg)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]"
+                      data-testid="active-goal-origin-device"
+                    >
+                      <Globe className="h-2.5 w-2.5 shrink-0" />
+                      <span>{formatOriginDeviceLabel(activeGoal)}</span>
+                    </span>
+                  )}
+                  {activeGoal.isOfflineCached && (
+                    <span
+                      className="rounded-full bg-[var(--surface-chip)] px-2 py-0.5 text-[10px] font-medium"
+                      style={{ color: 'var(--warning-accent)' }}
+                      data-testid="active-goal-offline-badge"
+                      title={
+                        activeGoal.cachedAtMs
+                          ? `离线缓存 · 上次同步 ${formatRelativeAge(activeGoal.cachedAtMs, nowMs)}`
+                          : '来源电脑当前离线，展示本地只读缓存'
+                      }
+                    >
+                      离线缓存
+                    </span>
+                  )}
                   <h2 className="truncate text-sm font-medium text-[var(--text-primary)]">{activeGoal.title}</h2>
                   {activeGoal.pmRole && (
                     <span className="rounded-full border border-[var(--border-default)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
@@ -684,8 +789,14 @@ export function TaskFlowGoalBoardView({
                 {activeGoal.previewPaths && activeGoal.previewPaths.length > 0 && (
                   <button
                     type="button"
+                    disabled={Boolean(activeGoal.isRemote)}
+                    title={
+                      activeGoal.isRemote
+                        ? `预览文件位于 ${formatOriginDeviceLabel(activeGoal)}，无法在本机直接打开`
+                        : undefined
+                    }
                     onClick={() => handleOpenPath(activeGoal.previewPaths![0])}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     <QrCode className="h-3.5 w-3.5" />
                     <span>预览码</span>
@@ -694,7 +805,7 @@ export function TaskFlowGoalBoardView({
                 {activeGoal.pmSessionId && (
                   <button
                     type="button"
-                    onClick={() => handleOpenSession(activeGoal.pmSessionId)}
+                    onClick={() => handleOpenSession(activeGoal.pmSessionId, activeGoal.originDeviceId)}
                     className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
                   >
                     <ExternalLink className="h-3 w-3" />
@@ -944,7 +1055,12 @@ export function TaskFlowGoalBoardView({
                     {node.sessionId && (
                       <button
                         type="button"
-                        onClick={() => handleOpenSession(node.sessionId ?? undefined)}
+                        onClick={() =>
+                          handleOpenSession(
+                            node.sessionId ?? undefined,
+                            node.deviceId ?? item.ownerDeviceId ?? activeGoal.originDeviceId,
+                          )
+                        }
                         className="shrink-0 rounded bg-[var(--text-primary)] px-2 py-1 text-[11px] font-medium text-[var(--surface)] hover:opacity-90"
                       >
                         打开排查

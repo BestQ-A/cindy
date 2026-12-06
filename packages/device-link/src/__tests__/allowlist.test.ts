@@ -21,6 +21,7 @@ import {
   DL_TELEGRAM_SET_ONLINE_CHANNEL,
 } from '../allowlist.js';
 import { SESSION_ACTIVITY_CHANNEL, topicForPush } from '../topics.js';
+import { isBackgroundInvoke } from '../invokePolicy.js';
 import {
   REMOTE_RESOURCE_CHANGED_CHANNEL,
   REMOTE_RESOURCE_CHANNELS,
@@ -73,6 +74,25 @@ describe('REMOTE_INVOKE_ALLOWLIST', () => {
     expect(topicForPush(REMOTE_RESOURCE_CHANGED_CHANNEL, {
       collectionId: 'teammates',
     })).toBe('sessions');
+  });
+
+  it('allows same-account cross-computer Task Flow and Goal Board channels and routes Goal Board invalidations to sessions', () => {
+    for (const channel of [
+      'local-db:task-flow:local-snapshot',
+      'local-db:goal-board:local-snapshot',
+      'local-db:goal-board:upsert',
+      'local-db:goal-board:transition-item',
+      'local-db:goal-board:remove',
+    ]) {
+      expect(REMOTE_INVOKE_ALLOWLIST.has(channel)).toBe(true);
+    }
+    expect(isBackgroundInvoke('local-db:task-flow:local-snapshot')).toBe(true);
+    expect(isBackgroundInvoke('local-db:goal-board:local-snapshot')).toBe(true);
+    expect(isBackgroundInvoke('local-db:goal-board:upsert')).toBe(false);
+    expect(isBackgroundInvoke('local-db:goal-board:transition-item')).toBe(false);
+    expect(isBackgroundInvoke('local-db:goal-board:remove')).toBe(false);
+    expect(PUSH_FORWARD_ALLOWLIST.has('local-db:goal-board:changed')).toBe(true);
+    expect(topicForPush('local-db:goal-board:changed', { ownerId: 'u1' })).toBe('sessions');
   });
 
   it('放行核心会话链路', () => {

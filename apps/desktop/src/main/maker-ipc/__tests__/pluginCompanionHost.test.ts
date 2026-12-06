@@ -33,14 +33,18 @@ vi.mock('../../companion-cloud/host.js', () => ({
 vi.mock('../../companion-cloud/mirror.js', () => ({ mirrorMessageText: (row: { text: string | null }) => row.text }));
 vi.mock('../../agent-island/companionIdentity.js', () => ({ companionAvatarThumbnail: async () => 'SlBFRw==' }));
 vi.mock('../../localDb/client/current.js', () => ({
+  tryGetDbClient: () => null,
   getCurrentDbClientSnapshot: () => ({
     client: { drizzle: { select: () => ({ from: () => ({ where: () => ({ limit: async () => [{ clearedAt: mocks.clearedAt }] }) }) }) } },
   }),
 }));
 
 import {
-  createPluginCompanionHost, PLUGIN_COMPANION_CONFIRM_MAX, PLUGIN_COMPANION_MESSAGE_MAX, PLUGIN_COMPANION_REPLY_MAX, type PluginCompanionAllowPrompt, type PluginCompanionRemoteDeps,
+  createPluginCompanionHost, parseRemoteTaskFlow, PLUGIN_COMPANION_CONFIRM_MAX, PLUGIN_COMPANION_MESSAGE_MAX, PLUGIN_COMPANION_REPLY_MAX, type PluginCompanionAllowPrompt, type PluginCompanionRemoteDeps,
 } from '../pluginCompanionHost.js';
+import {
+  getTaskFlowSnapshot, registerCrossDeviceTaskFlowReader, type TaskFlowSnapshotRequest,
+} from '../../localDb/ipc/taskFlow.js';
 import {
   assignItemsToFolder, botHierarchyItemKey, createBotFolder, createEmptyBotHierarchyConfig, groupHierarchyItemKey,
 } from '../../../shared/botHierarchy.js';
@@ -610,4 +614,181 @@ it('merges local and remote taskFlow snapshots cleanly in taskFlow() and serveRe
 
   const remotePayload = await host.serveRemote({ version: 1, kind: 'list' }) as { taskFlow?: { nodes: unknown[] } };
   expect(remotePayload.taskFlow?.nodes).toHaveLength(2);
+});
+
+it('preserves latestActivitySummary, lastErrorSummary, and queuedInputCount in parseRemoteTaskFlow and taskFlow merge', async () => {
+  const longActivity = `  ${'A'.repeat(200)}  `;
+  const longError = `  ${'E'.repeat(220)}  `;
+  const parsed = parseRemoteTaskFlow(
+    {
+      selfDeviceId: 'laptop',
+      selfDeviceName: 'Laptop',
+      observedAt: 1_000,
+      hiddenScheduledCount: 0,
+      nodes: [
+        {
+          id: 'session:laptop:s1',
+          kind: 'session',
+          title: 'Active Worker',
+          status: 'running',
+          deviceId: 'laptop',
+          sessionId: 's1',
+          createdAtMs: 500,
+          updatedAtMs: 900,
+          latestActivitySummary: longActivity,
+          lastErrorSummary: longError,
+          queuedInputCount: 3.9,
+        },
+        {
+          id: 'session:laptop:s2',
+          kind: 'session',
+          title: 'Zero Queue Session',
+          status: 'idle',
+          deviceId: 'laptop',
+          sessionId: 's2',
+          createdAtMs: 500,
+          updatedAtMs: 800,
+          latestActivitySummary: 'Running vitest',
+          queuedInputCount: 0,
+        },
+        {
+          id: 'session:laptop:s3',
+          kind: 'session',
+          title: 'Invalid Telemetry Session',
+          status: 'failed',
+          deviceId: 'laptop',
+          sessionId: 's3',
+          createdAtMs: 500,
+          updatedAtMs: 700,
+          latestActivitySummary: '   ',
+          lastErrorSummary: 'Build exited 1',
+          queuedInputCount: -2,
+        },
+      ],
+      edges: [],
+    },
+    'laptop',
+    'Laptop',
+  );
+
+  expect(parsed).toBeDefined();
+  const s1 = parsed!.nodes.find(n => n.sessionId === 's1')!;
+  expect(s1.latestActivitySummary).toBe('A'.repeat(160));
+  expect(s1.lastErrorSummary).toBe('E'.repeat(180));
+  expect(s1.queuedInputCount).toBe(3);
+
+  const s2 = parsed!.nodes.find(n => n.sessionId === 's2')!;
+  expect(s2.latestActivitySummary).toBe('Running vitest');
+  expect(s2.lastErrorSummary).toBeUndefined();
+  expect(s2.queuedInputCount).toBe(0);
+
+  const s3 = parsed!.nodes.find(n => n.sessionId === 's3')!;
+  expect(s3.latestActivitySummary).toBeUndefined();
+  expect(s3.lastErrorSummary).toBe('Build exited 1');
+  expect(s3.queuedInputCount).toBeUndefined();
+
+  // Also verify end-to-end preservation through host.taskFlow()
+  const remote = laptop(() => ({
+    version: 1,
+    companions: [farOnLaptop],
+    sessions: {},
+    conversations: {},
+    taskFlow: {
+      selfDeviceId: 'laptop',
+      observedAt: 1_000,
+      hiddenScheduledCount: 0,
+      nodes: [
+        {
+          id: 'session:laptop:s-live',
+          kind: 'session',
+          title: 'Remote Live',
+          status: 'running',
+          deviceId: 'laptop',
+          sessionId: 's-live',
+          createdAtMs: 500,
+          updatedAtMs: 950,
+          latestActivitySummary: 'Editing wireCodec.ts',
+          lastErrorSummary: 'Transient retry',
+          queuedInputCount: 2,
+        },
+      ],
+      edges: [],
+    },
+  }));
+  const host = createPluginCompanionHost({
+    ...deps(remote),
+    collectLocalTaskFlow: async () => ({
+      selfDeviceId: 'here',
+      selfDeviceName: 'Local-PC',
+      observedAt: 900,
+      hiddenScheduledCount: 0,
+      nodes: [],
+      edges: [],
+    }),
+  });
+  const merged = await host.taskFlow!(() => {});
+  expect(merged!.nodes[0]).toMatchObject({
+    sessionId: 's-live',
+    latestActivitySummary: 'Editing wireCodec.ts',
+    lastErrorSummary: 'Transient retry',
+    queuedInputCount: 2,
+  });
+});
+
+it('forwards includeScheduled and limitSessions in serveRemote list and respects registerTaskFlowReader option', async () => {
+  const seenOpts: Array<TaskFlowSnapshotRequest | undefined> = [];
+  const hostNoReg = createPluginCompanionHost({
+    ...deps(),
+    registerTaskFlowReader: false,
+    collectLocalTaskFlow: async (opts) => {
+      seenOpts.push(opts);
+      return {
+        selfDeviceId: 'here',
+        selfDeviceName: 'Local-PC',
+        observedAt: 100,
+        hiddenScheduledCount: 0,
+        nodes: [],
+        edges: [],
+      };
+    },
+  });
+
+  await hostNoReg.serveRemote({ version: 1, kind: 'list', includeScheduled: true, limitSessions: 50 });
+  await hostNoReg.serveRemote({ version: 1, kind: 'list', limitSessions: 9999 });
+  await hostNoReg.serveRemote({ version: 1, kind: 'list' });
+  expect(seenOpts).toEqual([
+    { includeScheduled: true, limitSessions: 50 },
+    { limitSessions: 500 },
+    undefined,
+  ]);
+
+  // Sentinel reader is NOT replaced when registerTaskFlowReader is false
+  const sentinelReader = vi.fn(async (local) => ({ ...local, hiddenScheduledCount: 77 }));
+  registerCrossDeviceTaskFlowReader(sentinelReader);
+  createPluginCompanionHost({ ...deps(), registerTaskFlowReader: false });
+  const sentinelSnap = await getTaskFlowSnapshot({ includeScheduled: true, limitSessions: 30 });
+  expect(sentinelReader).toHaveBeenCalledTimes(1);
+  expect(sentinelSnap.hiddenScheduledCount).toBe(77);
+
+  // Default (registerTaskFlowReader omitted) registers reader and passes opts to remote.invoke
+  const remote = laptop(() => ({
+    version: 1,
+    companions: [farOnLaptop],
+    sessions: {},
+    conversations: {},
+    taskFlow: {
+      selfDeviceId: 'laptop',
+      observedAt: 500,
+      hiddenScheduledCount: 0,
+      nodes: [],
+      edges: [],
+    },
+  }));
+  createPluginCompanionHost(deps(remote));
+  await getTaskFlowSnapshot({ includeScheduled: true, limitSessions: 40 });
+  expect(remote.invoke).toHaveBeenLastCalledWith('laptop', 'maker:companion-live:read', [
+    { version: 1, kind: 'list', includeScheduled: true, limitSessions: 40 },
+  ]);
+
+  registerCrossDeviceTaskFlowReader(null);
 });

@@ -22,11 +22,13 @@ export interface GoalWorkItemWire {
   ownerRole?: string;
   ownerBotId?: string;
   ownerSessionId?: string;
+  ownerDeviceId?: string;
   backupOwnerRole?: string;
   backupOwnerBotId?: string;
   reviewerRole?: string;
   reviewerBotId?: string;
   reviewerSessionId?: string;
+  reviewerDeviceId?: string;
   artifactPaths: string[];
   acceptanceCriteria?: string;
   evidenceSummary?: string;
@@ -48,6 +50,10 @@ export interface GoalRecordWire {
   pmRole?: string;
   pmBotId?: string;
   pmSessionId?: string;
+  originDeviceId?: string;
+  originDeviceName?: string;
+  isRemote?: boolean;
+  isOfflineCached?: boolean;
   status: GoalBoardStatusWire;
   exitCriteria: string[];
   items: GoalWorkItemWire[];
@@ -152,7 +158,13 @@ export type GoalBoardItemUpdateResultWire =
     }
   | {
       ok: false;
-      errorCode: 'GOAL_NOT_FOUND' | 'ITEM_NOT_FOUND' | 'WAVE_GATE_BLOCKED' | 'REVIEW_REQUIRED' | 'INTERNAL';
+      errorCode:
+        | 'GOAL_NOT_FOUND'
+        | 'ITEM_NOT_FOUND'
+        | 'WAVE_GATE_BLOCKED'
+        | 'REVIEW_REQUIRED'
+        | 'ORIGIN_DEVICE_OFFLINE'
+        | 'INTERNAL';
       message: string;
     };
 

@@ -44,6 +44,10 @@ import {
   readTaskResponsibilities,
 } from '../../maker-ipc/botTaskResponsibility';
 import { companionHomes } from '../../companion-cloud/homes';
+import { deviceName } from '../../device-link/deviceName';
+import { isDeviceLinkInvoke } from '../../device-link/invoke-context';
+import { assertTrustedAppRendererEvent } from '../../security/trustedAppRenderer';
+import { encodeTaskFlowWireSnapshot } from '../../task-flow-mesh/wireCodec';
 
 export interface TaskFlowSnapshotRequest {
   includeScheduled?: boolean;
@@ -225,17 +229,62 @@ function summarizeMessageActivity(row: { role: string; content: string }): strin
   return undefined;
 }
 
+let authManagerModPromise: Promise<{ getDeviceId?: () => string } | null> | null = null;
+
+async function loadAuthManagerSafe(): Promise<{ getDeviceId?: () => string } | null> {
+  if (!authManagerModPromise) {
+    authManagerModPromise = import('../../authManager.js').catch(() => null);
+  }
+  return authManagerModPromise;
+}
+
+async function resolveSelfDeviceId(explicit: string | null | undefined): Promise<string | null> {
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  try {
+    const fromHomes = companionHomes.snapshot()?.selfDeviceId;
+    if (typeof fromHomes === 'string' && fromHomes.trim()) {
+      return fromHomes.trim();
+    }
+  } catch {
+    // Companion homes may be unavailable in minimal unit tests.
+  }
+  try {
+    const authMod = await loadAuthManagerSafe();
+    const id = authMod?.getDeviceId?.();
+    if (typeof id === 'string' && id.trim()) {
+      return id.trim();
+    }
+  } catch {
+    // Auth manager / Electron may be unavailable in minimal unit tests.
+  }
+  return null;
+}
+
+function resolveSelfDeviceName(explicit: string | null | undefined): string | null {
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  try {
+    const resolved = deviceName();
+    if (typeof resolved === 'string' && resolved.trim()) {
+      return resolved.trim();
+    }
+  } catch {
+    // Device name lookup may fail in minimal unit tests.
+  }
+  return null;
+}
+
 export async function collectLocalTaskFlowSnapshot(
   opts: TaskFlowSnapshotRequest = {},
   deps: TaskFlowCollectorDeps = {},
 ): Promise<TaskFlowSnapshot> {
   const nowMs = deps.nowMs?.() ?? Date.now();
   const db = deps.db ?? tryGetDbClient()?.drizzle;
-  const selfHomeSnapshot = deps.selfDeviceId === undefined ? companionHomes.snapshot() : null;
-  const selfDeviceId = deps.selfDeviceId !== undefined
-    ? deps.selfDeviceId
-    : (selfHomeSnapshot?.selfDeviceId ?? null);
-  const selfDeviceName = deps.selfDeviceName ?? null;
+  const selfDeviceId = await resolveSelfDeviceId(deps.selfDeviceId);
+  const selfDeviceName = resolveSelfDeviceName(deps.selfDeviceName);
 
   if (!db) {
     return {
@@ -948,16 +997,33 @@ export async function getTaskFlowSnapshot(
   return local;
 }
 
+function parseTaskFlowSnapshotRequest(rawOpts: unknown): TaskFlowSnapshotRequest {
+  const obj = tryJsonParse(rawOpts);
+  return {
+    includeScheduled: obj?.includeScheduled === true,
+    includeRemote: obj?.includeRemote !== false,
+    ...(typeof obj?.limitSessions === 'number' && Number.isFinite(obj.limitSessions)
+      ? { limitSessions: Math.max(10, Math.min(500, Math.trunc(obj.limitSessions))) }
+      : {}),
+  };
+}
+
 export function registerTaskFlowIpc(): void {
   ipcMain.handle('local-db:task-flow:snapshot', async (_event, rawOpts?: unknown) => {
-    const obj = tryJsonParse(rawOpts);
-    const req: TaskFlowSnapshotRequest = {
-      includeScheduled: obj?.includeScheduled === true,
-      includeRemote: obj?.includeRemote !== false,
-      ...(typeof obj?.limitSessions === 'number' && Number.isFinite(obj.limitSessions)
-        ? { limitSessions: Math.max(10, Math.min(500, Math.trunc(obj.limitSessions))) }
-        : {}),
-    };
+    const req = parseTaskFlowSnapshotRequest(rawOpts);
     return getTaskFlowSnapshot(req);
+  });
+
+  ipcMain.handle('local-db:task-flow:local-snapshot', async (event, rawOpts?: unknown) => {
+    if (!isDeviceLinkInvoke()) {
+      assertTrustedAppRendererEvent(event);
+    }
+    const parsed = parseTaskFlowSnapshotRequest(rawOpts);
+    const local = await collectLocalTaskFlowSnapshot({
+      includeScheduled: parsed.includeScheduled,
+      includeRemote: false,
+      ...(parsed.limitSessions !== undefined ? { limitSessions: parsed.limitSessions } : {}),
+    });
+    return encodeTaskFlowWireSnapshot(local);
   });
 }

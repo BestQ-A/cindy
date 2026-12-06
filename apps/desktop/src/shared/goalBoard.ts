@@ -18,11 +18,13 @@ export interface GoalWorkItem {
   ownerRole?: string;
   ownerBotId?: string;
   ownerSessionId?: string;
+  ownerDeviceId?: string;
   backupOwnerRole?: string;
   backupOwnerBotId?: string;
   reviewerRole?: string;
   reviewerBotId?: string;
   reviewerSessionId?: string;
+  reviewerDeviceId?: string;
   artifactPaths: string[];
   acceptanceCriteria?: string;
   evidenceSummary?: string;
@@ -50,6 +52,11 @@ export interface GoalRecord {
   pmRole?: string;
   pmBotId?: string;
   pmSessionId?: string;
+  originDeviceId?: string;
+  originDeviceName?: string;
+  isRemote?: boolean;
+  isOfflineCached?: boolean;
+  cachedAtMs?: number;
   status: GoalStatus;
   exitCriteria: string[];
   stageLabels?: Record<number, string>;
@@ -216,6 +223,8 @@ function normalizeWorkItem(raw: unknown, fallbackNowMs: number): GoalWorkItem | 
   const reviewVerdict: 'PASS' | 'FAIL' | null =
     rec.reviewVerdict === 'PASS' || rec.reviewVerdict === 'FAIL' ? rec.reviewVerdict : null;
 
+  const ownerDeviceId = cleanOptionalString(rec.ownerDeviceId, 120);
+  const reviewerDeviceId = cleanOptionalString(rec.reviewerDeviceId, 120);
   const stageLabel = cleanOptionalString(rec.stageLabel, 100);
   const receiptPath = cleanOptionalString(rec.receiptPath, 320);
   const promptPath = cleanOptionalString(rec.promptPath, 320);
@@ -231,6 +240,7 @@ function normalizeWorkItem(raw: unknown, fallbackNowMs: number): GoalWorkItem | 
     ...(cleanOptionalString(rec.ownerSessionId, 160)
       ? { ownerSessionId: cleanOptionalString(rec.ownerSessionId, 160) }
       : {}),
+    ...(ownerDeviceId ? { ownerDeviceId } : {}),
     ...(cleanOptionalString(rec.backupOwnerRole, 80)
       ? { backupOwnerRole: cleanOptionalString(rec.backupOwnerRole, 80) }
       : {}),
@@ -244,6 +254,7 @@ function normalizeWorkItem(raw: unknown, fallbackNowMs: number): GoalWorkItem | 
     ...(cleanOptionalString(rec.reviewerSessionId, 160)
       ? { reviewerSessionId: cleanOptionalString(rec.reviewerSessionId, 160) }
       : {}),
+    ...(reviewerDeviceId ? { reviewerDeviceId } : {}),
     artifactPaths: cleanStringArray(rec.artifactPaths),
     ...(cleanOptionalString(rec.acceptanceCriteria, 400)
       ? { acceptanceCriteria: cleanOptionalString(rec.acceptanceCriteria, 400) }
@@ -292,6 +303,11 @@ export function normalizeGoalRecord(raw: unknown, fallbackNowMs = Date.now()): G
   const source: GoalSourceKind | undefined =
     rec.source === 'manual' || rec.source === 'workspace_tasks' ? rec.source : undefined;
   const sourceDir = cleanOptionalString(rec.sourceDir, 320);
+  const originDeviceId = cleanOptionalString(rec.originDeviceId, 120);
+  const originDeviceName = cleanOptionalString(rec.originDeviceName, 120);
+  const isRemote = typeof rec.isRemote === 'boolean' ? rec.isRemote : undefined;
+  const isOfflineCached = typeof rec.isOfflineCached === 'boolean' ? rec.isOfflineCached : undefined;
+  const cachedAtMs = finiteMs(rec.cachedAtMs);
   const stageLabels = normalizeStageLabels(rec.stageLabels);
   const previewPaths = cleanStringArray(rec.previewPaths);
 
@@ -305,6 +321,11 @@ export function normalizeGoalRecord(raw: unknown, fallbackNowMs = Date.now()): G
     ...(cleanOptionalString(rec.pmRole, 80) ? { pmRole: cleanOptionalString(rec.pmRole, 80) } : {}),
     ...(cleanOptionalString(rec.pmBotId, 120) ? { pmBotId: cleanOptionalString(rec.pmBotId, 120) } : {}),
     ...(cleanOptionalString(rec.pmSessionId, 160) ? { pmSessionId: cleanOptionalString(rec.pmSessionId, 160) } : {}),
+    ...(originDeviceId ? { originDeviceId } : {}),
+    ...(originDeviceName ? { originDeviceName } : {}),
+    ...(isRemote !== undefined ? { isRemote } : {}),
+    ...(isOfflineCached !== undefined ? { isOfflineCached } : {}),
+    ...(cachedAtMs !== undefined ? { cachedAtMs } : {}),
     status,
     exitCriteria: cleanStringArray(rec.exitCriteria),
     ...(stageLabels ? { stageLabels } : {}),
@@ -693,5 +714,203 @@ export function computeGoalNextActions(
     awaitingReview,
     criticalBlockers,
     overloadedSessions,
+  };
+}
+
+export interface CrossDeviceGoalBoardSource {
+  deviceId: string;
+  deviceName?: string | null;
+  config: GoalBoardConfigV1;
+  isOfflineCached?: boolean;
+  cachedAtMs?: number;
+}
+
+const GOAL_STATUS_RANK: Record<GoalStatus, number> = {
+  active: 0,
+  paused: 1,
+  completed: 2,
+  archived: 3,
+};
+
+function shouldReplaceGoal(existing: GoalRecord, incoming: GoalRecord): boolean {
+  const existingLocal = existing.isRemote !== true;
+  const incomingLocal = incoming.isRemote !== true;
+  if (existingLocal !== incomingLocal) {
+    return incomingLocal;
+  }
+  const existingLive = existing.isOfflineCached !== true;
+  const incomingLive = incoming.isOfflineCached !== true;
+  if (existingLive !== incomingLive) {
+    return incomingLive;
+  }
+  return incoming.updatedAtMs > existing.updatedAtMs;
+}
+
+export function mergeCrossDeviceGoalBoards(
+  local: {
+    selfDeviceId: string | null;
+    selfDeviceName?: string | null;
+    config: GoalBoardConfigV1;
+  },
+  remotes: ReadonlyArray<CrossDeviceGoalBoardSource>,
+): GoalBoardConfigV1 {
+  const selfDeviceId = cleanOptionalString(local.selfDeviceId, 120) ?? null;
+  const selfDeviceName = cleanOptionalString(local.selfDeviceName, 120);
+  const goalMap = new Map<string, GoalRecord>();
+
+  let maxUpdatedAtMs = Number.isFinite(local.config.updatedAtMs)
+    ? Math.max(0, local.config.updatedAtMs)
+    : 0;
+
+  const upsertGoal = (candidate: GoalRecord) => {
+    const prev = goalMap.get(candidate.id);
+    if (!prev || shouldReplaceGoal(prev, candidate)) {
+      goalMap.set(candidate.id, candidate);
+    }
+  };
+
+  for (const goal of local.config.goals) {
+    const originDeviceId =
+      cleanOptionalString(goal.originDeviceId, 120) ?? selfDeviceId ?? undefined;
+    const originDeviceName =
+      cleanOptionalString(goal.originDeviceName, 120) ?? selfDeviceName;
+
+    const cloned: GoalRecord = {
+      ...goal,
+      isRemote: false,
+      exitCriteria: [...goal.exitCriteria],
+      ...(goal.stageLabels ? { stageLabels: { ...goal.stageLabels } } : {}),
+      ...(goal.previewPaths ? { previewPaths: [...goal.previewPaths] } : {}),
+      items: goal.items.map((item) => ({
+        ...item,
+        blockedBy: [...item.blockedBy],
+        artifactPaths: [...item.artifactPaths],
+      })),
+    };
+    if (originDeviceId) {
+      cloned.originDeviceId = originDeviceId;
+    } else {
+      delete cloned.originDeviceId;
+    }
+    if (originDeviceName) {
+      cloned.originDeviceName = originDeviceName;
+    } else {
+      delete cloned.originDeviceName;
+    }
+    upsertGoal(cloned);
+  }
+
+  for (const remote of remotes) {
+    const remoteDeviceId = cleanOptionalString(remote.deviceId, 120);
+    if (!remoteDeviceId) continue;
+    if (selfDeviceId && remoteDeviceId === selfDeviceId) continue;
+
+    if (Number.isFinite(remote.config.updatedAtMs)) {
+      maxUpdatedAtMs = Math.max(maxUpdatedAtMs, remote.config.updatedAtMs);
+    }
+    const remoteDeviceName = cleanOptionalString(remote.deviceName, 120);
+    const remotePrefix = `${remoteDeviceId}::`;
+
+    for (const goal of remote.config.goals) {
+      const namespacedId =
+        goal.source === 'workspace_tasks' && !goal.id.startsWith(remotePrefix)
+          ? `${remotePrefix}${goal.id}`
+          : goal.id;
+      const originDeviceId =
+        cleanOptionalString(goal.originDeviceId, 120) ?? remoteDeviceId;
+      const originDeviceName =
+        cleanOptionalString(goal.originDeviceName, 120) ?? remoteDeviceName;
+
+      const isOfflineCached =
+        remote.isOfflineCached === true
+          ? true
+          : remote.isOfflineCached === false
+            ? undefined
+            : goal.isOfflineCached === true
+              ? true
+              : undefined;
+      const cachedAtMs = isOfflineCached
+        ? (finiteMs(remote.cachedAtMs) ?? finiteMs(goal.cachedAtMs))
+        : undefined;
+
+      const items: GoalWorkItem[] = goal.items.map((item) => {
+        const ownerSessionId = cleanOptionalString(item.ownerSessionId, 160);
+        const existingOwnerDeviceId = cleanOptionalString(item.ownerDeviceId, 120);
+        const ownerDeviceId =
+          existingOwnerDeviceId ??
+          (ownerSessionId && !ownerSessionId.includes('::') ? originDeviceId : undefined);
+
+        const reviewerSessionId = cleanOptionalString(item.reviewerSessionId, 160);
+        const existingReviewerDeviceId = cleanOptionalString(item.reviewerDeviceId, 120);
+        const reviewerDeviceId =
+          existingReviewerDeviceId ??
+          (reviewerSessionId && !reviewerSessionId.includes('::') ? originDeviceId : undefined);
+
+        const nextItem: GoalWorkItem = {
+          ...item,
+          blockedBy: [...item.blockedBy],
+          artifactPaths: [...item.artifactPaths],
+        };
+        if (ownerDeviceId) {
+          nextItem.ownerDeviceId = ownerDeviceId;
+        } else {
+          delete nextItem.ownerDeviceId;
+        }
+        if (reviewerDeviceId) {
+          nextItem.reviewerDeviceId = reviewerDeviceId;
+        } else {
+          delete nextItem.reviewerDeviceId;
+        }
+        return nextItem;
+      });
+
+      const mergedGoal: GoalRecord = {
+        ...goal,
+        id: namespacedId,
+        originDeviceId,
+        isRemote: true,
+        exitCriteria: [...goal.exitCriteria],
+        ...(goal.stageLabels ? { stageLabels: { ...goal.stageLabels } } : {}),
+        ...(goal.previewPaths ? { previewPaths: [...goal.previewPaths] } : {}),
+        items,
+      };
+      if (originDeviceName) {
+        mergedGoal.originDeviceName = originDeviceName;
+      } else {
+        delete mergedGoal.originDeviceName;
+      }
+      if (isOfflineCached) {
+        mergedGoal.isOfflineCached = true;
+        if (cachedAtMs !== undefined) {
+          mergedGoal.cachedAtMs = cachedAtMs;
+        } else {
+          delete mergedGoal.cachedAtMs;
+        }
+      } else {
+        delete mergedGoal.isOfflineCached;
+        delete mergedGoal.cachedAtMs;
+      }
+
+      upsertGoal(mergedGoal);
+    }
+  }
+
+  const goals = Array.from(goalMap.values()).sort((a, b) => {
+    const rankDiff = (GOAL_STATUS_RANK[a.status] ?? 99) - (GOAL_STATUS_RANK[b.status] ?? 99);
+    if (rankDiff !== 0) return rankDiff;
+    if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+    return a.id.localeCompare(b.id);
+  });
+
+  for (const goal of goals) {
+    if (Number.isFinite(goal.updatedAtMs)) {
+      maxUpdatedAtMs = Math.max(maxUpdatedAtMs, goal.updatedAtMs);
+    }
+  }
+
+  return {
+    version: 1,
+    updatedAtMs: maxUpdatedAtMs,
+    goals,
   };
 }

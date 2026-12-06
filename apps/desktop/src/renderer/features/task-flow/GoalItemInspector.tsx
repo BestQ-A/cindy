@@ -1,13 +1,15 @@
 import {
   AlertTriangle,
   ArrowRight,
+  Copy,
   ExternalLink,
   FileText,
+  Globe,
   Radio,
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import type {
@@ -15,7 +17,8 @@ import type {
   GoalRecord,
   GoalWorkItem,
 } from '../../../shared/goalBoard';
-import type { TaskFlowNode } from '../../../shared/taskFlowGraph';
+import { parseSessionTarget, type TaskFlowNode } from '../../../shared/taskFlowGraph';
+import { remoteProjectsStore } from '@/features/device-link/remoteProjectsStore';
 import {
   basenameOfPath,
   formatRelativeAge,
@@ -32,6 +35,7 @@ export interface GoalItemInspectorProps {
   item: GoalWorkItem | null;
   liveNode: TaskFlowNode | null;
   reviewerNode: TaskFlowNode | null;
+  selfDeviceId?: string | null;
   nowMs: number;
   onSelectItem: (itemId: string) => void;
   onTransitionItem?: (
@@ -45,6 +49,7 @@ export function GoalItemInspector({
   item,
   liveNode,
   reviewerNode,
+  selfDeviceId = null,
   nowMs,
   onSelectItem,
   onTransitionItem,
@@ -52,6 +57,7 @@ export function GoalItemInspector({
 }: GoalItemInspectorProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
 
   const itemsById = useMemo(() => {
     const map = new Map<string, GoalWorkItem>();
@@ -67,16 +73,50 @@ export function GoalItemInspector({
   if (!goal || !item) return null;
 
   const isWorkspaceProjected = goal.source === 'workspace_tasks';
+  const isOfflineCached = Boolean(goal.isOfflineCached);
+  const offlineWriteHint = '来源电脑当前离线（离线缓存只读），上线后可变更状态';
+  const originComputerLabel =
+    goal.originDeviceName ||
+    (goal.originDeviceId
+      ? goal.originDeviceId.slice(0, 8)
+      : safeTaskFlowTr(t, 'taskFlow.remoteDevice', '远端电脑'));
   const targetSessionId = item.ownerSessionId ?? liveNode?.sessionId ?? undefined;
+  const targetSessionDeviceId = item.ownerSessionId
+    ? (item.ownerDeviceId ?? liveNode?.deviceId ?? goal.originDeviceId ?? null)
+    : (liveNode?.deviceId ?? item.ownerDeviceId ?? goal.originDeviceId ?? null);
   const reviewerSessionId = item.reviewerSessionId ?? reviewerNode?.sessionId ?? undefined;
+  const reviewerSessionDeviceId = item.reviewerSessionId
+    ? (item.reviewerDeviceId ?? reviewerNode?.deviceId ?? goal.originDeviceId ?? null)
+    : (reviewerNode?.deviceId ?? item.reviewerDeviceId ?? goal.originDeviceId ?? null);
   const stageText = item.stageLabel ?? goal.stageLabels?.[item.wave ?? 0] ?? `Wave ${(item.wave ?? 0) + 1}`;
 
-  const handleOpenSession = (sessionId: string | undefined) => {
+  const handleOpenSession = (sessionId: string | undefined, deviceId?: string | null) => {
     if (!sessionId) return;
-    navigate(`/cc-agent/${encodeURIComponent(sessionId)}`);
+    const parsed = parseSessionTarget(sessionId, deviceId);
+    const rawSessionId = parsed.sessionId;
+    if (!rawSessionId) return;
+    const resolvedDeviceId = parsed.deviceId;
+    if (resolvedDeviceId && resolvedDeviceId !== selfDeviceId) {
+      remoteProjectsStore.pinSessionOrigin(resolvedDeviceId, rawSessionId);
+    }
+    navigate(`/cc-agent/${encodeURIComponent(rawSessionId)}`);
   };
 
   const handleOpenArtifact = (artifactPath: string) => {
+    if (goal.isRemote) {
+      const writeText = navigator.clipboard?.writeText;
+      if (typeof writeText === 'function') {
+        void Promise.resolve(writeText.call(navigator.clipboard, artifactPath))
+          .then(() => {
+            setCopiedPath(artifactPath);
+            window.setTimeout(() => {
+              setCopiedPath((prev) => (prev === artifactPath ? null : prev));
+            }, 1500);
+          })
+          .catch(() => {});
+      }
+      return;
+    }
     const openFn = window.electronAPI?.openPath;
     if (typeof openFn === 'function') {
       void openFn(artifactPath);
@@ -132,12 +172,28 @@ export function GoalItemInspector({
 
       {/* Scrollable Body */}
       <div className="flex-1 space-y-4 overflow-y-auto px-3.5 py-3 text-xs">
+        {isOfflineCached && (
+          <div
+            className="rounded-lg border px-2.5 py-2 text-[11px]"
+            style={{
+              borderColor: 'var(--warning-accent)',
+              backgroundColor: 'var(--panel-bg)',
+              color: 'var(--warning-accent)',
+            }}
+            data-testid="inspector-offline-cache-notice"
+          >
+            来源电脑（{originComputerLabel}）当前离线，正在展示只读离线缓存
+            {goal.cachedAtMs ? `（上次同步 ${formatRelativeAge(goal.cachedAtMs, nowMs)}）` : ''}
+            ，上线后可继续变更状态。
+          </div>
+        )}
+
         {/* Session / Transition Action Row */}
         <div className="flex flex-wrap gap-1.5">
           {targetSessionId && (
             <button
               type="button"
-              onClick={() => handleOpenSession(targetSessionId)}
+              onClick={() => handleOpenSession(targetSessionId, targetSessionDeviceId)}
               className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--text-primary)] px-3 py-1.5 text-xs font-medium text-[var(--surface)] transition-opacity hover:opacity-90"
             >
               <ExternalLink className="h-3.5 w-3.5" />
@@ -153,7 +209,7 @@ export function GoalItemInspector({
           {reviewerSessionId && reviewerSessionId !== targetSessionId && (
             <button
               type="button"
-              onClick={() => handleOpenSession(reviewerSessionId)}
+              onClick={() => handleOpenSession(reviewerSessionId, reviewerSessionDeviceId)}
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
             >
               <ShieldCheck className="h-3.5 w-3.5" />
@@ -167,14 +223,17 @@ export function GoalItemInspector({
             {item.status === 'ready' && (
               <button
                 type="button"
-                onClick={() =>
+                disabled={isOfflineCached}
+                title={isOfflineCached ? offlineWriteHint : undefined}
+                onClick={() => {
+                  if (isOfflineCached) return;
                   void onTransitionItem({
                     goalId: goal.id,
                     itemId: item.id,
                     status: 'in_progress',
-                  })
-                }
-                className="rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                  });
+                }}
+                className="rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {safeTaskFlowTr(t, 'taskFlow.goalBoard.markStart', '标记开始')}
               </button>
@@ -182,14 +241,17 @@ export function GoalItemInspector({
             {item.status === 'in_progress' && (
               <button
                 type="button"
-                onClick={() =>
+                disabled={isOfflineCached}
+                title={isOfflineCached ? offlineWriteHint : undefined}
+                onClick={() => {
+                  if (isOfflineCached) return;
                   void onTransitionItem({
                     goalId: goal.id,
                     itemId: item.id,
                     status: 'in_review',
-                  })
-                }
-                className="rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                  });
+                }}
+                className="rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {safeTaskFlowTr(t, 'taskFlow.goalBoard.submitReview', '提交验收')}
               </button>
@@ -197,15 +259,18 @@ export function GoalItemInspector({
             {item.status === 'in_review' && (
               <button
                 type="button"
-                onClick={() =>
+                disabled={isOfflineCached}
+                title={isOfflineCached ? offlineWriteHint : undefined}
+                onClick={() => {
+                  if (isOfflineCached) return;
                   void onTransitionItem({
                     goalId: goal.id,
                     itemId: item.id,
                     status: 'completed',
                     verdict: 'PASS',
-                  })
-                }
-                className="rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--surface-hover)]"
+                  });
+                }}
+                className="rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                 style={{ color: 'var(--card-status-done)' }}
               >
                 {safeTaskFlowTr(t, 'taskFlow.goalBoard.approvePass', '验收通过')}
@@ -216,6 +281,26 @@ export function GoalItemInspector({
 
         {/* Metadata */}
         <dl className="grid grid-cols-[68px_1fr] gap-y-1.5 text-xs">
+          {(goal.originDeviceName || goal.isRemote || goal.originDeviceId) && (
+            <>
+              <dt className="text-[var(--text-tertiary)]">来源电脑</dt>
+              <dd
+                className="flex items-center gap-1 truncate text-[var(--text-primary)]"
+                data-testid="inspector-origin-device"
+              >
+                <Globe className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />
+                <span className="truncate">{originComputerLabel}</span>
+                {isOfflineCached && (
+                  <span
+                    className="shrink-0 rounded bg-[var(--surface-chip)] px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{ color: 'var(--warning-accent)' }}
+                  >
+                    离线缓存
+                  </span>
+                )}
+              </dd>
+            </>
+          )}
           {item.ownerRole && (
             <>
               <dt className="text-[var(--text-tertiary)]">主责岗位</dt>
@@ -414,25 +499,55 @@ export function GoalItemInspector({
         {/* Artifacts & Receipts */}
         {item.artifactPaths.length > 0 && (
           <section>
-            <h3 className="mb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
-              产物与回执 ({item.artifactPaths.length})
-            </h3>
-            <div className="space-y-1">
-              {item.artifactPaths.map((artifact) => (
-                <button
-                  key={artifact}
-                  type="button"
-                  onClick={() => handleOpenArtifact(artifact)}
-                  title={artifact}
-                  className="flex w-full items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)]"
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <h3 className="text-[11px] font-medium text-[var(--text-secondary)]">
+                产物与回执 ({item.artifactPaths.length})
+              </h3>
+              {goal.isRemote && (
+                <span
+                  className="text-[10px] text-[var(--text-tertiary)]"
+                  data-testid="remote-artifact-notice"
                 >
-                  <FileText className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />
-                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--text-primary)]">
-                    {basenameOfPath(artifact)}
-                  </span>
-                  <ExternalLink className="h-3 w-3 shrink-0 text-[var(--text-tertiary)]" />
-                </button>
-              ))}
+                  位于 {originComputerLabel}
+                </span>
+              )}
+            </div>
+            <div className="space-y-1">
+              {item.artifactPaths.map((artifact) =>
+                goal.isRemote ? (
+                  <button
+                    key={artifact}
+                    type="button"
+                    onClick={() => handleOpenArtifact(artifact)}
+                    title={`位于 ${originComputerLabel}：${artifact}（点击复制路径）`}
+                    data-remote-artifact-path={artifact}
+                    className="flex w-full items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)]"
+                  >
+                    <FileText className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--text-primary)]">
+                      {basenameOfPath(artifact)}
+                    </span>
+                    <span className="shrink-0 text-[10px] text-[var(--text-tertiary)]">
+                      {copiedPath === artifact ? '已复制' : `位于 ${originComputerLabel}`}
+                    </span>
+                    <Copy className="h-3 w-3 shrink-0 text-[var(--text-tertiary)]" />
+                  </button>
+                ) : (
+                  <button
+                    key={artifact}
+                    type="button"
+                    onClick={() => handleOpenArtifact(artifact)}
+                    title={artifact}
+                    className="flex w-full items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--panel-bg)] px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)]"
+                  >
+                    <FileText className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--text-primary)]">
+                      {basenameOfPath(artifact)}
+                    </span>
+                    <ExternalLink className="h-3 w-3 shrink-0 text-[var(--text-tertiary)]" />
+                  </button>
+                ),
+              )}
             </div>
           </section>
         )}

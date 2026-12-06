@@ -1297,6 +1297,9 @@ const BACKGROUND_REMOTE_INVOKE_CHANNELS: ReadonlySet<string> = new Set([
   'maker:schedule:list-sidebar-index-runs',
   // 用量历史跨设备合并:其它电脑周期性增量拉取本机全量用量行,属后台同步。
   'maker:usage:device-rows',
+  // Cross-computer Task Flow & Goal Board snapshots use the background DB RPC admission lane.
+  'local-db:task-flow:local-snapshot',
+  'local-db:goal-board:local-snapshot',
 ]);
 /** Include pre/post authorization and cached delivery, not only the IPC handler. */
 function withRemoteDbAdmission<T>(channel: string | undefined, fn: () => T): T {

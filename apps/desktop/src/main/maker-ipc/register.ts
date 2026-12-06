@@ -80,7 +80,24 @@ import {
 } from '../cindy-brain/index.js';
 import { listPluginTargetCandidates, resolvePluginSessionTarget, resolvePluginTargetSession } from './pluginTargetCandidates.js';
 import { assertPluginObservableTask, listPluginObserveTasks } from './pluginObserveTasks.js';
-import { createPluginCompanionHost } from './pluginCompanionHost.js';
+import { createPluginCompanionHost, type PluginCompanionRemoteDeps } from './pluginCompanionHost.js';
+import { getDeviceId } from '../authManager.js';
+import { deviceName } from '../device-link/deviceName.js';
+import {
+  collectLocalTaskFlowSnapshot,
+  registerCrossDeviceTaskFlowReader,
+} from '../localDb/ipc/taskFlow.js';
+import {
+  GOAL_BOARD_CHANGED_CHANNEL,
+  deleteGoalRecord,
+  emitGoalBoardSnapshotRefresh,
+  readLocalGoalBoardSnapshot,
+  registerCrossDeviceGoalBoardReader,
+  registerCrossDeviceGoalBoardWriter,
+  transitionGoalWorkItem,
+  upsertGoalRecord,
+} from './goalBoardStore.js';
+import { createCrossDeviceTaskFlowCoordinator } from '../task-flow-mesh/index.js';
 import { createPluginTargetStore } from './pluginTargetStore.js';
 import { collectPluginAttachmentPayloadTexts, withPluginMessageAttachments } from '../cindy-media/pluginMessageAttachments.js';
 import { isPluginTaskPermissionMode, type PluginTaskRoute, type PluginTaskRequest } from '../../shared/pluginTasks.js';
@@ -14855,7 +14872,58 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       if (companionHomes.snapshot().actors.some(actor => actor.homeDeviceId === deviceId)) invalidatePluginCompanions();
     });
   };
+  let remoteGoalBoardRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearRemoteGoalBoardRefreshTimer = () => {
+    if (remoteGoalBoardRefreshTimer) {
+      clearTimeout(remoteGoalBoardRefreshTimer);
+      remoteGoalBoardRefreshTimer = null;
+    }
+  };
+  const scheduleRemoteGoalBoardRefresh = () => {
+    if (isAppSessionBoundaryPending() || getActiveAppSession().mode !== 'cloud') return;
+    clearRemoteGoalBoardRefreshTimer();
+    remoteGoalBoardRefreshTimer = setTimeout(() => {
+      remoteGoalBoardRefreshTimer = null;
+      void emitGoalBoardSnapshotRefresh().catch(() => undefined);
+    }, 250);
+  };
+  const unsubGoalBoardRemotePush = onRemotePushChannel((_deviceId, channel) => {
+    if (channel === GOAL_BOARD_CHANGED_CHANNEL) {
+      scheduleRemoteGoalBoardRefresh();
+    }
+  });
   let companionDevices: { at: number; value: Promise<Array<{ deviceId: string; name: string; online: boolean; reachable: boolean }> | null> } | null = null;
+  const companionRemote: PluginCompanionRemoteDeps = {
+    // The same computers the sidebar reads teammates from: online, remote control on there, allowed here.
+    devices: () => {
+      if (!getAppCapabilities().canUseDeviceLink) return Promise.resolve(null);
+      if (companionDevices && Date.now() - companionDevices.at < 5_000) return companionDevices.value;
+      const value = handleListDevices(deviceDirectoryDeps()).then(({ devices }) => devices.filter(device => !device.isSelf).map(device => ({
+        deviceId: device.deviceId, name: device.name, online: device.online, reachable: device.remoteControlEnabled && device.controlEnabled,
+      })));
+      companionDevices = { at: Date.now(), value };
+      value.catch(() => { if (companionDevices?.value === value) companionDevices = null; });
+      return value;
+    },
+    // Background reads do not show the home computer as being controlled; older homes fall back like the sidebar.
+    invoke: async (deviceId, channel, args) => {
+      let result;
+      try {
+        result = await remoteBackgroundInvoke(deviceId, channel, args);
+      } catch (error) {
+        if (!String((error as { code?: unknown })?.code ?? (error as Error)?.message).includes('UNSUPPORTED_CAPABILITY')) throw error;
+        result = await invokeBotPeer(deviceId, channel, args);
+      }
+      if (!result.ok) throw Object.assign(new Error(result.error.code), { code: result.error.code });
+      return result.result;
+    },
+    // Answering there goes the way remote control answers: the generic resolve channel, its origin gate included.
+    write: async (deviceId, channel, args) => {
+      const result = await invokeBotPeer(deviceId, channel, args);
+      if (!result.ok) throw Object.assign(new Error(result.error.code), { code: result.error.code });
+      return result.result;
+    },
+  };
   const companionHost = createPluginCompanionHost({
     pending: getPendingInteractionsForSession,
     openSession: (id, deviceId) => openMainWindowSession(id, { focus: 'if-active', ...(deviceId ? { deviceId } : {}) }),
@@ -14882,37 +14950,53 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       const result = window && !window.isDestroyed() ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
       return result.response === 0;
     },
-    remote: {
-      // The same computers the sidebar reads teammates from: online, remote control on there, allowed here.
-      devices: () => {
-        if (!getAppCapabilities().canUseDeviceLink) return Promise.resolve(null);
-        if (companionDevices && Date.now() - companionDevices.at < 5_000) return companionDevices.value;
-        const value = handleListDevices(deviceDirectoryDeps()).then(({ devices }) => devices.filter(device => !device.isSelf).map(device => ({
-          deviceId: device.deviceId, name: device.name, online: device.online, reachable: device.remoteControlEnabled && device.controlEnabled,
-        })));
-        companionDevices = { at: Date.now(), value };
-        value.catch(() => { if (companionDevices?.value === value) companionDevices = null; });
-        return value;
-      },
-      // Background reads do not show the home computer as being controlled; older homes fall back like the sidebar.
-      invoke: async (deviceId, channel, args) => {
-        let result;
-        try {
-          result = await remoteBackgroundInvoke(deviceId, channel, args);
-        } catch (error) {
-          if (!String((error as { code?: unknown })?.code ?? (error as Error)?.message).includes('UNSUPPORTED_CAPABILITY')) throw error;
-          result = await invokeBotPeer(deviceId, channel, args);
-        }
-        if (!result.ok) throw Object.assign(new Error(result.error.code), { code: result.error.code });
-        return result.result;
-      },
-      // Answering there goes the way remote control answers: the generic resolve channel, its origin gate included.
-      write: async (deviceId, channel, args) => {
-        const result = await invokeBotPeer(deviceId, channel, args);
-        if (!result.ok) throw Object.assign(new Error(result.error.code), { code: result.error.code });
-        return result.result;
-      },
+    remote: companionRemote,
+    registerTaskFlowReader: false,
+  });
+  // Cross-computer Task Flow & Goal Board coordinator (Tailscale direct mesh + device-link + offline cache).
+  const taskFlowCoordinator = createCrossDeviceTaskFlowCoordinator({
+    getOwnerId: () => {
+      const session = getActiveAppSession();
+      return isAppSessionBoundaryPending() || session.mode !== 'cloud' ? null : session.dataOwnerId;
     },
+    getSelfDeviceId: () =>
+      getSelfDeviceId() ?? companionHomes.snapshot().selfDeviceId ?? (getDeviceId() || null),
+    getSelfDeviceName: () => deviceName(),
+    collectLocalTaskFlow: (opts) =>
+      collectLocalTaskFlowSnapshot({
+        ...(opts ?? {}),
+        includeRemote: false,
+      }),
+    readLocalGoalBoard: () => readLocalGoalBoardSnapshot(),
+    upsertLocalGoal: (input) => upsertGoalRecord(input),
+    transitionLocalGoalItem: (input) => transitionGoalWorkItem(input),
+    removeLocalGoal: (goalId) => deleteGoalRecord(goalId),
+    remote: companionRemote,
+  });
+  registerCrossDeviceTaskFlowReader((local, opts) => taskFlowCoordinator.mergeTaskFlow(local, opts));
+  registerCrossDeviceGoalBoardReader((local) => taskFlowCoordinator.mergeGoalBoard(local));
+  registerCrossDeviceGoalBoardWriter(taskFlowCoordinator.goalBoardWriter);
+  void taskFlowCoordinator.start();
+  const unsubTaskFlowSessionInvalidated = onAppSessionInvalidated(() => {
+    clearRemoteGoalBoardRefreshTimer();
+    companionDevices = null;
+  });
+  const unsubTaskFlowCompanionHomes = companionHomes.onChange(() => {
+    const session = getActiveAppSession();
+    if (
+      !isAppSessionBoundaryPending() &&
+      session.mode === 'cloud' &&
+      !taskFlowCoordinator.tailscaleMesh.isListening()
+    ) {
+      void taskFlowCoordinator.tailscaleMesh.start().catch(() => false);
+    }
+  });
+  app.once('before-quit', () => {
+    unsubTaskFlowSessionInvalidated();
+    unsubTaskFlowCompanionHomes();
+    unsubGoalBoardRemotePush();
+    clearRemoteGoalBoardRefreshTimer();
+    void taskFlowCoordinator.stop();
   });
   // Another computer of this account shows companions running here: same view as a plugin here gets.
   makerSessionRegistry.handle(COMPANION_LIVE_CHANNEL, (_event, raw: unknown) => companionHost.serveRemote(raw));

@@ -206,6 +206,8 @@ export interface PluginCompanionHostDeps {
   readHierarchy?: () => BotHierarchyConfigV1;
   /** Optional local Task Flow snapshot override (defaults to main SQLite collector). */
   collectLocalTaskFlow?: (opts?: TaskFlowSnapshotRequest) => Promise<TaskFlowSnapshot>;
+  /** Whether to register this host as the default cross-device Task Flow reader (default: true). */
+  registerTaskFlowReader?: boolean;
   now?: () => number;
 }
 
@@ -238,7 +240,7 @@ const MAX_REMOTE_TF_NODES = 500;
 const MAX_REMOTE_TF_EDGES = 1500;
 const MAX_REMOTE_TF_STEPS = 50;
 
-function parseRemoteTaskFlow(
+export function parseRemoteTaskFlow(
   value: unknown,
   deviceId: string,
   deviceName: string | null,
@@ -289,6 +291,20 @@ function parseRemoteTaskFlow(
     }
 
     const stepCounts = record(item.stepCounts);
+    const latestActivitySummary =
+      typeof item.latestActivitySummary === 'string'
+        ? text(item.latestActivitySummary.trim(), 160)
+        : '';
+    const lastErrorSummary =
+      typeof item.lastErrorSummary === 'string'
+        ? text(item.lastErrorSummary.trim(), 180)
+        : '';
+    const queuedInputCount =
+      typeof item.queuedInputCount === 'number' &&
+      Number.isFinite(item.queuedInputCount) &&
+      item.queuedInputCount >= 0
+        ? Math.trunc(item.queuedInputCount)
+        : undefined;
     nodes.push({
       id,
       kind,
@@ -320,6 +336,9 @@ function parseRemoteTaskFlow(
       ...(item.isCrossDevice === true ? { isCrossDevice: true } : {}),
       ...(item.isPlaceholder === true ? { isPlaceholder: true } : {}),
       ...(internalSteps.length > 0 ? { internalSteps } : {}),
+      ...(latestActivitySummary ? { latestActivitySummary } : {}),
+      ...(lastErrorSummary ? { lastErrorSummary } : {}),
+      ...(queuedInputCount !== undefined ? { queuedInputCount } : {}),
     });
   }
 
@@ -726,10 +745,24 @@ export function createPluginCompanionHost(deps: PluginCompanionHostDeps) {
   const homeCache = new Map<string, { at: number; view: Promise<RemoteHomeView> }>();
   const unreachableHome = (): RemoteHomeView => ({ companions: [], sessions: {}, conversations: {}, reachable: false, live: false });
 
-  const fetchHome = async (deviceId: string, deviceName: string): Promise<RemoteHomeView> => {
+  const fetchHome = async (
+    deviceId: string,
+    deviceName: string,
+    taskFlowOpts?: TaskFlowSnapshotRequest,
+  ): Promise<RemoteHomeView> => {
     const remote = deps.remote ?? notReady();
     try {
-      const value = record(await remote.invoke(deviceId, COMPANION_LIVE_CHANNEL, [{ version: COMPANION_LIVE_VERSION, kind: 'list' }]));
+      const listRequest: Record<string, unknown> = { version: COMPANION_LIVE_VERSION, kind: 'list' };
+      if (taskFlowOpts?.includeScheduled === true) {
+        listRequest.includeScheduled = true;
+      }
+      if (
+        typeof taskFlowOpts?.limitSessions === 'number' &&
+        Number.isFinite(taskFlowOpts.limitSessions)
+      ) {
+        listRequest.limitSessions = Math.max(10, Math.min(500, Math.trunc(taskFlowOpts.limitSessions)));
+      }
+      const value = record(await remote.invoke(deviceId, COMPANION_LIVE_CHANNEL, [listRequest]));
       const companions = (Array.isArray(value.companions) ? value.companions : []).slice(0, MAX_REMOTE_COMPANIONS)
         .flatMap(item => parseRemoteCompanion(item, deviceName) ?? []);
       const taskFlow = parseRemoteTaskFlow(value.taskFlow, deviceId, deviceName);
@@ -751,15 +784,29 @@ export function createPluginCompanionHost(deps: PluginCompanionHostDeps) {
   };
 
   /** One read per home computer serves every plugin re-listing within REMOTE_COMPANION_CACHE_MS. */
-  const readHome = (deviceId: string, deviceName: string, fresh = false): Promise<RemoteHomeView> => {
-    const cached = homeCache.get(deviceId);
+  const readHome = (
+    deviceId: string,
+    deviceName: string,
+    fresh = false,
+    taskFlowOpts?: TaskFlowSnapshotRequest,
+  ): Promise<RemoteHomeView> => {
+    const normalizedLimit =
+      typeof taskFlowOpts?.limitSessions === 'number' && Number.isFinite(taskFlowOpts.limitSessions)
+        ? Math.max(10, Math.min(500, Math.trunc(taskFlowOpts.limitSessions)))
+        : undefined;
+    const hasCustomTaskFlowOpts =
+      taskFlowOpts?.includeScheduled === true || normalizedLimit !== undefined;
+    const cacheKey = hasCustomTaskFlowOpts
+      ? `${deviceId}:tf:${taskFlowOpts?.includeScheduled === true ? '1' : '0'}:${normalizedLimit ?? ''}`
+      : deviceId;
+    const cached = homeCache.get(cacheKey);
     if (!fresh && cached && now() - cached.at < REMOTE_COMPANION_CACHE_MS) return cached.view;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const view = Promise.race([
-      fetchHome(deviceId, deviceName),
+      fetchHome(deviceId, deviceName, taskFlowOpts),
       new Promise<RemoteHomeView>(resolve => { timer = setTimeout(() => resolve(unreachableHome()), REMOTE_COMPANION_READ_TIMEOUT_MS); }),
     ]).catch(unreachableHome).finally(() => clearTimeout(timer));
-    homeCache.set(deviceId, { at: now(), view });
+    homeCache.set(cacheKey, { at: now(), view });
     return view;
   };
 
@@ -832,6 +879,7 @@ export function createPluginCompanionHost(deps: PluginCompanionHostDeps) {
   const mergeWithRemoteTaskFlows = async (
     local: TaskFlowSnapshot,
     guard?: () => void,
+    opts?: TaskFlowSnapshotRequest,
   ): Promise<TaskFlowSnapshot> => {
     const view = companionHomes.snapshot();
     const actorHomes = [...remoteActors(new Set()).keys()];
@@ -851,7 +899,7 @@ export function createPluginCompanionHost(deps: PluginCompanionHostDeps) {
         [...peerIds].map(async (deviceId) => {
           const dev = deviceById.get(deviceId);
           if (!dev?.online || !dev.reachable) return null;
-          const home = await readHome(deviceId, dev.name);
+          const home = await readHome(deviceId, dev.name, false, opts);
           return home.taskFlow
             ? { deviceId, deviceName: dev.name, snapshot: home.taskFlow }
             : null;
@@ -864,7 +912,11 @@ export function createPluginCompanionHost(deps: PluginCompanionHostDeps) {
       : local;
   };
 
-  registerCrossDeviceTaskFlowReader((local) => mergeWithRemoteTaskFlows(local));
+  if (deps.registerTaskFlowReader !== false) {
+    registerCrossDeviceTaskFlowReader((local, opts) =>
+      mergeWithRemoteTaskFlows(local, undefined, opts),
+    );
+  }
 
   const adapter: PluginCompanionAdapter = {
     async list(guard) {
@@ -1047,7 +1099,15 @@ export function createPluginCompanionHost(deps: PluginCompanionHostDeps) {
       const noGuard = () => {};
       if (request.kind === 'list') {
         const view = await localView(noGuard);
-        const taskFlow = await readLocalTaskFlow().catch(() => undefined);
+        const taskFlowOpts: TaskFlowSnapshotRequest = {
+          ...(request.includeScheduled === true ? { includeScheduled: true } : {}),
+          ...(typeof request.limitSessions === 'number' && Number.isFinite(request.limitSessions)
+            ? { limitSessions: Math.max(10, Math.min(500, Math.trunc(request.limitSessions))) }
+            : {}),
+        };
+        const taskFlow = await readLocalTaskFlow(
+          Object.keys(taskFlowOpts).length > 0 ? taskFlowOpts : undefined,
+        ).catch(() => undefined);
         return { version: COMPANION_LIVE_VERSION, ...view, ...(taskFlow ? { taskFlow } : {}) };
       }
       if (request.kind === 'reply' && typeof request.companionId === 'string' && request.companionId) {

@@ -10,6 +10,7 @@ import {
   type GoalBoardConfigV1,
   type GoalItemTransitionInput,
   type GoalRecord,
+  type GoalSourceKind,
   type GoalStatus,
   type GoalWorkItem,
   type GoalWorkItemStatus,
@@ -22,11 +23,13 @@ import {
   onAppSessionInvalidated,
   ownerScopedUserDataPath,
 } from '../appSessionState.js';
+import { companionHomes } from '../companion-cloud/homes.js';
 import {
   captureDataOwnerBroadcastScope,
   isDataOwnerBroadcastScopeCurrent,
   tapWindowBroadcast,
 } from '../device-link/broadcast-tap.js';
+import { deviceName } from '../device-link/deviceName.js';
 import { isDeviceLinkInvoke } from '../device-link/invoke-context.js';
 import { tryGetDbClient } from '../localDb/client/current.js';
 import { createLogger } from '../logger.js';
@@ -72,6 +75,7 @@ export interface GoalUpsertItemInput {
 
 export interface GoalUpsertInput {
   id?: string;
+  targetDeviceId?: string;
   title: string;
   objective?: string;
   projectPath?: string;
@@ -93,15 +97,52 @@ export type GoalBoardTransitionStoreResult =
     }
   | {
       ok: false;
-      errorCode: 'GOAL_NOT_FOUND' | 'ITEM_NOT_FOUND' | 'WAVE_GATE_BLOCKED' | 'REVIEW_REQUIRED';
+      errorCode:
+        | 'GOAL_NOT_FOUND'
+        | 'ITEM_NOT_FOUND'
+        | 'WAVE_GATE_BLOCKED'
+        | 'REVIEW_REQUIRED'
+        | 'ORIGIN_DEVICE_OFFLINE';
       message: string;
     };
+
+export type CrossDeviceGoalBoardReader = (
+  local: GoalBoardSnapshot,
+) => Promise<GoalBoardSnapshot>;
+
+export type CrossDeviceGoalBoardWriter = {
+  resolveOwnerDeviceId: (goalId: string) => Promise<string | null> | string | null;
+  upsert: (
+    deviceId: string,
+    input: GoalUpsertInput,
+  ) => Promise<{ config: GoalBoardConfigV1; goal: GoalRecord }>;
+  transitionItem: (
+    deviceId: string,
+    input: { goalId: string } & GoalItemTransitionInput,
+  ) => Promise<GoalBoardTransitionStoreResult>;
+  remove: (deviceId: string, goalId: string) => Promise<GoalBoardConfigV1>;
+};
 
 let storeFile: OverrideSettingsFile<GoalBoardConfigV1> | null = null;
 let storeFilePathCache: string | null = null;
 let ipcRegistered = false;
 let localWriteChain: Promise<unknown> = Promise.resolve();
 let sessionInvalidationUnsub: (() => void) | null = null;
+let crossDeviceGoalBoardReader: CrossDeviceGoalBoardReader | null = null;
+let crossDeviceGoalBoardWriter: CrossDeviceGoalBoardWriter | null = null;
+let goalBoardRefreshSeq = 0;
+
+export function registerCrossDeviceGoalBoardReader(
+  reader: CrossDeviceGoalBoardReader | null,
+): void {
+  crossDeviceGoalBoardReader = reader;
+}
+
+export function registerCrossDeviceGoalBoardWriter(
+  writer: CrossDeviceGoalBoardWriter | null,
+): void {
+  crossDeviceGoalBoardWriter = writer;
+}
 
 function ensureSessionInvalidationHook(): void {
   if (sessionInvalidationUnsub) return;
@@ -158,6 +199,48 @@ function getSafeOwnerId(): string | null {
   }
 }
 
+let authManagerModPromise: Promise<{ getDeviceId?: () => string } | null> | null = null;
+
+async function loadAuthManagerSafe(): Promise<{ getDeviceId?: () => string } | null> {
+  if (!authManagerModPromise) {
+    authManagerModPromise = import('../authManager.js').catch(() => null);
+  }
+  return authManagerModPromise;
+}
+
+async function getSafeSelfDeviceId(): Promise<string | undefined> {
+  try {
+    const fromHomes = companionHomes.snapshot()?.selfDeviceId;
+    if (typeof fromHomes === 'string' && fromHomes.trim()) {
+      return fromHomes.trim();
+    }
+  } catch {
+    // Companion homes may be uninitialized in minimal unit tests.
+  }
+  try {
+    const authMod = await loadAuthManagerSafe();
+    const id = authMod?.getDeviceId?.();
+    if (typeof id === 'string' && id.trim()) {
+      return id.trim();
+    }
+  } catch {
+    // Auth manager / Electron may be unavailable in minimal unit tests.
+  }
+  return undefined;
+}
+
+function getSafeSelfDeviceName(): string | undefined {
+  try {
+    const resolved = deviceName();
+    if (typeof resolved === 'string' && resolved.trim()) {
+      return resolved.trim();
+    }
+  } catch {
+    // Ignore deviceName lookup failures in isolated unit tests.
+  }
+  return undefined;
+}
+
 function withLocalWriteLock<T>(task: () => Promise<T>): Promise<T> {
   const run = localWriteChain.then(task, task);
   localWriteChain = run.then(
@@ -167,7 +250,7 @@ function withLocalWriteLock<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-function emitGoalBoardChanged(
+function sendGoalBoardSnapshotToWindows(
   snapshot: GoalBoardSnapshot,
   ownerStamp?: DataOwnerPushStamp,
 ): void {
@@ -189,11 +272,59 @@ function emitGoalBoardChanged(
       // Ignore closed/destroyed window send failure.
     }
   }
+}
+
+function tapGoalBoardWindowBroadcast(
+  snapshot: GoalBoardSnapshot,
+  ownerStamp?: DataOwnerPushStamp,
+): void {
   try {
     tapWindowBroadcast(GOAL_BOARD_CHANGED_CHANNEL, snapshot, ownerStamp);
   } catch {
     // Device-link tap is optional in isolated unit tests.
   }
+}
+
+function emitLocalGoalBoardMutation(
+  localConfig: GoalBoardConfigV1,
+  ownerStamp?: DataOwnerPushStamp,
+): void {
+  const localSnapshot: GoalBoardSnapshot = { ownerId: getSafeOwnerId(), config: localConfig };
+  tapGoalBoardWindowBroadcast(localSnapshot, ownerStamp);
+  if (crossDeviceGoalBoardReader) {
+    // Do not await cross-device peer fan-out on the write-return path;
+    // emitGoalBoardSnapshotRefresh() captures and re-verifies the owner broadcast
+    // scope after awaiting readGoalBoardSnapshot().
+    void emitGoalBoardSnapshotRefresh().catch(() => undefined);
+  } else {
+    sendGoalBoardSnapshotToWindows(localSnapshot, ownerStamp);
+  }
+}
+
+/**
+ * Broadcasts the latest aggregated Goal Board snapshot to local BrowserWindows
+ * without re-tapping `tapWindowBroadcast`, preventing cross-device push echo loops.
+ */
+export async function emitGoalBoardSnapshotRefresh(): Promise<void> {
+  const seq = ++goalBoardRefreshSeq;
+  let scope: ReturnType<typeof captureDataOwnerBroadcastScope> | null = null;
+  try {
+    scope = captureDataOwnerBroadcastScope();
+  } catch {
+    scope = null;
+  }
+  const snapshot = await readGoalBoardSnapshot();
+  if (seq !== goalBoardRefreshSeq) return;
+  if (scope) {
+    try {
+      if (!isDataOwnerBroadcastScopeCurrent(scope)) return;
+    } catch {
+      return;
+    }
+    sendGoalBoardSnapshotToWindows(snapshot, scope.ownerStamp);
+    return;
+  }
+  sendGoalBoardSnapshotToWindows(snapshot);
 }
 
 const GOAL_STATUS_SORT_RANK: Record<GoalStatus, number> = {
@@ -230,21 +361,33 @@ export function readGoalBoard(): GoalBoardConfigV1 {
   return normalizeGoalBoardConfig(file.read());
 }
 
-export async function readGoalBoardSnapshot(): Promise<GoalBoardSnapshot> {
+export async function readLocalGoalBoardSnapshot(): Promise<GoalBoardSnapshot> {
+  const selfDeviceId = await getSafeSelfDeviceId();
+  const selfDeviceName = getSafeSelfDeviceName();
+
+  const stampLocalGoal = (g: GoalRecord, defaultSource?: GoalSourceKind): GoalRecord => {
+    const originDeviceId = g.originDeviceId ?? selfDeviceId;
+    const originDeviceName = g.originDeviceName ?? selfDeviceName;
+    return {
+      ...g,
+      ...(defaultSource ? { source: g.source ?? defaultSource } : {}),
+      ...(originDeviceId ? { originDeviceId } : {}),
+      ...(originDeviceName ? { originDeviceName } : {}),
+      isRemote: false,
+    };
+  };
+
   const manualConfig = readGoalBoard();
-  const manualGoals: GoalRecord[] = manualConfig.goals.map((g) => ({
-    ...g,
-    source: g.source ?? 'manual',
-  }));
+  const manualGoals: GoalRecord[] = manualConfig.goals.map((g) => stampLocalGoal(g, 'manual'));
   const seenIds = new Set(manualGoals.map((g) => g.id));
 
   let projectedGoals: GoalRecord[] = [];
   try {
     const botsRootDir = ownerScopedUserDataPath('bots');
     const bots = await readDirectoryBotsForProjection();
-    projectedGoals = projectWorkspaceTaskGoals({ botsRootDir, bots }).filter(
-      (g) => !seenIds.has(g.id),
-    );
+    projectedGoals = projectWorkspaceTaskGoals({ botsRootDir, bots })
+      .filter((g) => !seenIds.has(g.id))
+      .map((g) => stampLocalGoal(g, 'workspace_tasks'));
   } catch {
     projectedGoals = [];
   }
@@ -270,10 +413,64 @@ export async function readGoalBoardSnapshot(): Promise<GoalBoardSnapshot> {
   };
 }
 
+export async function readGoalBoardSnapshot(): Promise<GoalBoardSnapshot> {
+  const local = await readLocalGoalBoardSnapshot();
+  if (crossDeviceGoalBoardReader) {
+    try {
+      return await crossDeviceGoalBoardReader(local);
+    } catch {
+      return local;
+    }
+  }
+  return local;
+}
+
+async function resolveRemoteGoalOwnerDeviceId(
+  goalId: string,
+  selfDeviceId: string | undefined,
+): Promise<string | null> {
+  if (!crossDeviceGoalBoardWriter) return null;
+  try {
+    const owner = await crossDeviceGoalBoardWriter.resolveOwnerDeviceId(goalId);
+    const trimmed = typeof owner === 'string' ? owner.trim() : '';
+    if (!trimmed || (selfDeviceId && trimmed === selfDeviceId)) return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
 export async function upsertGoalRecord(
   input: GoalUpsertInput,
   nowMs = Date.now(),
 ): Promise<{ config: GoalBoardConfigV1; goal: GoalRecord }> {
+  const selfDeviceId = await getSafeSelfDeviceId();
+  const selfDeviceName = getSafeSelfDeviceName();
+
+  if (!isDeviceLinkInvoke() && crossDeviceGoalBoardWriter) {
+    const explicitTarget = input.targetDeviceId?.trim() || undefined;
+    let remoteDeviceId: string | null = null;
+    if (explicitTarget) {
+      if (!selfDeviceId || explicitTarget !== selfDeviceId) {
+        remoteDeviceId = explicitTarget;
+      }
+    } else {
+      const incomingId = input.id?.trim();
+      if (incomingId) {
+        const localHasGoal = readGoalBoard().goals.some((g) => g.id === incomingId);
+        if (!localHasGoal) {
+          remoteDeviceId = await resolveRemoteGoalOwnerDeviceId(incomingId, selfDeviceId);
+        }
+      }
+    }
+
+    if (remoteDeviceId) {
+      const remoteSaved = await crossDeviceGoalBoardWriter.upsert(remoteDeviceId, input);
+      await emitGoalBoardSnapshotRefresh().catch(() => undefined);
+      return remoteSaved;
+    }
+  }
+
   const scope = captureDataOwnerBroadcastScope();
   const goalId = input.id?.trim() || `goal-${randomUUID().slice(0, 8)}`;
 
@@ -287,6 +484,8 @@ export async function upsertGoalRecord(
         const current = normalizeGoalBoardConfig(state.value);
         const existingGoal = current.goals.find((g) => g.id === goalId);
         const existingItemsById = new Map((existingGoal?.items ?? []).map((item) => [item.id, item]));
+        const originDeviceId = existingGoal?.originDeviceId ?? selfDeviceId;
+        const originDeviceName = existingGoal?.originDeviceName ?? selfDeviceName;
 
         const mergedItems: GoalWorkItem[] =
           input.items !== undefined
@@ -369,6 +568,9 @@ export async function upsertGoalRecord(
             pmRole: input.pmRole ?? existingGoal?.pmRole,
             pmBotId: input.pmBotId ?? existingGoal?.pmBotId,
             pmSessionId: input.pmSessionId ?? existingGoal?.pmSessionId,
+            ...(originDeviceId ? { originDeviceId } : {}),
+            ...(originDeviceName ? { originDeviceName } : {}),
+            isRemote: false,
             status: input.status ?? existingGoal?.status ?? 'active',
             exitCriteria: input.exitCriteria ?? existingGoal?.exitCriteria ?? [],
             items: mergedItems,
@@ -382,6 +584,9 @@ export async function upsertGoalRecord(
           id: goalId,
           title: input.title,
           objective: input.objective ?? input.title,
+          ...(originDeviceId ? { originDeviceId } : {}),
+          ...(originDeviceName ? { originDeviceName } : {}),
+          isRemote: false,
           status: input.status ?? 'active',
           exitCriteria: input.exitCriteria ?? [],
           items: [],
@@ -410,10 +615,7 @@ export async function upsertGoalRecord(
   });
 
   if (isDataOwnerBroadcastScopeCurrent(scope)) {
-    emitGoalBoardChanged(
-      { ownerId: getSafeOwnerId(), config: saved.config },
-      scope.ownerStamp,
-    );
+    emitLocalGoalBoardMutation(saved.config, scope.ownerStamp);
   }
   return saved;
 }
@@ -422,6 +624,33 @@ export async function transitionGoalWorkItem(
   input: { goalId: string } & GoalItemTransitionInput,
   nowMs = Date.now(),
 ): Promise<GoalBoardTransitionStoreResult> {
+  if (!isDeviceLinkInvoke() && crossDeviceGoalBoardWriter) {
+    const localHasGoal = readGoalBoard().goals.some((g) => g.id === input.goalId);
+    if (!localHasGoal) {
+      const selfDeviceId = await getSafeSelfDeviceId();
+      const ownerDeviceId = await resolveRemoteGoalOwnerDeviceId(input.goalId, selfDeviceId);
+      if (ownerDeviceId) {
+        try {
+          const remoteOutcome = await crossDeviceGoalBoardWriter.transitionItem(
+            ownerDeviceId,
+            input,
+          );
+          if (remoteOutcome.ok) {
+            await emitGoalBoardSnapshotRefresh().catch(() => undefined);
+          }
+          return remoteOutcome;
+        } catch (err) {
+          const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
+          return {
+            ok: false,
+            errorCode: 'ORIGIN_DEVICE_OFFLINE',
+            message: `目标 ${input.goalId} 所属设备 (${ownerDeviceId}) 当前离线或不可达，无法修改状态${detail}。`,
+          };
+        }
+      }
+    }
+  }
+
   const scope = captureDataOwnerBroadcastScope();
 
   const outcome = await withLocalWriteLock(async (): Promise<GoalBoardTransitionStoreResult> => {
@@ -487,10 +716,7 @@ export async function transitionGoalWorkItem(
   });
 
   if (outcome.ok && isDataOwnerBroadcastScopeCurrent(scope)) {
-    emitGoalBoardChanged(
-      { ownerId: getSafeOwnerId(), config: outcome.config },
-      scope.ownerStamp,
-    );
+    emitLocalGoalBoardMutation(outcome.config, scope.ownerStamp);
   }
   return outcome;
 }
@@ -499,6 +725,19 @@ export async function deleteGoalRecord(
   goalId: string,
   nowMs = Date.now(),
 ): Promise<GoalBoardConfigV1> {
+  if (!isDeviceLinkInvoke() && crossDeviceGoalBoardWriter) {
+    const localHasGoal = readGoalBoard().goals.some((g) => g.id === goalId);
+    if (!localHasGoal) {
+      const selfDeviceId = await getSafeSelfDeviceId();
+      const ownerDeviceId = await resolveRemoteGoalOwnerDeviceId(goalId, selfDeviceId);
+      if (ownerDeviceId) {
+        const remoteConfig = await crossDeviceGoalBoardWriter.remove(ownerDeviceId, goalId);
+        await emitGoalBoardSnapshotRefresh().catch(() => undefined);
+        return remoteConfig;
+      }
+    }
+  }
+
   const scope = captureDataOwnerBroadcastScope();
   const next = await withLocalWriteLock(async () => {
     const file = getStoreFile();
@@ -518,7 +757,7 @@ export async function deleteGoalRecord(
   });
 
   if (isDataOwnerBroadcastScopeCurrent(scope)) {
-    emitGoalBoardChanged({ ownerId: getSafeOwnerId(), config: next }, scope.ownerStamp);
+    emitLocalGoalBoardMutation(next, scope.ownerStamp);
   }
   return next;
 }
@@ -526,6 +765,13 @@ export async function deleteGoalRecord(
 export function registerGoalBoardIpc(): void {
   if (ipcRegistered) return;
   ipcRegistered = true;
+
+  ipcMain.handle('local-db:goal-board:local-snapshot', (event) => {
+    if (!isDeviceLinkInvoke()) {
+      assertTrustedAppRendererEvent(event);
+    }
+    return readLocalGoalBoardSnapshot();
+  });
 
   ipcMain.handle('local-db:goal-board:get', (event) => {
     if (!isDeviceLinkInvoke()) {
@@ -535,25 +781,33 @@ export function registerGoalBoardIpc(): void {
   });
 
   ipcMain.handle('local-db:goal-board:upsert', async (event, input: GoalUpsertInput) => {
-    if (!isDeviceLinkInvoke()) {
+    const remoteCall = isDeviceLinkInvoke();
+    if (!remoteCall) {
       assertTrustedAppRendererEvent(event);
     }
     const { config, goal } = await upsertGoalRecord(input);
-    return { ownerId: getSafeOwnerId(), config, goal };
+    const responseConfig = remoteCall
+      ? config
+      : ((await readGoalBoardSnapshot().catch(() => null))?.config ?? config);
+    return { ownerId: getSafeOwnerId(), config: responseConfig, goal };
   });
 
   ipcMain.handle(
     'local-db:goal-board:transition-item',
     async (event, input: { goalId: string } & GoalItemTransitionInput) => {
-      if (!isDeviceLinkInvoke()) {
+      const remoteCall = isDeviceLinkInvoke();
+      if (!remoteCall) {
         assertTrustedAppRendererEvent(event);
       }
       const res = await transitionGoalWorkItem(input);
       if (!res.ok) return res;
+      const responseConfig = remoteCall
+        ? res.config
+        : ((await readGoalBoardSnapshot().catch(() => null))?.config ?? res.config);
       return {
         ok: true as const,
         ownerId: getSafeOwnerId(),
-        config: res.config,
+        config: responseConfig,
         goal: res.goal,
         item: res.item,
         newlyUnlockedIds: res.newlyUnlockedIds,
@@ -562,11 +816,15 @@ export function registerGoalBoardIpc(): void {
   );
 
   ipcMain.handle('local-db:goal-board:remove', async (event, goalId: string) => {
-    if (!isDeviceLinkInvoke()) {
+    const remoteCall = isDeviceLinkInvoke();
+    if (!remoteCall) {
       assertTrustedAppRendererEvent(event);
     }
     const config = await deleteGoalRecord(goalId);
-    return { ownerId: getSafeOwnerId(), config };
+    const responseConfig = remoteCall
+      ? config
+      : ((await readGoalBoardSnapshot().catch(() => null))?.config ?? config);
+    return { ownerId: getSafeOwnerId(), config: responseConfig };
   });
 }
 
@@ -575,4 +833,8 @@ export function resetGoalBoardStoreForTests(): void {
   storeFilePathCache = null;
   ipcRegistered = false;
   localWriteChain = Promise.resolve();
+  crossDeviceGoalBoardReader = null;
+  crossDeviceGoalBoardWriter = null;
+  goalBoardRefreshSeq = 0;
+  authManagerModPromise = null;
 }

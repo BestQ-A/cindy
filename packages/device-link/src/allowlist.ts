@@ -670,6 +670,18 @@ const EXTENDED_INVOKE_CHANNELS: readonly string[] = [
   'local-db:bots:hierarchy:get',
   'local-db:bots:hierarchy:write',
   'local-db:bots:hierarchy:sync',
+  // Cross-computer Task Flow & Goal Board sharing: same-account opted-in controllers only,
+  // owner-scoped, no credentials or local UI/shell side effects.
+  // Read-only local Task Flow snapshot (gzip-compressed wire envelope; never recurses to remote peers).
+  'local-db:task-flow:local-snapshot',
+  // Read-only local Goal Board snapshot (manual goals + local workspace_tasks projection).
+  'local-db:goal-board:local-snapshot',
+  // Create/update manual goal on its owning computer.
+  'local-db:goal-board:upsert',
+  // Transition goal work item on its owning computer (Wave Gate & Independent Review Gate).
+  'local-db:goal-board:transition-item',
+  // Remove manual goal on its owning computer.
+  'local-db:goal-board:remove',
   // Same-account opted-in controllers read a companion's old task cards (read-only; cancel stays
   // for older controllers and answers UNSUPPORTED_CAPABILITY) and a participant-checked private
   // thread. No profile mutation.
@@ -829,6 +841,8 @@ export const PUSH_FORWARD_ALLOWLIST: ReadonlySet<string> = new Set([
   'maker:bot-autonomy:changed',
   // Bot folder hierarchy updates broadcast from main process (`botHierarchyStore.ts`).
   'local-db:bots:hierarchy:changed',
+  // Goal Board updates broadcast on the owning computer (`sessions` topic).
+  'local-db:goal-board:changed',
   'maker:bot-direct-message:changed',
   // maker-ipc MAKER_PUSH
   'maker:event',

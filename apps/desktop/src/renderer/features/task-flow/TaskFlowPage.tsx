@@ -1,11 +1,12 @@
 import { useMemo, useState } from 'react';
-import { GitBranch, Layers, RefreshCw, Search, Target, Timer } from 'lucide-react';
+import { GitBranch, Globe, Layers, RefreshCw, Search, Target, Timer } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
   computeLineage,
   filterTaskFlowGraph,
   type TaskFlowNode,
   type TaskFlowNodeStatus,
+  type TaskFlowPeerStatus,
 } from '../../../shared/taskFlowGraph';
 import { WINDOW_DRAG_STYLE, WINDOW_NO_DRAG_STYLE } from '@/components/layout/windowDrag';
 import { cn } from '@/lib/utils';
@@ -17,6 +18,7 @@ import { TaskFlowInspector } from './TaskFlowInspector';
 import {
   TASK_FLOW_TIME_WINDOW_MS,
   findLiveNodeForGoalTarget,
+  formatRelativeAge,
   safeTaskFlowTr,
   type TaskFlowSwimlaneMode,
   type TaskFlowTimeWindow,
@@ -25,12 +27,19 @@ import {
 import { useGoalBoard } from './useGoalBoard';
 import { useTaskFlowSnapshot } from './useTaskFlowSnapshot';
 
+function peerTransportLabel(transport: TaskFlowPeerStatus['transport']): string {
+  if (transport === 'tailscale') return 'Tailscale';
+  if (transport === 'device-link') return '互联';
+  return '离线缓存';
+}
+
 export function TaskFlowPage() {
   const { t } = useTranslation();
   const [viewMode, setViewMode] = useState<TaskFlowViewMode>('gantt');
   const [groupBy, setGroupBy] = useState<TaskFlowSwimlaneMode>('hierarchy');
   const [timeWindow, setTimeWindow] = useState<TaskFlowTimeWindow>('all');
   const [statusFilter, setStatusFilter] = useState<TaskFlowNodeStatus | 'all'>('all');
+  const [deviceFilter, setDeviceFilter] = useState<'all' | string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [includeScheduled, setIncludeScheduled] = useState(false);
   const [onlyWithDependencies, setOnlyWithDependencies] = useState(false);
@@ -42,6 +51,95 @@ export function TaskFlowPage() {
   const { snapshot, loading, error, nowMs, refresh } = useTaskFlowSnapshot(includeScheduled);
   const goalBoard = useGoalBoard();
 
+  const availableDevices = useMemo(() => {
+    const map = new Map<string, string>();
+    const upsert = (rawId: string | null | undefined, rawName: string | null | undefined) => {
+      const id = rawId?.trim();
+      if (!id) return;
+      const name = rawName?.trim();
+      const prev = map.get(id);
+      if (!prev) {
+        map.set(id, name || id.slice(0, 8));
+      } else if (name && prev === id.slice(0, 8)) {
+        map.set(id, name);
+      }
+    };
+
+    if (snapshot?.selfDeviceId) {
+      upsert(
+        snapshot.selfDeviceId,
+        snapshot.selfDeviceName || safeTaskFlowTr(t, 'taskFlow.localDevice', '本机电脑'),
+      );
+    }
+    for (const node of snapshot?.nodes ?? []) {
+      upsert(node.deviceId, node.deviceName);
+    }
+    for (const peer of snapshot?.peers ?? []) {
+      upsert(peer.deviceId, peer.deviceName);
+    }
+    for (const goal of goalBoard.config.goals) {
+      upsert(goal.originDeviceId, goal.originDeviceName);
+    }
+
+    return Array.from(map.entries()).map(([deviceId, deviceName]) => ({
+      deviceId,
+      deviceName,
+    }));
+  }, [snapshot?.selfDeviceId, snapshot?.selfDeviceName, snapshot?.nodes, snapshot?.peers, goalBoard.config.goals, t]);
+
+  const peers = snapshot?.peers ?? [];
+  const hasCrossDevice = availableDevices.length > 1 || peers.length > 0;
+
+  const crossDeviceSummary = useMemo(() => {
+    if (!hasCrossDevice) return null;
+    if (peers.length > 0) {
+      const onlinePeers = peers.filter((p) => p.online);
+      const cachedPeers = peers.filter((p) => !p.online);
+      const onlineTransports = Array.from(
+        new Set(onlinePeers.map((p) => peerTransportLabel(p.transport))),
+      );
+      let label: string;
+      if (onlinePeers.length > 0) {
+        const transportText = onlineTransports.join(' / ');
+        label =
+          cachedPeers.length > 0
+            ? `${onlinePeers.length}/${peers.length} 远端在线 · ${transportText} · 含离线缓存`
+            : `${onlinePeers.length}/${peers.length} 远端在线 · ${transportText}`;
+      } else {
+        label = `0/${peers.length} 在线 · 离线缓存`;
+      }
+
+      const tooltip = peers
+        .map((p) => {
+          const transportText = peerTransportLabel(p.transport);
+          const stateText = p.online
+            ? '在线'
+            : p.cachedAtMs
+              ? `离线缓存 (${formatRelativeAge(p.cachedAtMs, nowMs)})`
+              : '离线缓存';
+          const ipPart = p.tailscaleIp ? ` (${p.tailscaleIp})` : '';
+          const errPart = !p.online && p.error ? ` - ${p.error}` : '';
+          return `${p.deviceName}${ipPart}: ${stateText} · ${transportText}${errPart}`;
+        })
+        .join('\n');
+
+      return {
+        label,
+        tooltip,
+        dotColor:
+          onlinePeers.length > 0
+            ? 'var(--card-status-done)'
+            : 'var(--warning-accent)',
+      };
+    }
+
+    return {
+      label: `跨电脑互联 · ${availableDevices.length} 台`,
+      tooltip: availableDevices.map((d) => d.deviceName).join('\n'),
+      dotColor: 'var(--focus-ring)',
+    };
+  }, [hasCrossDevice, peers, availableDevices, nowMs]);
+
   const filtered = useMemo(() => {
     if (!snapshot) {
       return { nodes: [], edges: [], hiddenScheduledCount: 0 };
@@ -50,6 +148,7 @@ export function TaskFlowPage() {
       timeWindowMs: TASK_FLOW_TIME_WINDOW_MS[timeWindow],
       nowMs,
       statusFilter,
+      deviceId: deviceFilter === 'all' ? null : deviceFilter,
       searchQuery,
       includeScheduled,
       onlyWithDependencies,
@@ -60,6 +159,7 @@ export function TaskFlowPage() {
     timeWindow,
     nowMs,
     statusFilter,
+    deviceFilter,
     searchQuery,
     includeScheduled,
     onlyWithDependencies,
@@ -92,8 +192,9 @@ export function TaskFlowPage() {
       sessionId: selectedGoalItem.ownerSessionId,
       botId: selectedGoalItem.ownerBotId,
       role: selectedGoalItem.ownerRole,
+      deviceId: selectedGoalItem.ownerDeviceId ?? goalBoard.activeGoal?.originDeviceId,
     });
-  }, [selectedGoalItem, snapshotNodes]);
+  }, [selectedGoalItem, goalBoard.activeGoal?.originDeviceId, snapshotNodes]);
 
   const selectedGoalItemReviewerNode = useMemo(() => {
     if (!selectedGoalItem) return null;
@@ -101,8 +202,9 @@ export function TaskFlowPage() {
       sessionId: selectedGoalItem.reviewerSessionId,
       botId: selectedGoalItem.reviewerBotId,
       role: selectedGoalItem.reviewerRole,
+      deviceId: selectedGoalItem.reviewerDeviceId ?? goalBoard.activeGoal?.originDeviceId,
     });
-  }, [selectedGoalItem, snapshotNodes]);
+  }, [selectedGoalItem, goalBoard.activeGoal?.originDeviceId, snapshotNodes]);
 
   const stats = useMemo(() => {
     const runningNodes = filtered.nodes.filter((n) => n.status === 'running').length;
@@ -123,9 +225,23 @@ export function TaskFlowPage() {
         style={WINDOW_DRAG_STYLE}
       >
         <div style={WINDOW_NO_DRAG_STYLE}>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <GitBranch className="h-5 w-5 text-[var(--text-primary)]" />
             <h1 className="text-lg font-medium">{safeTaskFlowTr(t, 'taskFlow.title', '任务脉络')}</h1>
+            {crossDeviceSummary && (
+              <span
+                data-testid="task-flow-cross-device-badge"
+                title={crossDeviceSummary.tooltip}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-default)] bg-[var(--surface-elevated)] px-2.5 py-0.5 text-[11px] text-[var(--text-secondary)]"
+              >
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: crossDeviceSummary.dotColor }}
+                />
+                <Globe className="h-3 w-3 shrink-0" />
+                <span>{crossDeviceSummary.label}</span>
+              </span>
+            )}
           </div>
           <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
             {safeTaskFlowTr(
@@ -297,6 +413,23 @@ export function TaskFlowPage() {
             <option value="failed">{safeTaskFlowTr(t, 'taskFlow.status.failed', '失败')}</option>
           </select>
 
+          {hasCrossDevice && (
+            <select
+              value={deviceFilter}
+              onChange={(e) => setDeviceFilter(e.target.value)}
+              aria-label={safeTaskFlowTr(t, 'taskFlow.filterDeviceLabel', '按电脑筛选')}
+              data-testid="task-flow-device-filter"
+              className="rounded-full border border-[var(--border-default)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs outline-none focus:border-[var(--focus-ring)]"
+            >
+              <option value="all">{safeTaskFlowTr(t, 'taskFlow.deviceFilter.all', '全部电脑')}</option>
+              {availableDevices.map((dev) => (
+                <option key={dev.deviceId} value={dev.deviceId}>
+                  {dev.deviceName}
+                </option>
+              ))}
+            </select>
+          )}
+
           <button
             type="button"
             aria-pressed={expandInternalSteps}
@@ -362,6 +495,7 @@ export function TaskFlowPage() {
             nextActions={goalBoard.nextActions}
             error={goalBoard.error}
             snapshotNodes={snapshotNodes}
+            selfDeviceId={snapshot?.selfDeviceId ?? null}
             nowMs={nowMs}
             selectedItemId={selectedGoalItemId}
             onSelectItem={setSelectedGoalItemId}
@@ -406,6 +540,7 @@ export function TaskFlowPage() {
             item={selectedGoalItem}
             liveNode={selectedGoalItemLiveNode}
             reviewerNode={selectedGoalItemReviewerNode}
+            selfDeviceId={snapshot?.selfDeviceId ?? null}
             nowMs={nowMs}
             onSelectItem={(itemId) => setSelectedGoalItemId(itemId)}
             onTransitionItem={goalBoard.transitionItem}

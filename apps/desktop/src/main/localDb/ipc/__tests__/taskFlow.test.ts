@@ -1,4 +1,61 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const harness = vi.hoisted(() => ({
+  handlers: new Map<string, (...args: unknown[]) => unknown>(),
+  isDeviceLinkInvoke: false,
+  assertTrusted: vi.fn(),
+  homesSelfDeviceId: null as string | null,
+  authDeviceId: null as string | null,
+  authThrows: false,
+  deviceNameValue: 'Workstation-A',
+  deviceNameThrows: false,
+  dbClient: null as { drizzle: unknown } | null,
+}));
+
+vi.mock('electron', () => ({
+  ipcMain: {
+    handle: (channel: string, handler: (...args: unknown[]) => unknown) => {
+      harness.handlers.set(channel, handler);
+    },
+  },
+}));
+
+vi.mock('../../../device-link/invoke-context', () => ({
+  isDeviceLinkInvoke: () => harness.isDeviceLinkInvoke,
+}));
+
+vi.mock('../../../security/trustedAppRenderer', () => ({
+  assertTrustedAppRendererEvent: (...args: unknown[]) => harness.assertTrusted(...args),
+}));
+
+vi.mock('../../../companion-cloud/homes', () => ({
+  companionHomes: {
+    snapshot: () => ({
+      enabled: Boolean(harness.homesSelfDeviceId),
+      selfDeviceId: harness.homesSelfDeviceId,
+      actors: [],
+      demotedBotIds: [],
+    }),
+  },
+}));
+
+vi.mock('../../../authManager.js', () => ({
+  getDeviceId: () => {
+    if (harness.authThrows) throw new Error('auth unavailable');
+    return harness.authDeviceId ?? '';
+  },
+}));
+
+vi.mock('../../../device-link/deviceName', () => ({
+  deviceName: () => {
+    if (harness.deviceNameThrows) throw new Error('deviceName unavailable');
+    return harness.deviceNameValue;
+  },
+}));
+
+vi.mock('../../client/current', () => ({
+  tryGetDbClient: () => harness.dbClient,
+}));
 
 import {
   botDelegations,
@@ -12,7 +69,17 @@ import {
   sessions,
   subagentRuns,
 } from '../../schema';
-import { collectLocalTaskFlowSnapshot } from '../taskFlow';
+import {
+  collectLocalTaskFlowSnapshot,
+  getTaskFlowSnapshot,
+  registerCrossDeviceTaskFlowReader,
+  registerTaskFlowIpc,
+} from '../taskFlow';
+import {
+  decodeTaskFlowWireSnapshot,
+  TASK_FLOW_WIRE_FORMAT,
+  type TaskFlowWireEnvelope,
+} from '../../../task-flow-mesh/wireCodec';
 import {
   assignItemsToFolder,
   botHierarchyItemKey,
@@ -36,6 +103,23 @@ function createFakeDb(tables: Map<unknown, unknown[]>) {
 }
 
 describe('collectLocalTaskFlowSnapshot', () => {
+  beforeEach(() => {
+    harness.handlers.clear();
+    harness.isDeviceLinkInvoke = false;
+    harness.assertTrusted.mockReset();
+    harness.homesSelfDeviceId = null;
+    harness.authDeviceId = null;
+    harness.authThrows = false;
+    harness.deviceNameValue = 'Workstation-A';
+    harness.deviceNameThrows = false;
+    harness.dbClient = null;
+    registerCrossDeviceTaskFlowReader(null);
+  });
+
+  afterEach(() => {
+    registerCrossDeviceTaskFlowReader(null);
+  });
+
   it('collects companion ownership, send_to_session cross-machine handoffs, subagents, group steps, orca dispatch, and internal plan steps', async () => {
     const t0 = 1_700_000_000_000;
     const t1 = t0 + 10_000;
@@ -343,5 +427,150 @@ describe('collectLocalTaskFlowSnapshot', () => {
     expect(
       snapshot.edges.some((e) => e.kind === 'subagent_spawn' && e.from === 'session:dev-local:s-child'),
     ).toBe(true);
+  });
+
+  it('resolves selfDeviceId from companionHomes then authManager fallback and selfDeviceName from deviceName()', async () => {
+    const tables = new Map<unknown, unknown[]>([[sessions, []]]);
+
+    harness.homesSelfDeviceId = 'dev-from-homes';
+    harness.authDeviceId = 'dev-from-auth';
+    harness.deviceNameValue = 'Studio-Mac';
+    const fromHomes = await collectLocalTaskFlowSnapshot(
+      {},
+      { db: createFakeDb(tables) as never, readHierarchy: () => createEmptyBotHierarchyConfig() },
+    );
+    expect(fromHomes.selfDeviceId).toBe('dev-from-homes');
+    expect(fromHomes.selfDeviceName).toBe('Studio-Mac');
+
+    harness.homesSelfDeviceId = null;
+    const fromAuth = await collectLocalTaskFlowSnapshot(
+      {},
+      { db: createFakeDb(tables) as never, readHierarchy: () => createEmptyBotHierarchyConfig() },
+    );
+    expect(fromAuth.selfDeviceId).toBe('dev-from-auth');
+    expect(fromAuth.selfDeviceName).toBe('Studio-Mac');
+
+    harness.authThrows = true;
+    harness.deviceNameThrows = true;
+    const unavailable = await collectLocalTaskFlowSnapshot(
+      {},
+      { db: createFakeDb(tables) as never, readHierarchy: () => createEmptyBotHierarchyConfig() },
+    );
+    expect(unavailable.selfDeviceId).toBeNull();
+    expect(unavailable.selfDeviceName).toBeNull();
+  });
+
+  it('registers local-db:task-flow:local-snapshot returning gzipped wire envelope without invoking crossDeviceReader', async () => {
+    const t0 = 1_700_000_100_000;
+    const tables = new Map<unknown, unknown[]>([
+      [
+        sessions,
+        [
+          {
+            id: 's-wire-1',
+            title: 'Local Wire Session',
+            status: 'active',
+            source: 'desktop',
+            parentSessionId: null,
+            activeTurnStartedAt: null,
+            lastTurnEndedAt: t0,
+            lastActivityAt: t0,
+            userSendAt: t0 - 1000,
+            createdAt: t0 - 2000,
+            updatedAt: t0,
+            agentDeviceId: null,
+          },
+          {
+            id: 's-wire-cron',
+            title: 'Scheduled Cron Job',
+            status: 'archived',
+            source: 'scheduler',
+            parentSessionId: null,
+            activeTurnStartedAt: null,
+            lastTurnEndedAt: t0,
+            lastActivityAt: t0,
+            userSendAt: t0 - 1000,
+            createdAt: t0 - 2000,
+            updatedAt: t0,
+            agentDeviceId: null,
+          },
+        ],
+      ],
+    ]);
+
+    harness.dbClient = { drizzle: createFakeDb(tables) };
+    harness.homesSelfDeviceId = 'dev-wire-local';
+    harness.deviceNameValue = 'Wire-Box';
+
+    const crossReaderSpy = vi.fn(async (local, opts) => ({
+      ...local,
+      nodes: [
+        ...local.nodes,
+        {
+          id: 'session:dev-peer:remote-only',
+          kind: 'session' as const,
+          title: `Peer node (${opts?.limitSessions ?? 'default'})`,
+          status: 'running' as const,
+          deviceId: 'dev-peer',
+          sessionId: 'remote-only',
+          createdAtMs: t0,
+          updatedAtMs: t0,
+        },
+      ],
+    }));
+    registerCrossDeviceTaskFlowReader(crossReaderSpy);
+
+    registerTaskFlowIpc();
+    const localSnapshotHandler = harness.handlers.get('local-db:task-flow:local-snapshot');
+    const mergedSnapshotHandler = harness.handlers.get('local-db:task-flow:snapshot');
+    expect(localSnapshotHandler).toBeDefined();
+    expect(mergedSnapshotHandler).toBeDefined();
+
+    // Local renderer call checks trusted renderer and never invokes crossDeviceReader
+    const fakeEvent = { sender: { id: 1 } };
+    const envelope = (await localSnapshotHandler!(fakeEvent, {
+      includeScheduled: false,
+      includeRemote: true,
+    })) as TaskFlowWireEnvelope;
+    expect(harness.assertTrusted).toHaveBeenCalledTimes(1);
+    expect(harness.assertTrusted).toHaveBeenCalledWith(fakeEvent);
+    expect(crossReaderSpy).not.toHaveBeenCalled();
+    expect(envelope.format).toBe(TASK_FLOW_WIRE_FORMAT);
+    expect('snapshotGz' in envelope && typeof envelope.snapshotGz === 'string').toBe(true);
+
+    const decoded = await decodeTaskFlowWireSnapshot(envelope, 'fallback-id', 'fallback-name');
+    expect(decoded).not.toBeNull();
+    expect(decoded!.selfDeviceId).toBe('dev-wire-local');
+    expect(decoded!.selfDeviceName).toBe('Wire-Box');
+    expect(decoded!.nodes.map((n) => n.sessionId)).toEqual(['s-wire-1']);
+    expect(decoded!.hiddenScheduledCount).toBe(1);
+
+    // Device-link invoke skips assertTrustedAppRendererEvent and still never recurses
+    harness.assertTrusted.mockClear();
+    harness.isDeviceLinkInvoke = true;
+    const remoteEnvelope = (await localSnapshotHandler!(fakeEvent, {
+      includeScheduled: true,
+      limitSessions: 25,
+    })) as TaskFlowWireEnvelope;
+    expect(harness.assertTrusted).not.toHaveBeenCalled();
+    expect(crossReaderSpy).not.toHaveBeenCalled();
+    const decodedWithSched = await decodeTaskFlowWireSnapshot(remoteEnvelope, 'fallback-id');
+    expect(decodedWithSched!.nodes.map((n) => n.sessionId).sort()).toEqual([
+      's-wire-1',
+      's-wire-cron',
+    ]);
+
+    // Meanwhile local-db:task-flow:snapshot forwards opts to crossDeviceReader
+    const merged = (await mergedSnapshotHandler!(fakeEvent, {
+      includeScheduled: false,
+      limitSessions: 42,
+    })) as Awaited<ReturnType<typeof getTaskFlowSnapshot>>;
+    expect(crossReaderSpy).toHaveBeenCalledTimes(1);
+    expect(crossReaderSpy.mock.calls[0]?.[1]).toEqual({
+      includeScheduled: false,
+      includeRemote: true,
+      limitSessions: 42,
+    });
+    expect(merged.nodes.some((n) => n.sessionId === 'remote-only')).toBe(true);
   });
 });

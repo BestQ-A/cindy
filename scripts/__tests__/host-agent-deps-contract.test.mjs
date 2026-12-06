@@ -75,13 +75,13 @@ function constructorKeys(sf, ctor) {
 // The spread bundles are built in TypeScript as Pick/Partial<AgentDeps>, so their keys are type checked there.
 // The per-model resolver bundles come from engineModelResolvers.ts, typed as Required<Pick<AgentDeps, ...>>.
 const TYPED_SPREADS = new Set(['options.mcpRuntime.codexDeps', 'options.codexRuntime?.deps', 'options.mcpRuntime.piDeps',
-  'claudeModelResolvers', 'codexModelResolvers', 'piModelResolvers']);
+  'claudeModelResolvers', 'codexModelResolvers', 'piModelResolvers', 'antigravityModelResolvers']);
 
 test('every key the Host hands an engine or Maker exists in the maker-core dependency types', () => {
   const runtime = parse('apps/host/src/agent/runtime.ts');
   const agentDeps = interfaceMembers('packages/maker-core/src/agents/base-agent.ts', 'AgentDeps');
   const makerDeps = interfaceMembers('packages/maker-core/src/maker.ts', 'MakerDeps');
-  for (const [ctor, allowed] of [['ClaudeCodeAgent', agentDeps], ['CodexAgent', agentDeps], ['PiAgent', agentDeps], ['Maker', makerDeps]]) {
+  for (const [ctor, allowed] of [['ClaudeCodeAgent', agentDeps], ['CodexAgent', agentDeps], ['PiAgent', agentDeps], ['AntigravityAgent', agentDeps], ['Maker', makerDeps]]) {
     const { keys, spreads } = constructorKeys(runtime, ctor);
     assert.deepEqual(keys.filter(key => !allowed.has(key)), [], `${ctor} receives keys maker-core never reads`);
     assert.deepEqual(spreads.filter(spread => !TYPED_SPREADS.has(spread)), [], `${ctor} spreads an untyped bundle`);

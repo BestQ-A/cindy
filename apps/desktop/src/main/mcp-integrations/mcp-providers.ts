@@ -148,8 +148,9 @@ import {
   registerHandoffWatch,
 } from '../maker-ipc/sessionHandoffWatch.js';
 import { computeGoalNextActions, type GoalRecord } from '../../shared/goalBoard.js';
+import { getTaskFlowSnapshot } from '../localDb/ipc/taskFlow.js';
 import {
-  readGoalBoard,
+  readGoalBoardSnapshot,
   transitionGoalWorkItem,
   upsertGoalRecord,
 } from '../maker-ipc/goalBoardStore.js';
@@ -231,14 +232,48 @@ async function resolveGoalBoardQueueCounts(
     }
   }
   if (sessionIds.size === 0) return {};
+  const counts: Record<string, number> = {};
   try {
     const svc = tryGetOrcaCollabService();
-    if (!svc) return {};
-    const res = await svc.listSessionQueuedCounts(Array.from(sessionIds));
-    return res.ok ? res.counts : {};
+    if (svc) {
+      const res = await svc.listSessionQueuedCounts(Array.from(sessionIds));
+      if (res.ok) {
+        Object.assign(counts, res.counts);
+      }
+    }
   } catch {
-    return {};
+    // Best-effort local queue counts lookup.
   }
+  try {
+    const snapshot = await getTaskFlowSnapshot({ includeRemote: true });
+    for (const node of snapshot.nodes) {
+      if (
+        typeof node.queuedInputCount !== 'number' ||
+        !Number.isFinite(node.queuedInputCount) ||
+        node.queuedInputCount <= 0
+      ) {
+        continue;
+      }
+      const rawSessionId = node.sessionId?.trim();
+      if (!rawSessionId) continue;
+      if (sessionIds.has(rawSessionId)) {
+        counts[rawSessionId] = Math.max(counts[rawSessionId] ?? 0, node.queuedInputCount);
+      }
+      const devId = node.deviceId?.trim();
+      if (devId) {
+        const qualifiedSessionId = `${devId}::${rawSessionId}`;
+        if (sessionIds.has(qualifiedSessionId)) {
+          counts[qualifiedSessionId] = Math.max(
+            counts[qualifiedSessionId] ?? 0,
+            node.queuedInputCount,
+          );
+        }
+      }
+    }
+  } catch {
+    // Best-effort cross-device queue count enrichment.
+  }
+  return counts;
 }
 
 export interface DesktopMcpProvidersDeps {
@@ -2302,10 +2337,10 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
       sessionImport: sessionImportCallbacks,
       goalBoard: {
         get: async ({ goalId }) => {
-          const board = readGoalBoard();
+          const snapshot = await readGoalBoardSnapshot();
           const selected = goalId
-            ? board.goals.filter((g) => g.id === goalId)
-            : board.goals;
+            ? snapshot.config.goals.filter((g) => g.id === goalId)
+            : snapshot.config.goals;
           const queueCounts = await resolveGoalBoardQueueCounts(selected);
           return {
             ok: true as const,
