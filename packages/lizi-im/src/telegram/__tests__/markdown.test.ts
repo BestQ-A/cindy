@@ -1,6 +1,7 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 
+import { chunkTelegramSource } from '../chunk.js';
 import { escapeHtml, markdownToTelegramHtml, stripTelegramHtmlTags } from '../markdown.js';
 
 describe('markdownToTelegramHtml', () => {
@@ -15,7 +16,6 @@ describe('markdownToTelegramHtml', () => {
     const { html } = markdownToTelegramHtml('A & B < C');
     expect(stripTelegramHtmlTags(html)).toBe('A & B < C');
     expect(stripTelegramHtmlTags('&lt;b&gt;')).toBe('<b>');
-    // 只解码渲染新增的一层,保留用户原文中的实体拼写。
     expect(stripTelegramHtmlTags('&amp;lt;b&amp;gt;')).toBe('&lt;b&gt;');
   });
 
@@ -27,6 +27,19 @@ describe('markdownToTelegramHtml', () => {
     expect(html).toContain('<code>x&lt;y</code>');
   });
 
+  it('多反引号代码跨度保留其中的单反引号且不解析 Markdown', () => {
+    const { html } = markdownToTelegramHtml('例子：``a ` b **c**``');
+    expect(html).toBe('例子：<code>a ` b **c**</code>');
+  });
+
+  it('代码跨度只匹配长度相同的最大反引号段，未闭合段保留原文', () => {
+    expect(markdownToTelegramHtml('`a``b`').html).toBe('<code>a``b</code>');
+    expect(markdownToTelegramHtml('`abc `` def`').html).toBe('<code>abc `` def</code>');
+    expect(markdownToTelegramHtml('``').html).toBe('``');
+    expect(markdownToTelegramHtml('abc ``x').html).toBe('abc ``x');
+    expect(markdownToTelegramHtml('``one`').html).toBe('``one`');
+  });
+
   it('code fence → pre/code, 内部不解析行内标记', () => {
     const { html } = markdownToTelegramHtml('```ts\nconst a = "**not bold**";\n```');
     expect(html).toContain('<pre><code class="language-ts">');
@@ -34,9 +47,42 @@ describe('markdownToTelegramHtml', () => {
     expect(html).not.toContain('<b>');
   });
 
+  it('保留转义反引号并独立识别后续代码', () => {
+    const slash = '\\';
+    const marker = '`';
+    const actual = (source: string) => markdownToTelegramHtml(source).html;
+    expect(actual(slash + marker + 'example' + slash + marker + ' and `ok`'))
+      .toBe(slash + marker + 'example' + slash + marker + ' and <code>ok</code>');
+    expect(actual(slash + marker + 'first then `ok`')).toBe(slash + marker + 'first then <code>ok</code>');
+    expect(actual(slash.repeat(2) + '`ok`')).toBe(slash.repeat(2) + '<code>ok</code>');
+    expect(actual('``a' + slash + '`b``')).toBe('<code>a' + slash + marker + 'b</code>');
+  });
+
+  it('同一行三反引号代码保留正文', () => {
+    const { html } = markdownToTelegramHtml('```abc```');
+    expect(html).toBe('<code>abc</code>');
+    expect(stripTelegramHtmlTags(html)).toBe('abc');
+  });
+
+  it('同一行三反引号后换行时保留后文和后续围栏', () => {
+    expect(markdownToTelegramHtml('```abc```\ntext').html).toBe('<code>abc</code>\ntext');
+    expect(markdownToTelegramHtml('```abc```\n```js\nlet a = 2;\n```').html).toBe(
+      '<code>abc</code>\n<pre><code class="language-js">let a = 2;</code></pre>',
+    );
+  });
+
+  it('行内三反引号不吞掉后续普通格式', () => {
+    expect(markdownToTelegramHtml('example ```demo``` end\n**later**').html).toBe(
+      'example <code>demo</code> end\n<b>later</b>',
+    );
+  });
+
   it('未闭合 fence 不炸', () => {
     const { html } = markdownToTelegramHtml('```\nabc');
     expect(html).toContain('<pre><code>abc</code></pre>');
+    expect(markdownToTelegramHtml('```python').html).toBe(
+      '<pre><code class="language-python"></code></pre>',
+    );
   });
 
   it('http(s) 链接转 <a>, 其它 scheme 保留原文', () => {
@@ -66,9 +112,6 @@ describe('markdownToTelegramHtml', () => {
     expect(html).toBe('<a href="https://a.b/i.png">x</a>');
   });
 
-  // 测试价值：cindy-ui 图片节点降级输出 `![alt](<...>)`；既有用例只盖裸 URL，
-  // 漏掉尖括号会导致 Telegram 泄露字面 `![alt](&lt;...&gt;)` 且不抽受管图。
-  // 最小失败输入：`![img](<cindy-media://blobs/a.png>)` 与 `![x](<https://a.b/i.png?a=1&b=2>)`；tier：unit。
   it('supports CommonMark angle-bracketed destinations for managed images and web links', () => {
     const managed = markdownToTelegramHtml('before\n![img](<cindy-media://blobs/abc(1).png>)\nafter');
     expect(managed.imageUrls).toEqual(['cindy-media://blobs/abc(1).png']);
@@ -80,21 +123,59 @@ describe('markdownToTelegramHtml', () => {
       '<a href="https://a.b/i(1).png?a=1&amp;b=2">chart</a> <a href="https://a.b/2.png">https://a.b/2.png</a> <a href="https://a.b/d(1)">doc</a>',
     );
   });
-});
 
-// ---------------------------------------------------------------------------
-// Properties from fix history
-//
-// 测试价值
-// - 生产入口与可观察结果：markdownToTelegramHtml + stripTelegramHtmlTags——Telegram 400 拒收 HTML 时
-//   回退成纯文本，用户看到的就是 strip 的结果。
-// - Bug／规则依据：39db8554ab7（回退纯文本里露出 &lt; &amp; 等实体）。
-// - 现有覆盖缺口：上面只钉了 'A & B < C' 一个样例；这里对任意含 & < > " ; 及实体片段的文本断言
-//   「转义后再回退」逐字还原原文（含 &amp;lt; 这类不得二次解码的串）。
-// - 最小失败输入：revert 后 fast-check 收缩到 "&"（回退文本显示为 "&amp;"）。
-// - tier：unit；纯函数，固定 seed。
-// - 实测耗时：整文件定向运行 < 1s。
-// ---------------------------------------------------------------------------
+  it('renders GFM tables as aligned monospace pre blocks in HTML fallback', () => {
+    const md = [
+      '| 指标 | 数值 | 状态 |',
+      '| :--- | ---: | :---: |',
+      '| **DAU** | 1200 | ✅ |',
+      '| 留存 | `42%` | [详情](https://example.com) |',
+    ].join('\n');
+    const { html } = markdownToTelegramHtml(md);
+    expect(html).toContain('<pre>');
+    expect(html).toContain('</pre>');
+    expect(html).toContain('-+-');
+    expect(html).toContain('DAU');
+    expect(html).toContain('1200');
+    expect(html).not.toContain('**DAU**');
+    expect(html).not.toContain('`42%`');
+  });
+
+  it('preserves whole GFM tables and repeats headers when splitting oversized tables', () => {
+    const intro = `${'a'.repeat(2970)}\n\n`;
+    const smallTable = ['| Col A | Col B |', '| --- | --- |', '| r1 | v1 |', '| r2 | v2 |'].join('\n');
+    const chunks = chunkTelegramSource(`${intro}${smallTable}`);
+    expect(chunks.length).toBe(2);
+    expect(chunks[1]).toContain('| Col A | Col B |\n| --- | --- |\n| r1 | v1 |\n| r2 | v2 |');
+
+    const bigRows = Array.from({ length: 120 }, (_, i) => `| Row-${i} | ${'x'.repeat(30)} |`);
+    const bigTable = ['| Name | Payload |', '| --- | --- |', ...bigRows].join('\n');
+    const split = chunkTelegramSource(bigTable);
+    expect(split.length).toBeGreaterThan(1);
+    for (const part of split) {
+      expect(part.startsWith('| Name | Payload |\n| --- | --- |\n')).toBe(true);
+    }
+  });
+
+  it('long fenced code, tables, and boundary newlines survive synthetic chunk rendering', () => {
+    const fenced = `\n\`\`\`ts\n${'const value = `x`;\n'.repeat(240)}\`\`\`\n`;
+    const fenceChunks = chunkTelegramSource(fenced);
+    expect(fenceChunks.length).toBeGreaterThan(1);
+    expect(
+      fenceChunks.every((chunk) =>
+        markdownToTelegramHtml(chunk).html.includes('<pre><code class="language-ts">'),
+      ),
+    ).toBe(true);
+
+    const table = '| Name | Value |\n| --- | ---: |\n| alpha | 42 |';
+    expect(markdownToTelegramHtml(table).html).toBe(
+      '<pre>Name  | Value\n------+------\nalpha |    42</pre>',
+    );
+
+    const boundaryText = `\n${'x'.repeat(3200)}\n`;
+    expect(chunkTelegramSource(boundaryText).join('')).toBe(boundaryText);
+  });
+});
 
 describe('properties from fix history (telegram plaintext fallback)', () => {
   it('stripping the HTML of escaped plain text gives the original text back', () => {
@@ -108,7 +189,6 @@ describe('properties from fix history (telegram plaintext fallback)', () => {
       }),
       { seed: 0x39db, numRuns: 500 },
     );
-    // Through the real renderer for text without Markdown syntax.
     const plain = fc.string({ unit: fc.constantFrom('&', '<', '>', '"', 'a', 'b', ' ', '中', ';'), maxLength: 40 }).map((s) => `x${s}`);
     fc.assert(
       fc.property(plain, (text) => {

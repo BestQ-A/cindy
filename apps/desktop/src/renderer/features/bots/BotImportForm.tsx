@@ -12,13 +12,11 @@ import { useBotProfiles } from './botStore';
 import { extractIpcError } from '../../utils/ipcError';
 import { Checkbox } from '@/components/ui/checkbox';
 
-/** Import only adds a selection step. Identity and all later settings use the normal teammate UI. */
 export function BotImportForm({ api = window.electronAPI.companionImport, initialSourceId, onBack, onCreated, onBusy }: {
   api?: CompanionImportApi; initialSourceId?: string; onBack(): void; onCreated(botId: string): void; onBusy(busy: boolean): void;
 }) {
   const { t } = useTranslation();
   const tr = (key: string) => t(`bots.import.${key}`);
-  // Bots read as "platform · name"; their owner alternatives differ only by owner ID.
   const entryLabel = (entry: CompanionImportEntry) => entry.platform ? `${t(`bots.channels.platform.${entry.platform}`)} · ${entry.name}` : entry.name;
   const bots = useBotProfiles();
   const [discoveredSources, setDiscoveredSources] = useState<CompanionImportSource[]>();
@@ -59,14 +57,12 @@ export function BotImportForm({ api = window.electronAPI.companionImport, initia
     alive.current = true;
     void api.sources().then(value => { if (alive.current) setDiscoveredSources(value); }).catch(cause => { if (alive.current) setError(companionImportErrorCode(cause) ?? 'IMPORT_ITEM_FAILED'); });
     if (api.grokBotGuide) {
-      void api.grokBotGuide().then(value => { if (alive.current) setGrokGuide(value); }).catch(() => { /* Optional local detection */ });
+      void api.grokBotGuide().then(value => { if (alive.current) setGrokGuide(value); }).catch(() => { });
     }
     return () => { alive.current = false; if (copiedTimer.current) clearTimeout(copiedTimer.current); };
   }, [api]);
-  // Auto-open the Grok Bot guide when no sources exist or Grok Bot is installed without an export yet.
   const hasGrokSource = Boolean(sources?.some(source => source.kind === 'grok-bot'));
   const grokExpanded = grokOpen || (Boolean(grokGuide) && !hasGrokSource && (sources?.length === 0 || grokGuide?.installed === true));
-  // Silently refresh ~/Downloads exports when returning from Grok Bot.
   useEffect(() => {
     if (preview || !api.grokBotGuide) return;
     const onFocus = () => {
@@ -84,8 +80,6 @@ export function BotImportForm({ api = window.electronAPI.companionImport, initia
     lock.current = true; setBusy(true); onBusy(true); setError(undefined);
     try { await fn(); } catch (cause) {
       const code = extractIpcError(cause)?.code;
-      // Only definitive creation/preflight rejections unlock editing. An ambiguous ACK
-      // keeps the same request ID and is reconciled before any retry.
       if (code && ['INVALID_SELECTION', 'PROFILE_TEXT_TOO_LARGE', 'IMPORT_NAME_EXISTS', 'SOURCE_SNAPSHOT_TOO_LARGE', 'SOURCE_TOO_MANY_FILES', 'SOURCE_FILE_TOO_LARGE', 'SOURCE_ITEM_TOO_LARGE', 'SOURCE_LINK_OUTSIDE_FOLDER', 'SOURCE_LINK_CYCLE', 'SOURCE_NOT_REGULAR_FILE', 'SOURCE_CHANGED', 'SOURCE_EXPORT_INVALID', 'SOURCE_EXPORT_CONTAINS_SECRETS'].includes(code)) {
         intent.current = undefined;
         if (alive.current) setResult(undefined);
@@ -94,8 +88,7 @@ export function BotImportForm({ api = window.electronAPI.companionImport, initia
         intent.current = undefined;
         if (alive.current) { setPreview(undefined); setResult(undefined); }
         if (code === 'PREVIEW_EXPIRED' && alive.current) setManualSources([]);
-        // Host restarts invalidate source IDs too. Reuse the existing source step.
-        try { const refreshed = await api.sources(); if (alive.current) setDiscoveredSources(refreshed); } catch { /* Existing source buttons allow another attempt. */ }
+        try { const refreshed = await api.sources(); if (alive.current) setDiscoveredSources(refreshed); } catch { }
       }
       if (alive.current) setError(companionImportErrorCode(cause) ?? 'IMPORT_ITEM_FAILED');
     }
@@ -168,7 +161,6 @@ export function BotImportForm({ api = window.electronAPI.companionImport, initia
   const submit = () => act(async () => {
     if (!preview || !portrait) return;
     intent.current ??= { requestId: crypto.randomUUID(), previewId: preview.id, name: name.trim(), avatarImageBase64: portrait.split(',')[1], ...compactCompanionImportSelection(preview, selected), takeover: preview.source.kind === 'grok-bot' ? false : takeover, deferSetup: true };
-    // A lost acknowledgement is reconciled before retrying the same host operation.
     let next = await api.status(intent.current.requestId);
     if (!next || next.status === 'needs-attention') next = await api.start(intent.current);
     while (alive.current && next?.status === 'running') {
@@ -237,7 +229,7 @@ export function BotImportForm({ api = window.electronAPI.companionImport, initia
       {sources?.length ? <div className="space-y-2">
         {sources.map(source => <Button key={source.id} variant="secondary" size="lg" className="w-full justify-between" loading={loadingSourceId === source.id} disabled={busy} onClick={() => void choose(source)}>{source.name}<span>{companionImportSourceLabel(source.kind)}</span></Button>)}
       </div> : null}
-      {error && !sources ? <Button variant="secondary" disabled={busy} onClick={() => void act(async () => { const value = await api.sources(); if (alive.current) setDiscoveredSources(value); })}>{tr('retry')}</Button> : null}
+      {error && error !== 'IMPORT_UNSUPPORTED' && !sources ? <Button variant="secondary" disabled={busy} onClick={() => void act(async () => { const value = await api.sources(); if (alive.current) setDiscoveredSources(value); })}>{tr('retry')}</Button> : null}
       {sources?.length === 0 && !grokGuide ? <p className="text-13 text-[var(--text-secondary)]">{tr('empty')}</p> : null}
       {grokGuide ? <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-elevated)] px-4 py-3">
         {!grokExpanded ? <button type="button" disabled={busy} onClick={() => setGrokOpen(true)} className="flex min-h-8 w-full items-center justify-between gap-3 text-left text-14 font-medium text-[var(--text-primary)]">

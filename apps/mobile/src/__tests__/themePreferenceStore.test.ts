@@ -29,8 +29,6 @@ describe('themePreferenceStore', () => {
     vi.clearAllMocks();
   });
 
-  // P1-6: fast consecutive picks and a rejected disk write must still restore the
-  // last size and the independent status switch. Existing theme tests only cover mode.
   it('persists size and status independently across rapid choices and a failed write', async () => {
     await saveColorBlindFriendly(true);
     vi.mocked(AsyncStorage.setItem).mockRejectedValueOnce(new Error('disk'));
@@ -38,9 +36,9 @@ describe('themePreferenceStore', () => {
     const next = saveReadingScale('xl');
     await expect(failed).rejects.toThrow('disk');
     await next;
-    await expect(readReadingAppearance()).resolves.toEqual({ scale: 'xl', colorBlindFriendly: true });
+    await expect(readReadingAppearance()).resolves.toEqual({ scale: 'xl', colorBlindFriendly: true, oneLineWorkerReports: false });
     await saveReadingScale('md');
-    await expect(readReadingAppearance()).resolves.toEqual({ scale: 'md', colorBlindFriendly: true });
+    await expect(readReadingAppearance()).resolves.toEqual({ scale: 'md', colorBlindFriendly: true, oneLineWorkerReports: false });
     await saveColorBlindFriendly(false);
     expect(store.size).toBe(0);
   });
@@ -48,7 +46,7 @@ describe('themePreferenceStore', () => {
   it('recovers the other setting when one key cannot be read at launch', async () => {
     await saveColorBlindFriendly(true);
     vi.mocked(AsyncStorage.getItem).mockRejectedValueOnce(new Error('disk'));
-    await expect(readReadingAppearance()).resolves.toEqual({ scale: 'md', colorBlindFriendly: true });
+    await expect(readReadingAppearance()).resolves.toEqual({ scale: 'md', colorBlindFriendly: true, oneLineWorkerReports: false });
   });
 
   it('未存储任何值时读出 system(跟随系统)', async () => {

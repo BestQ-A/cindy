@@ -895,7 +895,11 @@ export function createCrossDeviceTaskFlowCoordinator(
       if (remoteWrite) {
         try {
           const raw = await withTimeout(
-            remoteWrite(deviceId, GOAL_BOARD_UPSERT_CHANNEL, [payload]),
+            remoteWrite(deviceId, GOAL_BOARD_UPSERT_CHANNEL, [payload], () => {
+              if (!isScopeCurrent(epoch, ownerId)) {
+                throw makeOfflineError();
+              }
+            }),
             deviceLinkWriteTimeoutMs,
             `device-link goal-board upsert (${deviceId})`,
           );
@@ -997,7 +1001,11 @@ export function createCrossDeviceTaskFlowCoordinator(
       if (remoteWrite) {
         try {
           const raw = await withTimeout(
-            remoteWrite(deviceId, GOAL_BOARD_TRANSITION_ITEM_CHANNEL, [input]),
+            remoteWrite(deviceId, GOAL_BOARD_TRANSITION_ITEM_CHANNEL, [input], () => {
+              if (!isScopeCurrent(epoch, ownerId)) {
+                throw makeOfflineError();
+              }
+            }),
             deviceLinkWriteTimeoutMs,
             `device-link goal-board transition (${deviceId})`,
           );
@@ -1115,7 +1123,11 @@ export function createCrossDeviceTaskFlowCoordinator(
       if (remoteWrite) {
         try {
           const raw = await withTimeout(
-            remoteWrite(deviceId, GOAL_BOARD_REMOVE_CHANNEL, [goalId]),
+            remoteWrite(deviceId, GOAL_BOARD_REMOVE_CHANNEL, [goalId], () => {
+              if (!isScopeCurrent(epoch, ownerId)) {
+                throw makeOfflineError();
+              }
+            }),
             deviceLinkWriteTimeoutMs,
             `device-link goal-board remove (${deviceId})`,
           );

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Catalog, CatalogModel, Provider } from '@cindy/model-providers';
-import { projectSessionContextWindow, resolveRouteContextWindowBounds, resolveSessionContextWindow, resolveVerifiedContextWindow } from '../sessionContextWindow';
+import { projectSessionContextWindow, resolveShareClientDefaultWindow, resolveRouteContextWindowBounds, resolveSessionContextWindow, resolveVerifiedContextWindow } from '../sessionContextWindow';
 import { shouldRebuildForModelWindowSwitch } from '../../main/maker-ipc/contextOverflowRollover';
 
 const model: CatalogModel = {
@@ -32,8 +32,6 @@ const session = {
 const catalog: Pick<Catalog, 'providers'> = { providers: [provider('openai')] };
 
 describe('session context read projection', () => {
-  // Unit regression: wire IDs accepted by selection must retain their route's
-  // capacity; aliases must not change exact-match priority or borrow capacity.
   it('shares exact-first alias matching with window bounds and rejects ambiguous routes', () => {
     const route = provider('local');
     route.routing['claude-code'] = {
@@ -112,6 +110,26 @@ describe('session context read projection', () => {
     expect(projectSessionContextWindow(legacy, () => null)).toBe(legacy);
   });
 
+  it('does not fill a shared route from the local namesake when rereading a session', () => {
+    const shared = { ...session, agentDeviceId: 'share:team', contextWindow: 0 };
+    const shareCatalog = { providers: [provider('openai', { ...model, contextWindow: 1_000_000 })] };
+    const read = (row: typeof shared & { contextWindowRuntime?: number; remoteHostId?: string }) =>
+      projectSessionContextWindow(row, route => resolveSessionContextWindow(catalog, route));
+    expect(resolveSessionContextWindow(shareCatalog, shared)).toBe(1_000_000);
+    expect(read(shared)).toEqual(shared);
+    expect(read({ ...shared, contextWindow: 400_000, contextWindowRuntime: 400_000 }).contextWindow).toBe(400_000);
+    expect(read({ ...shared, remoteHostId: 'ssh' }).contextWindow).toBe(272_000);
+  });
+
+  it('does not fill a remote-computer route from the local namesake when rereading a session', () => {
+    const remote = { ...session, agentDeviceId: 'device-b', contextWindow: 0 };
+    const read = (row: typeof remote & { contextWindowRuntime?: number; remoteHostId?: string }) =>
+      projectSessionContextWindow(row, route => resolveSessionContextWindow(catalog, route));
+    expect(read(remote)).toEqual(remote);
+    expect(read({ ...remote, contextWindow: 400_000, contextWindowRuntime: 400_000 }).contextWindow).toBe(400_000);
+    expect(read({ ...remote, remoteHostId: 'ssh' }).contextWindow).toBe(272_000);
+  });
+
   it('uses the actual provider, preserving explicit long-window overrides', () => {
     const routes = {
       providers: [provider('openai'), provider('custom', { ...model, contextWindow: 872_000 })],
@@ -155,8 +173,6 @@ describe('route context window bounds', () => {
     );
 
   it('uses a verified context window as the physical max', () => {
-    // 已核实路由：resolveVerifiedContextWindow 按 min(预算, contextWindowMax ?? contextWindow)
-    // 夹，contextWindow 就是真容量。
     expect(boundsFor({ ...model, contextWindow: 1_000_000 })).toEqual({
       providerId: 'openai', defaultWindow: 1_000_000, maxWindow: 1_000_000,
     });
@@ -169,16 +185,12 @@ describe('route context window bounds', () => {
   });
 
   it('keeps an unverified declared max as the ceiling', () => {
-    // 发现流程只拿到 max 的形态：未核实也按它夹（resolveConfiguredContextWindow）。
     expect(boundsFor({
       ...model, contextWindow: 200_000, contextWindowMax: 400_000, contextWindowVerified: false,
     })).toEqual({ providerId: 'openai', defaultWindow: 200_000, maxWindow: 400_000 });
   });
 
   it('does not promote an unverified fallback context window to a ceiling', () => {
-    // 自定义连接未声明窗口：contextWindow 只是兜底默认（DEFAULT_CUSTOM_CONTEXT_WINDOW=200K），
-    // main 刻意不按它夹 —— 报成 maxWindow 会把档位基准钉在 200K，让「模型默认 1M」显示成 500%
-    // （用户实测报障，2026-09-22）。默认窗口仍要给（没有模型级上限时它就是运行窗口）。
     expect(boundsFor({ ...model, contextWindow: 200_000, contextWindowVerified: false })).toEqual({
       providerId: 'openai', defaultWindow: 200_000, maxWindow: null,
     });
@@ -199,5 +211,31 @@ describe('route context window bounds', () => {
       row.id,
     )).toBeNull();
     expect(boundsFor({ ...model, contextWindow: 0, contextWindowVerified: false })).toBeNull();
+  });
+
+  it('clamps ordinary remote routes to host override while letting provider share reach catalog max', () => {
+    const row: CatalogModel = {
+      ...model,
+      contextWindow: 1_000_000,
+      contextWindowMax: 1_000_000,
+      contextWindowOverride: 300_000,
+      contextWindowVerified: true,
+    };
+    const catalog = { providers: [provider('openai', row)] } as unknown as Pick<Catalog, 'providers'>;
+    expect(resolveRouteContextWindowBounds(catalog, 'claude-code', 'openai', row.id, 'remote')).toEqual({
+      providerId: 'openai', defaultWindow: 300_000, maxWindow: 300_000,
+    });
+    expect(resolveRouteContextWindowBounds(catalog, 'claude-code', 'openai', row.id, 'share')).toEqual({
+      providerId: 'openai', defaultWindow: 300_000, maxWindow: 1_000_000,
+    });
+  });
+});
+
+describe('share client default window', () => {
+  it('caps a configured limit only when a catalog maximum is known', () => {
+    expect(resolveShareClientDefaultWindow(1_200_000, 400_000, 1_000_000)).toBe(1_000_000);
+    expect(resolveShareClientDefaultWindow(600_000, 400_000, 1_000_000)).toBe(600_000);
+    expect(resolveShareClientDefaultWindow(1_200_000, 400_000, null)).toBe(1_200_000);
+    expect(resolveShareClientDefaultWindow(null, 400_000, 1_000_000)).toBe(400_000);
   });
 });

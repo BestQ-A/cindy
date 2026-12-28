@@ -92,7 +92,6 @@ async function startGatewayProxy(t, acceptUpgrade) {
   const lookup = dns.lookup;
   t.mock.method(dns, 'lookup', (host, options, callback) => {
     if (!gatewayHosts.includes(host)) return lookup(host, options, callback);
-    // Observe direct attempts without sending DNS or TCP traffic outside this fixture.
     directLookups.push(host);
     queueMicrotask(() => options.all
       ? callback(null, [{ address: '127.0.0.1', family: 4 }])
@@ -247,6 +246,7 @@ export async function createDiscordPlatformFixture({ additionalToken, beforeRead
     get opens() { return opens; },
     get resumes() { return resumes; },
     get connected() { return sockets.size; },
+    dmTexts() { return [...posted.values()].filter(entry => entry.channel_id === dm.id).map(entry => entry.content); },
     setMessagePostStatus(status) { messagePostStatus = status; },
     async useProxiedGateway(t) {
       proxy = await startGatewayProxy(t, acceptUpgrade);
@@ -297,9 +297,9 @@ export async function createDiscordPlatformFixture({ additionalToken, beforeRead
       const entry = { ...message(String(nextId++), owner, text, channel), attachments };
       history.set(channelId, [entry, ...(history.get(channelId) ?? [])]);
     },
-    mention(channelId, text) {
+    mention(channelId, text, user = owner) {
       const channel = channels.get(channelId);
-      const input = message(String(nextId++), owner, `<@${bot.id}> ${text}`, channel, true);
+      const input = message(String(nextId++), user, `<@${bot.id}> ${text}`, channel, true);
       for (const dispatch of sockets.values()) dispatch('MESSAGE_CREATE', input);
     },
     makeRequest(url, init) {

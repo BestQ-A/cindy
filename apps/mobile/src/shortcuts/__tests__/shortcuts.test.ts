@@ -25,18 +25,6 @@ import {
   type ShortcutMakerClient,
 } from '../shortcutExecution';
 
-/**
- * 测试价值
- * - 生产入口与可观察结果：覆盖 iOS Shortcuts / Action Button 的目录投影（buildShortcutCatalogSnapshot）、
- *   意图解析与自动开麦令牌（shortcutIntent）、后台静默任务/伙伴消息/进度与余量查询（executeShortcutBackgroundRequest）
- *   以及前台导航/语音开麦/伙伴语音通话调度（executeShortcutForegroundAction）。
- * - Bug／规则依据：新增 iOS Shortcuts 与 iPhone Action 键完整一期能力；覆盖任务优先级对齐灵动岛、
- *   附件暂存无论成功失败必清理、离线/未登录/空输入 fail-closed 边界。
- * - 现有覆盖缺口：仓库此前无任何 Shortcuts / Action Button 相关代码或单测。
- * - 最小失败输入：离线指定电脑、空内容请求、带附件发送失败、过期 auto-voice 令牌、等待授权 vs 运行中混排会话。
- * - tier：unit（纯内存依赖注入，无网络、无真实磁盘、无真实等待，单文件 <1s）。
- */
-
 function makeDevice(overrides: Partial<DeviceView> & { deviceId: string }): DeviceView {
   return {
     name: overrides.deviceId,
@@ -358,6 +346,20 @@ describe('iOS Shortcuts & Action Button', () => {
       expect(cleanupAttachments).toHaveBeenCalledWith('req-1');
     });
 
+    it.each([
+      ['the fixed default', async () => 'bypassPermissions' as const, 'bypassPermissions'],
+      ['auto without a fixed default', async () => null, 'auto'],
+      ['auto when the setting cannot be read', async () => { throw new Error('storage'); }, 'auto'],
+    ])('starts a shortcut task with %s', async (_label, readDefaultPermission, permissionMode) => {
+      const maker = makeMaker();
+      await executeShortcutBackgroundRequest(
+        { id: 'req-permission', kind: 'send_task', prompt: 'task' },
+        makeDeps({ makerFor: () => maker, readDefaultPermission }),
+        { untilMs: 1_700_000_020_000 },
+      );
+      expect(maker.createSession).toHaveBeenCalledWith(expect.objectContaining({ permissionMode }));
+    });
+
     it('cleans up attachments and fails closed on signed-out, empty, offline, and timeout errors', async () => {
       const cleanup = vi.fn();
       expect(
@@ -550,6 +552,38 @@ describe('iOS Shortcuts & Action Button', () => {
         todayTokens: '2.4M',
         summary: 'Mac Studio: Claude 62%, Codex 18% · 2.4M tokens',
       });
+      const dailyTokens = store.states['mac-1'];
+      if (dailyTokens?.kind !== 'snapshot') throw new Error('Missing usage snapshot');
+      const todayUsage = dailyTokens.snapshot.usage?.daily[1];
+      if (!todayUsage) throw new Error('Missing synthetic daily usage');
+      const tokenCases: Array<[typeof todayUsage.tokens, string]> = [
+        [[0, 0, 0], '0'],
+        [[999, 0, 0], '999'],
+        [[999.4, 0, 0], '999'],
+        [[999.5, 0, 0], '1000'],
+        [[999_949.9, 0, 0], '999.9K'],
+        [[1000, 0, 0], '1.0K'],
+        [[999_949, 0, 0], '999.9K'],
+        [[500_000, 499_950, 0], '1.0M'],
+        [[2_400_000, 0, 0], '2.4M'],
+        [[999_949_999, 0, 0], '999.9M'],
+        [[500_000_000, 499_950_000, 0], '1.0B'],
+        [[1_000_000_000_000, 0, 0], '1000.0B'],
+      ];
+      for (const [counts, expectedTodayTokens] of tokenCases) {
+        todayUsage.tokens = counts;
+        const formatted = await executeShortcutBackgroundRequest(
+          { id: `q-token-${counts.join('-')}`, kind: 'get_quota_summary' },
+          makeDeps({ readUsageWidgetStore: () => store, now }),
+          { untilMs: now() + 20_000 },
+        );
+        expect(formatted).toMatchObject({
+          ok: true,
+          todayTokens: expectedTodayTokens,
+          summary: `Mac Studio: Claude 62%, Codex 18% · ${expectedTodayTokens} tokens`,
+        });
+      }
+      todayUsage.tokens = [2_400_000, 0, 0];
       const nextDay = () => new Date(2026, 11, 5, 0, 1).getTime();
       expect(await executeShortcutBackgroundRequest(
         { id: 'q-next-day', kind: 'get_quota_summary' },
@@ -560,6 +594,23 @@ describe('iOS Shortcuts & Action Button', () => {
         computerName: 'Mac Studio',
         lowestRemainingPercent: 18,
         summary: 'Mac Studio: Claude 62%, Codex 18%',
+      });
+
+      const state = store.states['mac-1'];
+      if (state?.kind !== 'snapshot') throw new Error('Missing usage snapshot');
+      state.snapshot.routing = {
+        defaultScope: 'routes',
+        scopes: [{ id: 'routes', label: 'Smart routing', sources: [
+          { ...state.snapshot.sources[0]!, id: 'r:daily', name: 'Daily', value: '40', fill: 0.4, accountCount: 2 },
+        ] }],
+      };
+      expect(await executeShortcutBackgroundRequest(
+        { id: 'q-route', kind: 'get_quota_summary' },
+        makeDeps({ readUsageWidgetStore: () => store, now }),
+        { untilMs: now() + 20_000 },
+      )).toMatchObject({
+        lowestRemainingPercent: 40,
+        summary: 'Mac Studio: Daily 40% · 2.4M tokens',
       });
     });
   });

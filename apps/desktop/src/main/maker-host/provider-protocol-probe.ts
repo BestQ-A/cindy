@@ -9,6 +9,7 @@ import type { ProviderConnectionProbeSpec, ProviderConnectionTestResult, Protoco
 import { classifyProviderError, providerNetworkErrorCode } from '../../shared/providerErrors.js';
 import { invocationModelRecord, probePiProvider, readBoundedResponseText } from './pi-provider-transport.js';
 import { withOpenCodeGoSessionHeader } from './opencode-go-session.js';
+import { isZhipuQuotaError } from './zhipuQuotaError.js';
 
 type ProbeSpec = ProviderConnectionProbeSpec & { nativeModel?: ProviderModelRecord; providerId?: string };
 
@@ -18,8 +19,7 @@ const API: Record<ProviderProtocolCandidate['wireProtocol'], PiModelApi> = {
 };
 const BLOCKED = new Set(['AUTH_INVALID', 'AUTH_FORBIDDEN', 'QUOTA_EXCEEDED', 'RATE_LIMITED', 'MODEL_NOT_FOUND']);
 
-/** Only explicit pre-generation protocol/route rejections permit another paid request. */
-function failure(status: number | undefined, bodyText: string, accepted: boolean): ProviderConnectionTestResult {
+function failure(status: number | undefined, bodyText: string, accepted: boolean, upstreamUrl = ''): ProviderConnectionTestResult {
   if (accepted && bodyText) {
     try {
       const error = JSON.parse(bodyText);
@@ -27,9 +27,12 @@ function failure(status: number | undefined, bodyText: string, accepted: boolean
       status = typeof error.status === 'number' ? error.status
         : /auth|invalid_api_key/.test(type) ? 401 : /quota|balance/.test(type) ? 402
           : /rate_limit/.test(type) ? 429 : /model_not_found/.test(type) ? 404 : 400;
-    } catch { /* Unstructured streamed errors remain inconclusive. */ }
+    } catch { }
   }
-  const cls = classifyProviderError({ status, bodyText });
+  const classified = classifyProviderError({ status, bodyText });
+  const cls = status !== undefined && isZhipuQuotaError(status, upstreamUrl, bodyText)
+    ? { ...classified, code: 'QUOTA_EXCEEDED' as const, retryable: false }
+    : classified;
   let decision: ProtocolProbeDecision = BLOCKED.has(cls.code) ? 'blocked' : 'inconclusive';
   if (!accepted && [400, 404, 405, 415, 422].includes(status ?? 0)
     && !BLOCKED.has(cls.code)
@@ -40,7 +43,6 @@ function failure(status: number | undefined, bodyText: string, accepted: boolean
     status, latencyMs: 0, decision };
 }
 
-/** Observe protocol termination as well as SDK parsing: empty or truncated streams cannot pass. */
 function observeSse(wire: ProviderProtocolCandidate['wireProtocol'], observe: (body: unknown) => void) {
   let buffer = '';
   let bytes = 0;
@@ -91,8 +93,6 @@ function observeSse(wire: ProviderProtocolCandidate['wireProtocol'], observe: (b
   return { state, transform };
 }
 
-/** Native adapters own payloads. Google needs bounded HTTP because its SDK rejects injected
- * fetch; it uses the same native base, auth and streaming endpoint. */
 async function attempt(
   spec: ProbeSpec, candidate: ProviderProtocolCandidate,
   fetchImpl: typeof fetch, signal: AbortSignal,
@@ -139,8 +139,8 @@ async function attempt(
     }
     if (!response.ok) {
       const text = await readBoundedResponseText(response);
-      try { observe(JSON.parse(text)); } catch { /* non-JSON rejection */ }
-      rejected = failure(response.status, text, accepted);
+      try { observe(JSON.parse(text)); } catch { }
+      rejected = failure(response.status, text, accepted, response.url || candidate.baseUrl);
       return new Response(text, { status: response.status, headers: response.headers });
     }
     accepted = true;
@@ -176,7 +176,7 @@ async function attempt(
       });
       if (response.ok && response.body) {
         const reader = response.body.getReader();
-        try { while (!(await reader.read()).done) { /* observer validates every frame */ } }
+        try { while (!(await reader.read()).done) { } }
         finally { reader.releaseLock(); }
       }
     } else {
@@ -193,8 +193,6 @@ async function attempt(
     }
     if (signal.aborted) return { ok: false, code: 'TIMEOUT', latencyMs: 0, decision: 'inconclusive' };
     if (rejected) return rejected;
-    // A certificate failure is actionable before HTTP; do not hide it behind
-    // the ambiguous-execution warning or suggest retrying the same request.
     if (!accepted && networkCode) {
       const cls = classifyProviderError({ networkErrorCode: networkCode });
       return { ok: false, code: cls.code, detail: cls.detail, latencyMs: 0, decision: cls.code === 'CERT_ERROR' ? 'blocked' : 'inconclusive' };
@@ -213,7 +211,6 @@ async function attempt(
   }
 }
 
-/** One bounded operation: no parallel candidates, SDK retry, or retry after ambiguous execution. */
 export async function probeProviderProtocols(
   spec: ProbeSpec, auto: boolean, fetchImpl: typeof fetch, signal?: AbortSignal,
 ): Promise<ProviderConnectionTestResult> {
@@ -224,7 +221,6 @@ export async function probeProviderProtocols(
     candidates = auto ? providerProtocolCandidates(spec.baseUrl, spec.wireProtocol)
       : [{ baseUrl: spec.baseUrl, wireProtocol: spec.wireProtocol ?? 'openai-chat' }];
   } catch { return { ok: false, code: 'ENDPOINT_NOT_FOUND', latencyMs: 0, decision: 'inconclusive' }; }
-  // Bound interactive auto-detection without shortening explicit single-route tests.
   const overall = AbortSignal.any([AbortSignal.timeout(auto ? 15_000 : 60_000), ...(signal ? [signal] : [])]);
   const attempts: NonNullable<ProviderConnectionTestResult['attempts']> = [];
   let result: ProviderConnectionTestResult = { ok: false, code: 'UNKNOWN', latencyMs: 0, decision: 'inconclusive' };

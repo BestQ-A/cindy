@@ -1,12 +1,9 @@
 import { accountVaultKey, type AuthRegion } from '@cindy/auth-client';
 
 export interface MobileAuthOwnerGeneration {
-  /** Bare membership ID retained for creation guards and recovery ledgers. */
   readonly accountId: string;
-  /** Canonical realm-qualified key for new account-scoped storage. */
   readonly accountKey: string;
   readonly generation: number;
-  /** Temporary empty owner during reversible account-switch cleanup. */
   readonly switching?: true;
 }
 
@@ -21,7 +18,6 @@ let current: MobileAuthOwnerGeneration = {
   generation: 0,
 };
 
-/** Publish the account owner synchronously, before React state updates settle. */
 export function setMobileAuthOwner(
   accountId: string | null | undefined,
   realm: AuthRegion = 'global',
@@ -29,7 +25,6 @@ export function setMobileAuthOwner(
   publishMobileAuthOwner(accountId, realm, false);
 }
 
-/** Keep the existing cancellation fence, without declaring a committed logout. */
 export function invalidateMobileAuthOwnerForSwitch(): void {
   publishMobileAuthOwner(null, 'global', true);
 }
@@ -64,8 +59,29 @@ export function isMobileAuthOwnerCurrent(
   );
 }
 
+const MAX_REMEMBERED_ACCESS_TOKENS = 32;
+const accessTokenAccounts = new Map<string, string>();
+
+export function rememberMobileAccessToken(token: string | null): void {
+  if (!token || !current.accountKey) return;
+  accessTokenAccounts.delete(token);
+  accessTokenAccounts.set(token, current.accountKey);
+  if (accessTokenAccounts.size > MAX_REMEMBERED_ACCESS_TOKENS) {
+    accessTokenAccounts.delete(accessTokenAccounts.keys().next().value!);
+  }
+}
+
+export function mobileTokenAccountKey(token: string | null | undefined): string | undefined {
+  return token ? accessTokenAccounts.get(token) : undefined;
+}
+
+export function isMobileAccessTokenAccountCurrent(token: string | null | undefined, accountKey = mobileTokenAccountKey(token)): boolean {
+  return accountKey ? accountKey === current.accountKey : !current.switching;
+}
+
 export const __testing = {
   reset(): void {
+    accessTokenAccounts.clear();
     current = { accountId: '', accountKey: '', generation: 0 };
   },
 };

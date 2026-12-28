@@ -2,6 +2,7 @@ import { isAgentTaskToolName } from '@cindy/maker-shared/agent-task';
 import {
   isAgentPlanToolName,
 } from '@cindy/maker-shared/message-render';
+import { resolveHistoryToolName } from '@cindy/maker-shared/message-window';
 import { compactMobileToolInput } from '@cindy/maker-shared/tool-use-descriptor';
 import { parseMessageToolUse, projectAcpLocations } from '@cindy/maker-shared/message-normalize';
 import {
@@ -15,10 +16,7 @@ export const MOBILE_TOOL_INPUT_PROJECTION_THRESHOLD_BYTES = 32 * 1024;
 
 const TOOL_SUMMARY_MAX_CHARS = 480;
 
-// Normalization can revisit the same immutable rows during pagination and refreshes.
-// Remember only that a settled row was evaluated; WeakSet neither retains the row nor
-// keeps any payload bytes alive.
-const evaluatedSettledToolInputs = new WeakSet<RemoteMessage>();
+const unprojectedSettledToolInputs = new WeakSet<RemoteMessage>();
 
 export interface MobileToolInputProjection {
   projected: true;
@@ -39,11 +37,6 @@ export type MobileToolInputAroundLoader = (
   options: { radius: 0 },
 ) => Promise<readonly RemoteMessage[]>;
 
-/**
- * Release only large, persisted tool inputs after their exact result has arrived.
- * Tool results are already bounded by the remote transport, while structural tools
- * need their original input to build Agent, plan, Todo, Orca, and diff render models.
- */
 export function projectLargeSettledToolInputs(
   messages: readonly RemoteMessage[],
 ): RemoteMessage[] {
@@ -68,11 +61,11 @@ export function projectLargeSettledToolInputs(
       !tool.toolUseId
       || !settledToolUseIds.has(tool.toolUseId)
     ) return message;
-    if (evaluatedSettledToolInputs.has(message)) return message;
-    evaluatedSettledToolInputs.add(message);
-    if (!toolInputCanBeProjected(tool.toolName, tool.input)) return message;
-
-    if (!toolInputExceedsProjectionThreshold(tool.input)) return message;
+    if (unprojectedSettledToolInputs.has(message)) return message;
+    if (!toolInputCanBeProjected(tool.toolName, tool.input, tool.mcpToolName) || !toolInputExceedsProjectionThreshold(tool.input)) {
+      unprojectedSettledToolInputs.add(message);
+      return message;
+    }
 
     const summary = limitText(
       formatPayloadToolUseSummary(tool.toolName, tool.input),
@@ -105,7 +98,6 @@ export function projectLargeSettledToolInputs(
   });
 }
 
-/** Build the one expanded detail directly from a radius-0 authoritative read. */
 export function buildMobileToolInputDetail(
   messages: readonly RemoteMessage[],
   ref: MobileToolInputProjection,
@@ -120,7 +112,10 @@ export function buildMobileToolInputDetail(
   ) return null;
 
   const tool = parseMessageToolUse(message);
-  if (tool.toolUseId !== ref.toolUseId || tool.toolName !== ref.toolName) return null;
+  if (
+    tool.toolUseId !== ref.toolUseId
+    || !matchesProjectedToolName(tool.toolName, message, ref.toolName)
+  ) return null;
   const body = formatFullToolInput(tool.input);
   return body ? { body, toolName: tool.toolName } : null;
 }
@@ -135,11 +130,12 @@ export async function fetchMobileToolInputDetail(
   return detail;
 }
 
-function toolInputCanBeProjected(toolName: string, input: unknown): boolean {
+function toolInputCanBeProjected(toolName: string, input: unknown, mcpToolName?: string): boolean {
   if (!toolName) return false;
   if (toolName === 'AskUserQuestion' || toolName === 'ExitPlanMode') return false;
   if (isAgentTaskToolName(toolName) || isAgentPlanToolName(toolName)) return false;
-  if (classifyOrcaDispatchTool(toolName) !== null) return false;
+  if (classifyOrcaDispatchTool(resolveHistoryToolName(toolName, input)) !== null) return false;
+  if (mcpToolName && classifyOrcaDispatchTool(resolveHistoryToolName(mcpToolName, input)) !== null) return false;
   return buildPayloadToolDiff(toolName, input) === undefined;
 }
 
@@ -152,12 +148,32 @@ function readToolUseId(message: RemoteMessage): string | null {
   return typeof toolUseId === 'string' && toolUseId.length > 0 ? toolUseId : null;
 }
 
+function readRawToolName(message: RemoteMessage): string | null {
+  if (!message.content || typeof message.content !== 'object' || Array.isArray(message.content)) {
+    return null;
+  }
+  const toolName = (message.content as Record<string, unknown>).toolName;
+  return typeof toolName === 'string' && toolName.length > 0 ? toolName : null;
+}
+
+function isOrcaCallToolWrapperName(toolName: string): boolean {
+  return toolName === 'mcp__cindy_orca__call_tool' || toolName === 'mcp:cindy_orca:call_tool';
+}
+
+function matchesProjectedToolName(
+  parsedToolName: string,
+  message: RemoteMessage,
+  refToolName: string,
+): boolean {
+  if (parsedToolName === refToolName) return true;
+  return isOrcaCallToolWrapperName(refToolName) && readRawToolName(message) === refToolName;
+}
+
 interface JsonByteBudget {
   ancestors: Set<object>;
   remaining: number;
 }
 
-/** Count decoded JSON until 32 KiB is crossed, without building its full string. */
 function toolInputExceedsProjectionThreshold(input: unknown): boolean {
   const budget: JsonByteBudget = {
     ancestors: new Set(),
@@ -168,7 +184,6 @@ function toolInputExceedsProjectionThreshold(input: unknown): boolean {
     : measureJsonValue(budget, input) === true;
 }
 
-/** `true` means over budget; `null` means this is not a decoded JSON value. */
 function measureJsonValue(budget: JsonByteBudget, value: unknown): boolean | null {
   if (value === null) return consumeAscii(budget, 4);
   if (typeof value === 'string') return consumeUtf8(budget, value, true);

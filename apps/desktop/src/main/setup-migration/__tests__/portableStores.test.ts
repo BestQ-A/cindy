@@ -1,7 +1,3 @@
-/**
- * Unit regressions for device-bound setting filters and SSH unverified-host rollback
- * (docs/product-rules/new-device-setup-migration.md §2, §4).
- */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -62,16 +58,20 @@ describe('portable store device-bound filters', () => {
     });
   });
 
-  it('omits both awayGuard and awayGuardDelaySeconds from windowBehaviorPortableSettings', async () => {
+  it('omits awayGuard, awayGuardAppearance, awayGuardCustomImage, and awayGuardDelaySeconds from windowBehaviorPortableSettings', async () => {
     freshUserData();
     const {
       writeAwayGuard,
+      writeAwayGuardAppearance,
+      writeAwayGuardCustomImage,
       writeAwayGuardDelay,
       writeSwallowActivationClick,
       windowBehaviorPortableSettings,
     } = await import('../../window-behavior-settings-store.js');
     writeSwallowActivationClick(true);
     writeAwayGuard(true);
+    writeAwayGuardAppearance('black');
+    writeAwayGuardCustomImage('cover.webp', 'custom');
     writeAwayGuardDelay(60);
     expect(windowBehaviorPortableSettings.readCustomized()).toEqual({
       swallowActivationClick: true,

@@ -13,7 +13,6 @@ export type InstanceRecord = InstanceIdentity & {
   authBaseUrl: string;
   bootstrapDigest: string;
   refreshToken: string;
-  /** Non-secret receipt for an owner-authorized reauthentication. */
   recoveryRequestId?: string;
   recoveryCredentialDigest?: string;
 };
@@ -112,14 +111,10 @@ export function validateResourcePair(
 }
 
 export interface InstanceRecoveryOptions {
-  /** Access token from the owner's explicit login, when CIS forwarded it. */
   accessToken?: string;
-  /** Device-link removed this device; recovery is needed even though auth is ready. */
   registrationLost?: boolean;
 }
 
-/** A token minted by an explicit login carries authentication methods and auth_time;
- * refreshed tokens do not, and device-link only restores a removed device for the former. */
 export function isExplicitLoginAccessToken(token: string): boolean {
   try {
     const claims = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8"));
@@ -127,6 +122,15 @@ export function isExplicitLoginAccessToken(token: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isTransientExchangeFailure(error: unknown): boolean {
+  return (
+    error instanceof AuthApiError &&
+    (["NETWORK_ERROR", "REQUEST_TIMEOUT"].includes(error.code) ||
+      [408, 429].includes(error.statusCode) ||
+      error.statusCode >= 500)
+  );
 }
 
 export class InstanceSession {
@@ -216,9 +220,6 @@ export class InstanceSession {
       || record.recoveryCredentialDigest === createHash('sha256').update(credential).digest('hex'));
   }
 
-  /** CIS supplies a newly authorized, same-device resource credential. Never
-   * import account credentials or overwrite the profile from another process.
-   * The normal auth manager must acknowledge the durable pair before success. */
   recover(requestId: string, refreshToken: string, options: InstanceRecoveryOptions = {}): Promise<AuthTokenPair> {
     if (this.flight) return Promise.reject(new Error("INSTANCE_RECOVERY_BUSY"));
     const flight = this.recoverOnce(requestId, refreshToken, options).finally(() => { this.flight = null; });
@@ -235,24 +236,18 @@ export class InstanceSession {
     const digest = createHash("sha256").update(token).digest("hex");
     if (previous.recoveryRequestId === requestId) {
       if (previous.recoveryCredentialDigest !== digest) throw new Error("INSTANCE_RECOVERY_REJECTED");
-      // A lost transport reply or restart resumes the canonical rotated token,
-      // never spends the incoming refresh token a second time.
       return this.rotateOnce();
     }
     if (this.pending?.record.recoveryRequestId === requestId) {
       if (this.pending.record.recoveryCredentialDigest !== digest) throw new Error("INSTANCE_RECOVERY_REJECTED");
       return this.rotateOnce();
     }
-    // A ready session needs no recovery unless device-link removed this device: only a
-    // token from the owner's explicit login can register it again.
     if (this.pending || (this.isReady(this.acceptedPair?.accessToken ?? null) && !options.registrationLost))
       throw new Error("INSTANCE_RECOVERY_NOT_REQUIRED");
     let pair = await this.dependencies.exchange(token);
     if (options.accessToken && isExplicitLoginAccessToken(options.accessToken)) {
-      // Keep the rotated refresh token and membership, but publish the login's own access
-      // token first so device-link sees the explicit authentication. Unbound tokens are ignored.
       const explicit = { ...pair, accessToken: options.accessToken };
-      try { this.validatePair(explicit); pair = explicit; } catch { /* keep the exchanged pair */ }
+      try { this.validatePair(explicit); pair = explicit; } catch { }
     }
     const identity = this.validatePair(pair);
     this.acceptedPair = null;
@@ -332,6 +327,7 @@ export class InstanceSession {
         401,
         "Instance authorization rejected",
       );
+    const storeWasHealthy = this.storeHealthy;
     this.storeHealthy = false;
     dependencies.store.preflight();
     if (!this.pending) {
@@ -356,6 +352,8 @@ export class InstanceSession {
           [401, 403].includes(error.statusCode)
         )
           this.blocked = true;
+        else if (isTransientExchangeFailure(error))
+          this.storeHealthy = storeWasHealthy;
         throw error;
       }
       let identity: InstanceIdentity;

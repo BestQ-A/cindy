@@ -1,3 +1,4 @@
+import type { ProjectPlacement } from './existingProjectCore.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -11,6 +12,7 @@ import type { RestoredBindings, TaskMoveBindingsBundle } from './moveBindingsBun
 
 export interface IncomingMigration {
   kind: 'incoming';
+  receiverDeviceId?: string;
   id: string;
   sessionId: string;
   sourceDeviceId: string;
@@ -18,40 +20,41 @@ export interface IncomingMigration {
   stage: 'receiving' | 'active' | 'cancelled';
   receiveFailed?: true;
   commitPending?: boolean;
+  copyProof?: {
+    digest: string;
+    messageId: string;
+    directory: string;
+    provider: string;
+    dividerId?: string;
+    autoContinue?: true;
+    prompt?: string;
+    accepting?: string;
+    images?: import('./taskImageCore.js').TaskImageProof;
+    repository?: import('./copyReceiptCore.js').RepositoryProof;
+  };
+  commitWriter?: { pid: number; nonce: string };
   workingDir: string;
   workers?: Array<{ sessionId: string; sourceSessionId: string; workingDir: string; sourceWorkingDir?: string }>;
-  /** Retained failed attempts; never delete or overwrite files a user may have opened. */
   retainedWorkingDirs?: string[];
-  /** The copy created a new project folder, registered as a recent project once imported. */
+  selectedProject?: ProjectPlacement;
   newProject?: true;
-  /** The task moved here (not a copy): how it continues once imported. */
   move?: IncomingMove;
 }
 export interface IncomingMove {
   autoContinue: boolean;
   sourceDeviceName?: string;
-  /** Where the task worked on the source computer, for the continuation prompt. */
   sourceWorkingDir?: string;
-  /** The task's model was unavailable here, so it continues on another one. */
   model?: { from: string; to: string };
-  /** The arrival divider is written. */
   divided?: true;
-  /** The first turn here was accepted. */
   continued?: true;
-  /**
-   * Only the project's Git changes came along (gitMove.ts): the branch the task is on here and,
-   * when its name differs from the remote branch the source tracked, where to push.
-   */
   changesOnly?: { branch: string | null; push?: { remote: string; branch: string } };
-  /** Automations and goals that came along, to set up here on arrival. */
   bindings?: TaskMoveBindingsBundle;
-  /** What arrival set up here (source ids), reported back to the source. */
   restored?: RestoredBindings;
 }
 export type MigrationRecord = (MigrationHandoff & { kind: 'outgoing' }) | IncomingMigration;
 const validId = (value: string) => /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 
-export function migrationScope() {
+export function migrationScope({ repair = true }: { repair?: boolean } = {}) {
   const owner = activeOwnerScopeKey();
   const root = ownerScopedUserDataPath('task-copies');
   const assertCurrent = () => {
@@ -64,7 +67,7 @@ export function migrationScope() {
   };
   const readRecord = (sessionId: string, incoming = false): MigrationRecord | null => {
     assertCurrent();
-    const raw = readAtomicFileSync(file(sessionId, incoming));
+    const raw = readAtomicFileSync(file(sessionId, incoming), { repair });
     if (!raw) return null;
     const record = JSON.parse(raw) as MigrationRecord;
     if (
@@ -110,11 +113,10 @@ export function migrationScope() {
     assertCurrent,
     read,
     readIncoming,
-    save(record: MigrationRecord) {
+    save(record: MigrationRecord, beforeWrite?: () => void) {
       assertCurrent();
       const target = file(record.sessionId, record.kind === 'incoming');
-      atomicWriteFileSync(target, JSON.stringify(record));
-      // A remote activation must never outrun the persisted source fence.
+      atomicWriteFileSync(target, JSON.stringify(record), { beforeWrite });
       const sync = (name: string, flags = 'r') => {
         const fd = fs.openSync(name, flags);
         try {
@@ -123,7 +125,6 @@ export function migrationScope() {
           fs.closeSync(fd);
         }
       };
-      // Windows FlushFileBuffers requires a writable handle; r+ preserves contents.
       sync(target, 'r+');
       if (process.platform !== 'win32') {
         sync(path.dirname(target));

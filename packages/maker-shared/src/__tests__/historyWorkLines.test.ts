@@ -9,7 +9,7 @@ import { HISTORY_WORK_LINE_LIMIT, HISTORY_WORK_LINE_MAX_BYTES, HISTORY_WORK_LINE
 
 import {
   buildWorkRhythm, mergeWorkPhaseSummaries, pickLiveWorkPreview, projectLiveWorkPreview, projectWorkActivities,
-  projectWorkTimeline, summarizeWorkPhase, workBeatForStep, WORK_RHYTHM_MAX_BEATS, type WorkActivityMessageLike,
+  projectWorkTimeline, resolveWorkStepState, summarizeWorkPhase, workBeatForStep, WORK_RHYTHM_MAX_BEATS, type WorkActivityMessageLike, type WorkStep, type WorkStepState,
 } from '../workActivityProjection.js';
 
 let n = 0;
@@ -26,8 +26,16 @@ function result(use: HistoryMessageSource, content: string) {
 }
 
 describe('projectHistoryWorkLines', () => {
-  // #15870 review: kind can arrive without any structured target. A readable
-  // title is display text only; no edit artifact or command can be inferred from it.
+  it('does not split emoji when truncating tool names or thinking summaries', () => {
+    const toolName = `${'a'.repeat(298)}😀tail`;
+    const [toolLine] = projectHistoryWorkLines([tool(toolName, {})], false);
+    expect(toolLine).toMatchObject({ kind: 'tool', toolName: `${'a'.repeat(298)}…` });
+
+    const summary = `${'b'.repeat(158)}😀tail`;
+    const [thinkingLine] = projectHistoryWorkLines([row('thinking', summary)], false);
+    expect(thinkingLine).toMatchObject({ kind: 'thinking', text: `${'b'.repeat(158)}…`, truncated: true });
+  });
+
   it('keeps opaque ACP titles and beat levels without inventing file paths or command input', () => {
     const title = 'File ../../fixtures/example.js';
     const kinds = ['read', 'edit', 'search', 'execute'];
@@ -40,8 +48,6 @@ describe('projectHistoryWorkLines', () => {
     expect(lines[3]).toMatchObject({ descriptor: { kind: 'command', command: '' } });
   });
 
-  // #15870: opaque ACP titles used to turn every step into a command and a read
-  // containing a nonzero exit code into a failure. Compare live rows with stored history.
   it('classifies ACP steps and outcomes consistently while running and after reopening', () => {
     const title = 'File ../../fixtures/example.js';
     const uses = [
@@ -117,7 +123,6 @@ describe('projectHistoryWorkLines', () => {
     const readA = tool('Read', { file_path: '/repo/a.ts' });
     const readAAgain = tool('Read', { file_path: '/repo/a.ts' });
     const lines = projectHistoryWorkLines([codex, result(codex, 'ok'), readA, result(readA, 'x'), readAAgain], true);
-    // `cat a.ts` in /repo and both later reads open the same file: only the newest read stays.
     expect(lines.map((line) => line.key)).toEqual([
       `${codex.clientId}:action:1`, `${codex.clientId}:action:2`, readAAgain.clientId,
     ]);
@@ -128,10 +133,6 @@ describe('projectHistoryWorkLines', () => {
     expect(summarizeWorkPhase(failed).firstFailure?.stepId).toBe(codex.clientId);
   });
 
-  // Basis: both renderers use the same nodes for full tool rows and compact Host lines, and the
-  // same slow-call rule (P4-1, xdanger/cindy#118): an older call still running keeps the first row.
-  // Gap: a settled tail used to lose all activity feedback, or push the slower tool out.
-  // Minimum: one executing tool followed by three settled results. Tier: unit.
   it('keeps outcome and current position consistent across Host previews and expanded activities', () => {
     const slow = tool('Bash', {}), read = tool('Read', { file_path: '/README.md' }), empty = tool('Bash', {}), failed = tool('Bash', {});
     const uses = [slow, read, empty, failed];
@@ -151,7 +152,6 @@ describe('projectHistoryWorkLines', () => {
       return [...nodes.values()].map(node => [node.state, node.live, node.last]);
     };
 
-    // The slow call takes the oldest of the three rows; the newest settled ones follow it.
     expect(remote().map(line => line.key)).toEqual([slow.clientId, empty.clientId, failed.clientId]);
     expect(timeline()).toEqual([
       ['running', true, false], ['empty', false, false], ['error', false, true],
@@ -161,13 +161,11 @@ describe('projectHistoryWorkLines', () => {
     expect(timeline()).toEqual([
       ['completed', false, false], ['empty', false, false], ['error', true, true],
     ]);
-    // A controller applies the same rule to the five lines an older Host sends.
     const legacyWindow = [slow, read, empty, failed].map(use => ({ kind: 'tool' as const, key: use.clientId,
       status: use === slow ? 'running' as const : 'done' as const }));
     expect(pickLiveWorkPreview(legacyWindow).map(line => line.key)).toEqual([slow.clientId, empty.clientId, failed.clientId]);
     const settled = remote();
     expect([...projectWorkTimeline(settled, false).values()].some(node => node.live)).toBe(false);
-    // An older Host has no emptyResult fact; missing bytes do not imply an empty result.
     const legacy = settled.map(line => line.kind === 'tool' ? { ...line, emptyResult: undefined } : line);
     expect(projectWorkTimeline(legacy, true).get(empty.clientId)?.state).toBe('completed');
   });
@@ -186,6 +184,34 @@ describe('projectHistoryWorkLines', () => {
     expect(lines[0]).toMatchObject({ kind: 'tool', hasError: true });
     expect(JSON.stringify(lines)).not.toContain('+++++');
     expect(JSON.stringify(lines)).not.toContain('exit code 2');
+  });
+
+  it('prefers explicit tool result failure state over literal error tags and keeps legacy fallback', () => {
+    const literal = 'example output with <tool_use_error> mentioned in prose';
+    for (const explicitIsError of [false, true] as const) {
+      const use = tool('Inspect', {});
+      const resultRow = { ...result(use, literal), agentMeta: { toolResultIsError: explicitIsError } };
+      const reopened = projectHistoryWorkLines([use, resultRow], false);
+      expect(reopened[0]).toMatchObject({ kind: 'tool', key: use.clientId });
+      if (explicitIsError) expect(reopened[0]).toMatchObject({ hasError: true });
+      else expect(reopened[0]).not.toHaveProperty('hasError');
+      expect(summarizeWorkPhase(reopened).failedCount).toBe(explicitIsError ? 1 : 0);
+
+      const live = projectLiveWorkPreview([{
+        kind: 'tools',
+        key: 'seg',
+        resultMap: new Map([[use.clientId, literal]]),
+        resultIsErrorMap: new Map([[use.clientId, explicitIsError]]),
+        toolCalls: [{ clientId: use.clientId, content: '', toolName: 'Inspect', toolInput: {} }],
+      }], false).activities;
+      expect(live[0]).toMatchObject({ kind: 'tool', key: use.clientId, toolResultIsError: explicitIsError });
+      expect(projectWorkTimeline(live, false).get(use.clientId)?.state)
+        .toBe(explicitIsError ? 'error' : 'completed');
+    }
+
+    const legacyUse = tool('Inspect', {});
+    const legacy = projectHistoryWorkLines([legacyUse, result(legacyUse, literal)], false);
+    expect(legacy[0]).toMatchObject({ kind: 'tool', hasError: true });
   });
 
   it('collapses and caps a thought, and drops older lines before exceeding the window budget', () => {
@@ -212,22 +238,16 @@ describe('projectHistoryWorkLines', () => {
     for (const line of lines) expect(Buffer.byteLength(JSON.stringify(line), 'utf8')).toBeLessThanOrEqual(HISTORY_WORK_LINE_MAX_BYTES);
     const newest = lines.at(-1)!;
     if (newest.kind !== 'tool') throw new Error('expected a tool line');
-    // The count a multi-file row shows survives the reduction.
     expect(newest.descriptor.kind === 'fileChange' ? newest.descriptor.changes.length : newest.descriptor.kind).toBe(15);
   });
 
   it('lets a line spend its whole byte share without dropping the oldest of a full window', () => {
-    // The id length is the 1-byte knob: a path character costs 4 bytes, so sweeping only
-    // the path cannot land on the budget and the fixture would miss the failing byte.
     const id = (length: number) => `cw${'0'.repeat(length)}`;
-    // Two renamed files: one path no longer fills the wider three-line share once cut.
     const wideRow = (pathLength: number, idLength: number, index = 1) => tool('file_change', {
       changes: ['a', 'c'].map((letter) => ({ path: letter.repeat(pathLength), kind: { type: 'update', move_path: 'b'.repeat(pathLength) }, diff: '+x\n'.repeat(400) })),
     }, { clientId: id(idLength) + String(index) });
     const lineBytes = (pathLength: number, idLength: number) =>
       Buffer.byteLength(JSON.stringify(projectHistoryWorkLines([wideRow(pathLength, idLength)], true)[0]), 'utf8');
-    // Sweep for a line that spends its whole share: only the cut form of a long path fills
-    // it, so a shorter input cannot stand in for a maximal line.
     let widest = { pathLength: 1, idLength: 1, bytes: 0 };
     for (let pathLength = 1; pathLength <= 400; pathLength += 1) {
       for (let idLength = 1; idLength <= 8; idLength += 1) {
@@ -235,15 +255,137 @@ describe('projectHistoryWorkLines', () => {
         if (bytes <= HISTORY_WORK_LINE_MAX_BYTES && bytes > widest.bytes) widest = { pathLength, idLength, bytes };
       }
     }
-    // The fixture spends the share exactly, so the old share (one byte more) overflows the
-    // window and the guard drops the oldest line.
     expect(widest.bytes).toBe(HISTORY_WORK_LINE_MAX_BYTES);
     const rows = Array.from({ length: HISTORY_WORK_LINE_LIMIT }, (_entry, index) => wideRow(widest.pathLength, widest.idLength, index + 1));
     const lines = projectHistoryWorkLines(rows, true);
-    // A full window of lines that each spend the whole share still fits, so none is dropped.
     expect(lines).toHaveLength(HISTORY_WORK_LINE_LIMIT);
     expect(Buffer.byteLength(JSON.stringify(lines), 'utf8')).toBeLessThanOrEqual(HISTORY_WORK_LINES_MAX_BYTES);
     expect(lines.at(-1)?.key).toBe(rows.at(-1)?.clientId);
+  });
+
+  it('keeps consecutive waits for different explicit receivers separate despite matching display names', () => {
+    const poll = (ids: string[]) => tool('collab:wait', {
+      targets: ['review'], targetCount: ids.length, receiverThreadIds: ids,
+    });
+    for (const [left, right] of [
+      [['a'], ['b']],
+      [['a', 'unnamed-b'], ['a', 'unnamed-c']],
+      [['a'], ['a', 'unnamed-b']],
+    ]) {
+      const first = poll(left);
+      const next = poll(right);
+      const lines = projectHistoryWorkLines([first, result(first, ''), next], true);
+      expect(lines).toMatchObject([
+        { key: first.clientId, status: 'done' }, { key: next.clientId, status: 'running' },
+      ]);
+      expect(lines.every(line => !('repeatCount' in line))).toBe(true);
+    }
+
+    for (const [left, right] of [
+      [['a', 'b'], ['b', 'a']],
+      [[], []],
+    ]) {
+      const first = poll(left);
+      const next = poll(right);
+      expect(projectHistoryWorkLines([first, result(first, ''), next], true))
+        .toMatchObject([{ key: next.clientId, status: 'running', repeatCount: 2 }]);
+    }
+  });
+
+  const explicitWaitCases: Array<{
+    title: string;
+    streaming: boolean;
+    polls: Array<{ body: string | undefined; error: boolean | undefined; receiver: string; read?: boolean }>;
+    expected: Array<[number, WorkStepState, number]>;
+  }> = [
+    { title: 'empty explicit failure before successful wait', streaming: false,
+      polls: [{ body: '', error: true, receiver: 'a' }, { body: 'done', error: false, receiver: 'a' }],
+      expected: [[0, 'error', 1], [1, 'completed', 1]] },
+    { title: 'empty explicit failure after successful wait', streaming: false,
+      polls: [{ body: 'done', error: false, receiver: 'a' }, { body: '', error: true, receiver: 'a' }],
+      expected: [[0, 'completed', 1], [1, 'error', 1]] },
+    { title: 'empty explicit failure between successful waits', streaming: false,
+      polls: [{ body: 'done', error: false, receiver: 'a' }, { body: '', error: true, receiver: 'a' },
+        { body: 'done', error: false, receiver: 'a' }],
+      expected: [[0, 'completed', 1], [1, 'error', 1], [2, 'completed', 1]] },
+    { title: 'two empty explicit failures', streaming: false,
+      polls: [{ body: '', error: true, receiver: 'a' }, { body: '', error: true, receiver: 'a' }],
+      expected: [[0, 'error', 1], [1, 'error', 1]] },
+    { title: 'empty explicit failure before running wait', streaming: true,
+      polls: [{ body: '', error: true, receiver: 'a' }, { body: undefined, error: undefined, receiver: 'a' }],
+      expected: [[0, 'error', 1], [1, 'running', 1]] },
+    { title: 'empty explicit success permits collapse', streaming: false,
+      polls: [{ body: '', error: false, receiver: 'a' }, { body: 'done', error: false, receiver: 'a' }],
+      expected: [[1, 'completed', 2]] },
+    { title: 'empty legacy result permits collapse', streaming: false,
+      polls: [{ body: '', error: undefined, receiver: 'a' }, { body: 'done', error: undefined, receiver: 'a' }],
+      expected: [[1, 'completed', 2]] },
+    { title: 'unknown running waits retain collapse', streaming: true,
+      polls: [{ body: undefined, error: undefined, receiver: 'a' }, { body: undefined, error: undefined, receiver: 'a' }],
+      expected: [[1, 'running', 2]] },
+    { title: 'legacy textual failure remains separate', streaming: false,
+      polls: [{ body: 'failed', error: undefined, receiver: 'a' }, { body: 'done', error: undefined, receiver: 'a' }],
+      expected: [[0, 'error', 1], [1, 'completed', 1]] },
+    { title: 'explicit success with literal failure text permits collapse', streaming: false,
+      polls: [{ body: 'failed', error: false, receiver: 'a' }, { body: 'done', error: false, receiver: 'a' }],
+      expected: [[1, 'completed', 2]] },
+    { title: 'different receivers remain separate', streaming: false,
+      polls: [{ body: '', error: false, receiver: 'a' }, { body: 'done', error: false, receiver: 'b' }],
+      expected: [[0, 'empty', 1], [1, 'completed', 1]] },
+    { title: 'ordinary failed non-wait tool remains separate', streaming: false,
+      polls: [{ body: '', error: true, receiver: 'a', read: true }, { body: 'done', error: false, receiver: 'a' }],
+      expected: [[0, 'error', 1], [1, 'completed', 1]] },
+  ];
+
+  it.each(explicitWaitCases)('$title across full, live, and history projections', ({ polls, streaming, expected }) => {
+    const uses = polls.map((poll) => poll.read
+      ? tool('Read', { file_path: 'synthetic.txt' })
+      : tool('collab:wait', { targets: ['fixture'], targetCount: 1, receiverThreadIds: [poll.receiver] }));
+    const resultMap = new Map<string, string>();
+    const resultIsErrorMap = new Map<string, boolean>();
+    const rows = uses.flatMap((use, index) => {
+      const { body, error } = polls[index];
+      if (body === undefined) return [use];
+      resultMap.set(use.clientId, body);
+      if (error !== undefined) resultIsErrorMap.set(use.clientId, error);
+      return [use, { ...result(use, body), ...(error === undefined ? {} : { agentMeta: { toolResultIsError: error } }) }];
+    });
+    const child = {
+      kind: 'tools', key: 'waits', resultMap, resultIsErrorMap,
+      toolCalls: uses.map(use => {
+        const parsed = parseMessageToolUse(use);
+        return { clientId: use.clientId, content: '', toolName: parsed.toolName, toolInput: parsed.input };
+      }),
+    };
+    const expectedRows = expected.map(([index, state, repeat]) => [uses[index].clientId, state, repeat]);
+    const view = (steps: readonly WorkStep[]) => steps.flatMap(step =>
+      step.kind === 'tool' ? [[step.key, resolveWorkStepState(step), step.repeatCount ?? 1]] : []);
+    for (const steps of [
+      projectWorkActivities([child], streaming, true).activities,
+      projectLiveWorkPreview([child], streaming, 20).activities,
+      projectHistoryWorkLines(rows, streaming, 20),
+    ]) {
+      expect(view(steps)).toEqual(expectedRows);
+      expect(summarizeWorkPhase(steps).failedCount).toBe(expected.filter(([, state]) => state === 'error').length);
+    }
+  });
+
+  it('keeps an explicitly failed settled wait with no visible result distinct from a running wait', () => {
+    const input = { targets: ['fixture'], targetCount: 1, receiverThreadIds: ['synthetic-wait'] };
+    const child = {
+      kind: 'tools', key: 'waits',
+      toolCalls: [
+        { clientId: 'first', content: '', toolName: 'collab:wait', toolInput: input },
+        { clientId: 'next', content: '', toolName: 'collab:wait', toolInput: input },
+      ],
+      resultIsErrorMap: new Map([['first', true]]),
+      settledIds: new Set(['first']),
+    };
+    for (const steps of [projectWorkActivities([child], true, true).activities, projectLiveWorkPreview([child], true, 20).activities]) {
+      expect(steps.map(step => [step.key, resolveWorkStepState(step)])).toEqual([
+        ['first', 'error'], ['next', 'running'],
+      ]);
+    }
   });
 
   it('collapses contiguous non-error collab:wait polls with repeatCount without hiding errors or other steps', () => {
@@ -264,7 +406,6 @@ describe('projectHistoryWorkLines', () => {
       repeatCount: 3,
     });
 
-    // A failed wait breaks collapsing so failures stay visible.
     const failedWait = tool('collab:wait', { targets: ['scout'], targetCount: 1 });
     const afterFailure = tool('collab:wait', { targets: ['scout'], targetCount: 1 });
     const withFailure = projectHistoryWorkLines(
@@ -278,7 +419,6 @@ describe('projectHistoryWorkLines', () => {
     ]);
     expect(withFailure[1]).toMatchObject({ kind: 'tool', hasError: true });
 
-    // Consecutive waits targeting different subagents (named or legacy raw thread IDs) never merge.
     const waitReviewer = tool('collab:wait', { targets: ['reviewer'], targetCount: 1 });
     const distinctTargets = projectHistoryWorkLines(
       [wait1, result(wait1, 'scout: completed'), waitReviewer, result(waitReviewer, 'reviewer: completed')],
@@ -298,8 +438,6 @@ describe('projectHistoryWorkLines', () => {
   });
 });
 
-// P4-2 rhythm bar: the tick heights and error marks a fold header draws for its steps. The same
-// classification serves expanded projections and Host-projected running lines.
 describe('work rhythm bar', () => {
   it('grades thinking, looking, acting and editing, and marks failed Host steps', () => {
     const thought = row('thinking', 'plan the change');
@@ -323,15 +461,10 @@ describe('work rhythm bar', () => {
     expect(rhythm.flat()).toHaveLength(WORK_RHYTHM_MAX_BEATS);
     expect(rhythm.map((cluster) => cluster.length)).toEqual([38, 2]);
     expect(rhythm[0].filter((beat) => beat.error)).toEqual([{ level: 3, error: true }]);
-    // At or under the cap every step keeps its own tick; empty groups draw nothing.
     expect(buildWorkRhythm([[ok], [], [ok, ok]]).map((cluster) => cluster.length)).toEqual([1, 2]);
-    // More groups than ticks: neighbouring steps share ticks in one cluster.
     expect(buildWorkRhythm(Array.from({ length: 50 }, () => [ok]))).toEqual([Array.from({ length: 40 }, () => ok)]);
   });
 
-  // 测试价值：summarizeWorkPhase / mergeWorkPhaseSummaries 是节奏条悬停卡片与展开后总览行的数据来源（Desktop、Mobile 共用）。
-  // 依据：卡片与总览必须和竖条出自同一批步骤、同一条失败判定，否则数字与竖条互相矛盾；现有用例只覆盖竖条分级。
-  // 最小输入：一段含思考、读取、失败命令、同一文件两次编辑和一次失败编辑的步骤。unit tier。
   it('summarises a phase from the same steps as its ticks: counts, edited files and the first failure', () => {
     const call = (clientId: string, toolName: string, toolInput: unknown): WorkActivityMessageLike => ({ clientId, content: '', toolName, toolInput });
     const editOf = (clientId: string, file_path: string) => call(clientId, 'Edit', { file_path, old_string: 'a', new_string: 'b' });
@@ -350,7 +483,6 @@ describe('work rhythm bar', () => {
       failedCount: 2,
       firstFailure: { stepId: 'build', descriptor: { kind: 'command', command: 'pnpm build' } },
       firstStepId: 'th',
-      // One name per file, and the edit that failed changed nothing.
       editedFiles: [{ fileName: 'a.ts', path: '/repo/src/a.ts' }],
       firstThought: 'plan the change',
     });

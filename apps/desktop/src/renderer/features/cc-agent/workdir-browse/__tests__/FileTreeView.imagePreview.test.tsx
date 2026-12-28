@@ -11,7 +11,6 @@ import { FileTreeView } from '../FileTreeView';
 import type { DirEntry, UseFileTreeReturn } from '../hooks/useFileTree';
 import { installTreeViewportStub, resetTestViewportSize } from './treeViewportStub';
 
-// jsdom 无布局：不装视口替身的话虚拟器产出 0 行（见 treeViewportStub 注释）。
 beforeAll(installTreeViewportStub);
 
 const entries: DirEntry[] = [
@@ -51,6 +50,7 @@ describe('FileTreeView image preview action', () => {
         scrollScope="test-tab"
         selectedPath={null}
         onSelectFile={vi.fn()}
+        onRetry={vi.fn()}
         onPreviewImage={onPreviewImage}
       />,
     );
@@ -85,6 +85,7 @@ describe('FileTreeView image preview action', () => {
         scrollScope="test-tab"
         selectedPath={null}
         onSelectFile={onSelectFile}
+        onRetry={vi.fn()}
         onPreviewImage={onPreviewImage}
       />,
     );
@@ -108,6 +109,7 @@ describe('FileTreeView image preview action', () => {
         scrollScope="test-tab"
         selectedPath={null}
         onSelectFile={onSelectFile}
+        onRetry={vi.fn()}
         onPreviewImage={vi.fn()}
       />,
     );
@@ -126,6 +128,7 @@ describe('FileTreeView image preview action', () => {
         scrollScope="test-tab"
         selectedPath={null}
         onSelectFile={onSelectFile}
+        onRetry={vi.fn()}
         onPreviewImage={vi.fn()}
       />,
     );

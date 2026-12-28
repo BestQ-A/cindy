@@ -1,16 +1,3 @@
-/**
- * 宿主只读运行态诊断核心（桌面与 Node Host 共用，零 Electron 依赖）。
- *
- * 提供两项受边界约束的只读诊断能力：
- *  1. `readPluginRuntimeDiagnostics`：读取当前账号可见插件的启用/批准状态、
- *     页面运行态、Node Worker 入口、执行引擎进程数与启动闸状态（`harnessSpawnBlocked`），
- *     以及当前主日志目录与活跃主日志路径；绝不返回凭证、环境变量或插件私密数据。
- *  2. `readHostMainLogTail`：只检查 `logDir` 下的 `main-<YYYY-MM-DD>.log`，返回有界尾部窗口
- *     （绝不碰 `sessions/**`、`agent-*.ndjson` 或 `*cc-debug.raw.log`），直接复用
- *     `log-upload/mainLogReader.ts` 的文件级格式哨兵校验、续行边界校验、来源白名单与
- *     `log-upload/redact.ts` 脱敏后再按 query/scope/level 过滤与截断，杜绝敏感信息外泄
- *     与 query 探测脱敏明文的侧信道。
- */
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,7 +7,6 @@ import type { GhostRuntimeState } from '../cindy-brain/runtime/GhostRuntime.js';
 import { installedGhostStoragePart } from '../../shared/pluginIdentity.js';
 import type { GhostNodeRuntimeDiagnosticsSnapshot } from '../cindy-brain/nodeRuntimeBroker.js';
 import type { LogStreamHealth } from '../logger.js';
-import { MAX_BYTES_PER_FILE } from '../log-upload/limits.js';
 import {
   parseMainLogText,
   startsWithFormatSentinel,
@@ -31,15 +17,10 @@ import {
 export type HostLogFilterLevel = 'debug' | 'info' | 'warn' | 'error';
 
 export interface HostDiagnosticsLogOptions {
-  /** 指定日期（YYYY-MM-DD）；省略时取当天或最近一份 `main-*.log`。 */
   date?: string;
-  /** 返回最多条数（1..200，默认 80）。 */
   lines?: number;
-  /** 不区分大小写的子串过滤（匹配脱敏后的正文或 scope）。 */
   query?: string;
-  /** scope 前缀过滤（不区分大小写，如 `cindy-brain` / `remote-agent`）。 */
   scope?: string;
-  /** 最低日志等级过滤。 */
   level?: HostLogFilterLevel;
 }
 
@@ -120,6 +101,9 @@ const MAIN_LOG_FILE_RE = /^main-(\d{4}-\d{2}-\d{2})\.log$/;
 const DEFAULT_LINES = 80;
 const MAX_LINES = 200;
 const TAIL_READ_BYTES = 512 * 1024;
+const FORMAT_SCAN_WINDOW_BYTES = 1024 * 1024;
+const FORMAT_SCAN_BUDGET_MS = 20_000;
+const FORMAT_SCAN_MAX_LINE_BYTES = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 32 * 1024;
 const MAX_AVAILABLE_DATES = 14;
 
@@ -224,6 +208,29 @@ export async function readPluginRuntimeDiagnostics(
   };
 }
 
+function createFormatScanFile(file: RandomAccessFile, endOffset: number): RandomAccessFile {
+  const deadline = performance.now() + FORMAT_SCAN_BUDGET_MS;
+  let window: Buffer = Buffer.alloc(0);
+  let windowStart = 0;
+  let openLineBytes = 0;
+  return {
+    size: async () => endOffset,
+    read: async (offset, length) => {
+      if (offset < windowStart || offset >= windowStart + window.length) {
+        window = await file.read(offset, Math.min(FORMAT_SCAN_WINDOW_BYTES, endOffset - offset));
+        if (performance.now() > deadline) throw new Error('日志格式校验超过时限，请稍后重试。');
+        windowStart = offset;
+        const firstNewline = window.indexOf(10);
+        const carriedLineBytes = openLineBytes + (firstNewline < 0 ? window.length : firstNewline);
+        if (carriedLineBytes > FORMAT_SCAN_MAX_LINE_BYTES) throw new Error('日志单行过长，无法完成格式校验。');
+        openLineBytes = firstNewline < 0 ? carriedLineBytes : window.length - window.lastIndexOf(10) - 1;
+      }
+      const start = offset - windowStart;
+      return window.subarray(start, start + length);
+    },
+  };
+}
+
 export async function readHostMainLogTail(
   deps: Pick<HostDiagnosticsCoreDeps, 'getLogDir' | 'homeDir' | 'now'>,
   options: HostDiagnosticsLogOptions = {},
@@ -270,7 +277,6 @@ export async function readHostMainLogTail(
     };
   }
 
-  // 第一层隔离：只构造 `main-<YYYY-MM-DD>.log`，永不触碰 sessions/**、agent-*.ndjson 或 *cc-debug.raw.log。
   const fileName = `main-${targetDate}.log`;
   const filePath = path.join(logDir, fileName);
   let rawText = '';
@@ -293,8 +299,6 @@ export async function readHostMainLogTail(
     };
     escapedFormat = await startsWithFormatSentinel(randomFile);
     if (!escapedFormat) {
-      // Pre-sentinel logs are not self-authenticating. Do not parse even a
-      // seemingly safe tail because user text can contain forged record heads.
       return {
         ok: true,
         file: fileName,
@@ -307,9 +311,6 @@ export async function readHostMainLogTail(
         entries: [],
       };
     }
-    if (stat.size > MAX_BYTES_PER_FILE) {
-      return { ok: false, errorCode: 'LOG_UNAVAILABLE', message: `${fileName} 超出日志格式校验的单文件读取上限。` };
-    }
     const readLen = Math.min(stat.size, TAIL_READ_BYTES);
     const startOffset = stat.size - readLen;
     fromFileStart = startOffset === 0;
@@ -319,14 +320,22 @@ export async function readHostMainLogTail(
     }
 
     if (fromFileStart) {
+      escapedFormat = await startsWithFormatSentinel({
+        size: async () => tail.length,
+        read: async (offset, length) => tail.subarray(offset, offset + length),
+      });
       rawText = tail.toString('utf8');
     } else {
-      // The parser discards the first tail line. Validate it along with the
-      // prefix, since it can contain the first format violation itself.
       const newline = tail.indexOf(10);
-      if (newline >= 0 && await validateMainLogPrefix(randomFile, startOffset + newline + 1)) {
-        rawText = tail.toString('utf8');
+      const prefixEnd = startOffset + newline + 1;
+      const scanFile = createFormatScanFile(randomFile, prefixEnd);
+      const prefixValid = newline >= 0
+        && await startsWithFormatSentinel(scanFile)
+        && await validateMainLogPrefix(scanFile, prefixEnd);
+      if (!tail.equals(await randomFile.read(startOffset, readLen))) {
+        return { ok: false, errorCode: 'LOG_UNAVAILABLE', message: `${fileName} 在读取期间发生变化，请重试。` };
       }
+      if (prefixValid) rawText = tail.toString('utf8');
     }
   } catch (error) {
     return {
@@ -356,7 +365,6 @@ export async function readHostMainLogTail(
   const scopeFilter = options.scope?.trim().toLowerCase() ?? '';
   const queryFilter = options.query?.trim().toLowerCase() ?? '';
 
-  // 在已通过格式校验、来源白名单与脱敏的记录上过滤，避免通过 query 逐字符探测被脱敏的密钥字节。
   const matched = parsed.filter((entry) => {
     const rank = LEVEL_RANK[entry.level] ?? 2;
     if (rank < minRank) return false;
@@ -377,7 +385,6 @@ export async function readHostMainLogTail(
   const maxLines = Math.max(1, Math.min(MAX_LINES, Math.floor(options.lines ?? DEFAULT_LINES)));
   const tailSlice = matched.slice(-maxLines);
 
-  // 总字节上限裁剪：优先保留最新日志行。
   const selected: HostLogTailEntry[] = [];
   let bytes = 0;
   let byteTruncated = false;
@@ -404,7 +411,6 @@ export async function readHostMainLogTail(
     redacted: true,
     entries: selected,
   };
-  // Keep headroom for the MCP envelope and cross-machine scope/device metadata.
   while (result.entries.length > 0 && Buffer.byteLength(JSON.stringify(result), 'utf8') > responseBudget) {
     result.entries.shift();
     result.returnedCount = result.entries.length;

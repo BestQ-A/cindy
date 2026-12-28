@@ -23,17 +23,17 @@ const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const COMPARE_API_FILE_CAP = 300;
 const SHA40 = /^[a-f0-9]{40}$/i;
 const MAX_TARGETED_DESKTOP_CHANGED_FILES = 25;
+const MAX_TARGETED_HOST_CHANGED_FILES = 25;
 
-// Cross-app reference allowlists (each direction is enforced against the real
-// repository by scripts/__tests__/dev-docs-contract.test.mjs so newly added
-// cross-app imports/reads fail CI unless registered here).
 export const CROSS_APP_MOBILE_TO_DESKTOP_PATTERNS = Object.freeze([
 	"apps/mobile/src/plugins/**",
 	"apps/mobile/src/device-link/**",
 	"apps/mobile/src/session/coldStartProjection.ts",
 	"apps/mobile/src/session/mobileColdStartCache.ts",
 	"apps/mobile/src/session/backgroundCacheFlushRegistry.ts",
+	"apps/mobile/src/session/sessionRightStatus.ts",
 	"apps/mobile/src/session/utf8ByteLength.ts",
+	"apps/mobile/src/auth/authOwnerGeneration.ts",
 	"apps/mobile/src/i18n/locales/**",
 	"apps/mobile/src/settings/appIconPreviews.generated.ts",
 	"apps/mobile/src/utils/gzipBase64*",
@@ -41,10 +41,16 @@ export const CROSS_APP_MOBILE_TO_DESKTOP_PATTERNS = Object.freeze([
 	"apps/mobile/plugins/usage-widgets/**",
 	"apps/mobile/assets/app-icons/**",
 	"apps/mobile/assets/icon.png",
-	"apps/mobile/assets/bot-presets/cindy.png",
+	"apps/mobile/assets/bot-presets/cindy.webp",
 ]);
 
 export const CROSS_APP_DESKTOP_TO_MOBILE_PATTERNS = Object.freeze([
+	"apps/desktop/src/renderer/components/settings/usage/**",
+	"apps/desktop/src/renderer/assets/recap*",
+	"apps/desktop/src/renderer/assets/recap3d/**",
+	"apps/desktop/src/renderer/assets/RecapCat.tsx",
+	"apps/desktop/src/shared/usageModelLabel.ts",
+	"apps/desktop/src/main/usage/usageDeviceRows.ts",
 	"apps/desktop/src/renderer/i18n/locales/**",
 	"apps/desktop/src/main/device-link/**",
 	"apps/desktop/src/main/pathResolver.ts",
@@ -70,17 +76,22 @@ export const CROSS_APP_DESKTOP_TO_MOBILE_PATTERNS = Object.freeze([
 	"apps/desktop/src/renderer/vendor/drawio/**",
 ]);
 
-// Mobile paths loaded directly (or transitively at runtime) by apps/host tests.
 export const CROSS_APP_MOBILE_TO_HOST_PATTERNS = Object.freeze([
 	"apps/mobile/tsconfig.json",
 	"apps/mobile/src/device-link/historyViewCapability.ts",
 	"apps/mobile/src/device-link/piSubagentControl.ts",
 	"apps/mobile/src/device-link/remoteRetry.ts",
+	"apps/mobile/src/session/cancelledCreationDraft.ts",
 	"apps/mobile/src/session/durableOutbox.ts",
 	"apps/mobile/src/session/durableOutboxDelivery.ts",
+	"apps/mobile/src/session/lateVoiceRefinement.ts",
 	"apps/mobile/src/session/outboxHistoryConfirmation.ts",
 	"apps/mobile/src/session/newSessionWorktree.ts",
+	"apps/mobile/src/session/sessionStarting.ts",
+	"apps/mobile/src/__tests__/releasedMobileWorktreeCreateParser.ts",
 	"apps/mobile/src/session/sessionLinks.ts",
+	"apps/mobile/src/session/botGroupMentions.ts",
+	"apps/mobile/src/session/markdownImageSource.ts",
 	"apps/mobile/src/session/messageMarkdown.ts",
 	"apps/mobile/src/session/markdownRegexSearch.ts",
 	"apps/mobile/src/session/chatPathCandidate.ts",
@@ -91,27 +102,37 @@ export const CROSS_APP_MOBILE_TO_HOST_PATTERNS = Object.freeze([
 	"apps/mobile/src/i18n/locale.ts",
 ]);
 
-// Renderer paths referenced directly by apps/host or transitively through
-// apps/desktop/src/main/** (enforced by dev-docs-contract.test.mjs).
 export const CROSS_APP_DESKTOP_RENDERER_TO_HOST_PATTERNS = Object.freeze([
+	"apps/desktop/src/renderer/contexts/dataOwnerGeneration.ts",
 	"apps/desktop/src/renderer/vite-env.d.ts",
 	"apps/desktop/src/renderer/lib/ccAgent.types.ts",
+	"apps/desktop/src/renderer/lib/memorySettingsStore.ts",
 	"apps/desktop/src/renderer/lib/userPreferences.types.ts",
 	"apps/desktop/src/renderer/features/cc-agent/lib/modelWindowConfirmation.ts",
+	"apps/desktop/src/renderer/features/cc-agent/__tests__/releasedRemoteWorktreeCreateParser.ts",
+	"apps/desktop/src/renderer/features/plugin/lib/ghostPluginViewModel.ts",
+	"apps/desktop/src/renderer/features/plugin/lib/pluginMarketPresentation.ts",
 	"apps/desktop/src/renderer/state/workerCreationPrefs.ts",
 	"apps/desktop/src/renderer/vendor/tapdb/**",
 	"apps/desktop/src/renderer/i18n/locales/**",
 	"apps/desktop/src/renderer/i18n/crossLocaleStrings.generated.json",
 	"apps/desktop/src/renderer/assets/login/wordmark.png",
 	"apps/desktop/src/renderer/assets/splash/**",
+	"apps/desktop/src/renderer/assets/wallpapers/**",
 ]);
 
-// Host paths read/imported directly by Mobile tests.
 export const CROSS_APP_HOST_TO_MOBILE_PATTERNS = Object.freeze([
 	"apps/host/src/test-support/**",
 ]);
 
-// Desktop paths imported directly or transitively by apps/remote-daemon.
+const CROSS_APP_DESKTOP_SCRIPTS_TO_HOST_PATTERNS = Object.freeze([
+	"apps/desktop/scripts/mcp-apps-mock.*",
+	"apps/desktop/scripts/mcp-apps-raw-fixture.*",
+	"apps/desktop/scripts/ci/**",
+	"apps/desktop/scripts/native-abi-host-probe.mts",
+	"apps/desktop/scripts/release-regions.json",
+]);
+
 export const CROSS_APP_DESKTOP_TO_REMOTE_DAEMON_PATTERNS = Object.freeze([
 	"apps/desktop/src/main/remote-desktop/**",
 	"apps/desktop/native/remote-desktop/**",
@@ -124,7 +145,6 @@ export const CROSS_APP_DESKTOP_TO_REMOTE_DAEMON_PATTERNS = Object.freeze([
 	"apps/desktop/tsconfig.json",
 ]);
 
-// Reverse Desktop -> package/workspace test data & source dependencies.
 export const CROSS_APP_DESKTOP_TO_PACKAGE_RULES = Object.freeze([
 	{
 		workspace: "apps/remote-daemon",
@@ -157,14 +177,22 @@ export const CROSS_APP_DESKTOP_TO_PACKAGE_RULES = Object.freeze([
 	},
 ]);
 
-// Business/app paths directly loaded by root scripts/__tests__/* suites.
-// Changes here trigger full Linux + Windows test:runner coverage.
 export const CROSS_APP_BUSINESS_TO_RUNNER_PATTERNS = Object.freeze([
 	"apps/desktop/scripts/**",
 	"apps/desktop/package.json",
 	"apps/desktop/src/main/bootstrap-electron.ts",
+	"apps/desktop/src/main/nativeAbiSmokeTrace.ts",
+	"apps/desktop/src/main/packagedNativeAbiSmoke.ts",
+	"apps/desktop/src/main/localDb/nativeAbiProbe.ts",
 	"apps/desktop/src/shared/pluginPageManual.mjs",
 	"apps/mobile/eas.json",
+	"apps/host/scripts/host-package-inputs.ts",
+	"apps/host/scripts/host-package-launch.ts",
+	"apps/host/scripts/host-regression-durations.tsv",
+	"apps/host/scripts/host-shard-plan.ts",
+	"apps/host/scripts/host-windows-startup-mutex-tests.txt",
+	"apps/host/scripts/regression-durations.ts",
+	"apps/host/scripts/test-regressions.ts",
 	"apps/host/src/main.ts",
 	"apps/host/src/server.mjs",
 	"packages/lizi-mcps/src/browser/result-cache.ts",
@@ -182,6 +210,33 @@ const FULL_CI_ROOT_FILES = new Set([
 	"tsconfig.json",
 ]);
 
+export const HOST_SHARD_COUNTS = Object.freeze({
+	"ubuntu-latest": 8,
+	"windows-latest": 16,
+	"macos-latest": 12,
+});
+
+export const HOST_MACOS_PATTERNS = Object.freeze([
+	"apps/host/app.cindy.host.plist",
+	"apps/host/native/**",
+	"apps/host/package.json",
+	"apps/desktop/native/posix-*/**",
+	"packages/remote-credentials-native/**",
+	"patches/**",
+	"tools/**",
+]);
+
+const HOST_MACOS_NAME_RE = /(?:darwin|macos|launchd|launchagent|launch-agent|keychain)|\.(?:swift|mm?|plist)$/i;
+
+const CI_SELECTION_FILES = new Set([
+	"scripts/ci-changes.mjs",
+	"scripts/__tests__/test-workspaces.test.mjs",
+	"scripts/__tests__/dev-docs-contract.test.mjs",
+	"scripts/__tests__/hardcoded-color-audit.test.mjs",
+	"scripts/__tests__/host-regressions.test.mjs",
+	"scripts/__tests__/test-file-content-guards.test.mjs",
+]);
+
 const FULL_CI_PREFIXES = [
 	"scripts/",
 	"patches/",
@@ -192,6 +247,7 @@ const FULL_CI_PREFIXES = [
 ];
 
 const DEVICE_LINK_SMOKE_PACKAGES = new Set([
+	"packages/agent-net",
 	"packages/device-link",
 	"packages/device-link-protocol",
 	"packages/device-link-relay",
@@ -199,10 +255,44 @@ const DEVICE_LINK_SMOKE_PACKAGES = new Set([
 	"packages/maker-shared",
 ]);
 
+export function hostMatrix({ macos }) {
+	const include = Object.entries(HOST_SHARD_COUNTS)
+		.filter(([os]) => macos || os !== "macos-latest")
+		.flatMap(([os, count]) =>
+			Array.from({ length: count }, (_, index) => ({ os, shard: index + 1, count })),
+		);
+	return JSON.stringify({ include });
+}
+
+export function hostTargetedMatrix({ macos }) {
+	const os = macos
+		? ["ubuntu-latest", "windows-latest", "macos-latest"]
+		: ["ubuntu-latest", "windows-latest"];
+	return JSON.stringify({ os });
+}
+
+function isDesktopOnlyScript(file) {
+	return file.startsWith("apps/desktop/scripts/") && !matchesAny(file, CROSS_APP_DESKTOP_SCRIPTS_TO_HOST_PATTERNS);
+}
+
+export function needsMacosHost(file) {
+	if (isDesktopOnlyScript(file)) return false;
+	return (
+		FULL_CI_ROOT_FILES.has(file) ||
+		/^apps\/[^/]+-bin\//.test(file) ||
+		matchesAny(file, HOST_MACOS_PATTERNS) ||
+		(/^(?:apps\/(?:host|desktop)|packages)\//.test(file) && HOST_MACOS_NAME_RE.test(file))
+	);
+}
+
 export function fullCiChanges() {
 	return {
 		client: true,
 		host: true,
+		host_mode: "full",
+		host_files_json: "[]",
+		host_matrix: hostMatrix({ macos: true }),
+		host_targeted_matrix: hostTargetedMatrix({ macos: true }),
 		desktop_unit_mode: "full",
 		desktop_files_json: "[]",
 		desktop_main_typecheck: true,
@@ -231,6 +321,10 @@ export function docsOnlyCiChanges() {
 	return {
 		client: false,
 		host: false,
+		host_mode: "none",
+		host_files_json: "[]",
+		host_matrix: hostMatrix({ macos: false }),
+		host_targeted_matrix: hostTargetedMatrix({ macos: false }),
 		desktop_unit_mode: "none",
 		desktop_files_json: "[]",
 		desktop_main_typecheck: false,
@@ -255,10 +349,16 @@ export function docsOnlyCiChanges() {
 	};
 }
 
+function isChannelInventory(file) {
+	return file === "docs/host/channel-coverage.md" || file === "docs/host/channel-debt-baseline.json" || file.startsWith("docs/host/debt-shards/");
+}
+
 function isStaticOnlyPath(file) {
+	if (isChannelInventory(file)) return false;
 	return (
 		file.startsWith("apps/docs/") ||
 		/^docs\/.+\.md$/.test(file) ||
+		/^\.github\/(?:[^/]+\/)*README(?:\.[^/]+)?\.md$/.test(file) ||
 		/^(?:README|CONTRIBUTING|CHANGELOG)(?:\.[^/]+)?\.md$/.test(file) ||
 		/^(?:AGENTS|CONTRIBUTORS|REVIEW|SECURITY)\.md$/.test(file) ||
 		(file !== ".github/workflows/ci.yml" &&
@@ -296,6 +396,15 @@ function isHostOnlyTestPath(file, deletedOrRenamedSet) {
 	);
 }
 
+function isHostRegressionTestPath(file, deletedOrRenamedSet) {
+	if (deletedOrRenamedSet.has(file)) return false;
+	return (
+		file.startsWith("apps/host/src/") &&
+		!file.startsWith("apps/host/src/test-support/") &&
+		/\.test\.(?:mjs|ts)$/.test(file)
+	);
+}
+
 let cachedWorkspaceGraph = null;
 function loadDefaultWorkspaceGraph(root = ROOT) {
 	if (root === ROOT && cachedWorkspaceGraph) return cachedWorkspaceGraph;
@@ -315,7 +424,6 @@ export function classifyCiChanges(files, options = {}) {
 	const runtimeFiles = normalizedFiles.filter((file) => !isStaticOnlyPath(file));
 	if (runtimeFiles.length === 0) return docsOnlyCiChanges();
 
-	// Control characters or newlines in paths cannot be safely encoded or reasoned about.
 	if (runtimeFiles.some((file) => /[\r\n\0]/.test(file))) {
 		return fullCiChanges();
 	}
@@ -334,7 +442,6 @@ export function classifyCiChanges(files, options = {}) {
 			: loadDefaultWorkspaceGraph(root);
 
 	const { workspaces, packageJsonByCwd, dependentMap } = graph;
-	// Fail safe to full CI if workspace package manifests are missing (e.g. incomplete sparse checkout).
 	if (
 		!packageJsonByCwd["apps/desktop"] ||
 		!packageJsonByCwd["apps/mobile"] ||
@@ -378,6 +485,9 @@ export function classifyCiChanges(files, options = {}) {
 	let mobileUnit = false;
 	let mobileTypecheck = false;
 	let host = false;
+	let hostFull = false;
+	const hostTargetedFiles = [];
+	let fullClient = false;
 
 	const packageWorkspacesNeeded = new Set();
 	const guardWorkspacesNeeded = new Set();
@@ -407,15 +517,38 @@ export function classifyCiChanges(files, options = {}) {
 		guardWorkspacesNeeded.add("apps/mobile");
 	};
 
+	const requireHostFull = () => {
+		host = true;
+		hostFull = true;
+	};
+
+	const macosHostNeeded = runtimeFiles.some(needsMacosHost);
+	const affectedHostMatrix = hostMatrix({ macos: macosHostNeeded });
+	const affectedHostTargetedMatrix = hostTargetedMatrix({ macos: macosHostNeeded });
+
 	for (const file of runtimeFiles) {
+		if (CI_SELECTION_FILES.has(file)) {
+			if (deletedOrRenamedSet.has(file)) return fullCiChanges();
+			runnerFull = true;
+			for (const cwd of allGuardCwds) guardWorkspacesNeeded.add(cwd);
+			continue;
+		}
+		if (isChannelInventory(file)) { requireHostFull(); continue; }
+		if (file.startsWith("apps/harmony/") || file.startsWith("scripts/__tests__/")) {
+			fullClient = true;
+			continue;
+		}
 		if (isFullCiTriggerPath(file)) {
-			return fullCiChanges();
+			return {
+				...fullCiChanges(),
+				host_matrix: affectedHostMatrix,
+				host_targeted_matrix: affectedHostTargetedMatrix,
+			};
 		}
 		if (matchesAny(file, CROSS_APP_BUSINESS_TO_RUNNER_PATTERNS)) {
 			runnerFull = true;
 		}
 
-		// 1. Mobile changes
 		if (file.startsWith("apps/mobile/")) {
 			requireMobileFull();
 			if (
@@ -429,12 +562,11 @@ export function classifyCiChanges(files, options = {}) {
 				requireDesktopFull();
 			}
 			if (matchesAny(file, CROSS_APP_MOBILE_TO_HOST_PATTERNS)) {
-				host = true;
+				requireHostFull();
 			}
 			continue;
 		}
 
-		// 2. Desktop changes
 		if (file.startsWith("apps/desktop/")) {
 			desktopChangedFiles.push(file);
 			const isPureUnitTest =
@@ -491,9 +623,9 @@ export function classifyCiChanges(files, options = {}) {
 			if (!isRendererSubtree) {
 				gitIntegration = true;
 				windowsGitChecks = true;
-				host = true;
+				if (!isDesktopOnlyScript(file)) requireHostFull();
 			} else if (matchesAny(file, CROSS_APP_DESKTOP_RENDERER_TO_HOST_PATTERNS)) {
-				host = true;
+				requireHostFull();
 			}
 
 			if (matchesAny(file, CROSS_APP_DESKTOP_TO_MOBILE_PATTERNS)) {
@@ -514,11 +646,17 @@ export function classifyCiChanges(files, options = {}) {
 			continue;
 		}
 
-		// 3. Host changes
 		if (file.startsWith("apps/host/")) {
 			host = true;
+			if (isHostRegressionTestPath(file, deletedOrRenamedSet)) {
+				hostTargetedFiles.push(file);
+				if (file === "apps/host/src/plugins/plugin-storage-lock.test.ts") {
+					guardWorkspacesNeeded.add("apps/desktop");
+				}
+				continue;
+			}
+			hostFull = true;
 			if (!isHostOnlyTestPath(file, deletedOrRenamedSet)) {
-				// Desktop parity and source-contract suites read/import apps/host/src/** and apps/host/scripts/** directly.
 				if (
 					file.startsWith("apps/host/src/") ||
 					file.startsWith("apps/host/scripts/") ||
@@ -529,17 +667,17 @@ export function classifyCiChanges(files, options = {}) {
 				if (matchesAny(file, CROSS_APP_HOST_TO_MOBILE_PATTERNS)) {
 					requireMobileFull();
 				}
-			} else if (file.startsWith("apps/host/scripts/")) {
-				// hostDesktopSourceContracts.guard.test.ts traces all apps/host/scripts/*.e2e.mjs entrypoints.
+			} else if (
+				file.startsWith("apps/host/scripts/") ||
+				file === "apps/host/src/plugins/plugin-storage-lock.test.ts"
+			) {
 				guardWorkspacesNeeded.add("apps/desktop");
 			}
 			continue;
 		}
 
-		// 4. Shared packages and other registered workspaces (e.g. apps/cindy-headless)
 		const ownerCwd = workspaceForFile(file, workspaceCwds);
 		if (!ownerCwd) {
-			// Unknown top-level path or unregistered workspace: run full CI.
 			return fullCiChanges();
 		}
 		const ownerWorkspace = workspaceByCwd.get(ownerCwd);
@@ -547,14 +685,11 @@ export function classifyCiChanges(files, options = {}) {
 			packageWorkspacesNeeded.add(ownerCwd);
 		}
 		if (isPackageUnitTestOnly(file, ownerWorkspace, deletedOrRenamedSet)) {
-			// Pure unit-test edit inside a package cannot break other workspaces.
 			continue;
 		}
 		if (ownerCwd === "apps/remote-daemon") {
-			// Desktop main and Host import apps/remote-daemon/src/** directly without declaring
-			// @cindy/remote-daemon in their package.json manifests.
 			requireDesktopFull();
-			host = true;
+			requireHostFull();
 		}
 		if (ownerCwd === "packages/maker-pi-manager") {
 			piManagerIntegration = true;
@@ -563,8 +698,6 @@ export function classifyCiChanges(files, options = {}) {
 			guardWorkspacesNeeded.add("packages/maker-core");
 		}
 
-		// Public source / manifest / fixture / deletion inside a package: propagate via
-		// transitive workspace dependents.
 		const dependents = collectTransitiveDependents([ownerCwd], dependentMap);
 		if (
 			DEVICE_LINK_SMOKE_PACKAGES.has(ownerCwd) ||
@@ -579,13 +712,11 @@ export function classifyCiChanges(files, options = {}) {
 		for (const dep of dependents) {
 			if (dep === "apps/desktop") {
 				requireDesktopFull();
-				// Host directly loads apps/desktop/src/main/** (and its workspace dependencies)
-				// without declaring @cindy/desktop in apps/host/package.json.
-				host = true;
+				requireHostFull();
 			} else if (dep === "apps/mobile") {
 				requireMobileFull();
 			} else if (dep === "apps/host") {
-				host = true;
+				requireHostFull();
 			} else {
 				const depWorkspace = workspaceByCwd.get(dep);
 				if (depWorkspace?.tiers?.unit?.status === "required") {
@@ -599,6 +730,33 @@ export function classifyCiChanges(files, options = {}) {
 				}
 			}
 		}
+	}
+
+	const uniqueHostTargetedFiles = [...new Set(hostTargetedFiles)].sort();
+	let hostMode = "none";
+	let hostFilesJson = "[]";
+	if (host) {
+		if (
+			!hostFull &&
+			uniqueHostTargetedFiles.length > 0 &&
+			uniqueHostTargetedFiles.length <= MAX_TARGETED_HOST_CHANGED_FILES
+		) {
+			hostMode = "targeted";
+			hostFilesJson = JSON.stringify(uniqueHostTargetedFiles);
+		} else {
+			hostMode = "full";
+		}
+	}
+
+	if (fullClient) {
+		return {
+			...fullCiChanges(),
+			host,
+			host_mode: hostMode,
+			host_files_json: hostFilesJson,
+			host_matrix: affectedHostMatrix,
+			host_targeted_matrix: affectedHostTargetedMatrix,
+		};
 	}
 
 	const uniqueDesktopFiles = [...new Set(desktopChangedFiles)].sort();
@@ -621,7 +779,6 @@ export function classifyCiChanges(files, options = {}) {
 		}
 	}
 
-	// Companion DB runs inside linux-unit-shards shard 1; ensure mode is never none/targeted if required.
 	if (desktopCompanionDb && (desktopUnitMode === "none" || desktopUnitMode === "targeted")) {
 		desktopUnitMode = "full";
 		desktopFilesJson = "[]";
@@ -667,6 +824,10 @@ export function classifyCiChanges(files, options = {}) {
 	return {
 		client,
 		host,
+		host_mode: hostMode,
+		host_files_json: hostFilesJson,
+		host_matrix: affectedHostMatrix,
+		host_targeted_matrix: affectedHostTargetedMatrix,
 		desktop_unit_mode: desktopUnitMode,
 		desktop_files_json: desktopFilesJson,
 		desktop_main_typecheck: desktopMainTypecheck,
@@ -691,6 +852,33 @@ export function classifyCiChanges(files, options = {}) {
 	};
 }
 
+async function fetchGitHubJson({ path: apiPath, repository, token, apiUrl, fetchImpl }) {
+	const url = `${apiUrl.replace(/\/$/, "")}/repos/${repository}/${apiPath}`;
+	const response = await fetchImpl(url, {
+		headers: {
+			Accept: "application/vnd.github+json",
+			Authorization: `Bearer ${token}`,
+			"X-GitHub-Api-Version": "2022-11-28",
+		},
+	});
+	return response.ok ? response.json() : null;
+}
+
+async function resolvePullRequestBase({ pullRequest, head, ...request }) {
+	const eventBase = pullRequest?.base?.sha;
+	const eventHead = pullRequest?.head?.sha;
+	if (!SHA40.test(eventBase ?? "") || !SHA40.test(eventHead ?? "")) return eventBase;
+	try {
+		const commit = await fetchGitHubJson({ ...request, path: `git/commits/${head}` });
+		const parents = commit?.parents?.map((parent) => parent?.sha) ?? [];
+		if (parents.length === 2 && SHA40.test(parents[0] ?? "") && parents[1] === eventHead) {
+			return parents[0];
+		}
+	} catch {
+	}
+	return eventBase;
+}
+
 async function fetchChangedFilesFromGitHubApi({
 	eventName,
 	event = {},
@@ -700,34 +888,15 @@ async function fetchChangedFilesFromGitHubApi({
 	apiUrl = "https://api.github.com",
 	fetchImpl = globalThis.fetch,
 }) {
+	if (!repository || !token || !SHA40.test(head ?? "")) return null;
+	const request = { repository, token, apiUrl, fetchImpl };
 	const base =
 		eventName === "pull_request"
-			? event.pull_request?.base?.sha
-			: eventName === "merge_group"
-				? event.merge_group?.base_sha
-				: undefined;
-	if (
-		!repository ||
-		!token ||
-		!SHA40.test(base ?? "") ||
-		!SHA40.test(head ?? "")
-	) {
-		return null;
-	}
+			? await resolvePullRequestBase({ ...request, pullRequest: event.pull_request, head })
+			: event.merge_group?.base_sha;
+	if (!SHA40.test(base ?? "")) return null;
 
-	// Use the candidate SHA from this run. A PR's file list can change while
-	// the job is queued or paginating, especially when re-running an older head.
-	const url = `${apiUrl.replace(/\/$/, "")}/repos/${repository}/compare/${base}...${head}`;
-	const response = await fetchImpl(url, {
-		headers: {
-			Accept: "application/vnd.github+json",
-			Authorization: `Bearer ${token}`,
-			"X-GitHub-Api-Version": "2022-11-28",
-		},
-	});
-	if (!response.ok) return null;
-
-	const data = await response.json();
+	const data = await fetchGitHubJson({ ...request, path: `compare/${base}...${head}` });
 	const files = data?.files;
 	if (
 		data?.status !== "ahead" ||
@@ -764,8 +933,6 @@ async function fetchChangedFilesFromGitHubApi({
 export async function detectCiChanges(options) {
 	const { eventName } = options;
 	const full = fullCiChanges();
-	// Concurrency can replace a pending main push with a newer one. Validate
-	// the entire resulting tip even when its last change is documentation.
 	if (eventName !== "pull_request" && eventName !== "merge_group") {
 		return { changes: full, reason: `${eventName}: run full CI` };
 	}
@@ -783,7 +950,6 @@ export async function detectCiChanges(options) {
 			};
 		}
 	} catch {
-		// Transport and response errors also require full CI.
 	}
 	return {
 		changes: full,

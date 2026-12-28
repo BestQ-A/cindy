@@ -1,3 +1,4 @@
+import { chooseAvatarFile } from '../profileEdit';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -40,12 +41,11 @@ import {
   AUTH_ACCOUNT_VAULT_KEY,
   AUTH_SESSION_KEY,
 } from '../authCredentialKeys';
+import {
+  isUndecryptableCredentialError,
+  UndecryptableCredentialError,
+} from '../authSafeStorageHealth';
 
-// Test value (unit): execute the production cold-start and login-action entrypoints with
-// in-memory credentials/network. On 2026-10-29 three DNS failures stranded a valid login;
-// the pure startup-gate tests did not exercise ongoing retries or the reset action.
-// Minimal input: a saved session, repeated status=0 responses, then recovery/manual action.
-// Compile once; never load Electron, a real credential store, or sleep in wall-clock time.
 const source = ts.createSourceFile(
   'authManager.ts',
   readFileSync(new URL('../authManager.ts', import.meta.url), 'utf8'),
@@ -54,8 +54,12 @@ const source = ts.createSourceFile(
 );
 const names = new Set([
   'assertNotClientModeLocalAuthWrite',
+  'snapshotAuthState',
+  'snapshotLoggedOutAuthState',
   'apiFetch',
   'clearAuth',
+  'recoverAccountFreeOwnerAtStartup',
+  'withAccountFreeOwnerCommit',
   'finishColdStartSignedOut',
   'recoverActiveResourceSession',
   'readStoredRefreshTokenCandidates',
@@ -69,6 +73,9 @@ const names = new Set([
   'commitDesktopRefreshCredentials',
   'initialize',
   'receiveHostAuthState',
+  'getCurrentUserId',
+  'getDeviceId',
+  'getRetiredDeviceIds',
   'invalidateSession',
   'refresh',
   'scheduleRefresh',
@@ -76,20 +83,25 @@ const names = new Set([
   'scheduleRefreshRetryAfterTransientFailure',
   'getRefreshErrorCode',
   'runColdStartRefreshFlow',
+  'runColdStartCredentialReconcileFlow',
   'runAuthRefreshWithReplacementRetry',
+  'isRecoveringSavedSession',
+  'clearColdStartNetworkWatch',
+  'ensureColdStartNetworkWatch',
+  'nudgeColdStartNetworkRecovery',
+  'startColdStartRecoveryTask',
   'waitForColdStartRetry',
   'stopColdStartRecovery',
+  'handleResume',
   'runLoginAction',
-  // Sign-in entries whose temporary hostNotStartedInClientMode block was lifted in §3.5.
+  'getLoginState',
   'dispatchLoginAction',
   'enterLocalMode',
-  // The step of switchSavedAccount that renews a saved account from its vault copy.
   'refreshSavedResourceSession',
   'bindResourcePairToSavedAccount',
   'replaceResourceSessionIfCurrent',
   'removeRejectedResourceSession',
   'mutateAuthAccountVault',
-  // The silent reconnect of a cloud desktop that signed in before.
   'startCloudGuestReconnect',
   'cloudGuestSignedOut',
   'cloudGuestStore',
@@ -97,16 +109,20 @@ const names = new Set([
 const compiled = ts.transpileModule(
   `
 let authStateEpoch = 0, loginFlowEpoch = 0, accessToken = null, currentUser = null;
-let activeAuthRealm = 'global', pendingAuthRealm = null, loginFlowState = null;
+let activeAuthRealm = 'global', pendingAuthRealm = null, loginFlowState = null, providerConfig = null;
 let pendingAccountToken = null, pendingAccountRefreshToken = null, pendingAccountMemberships = [];
 let accountDeletionRestoredNoticePending = false, confirmedAccountDeletionCredential = null;
 let coldStartAuthInFlight = null, coldStartRetryWait = null, refreshTimer = null;
 let enterpriseGuestSignIn = null, cloudGuestReconnectStarted = false;
 let coldStartRecoveryStopped = false, coldStartRetryState = null;
+let localSessionBlock, coldStartRecoveryActive = false, coldStartGateTimedOut = false, stopColdStartNetworkWatch = null;
+const COLD_START_CREDENTIAL_RECOVERY_KEY = '__reconcile__';
+let credentialEncryptionUnavailable = false;
 let lastAcceptedRefreshToken = null, persistedRefreshTokenNeedsIdentityCheck = false;
 let foreignDeviceLocalSignOut = false;
 let refreshPromise = null, sessionInvalidationPromise = null;
-let authRefreshOverride = null, delegatedAuthState = null;
+let authRefreshOverride = null;
+const delegatedHostAuth = { state: null };
 const refreshBackoff = new AuthRefreshBackoff();
 const uncertainResourceRefreshTokens = new Map();
 const pendingResourcePassportRecoveries = new Map();
@@ -123,31 +139,42 @@ const LEGACY_REFRESH_TOKEN_KEY = 'legacy', LEGACY_ACCOUNT_REFRESH_TOKEN_KEY = 'l
 const REFRESH_TOKEN_REPLACEMENT_RETRY_LIMIT = 2;
 const COLD_START_REFRESH_TOKEN_REPLACEMENT_RECHECK_DELAYS_MS = [100, 250];
 const RUNTIME_REFRESH_TOKEN_REPLACEMENT_RECHECK_DELAYS_MS = [250, 1000];
-const credentialStoreHealth = { unavailable: false, noteRecovered() {}, reset() {}, noteStartupFailure() {} };
+const credentialStoreHealth = {
+  unavailable: false,
+  noteRecovered() {
+    const wasUnavailable = this.unavailable;
+    this.unavailable = false;
+    return wasUnavailable;
+  },
+  reset() { this.unavailable = false; },
+  noteStartupFailure() { this.unavailable = true; },
+};
 const coldStartTimeoutFallbacks = new ColdStartAuthFallbackRegistry();
-const snapshotAuthState = () => ({ isAuthenticated: !!accessToken, user: currentUser });
-const snapshotLoggedOutAuthState = snapshotAuthState;
+resetLoginFlowState.mockImplementation(() => { loginFlowState = null; providerConfig = null; });
+const hasCachedAccountDeletionReceipt = () => false;
+const readCachedCanaryFlag = () => false;
+const decodeAccessTokenOrgSlug = () => undefined;
+const snapshotAuthState = useRealSnapshots ? productionSnapshotAuthState : () => ({ isAuthenticated: !!accessToken, user: currentUser, localSessionBlock, recoveringSession: isRecoveringSavedSession() });
+const snapshotLoggedOutAuthState = useRealSnapshots ? productionSnapshotLoggedOutAuthState : (ownerBoundaryPending = false) => ({
+  isAuthenticated: false,
+  user: null,
+  localSessionBlock, recoveringSession: !ownerBoundaryPending && isRecoveringSavedSession(),
+});
 const readPersistedAuthSession = () => saved.session;
 let readStoredRefreshTokenCandidates = () => [saved.session?.refreshToken];
-const hasPotentiallyPersistedAuthCredentials = () => !!saved.session;
 const assertLoginFlowCurrent = (epoch) => { if (epoch !== loginFlowEpoch) throw new Error('superseded'); };
-const recoverAccountFreeOwnerAtStartup = async (mode, reason, unavailable, options = {}) => {
-  onStartupFallback();
-  // Exercise the real cleanup reached by the production owner transition. Its
-  // timeout flag must preserve uncertainty while the minute-long retry waits.
-  clearAuth({ notify: false, nextMode: mode, preservePersistedRefreshToken: true,
-    coldStartTimeoutRecovery: options.coldStartTimeoutRecovery,
-    preserveResourceRefreshUncertainty: options.preserveResourceRefreshUncertainty });
-};
-const reconcileDesktopActiveAuthSession = async () => saved.session;
 ${source.statements
   .filter((node) => ts.isFunctionDeclaration(node) && names.has(node.name?.text ?? ''))
   .map((node) => node.getText(source).replace(/^export /, '')
+    .replace('function snapshotAuthState(', 'function productionSnapshotAuthState(')
+    .replace('function snapshotLoggedOutAuthState(', 'function productionSnapshotLoggedOutAuthState(')
+    .replace('function withAccountFreeOwnerCommit(', 'function productionAccountFreeOwnerCommit(')
     .replace('function refreshPassportSessionSingleFlight(', 'function productionRefreshPassportSessionSingleFlight(')
     .replace('function readStoredRefreshTokenCandidates(', 'function productionReadStoredRefreshTokenCandidates('))
   .join('\n')}
 return {
-  fetch: apiFetch, start: initialize, dispatchLoginAction, enterLocalMode, runtimeRefresh: refresh, reset: () => runLoginAction({ type: 'reset' }),
+  productionAccountFreeOwnerCommit,
+  fetch: apiFetch, start: initialize, getLoginState, dispatchLoginAction, enterLocalMode, runtimeRefresh: refresh, reset: () => runLoginAction({ type: 'reset' }),
   manualLogin: () => runLoginAction({ type: 'discover', identifier: 'test@example.invalid' }),
   state: snapshotAuthState,
   useProductionCandidates: () => { readStoredRefreshTokenCandidates = productionReadStoredRefreshTokenCandidates; },
@@ -159,7 +186,7 @@ return {
   clearRuntimeAuth: () => clearAuth({ preservePersistedRefreshToken: true }),
   renewPassport: (client) => productionRefreshPassportSessionSingleFlight(client, 'global', 'passport-original'),
   hostAuth: (reader) => { authRefreshOverride = reader; },
-  receiveHostAuthState,
+  getCurrentUserId, getDeviceId, getRetiredDeviceIds, receiveHostAuthState,
   seedStalePerAccountState: () => {
     currentUser = { id: 'stale-a' };
     accessToken = 'stale-token-a';
@@ -181,7 +208,7 @@ return {
     confirmedAccountDeletionCredential,
     accountDeletionRestoredNoticePending,
     loginFlowState,
-    delegatedAuthState,
+    delegatedAuthState: delegatedHostAuth.state,
   }),
   invalidateSession,
   activateRuntime: () => { accessToken = 'test-expired'; currentUser = { id: 'original' }; },
@@ -195,6 +222,10 @@ return {
   },
   cancelRecovery: () => { loginFlowEpoch++; },
   stop: stopColdStartRecovery,
+  handleResume,
+  setCredentialEncryptionUnavailable: (value) => { credentialEncryptionUnavailable = value; },
+  isNetworkWatchActive: () => stopColdStartNetworkWatch !== null,
+  credentialStoreHealth,
   renewSavedAccount: (input) => refreshSavedResourceSession({ ...input, expectedLoginFlowEpoch: loginFlowEpoch }),
   logoutForTest: () => { stopColdStartRecovery(); authStateEpoch++; saved.session = null;
     vault.resources = {}; vault.activeAccountKey = null; vault.signedOutAt = Date.now(); },
@@ -204,7 +235,7 @@ return {
 
 const ORIGINAL_KEY = accountVaultKey('global', 'original');
 
-function setup(random = 0) {
+function setup(random = 0, useRealSnapshots = false) {
   const saved: { session: any } = {
     session: { version: 1, realm: 'global', refreshToken: 'test-refresh' },
   };
@@ -235,9 +266,28 @@ function setup(random = 0) {
     refreshAccount: vi.fn(async () => ({ accountToken: 'test-passport-access', accountRefreshToken: 'test-passport-rotated' })),
     exchangeAccountMembership: vi.fn(async () => ok.data),
   };
+  let networkChangeListener: (() => void) | null = null;
+  const stopNetworkWatch = vi.fn(() => {
+    networkChangeListener = null;
+  });
+  const watchNetworkChanges = vi.fn((onChange: () => void) => {
+    networkChangeListener = onChange;
+    return stopNetworkWatch;
+  });
+  const reconcileDesktopActiveAuthSession = vi.fn(async () => saved.session);
+  const hasPotentiallyPersistedAuthCredentials = vi.fn(() => !!saved.session);
+  const onStartupFallback = vi.fn(async () => {});
   const deps = {
-    // Exercise the Linux cold-start path on every test host, with no enrollment on disk.
+    useRealSnapshots,
     process: { platform: 'linux', env: {} },
+    watchNetworkChanges,
+    reconcileDesktopActiveAuthSession,
+    hasPotentiallyPersistedAuthCredentials,
+    isUndecryptableCredentialError,
+    writePersistedAuthSession: (refreshToken: string, realm: string) => {
+      saved.session = { version: 1, realm, refreshToken };
+      return true;
+    },
     deviceId: 'test-device',
     desktopAuthFetch: vi.fn(),
     readCloudGuest: vi.fn<() => Promise<object | null>>(async () => null),
@@ -258,14 +308,32 @@ function setup(random = 0) {
     getAccessToken: () => null,
     saved,
     vault,
-    // An ordinary Desktop has no managed-instance config, so the
-    // managed-instance branches of initialize/refresh must never run here.
     getInstanceConfig: () => null,
     instanceAuthReady: () => { throw new Error('managed instance path'); },
     authenticateManagedInstance: () => { throw new Error('managed instance path'); },
-    // Sign-in entries guard managed-instance accounts; an ordinary Desktop always passes.
     assertInstanceAuthMutationAllowed: () => {},
-    onStartupFallback: vi.fn(),
+    onStartupFallback,
+    assertLifecycleWriteCurrent: vi.fn(),
+    isGhostSkillProjectionBoundaryStableForOwner: vi.fn<(ownerId: string | null) => boolean>(() => false),
+    withGhostSkillProjectionOwnerCommit: async (hooks: {
+      assertTransitionCurrent(): void;
+      prepareTransition(input: { ownerChanged: boolean }): Promise<void>;
+      prepareCommit(): Promise<void>;
+      commit(): void;
+    }) => {
+      await onStartupFallback();
+      hooks.assertTransitionCurrent();
+      await hooks.prepareTransition({ ownerChanged: false });
+      await hooks.prepareCommit();
+      hooks.commit();
+    },
+    notifyRendererAuthBoundaryPending: vi.fn(),
+    enterOwnerChangeShellPending: vi.fn(),
+    leaveOwnerChangeShellPending: vi.fn(),
+    beginAppSessionBoundary: () => () => {},
+    projectionRepairTeardown: vi.fn(async () => {}),
+    requestStableOwnerPostCommit: vi.fn(),
+    LOCAL_DATA_OWNER_ID: 'test-local',
     transactAuthAccountVault: transaction,
     accountVaultKey,
     passportVaultKey,
@@ -305,9 +373,12 @@ function setup(random = 0) {
     removeSafe: vi.fn(),
     resetLoginFlowState: vi.fn(),
     canaryFlagStore: { clear: vi.fn() },
+    invalidateCanaryFlagCache: vi.fn(),
+    invalidateAccountDeletionReceiptPresenceCache: vi.fn(),
     clearPerAccountIntegrationsInBackground: vi.fn(),
     commitActiveAppSession: vi.fn(),
-    isOwnerChangeShellPending: () => false,
+    isOwnerChangeShellPending: vi.fn(() => false),
+    isLoginFlowCommitSealed: () => false,
     ownerChangeShellGate: { isPending: () => false },
     sealedLoginFlowCommitDepths: new Set(),
     runRefreshWithReplacementRetry,
@@ -327,12 +398,12 @@ function setup(random = 0) {
     clearActiveDesktopOrgSplash: vi.fn(),
     isPassiveSharedUserDataInstance: vi.fn(() => false),
     canRestoreAuthSessionForMembership: () => true,
-    getActiveAppSession: () => ({ mode: 'signed-out', dataOwnerId: null }),
-    withCloudOwnerCommit: async (options: any) => {
+    getActiveAppSession: vi.fn(() => ({ mode: 'signed-out', dataOwnerId: null })),
+    withCloudOwnerCommit: vi.fn(async (options: any) => {
       await options.prepareTransition();
       await options.prepareCommit?.();
       options.commit();
-    },
+    }),
     accountSwitchTeardown: vi.fn(async () => {}),
     claimLegacyNamespaceForVerifiedUser: vi.fn(async () => {}),
     mapMembershipToAuthUser: (value: unknown) => value,
@@ -356,7 +427,23 @@ function setup(random = 0) {
     notifyAuthListeners: vi.fn(),
   };
   const main = new Function(...Object.keys(deps), compiled)(...Object.values(deps));
-  return { ...main, saved, vault, request, ok, transaction, clear, loadProviders, deps, authClient };
+  deps.withAccountFreeOwnerCommit.mockImplementation(main.productionAccountFreeOwnerCommit);
+  return {
+    ...main,
+    saved,
+    vault,
+    request,
+    ok,
+    transaction,
+    clear,
+    loadProviders,
+    deps,
+    authClient,
+    triggerNetworkChange: () => {
+      networkChangeListener?.();
+    },
+    stopNetworkWatch,
+  };
 }
 
 describe('saved login recovery after startup network failure', () => {
@@ -368,7 +455,6 @@ describe('saved login recovery after startup network failure', () => {
     vi.useRealTimers();
   });
 
-  // Standard tier: a pending enrollment used to hold the launch screen until the guest retry deadline.
   it('unlocks the startup screen while one guest enrollment continues and discards a superseded grant', async () => {
     const h = setup();
     h.saved.session = null;
@@ -384,7 +470,6 @@ describe('saved login recovery after startup network failure', () => {
       { persistent: true, stopped: expect.any(Function), onRetrying: expect.any(Function) },
     );
     expect(onColdStartPending).toHaveBeenCalledTimes(1);
-    // The guest keeps retrying past the first-boot window only while nothing has replaced this sign-in.
     const { stopped } = h.deps.cloudGuestAuthorization.mock.calls[0][5] as { stopped: () => boolean };
     expect(stopped()).toBe(false);
     h.cancelRecovery();
@@ -393,9 +478,6 @@ describe('saved login recovery after startup network failure', () => {
     await expect(onColdStartPending.mock.calls[0][0]).resolves.toMatchObject({ isAuthenticated: false });
   });
 
-  // Unit tier. Rule: a cloud desktop that signed in before and lost every sign-in asks, while signed out, whether
-  // its owner reopened enrollment, and sends nothing while signed in. Gap: only first-boot enrollment was covered.
-  // Minimal input: a guest with its signed-in marker and no saved session; the watcher's network loop is replaced.
   it('starts one silent reconnect for a cloud desktop that signed in before and signs it in only while signed out', async () => {
     const h = setup();
     h.saved.session = null;
@@ -412,13 +494,11 @@ describe('saved login recovery after startup network failure', () => {
     const logout = vi.fn(async () => {});
     Object.assign(h.authClient, { exchangeAuthorizationCode: exchange, logout });
 
-    // A grant that arrives after another sign-in started is dropped without being exchanged.
     const late = options.prepare();
     h.cancelRecovery();
     await late({ code: 'test-code', verifier: 'test-verifier' });
     expect(exchange).not.toHaveBeenCalled();
 
-    // A grant for another member is signed out again and not committed.
     exchange.mockResolvedValueOnce({ status: 'ok', accessToken: 'test-other', membership: { kind: 'org', id: 'other', orgId: 'org' } });
     await expect(options.prepare()({ code: 'test-code', verifier: 'test-verifier' })).rejects.toThrow('owner changed');
     expect(logout).toHaveBeenCalledExactlyOnceWith('test-other');
@@ -429,13 +509,10 @@ describe('saved login recovery after startup network failure', () => {
     expect(h.deps.completeLogin).toHaveBeenCalledOnce();
     expect(h.deps.markCloudGuestSaved).toHaveBeenCalledExactlyOnceWith(guest, expect.any(Object));
 
-    // Signed in, or with a saved session still to restore, it does not ask at all.
     h.activateRuntime();
     expect(options.prepare()).toBeNull();
   });
 
-  // Unit tier: an actual rejected saved session must finish startup signed out and allow the signed-in guest marker
-  // to ask for reconnection. The earlier watcher test started with no saved session, so it missed the stale retry state.
   it('allows cloud guest reconnect after a saved cold-start session is revoked', async () => {
     const h = setup();
     h.deps.readCloudGuest.mockResolvedValue({ requestId: 'pilot-order', membershipId: 'original' });
@@ -450,6 +527,252 @@ describe('saved login recovery after startup network failure', () => {
     await vi.waitFor(() => expect(h.deps.watchCloudGuestReconnect).toHaveBeenCalledOnce());
     const options = h.deps.watchCloudGuestReconnect.mock.calls[0][5];
     expect(options.prepare()).toEqual(expect.any(Function));
+    await expect(h.getLoginState()).resolves.toEqual({ success: true, state: { step: 'identifier' } });
+  });
+
+  it.each(['before-timeout', 'while-queued'] as const)('keeps a restored login published %s when the startup deadline fires', async timing => {
+    const h = setup();
+    const refresh = Promise.withResolvers<typeof h.ok>();
+    const lock = Promise.withResolvers<void>();
+    const migration = Promise.withResolvers<void>();
+    h.request.mockReturnValueOnce(refresh.promise);
+    h.deps.onStartupFallback.mockReturnValueOnce(lock.promise);
+    h.deps.migrateLocalProviderBindingsAfterCloudCommit.mockReturnValueOnce(migration.promise);
+    const startup = h.start();
+    if (timing === 'before-timeout') refresh.resolve(h.ok);
+    await vi.advanceTimersByTimeAsync(20_000);
+    if (timing === 'before-timeout') {
+      expect(h.deps.onStartupFallback).not.toHaveBeenCalled();
+    } else {
+      expect(h.deps.onStartupFallback).toHaveBeenCalledOnce();
+      refresh.resolve(h.ok);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(h.deps.commitCloudAppSession).toHaveBeenCalledOnce();
+    expect(h.state().isAuthenticated).toBe(true);
+    lock.resolve();
+    await expect(startup).resolves.toMatchObject({ isAuthenticated: true, user: { id: 'original' } });
+    migration.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.deps.projectionRepairTeardown).not.toHaveBeenCalled();
+    expect(h.deps.clearPerAccountIntegrationsInBackground).not.toHaveBeenCalled();
+    expect(h.deps.commitVolatileAppSession).not.toHaveBeenCalled();
+    expect(h.deps.commitActiveAppSession).not.toHaveBeenCalled();
+    expect(h.state().isAuthenticated).toBe(true);
+    expect(h.saved.session.refreshToken).toBe('test-rotated');
+  });
+
+  it('leaves an explicit logout alone when an earlier timeout acquires the owner lock', async () => {
+    const h = setup();
+    const lock = Promise.withResolvers<void>();
+    h.deps.onStartupFallback.mockReturnValueOnce(lock.promise);
+    const startup = h.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.deps.onStartupFallback).toHaveBeenCalledOnce();
+    h.logoutForTest();
+    lock.resolve();
+    await expect(startup).resolves.toMatchObject({ isAuthenticated: false, recoveringSession: false });
+    expect(h.deps.projectionRepairTeardown).not.toHaveBeenCalled();
+    expect(h.deps.commitVolatileAppSession).not.toHaveBeenCalled();
+    expect(h.deps.commitActiveAppSession).not.toHaveBeenCalled();
+    expect(h.saved.session).toBeNull();
+  });
+
+  it('keeps lock recovery visible until the credential store fallback can commit', async () => {
+    const h = setup();
+    h.setCredentialEncryptionUnavailable(true);
+    h.deps.reconcileDesktopActiveAuthSession.mockRejectedValue(
+      new AuthApiError('CREDENTIAL_STORE_UNAVAILABLE', 503, 'unavailable'),
+    );
+    const busy = Object.assign(new Error('boundary busy'), { localSessionBlock: 'other-instance' });
+    h.deps.onStartupFallback.mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+    const blocked = { localSessionBlock: 'other-instance', recoveringSession: true };
+    await expect(h.start()).resolves.toMatchObject(blocked);
+    await expect(h.reset()).resolves.toMatchObject({ success: false, code: 'AUTH_SERVICE_UNAVAILABLE' });
+    expect(h.state()).toMatchObject(blocked);
+    await expect(h.reset()).resolves.toMatchObject({ success: false, code: 'CREDENTIAL_STORE_UNAVAILABLE' });
+    expect(h.state().localSessionBlock).toBeUndefined();
+    expect(h.loadProviders).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { mode: 'local', online: true },
+    { mode: 'local', online: false },
+    { mode: 'first-use', online: false },
+    { mode: 'revoked', online: false },
+  ] as const)('notifies renderer when a blocked $mode boundary becomes stable on reset (online=$online)', async ({ mode, online }) => {
+    const h = setup(0, true);
+    if (mode === 'local') {
+      h.saved.session = null;
+      h.deps.getActiveAppSession.mockReturnValue({ mode: 'local', dataOwnerId: 'test-local' });
+    } else if (mode === 'first-use') {
+      h.saved.session = null;
+    } else {
+      h.request.mockResolvedValue({
+        ok: false, status: 401, data: { error: { code: 'INVALID_REFRESH_TOKEN' } },
+      });
+      h.clear.mockImplementation(async () => { h.saved.session = null; });
+    }
+    const block = mode === 'first-use' ? 'unavailable' : 'other-instance';
+    const busy = Object.assign(new Error('boundary busy'), { localSessionBlock: block });
+    h.deps.onStartupFallback.mockRejectedValueOnce(busy);
+    const startup = h.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(startup).resolves.toMatchObject({
+      mode: 'signed-out', canEnterApp: false, localSessionBlock: block, recoveringSession: true,
+    });
+    const pushed: unknown[] = [];
+    h.deps.notifyRenderer.mockClear();
+    h.deps.notifyRenderer.mockImplementation(() => { pushed.push(h.state()); });
+    h.deps.isGhostSkillProjectionBoundaryStableForOwner.mockReturnValue(true);
+    if (!online) h.loadProviders.mockRejectedValueOnce(new Error('offline'));
+    const resetResult = await h.reset();
+    expect(resetResult.success).toBe(online);
+    const expected = mode === 'local'
+      ? { mode: 'local', dataOwnerId: 'test-local', canEnterApp: true, recoveringSession: false }
+      : { mode: 'signed-out', canEnterApp: false, recoveringSession: false };
+    expect(pushed.length).toBeGreaterThan(0);
+    expect(pushed.at(-1)).toMatchObject(expected);
+    expect((pushed.at(-1) as { localSessionBlock?: string }).localSessionBlock).toBeUndefined();
+    expect(h.state()).toMatchObject(expected);
+    expect(h.state().localSessionBlock).toBeUndefined();
+  });
+
+  it.each(['back', 'discover'])('keeps a locked local session out of the app after %s', async (action) => {
+    const h = setup(0, true);
+    h.deps.getActiveAppSession.mockReturnValue({ mode: 'local', dataOwnerId: 'test-local' });
+    const busy = Object.assign(new Error('boundary busy'), { localSessionBlock: 'other-instance' });
+    h.deps.onStartupFallback.mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+    const snapshots: unknown[] = [];
+    h.deps.notifyRenderer.mockImplementation(() => { snapshots.push(h.state()); });
+    const signedOut = { mode: 'signed-out', canEnterApp: false };
+    await expect(h.start()).resolves.toMatchObject({ ...signedOut, recoveringSession: true });
+    snapshots.length = 0;
+    if (action === 'back') {
+      await expect(h.dispatchLoginAction({ type: 'back' })).resolves.toMatchObject({ success: true });
+    } else {
+      await h.manualLogin();
+    }
+    expect(snapshots.length).toBeGreaterThan(0);
+    for (const state of snapshots) expect(state).toMatchObject({ ...signedOut, recoveringSession: false });
+    expect(h.state()).toMatchObject(signedOut);
+    expect(h.state().localSessionBlock).toBeUndefined();
+    const retry = h.reset();
+    expect(h.state()).toMatchObject(signedOut);
+    await expect(retry).resolves.toMatchObject({ success: false });
+    expect(h.state()).toMatchObject({ ...signedOut, recoveringSession: true });
+    expect(h.deps.commitActiveAppSession).not.toHaveBeenCalled();
+    await expect(h.reset()).resolves.toMatchObject({ success: true });
+    expect(h.deps.commitActiveAppSession).toHaveBeenCalledWith('local');
+    expect(h.state()).toMatchObject({ mode: 'local', canEnterApp: true });
+  });
+
+  it.each(['local', 'first-use', 'revoked', 'guest', 'foreign'])('rechecks the blocked %s boundary on reset', async (mode) => {
+    const h = setup();
+    if (mode === 'foreign') {
+      h.request.mockResolvedValue({ ok: false, status: 401, data: { error: { code: 'DEVICE_MISMATCH' } } });
+    } else if (mode === 'revoked') {
+      h.request.mockResolvedValue({
+        ok: false, status: 401, data: { error: { code: 'INVALID_REFRESH_TOKEN' } },
+      });
+      h.clear.mockImplementation(async () => { h.saved.session = null; });
+    } else {
+      h.saved.session = null;
+    }
+    if (mode === 'local') {
+      h.deps.getActiveAppSession.mockReturnValue({ mode: 'local', dataOwnerId: 'test-local' });
+    }
+    if (mode === 'guest') h.deps.readCloudGuest.mockResolvedValue({ requestId: 'pilot-order' });
+    const block = mode === 'first-use' ? 'unavailable' : 'other-instance';
+    const busy = Object.assign(new Error('boundary busy'), { localSessionBlock: block });
+    h.deps.onStartupFallback.mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+    const blocked = { localSessionBlock: block, recoveringSession: true };
+    const startup = h.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(startup).resolves.toMatchObject(blocked);
+    if (mode === 'guest') expect(h.deps.watchCloudGuestReconnect.mock.calls[0][5].prepare()).toBeNull();
+    expect(h.state()).toMatchObject(blocked);
+    expect(h.deps.cloudGuestAuthorization).not.toHaveBeenCalled();
+    h.deps.readCloudGuest.mockResolvedValue(null);
+    await expect(h.reset()).resolves.toMatchObject({ success: false });
+    expect(h.state()).toMatchObject(blocked);
+    expect(h.deps.onStartupFallback).toHaveBeenCalledTimes(2);
+    expect(h.loadProviders).not.toHaveBeenCalled();
+    await expect(h.reset()).resolves.toMatchObject({ success: true, state: { step: 'identifier' } });
+    expect(h.deps.onStartupFallback).toHaveBeenCalledTimes(3);
+    expect(h.state().localSessionBlock).toBeUndefined();
+    expect(h.state().recoveringSession).toBe(false);
+  });
+
+  it.each([false, true])('drops only the resolved lock warning during offline retries (stable=%s)', async (stable) => {
+    const h = setup(0, true);
+    const busy = Object.assign(new Error('boundary busy'), { localSessionBlock: 'other-instance' });
+    h.deps.onStartupFallback.mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+    const startup = h.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await expect(startup).resolves.toMatchObject({ localSessionBlock: 'other-instance' });
+    const retryOffline = async () => {
+      const retry = h.reset();
+      await vi.advanceTimersByTimeAsync(20_000);
+      await expect(retry).resolves.toMatchObject({ success: false, code: 'AUTH_SERVICE_UNAVAILABLE' });
+    };
+    await retryOffline();
+    expect(h.state().localSessionBlock).toBe('other-instance');
+    h.deps.isGhostSkillProjectionBoundaryStableForOwner.mockReturnValue(stable);
+    const pushed: ReturnType<typeof h.state>[] = [];
+    h.deps.notifyRenderer.mockImplementation(() => { pushed.push(h.state()); });
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      pushed.length = 0;
+      await retryOffline();
+      expect(h.deps.onStartupFallback).toHaveBeenCalledTimes(stable ? 2 : 2 + attempt);
+      expect(h.state().localSessionBlock).toBeUndefined();
+      expect(pushed.length).toBeGreaterThan(0);
+      for (const state of [h.state(), ...pushed]) {
+        expect(state).toMatchObject({ recoveringSession: true, canEnterApp: false, isAuthenticated: false });
+        expect(state.localSessionBlock).toBeUndefined();
+      }
+    }
+    await h.manualLogin();
+    expect(h.state()).toMatchObject({ recoveringSession: false, canEnterApp: false });
+    expect(h.state().localSessionBlock).toBeUndefined();
+    expect(h.saved.session.refreshToken).toBe('test-refresh');
+  });
+
+  it.each([false, true])('keeps a blocked saved login retryable (timeout=%s)', async (timeout) => {
+    const h = setup();
+    const busy = Object.assign(new Error('Ghost skill projection boundary lock is busy or unavailable'), {
+      localSessionBlock: 'other-instance',
+    });
+    const refresh = Promise.withResolvers<typeof h.ok>();
+    h.request.mockReturnValueOnce(refresh.promise).mockResolvedValue(h.ok);
+    h.deps.withCloudOwnerCommit.mockRejectedValueOnce(busy);
+    if (timeout) h.deps.onStartupFallback.mockRejectedValueOnce(busy);
+    const startup = h.start();
+    if (timeout) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      await expect(startup).resolves.toMatchObject({ localSessionBlock: 'other-instance' });
+    }
+    refresh.resolve(h.ok);
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(startup).resolves.toMatchObject({ recoveringSession: true });
+    expect(h.state()).toMatchObject({ localSessionBlock: 'other-instance', recoveringSession: true });
+    expect(h.deps.onStartupFallback).toHaveBeenCalledTimes(timeout ? 1 : 0);
+    expect(h.saved.session.refreshToken).toBe('test-rotated');
+    await expect(h.reset()).resolves.toMatchObject({ success: true, state: { step: 'completed' } });
+    expect(h.state()).toMatchObject({ user: { id: 'original' }, recoveringSession: false });
+    expect(h.state().localSessionBlock).toBeUndefined();
+    expect(h.deps.notifyAuthListeners).toHaveBeenCalled();
+  });
+
+  it('retains the volatile fallback when the timeout itself fails to commit signed-out mode', async () => {
+    const h = setup();
+    const failure = new Error('synthetic session write failure');
+    h.deps.commitActiveAppSession.mockImplementationOnce(() => { throw failure; });
+    const startup = expect(h.start()).rejects.toBe(failure);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await startup;
+    expect(h.deps.commitVolatileAppSession).toHaveBeenCalledWith('signed-out');
+    expect(h.saved.session.refreshToken).toBe('test-refresh');
   });
 
   it('keeps slowly retrying beyond three failures and restores the original account after the startup fallback', async () => {
@@ -469,7 +792,6 @@ describe('saved login recovery after startup network failure', () => {
     expect(h.deps.notifyAuthListeners).toHaveBeenCalled();
   });
 
-  // Standard tier: a saved enterprise session in another realm must confirm against that realm after recovery.
   it('confirms registration only after restoring the stored enterprise realm', async () => {
     const h = setup();
     h.saved.session.realm = 'cn';
@@ -510,17 +832,33 @@ describe('saved login recovery after startup network failure', () => {
     expect(h.saved.session.refreshToken).toBe('test-refresh');
   });
 
+  it('shows ordinary sign-in on first use and immediately after logout during recovery', async () => {
+    const ordinary = { success: true, state: { step: 'identifier' } };
+    const firstUse = setup();
+    firstUse.saved.session = null;
+    await expect(firstUse.getLoginState()).resolves.toEqual(ordinary);
+
+    const h = setup();
+    const pending = h.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await pending;
+    h.logoutForTest();
+    await expect(h.getLoginState()).resolves.toEqual(ordinary);
+  });
+
   it('retry wakes a network backoff and reuses the saved session immediately', async () => {
     const h = setup();
     void h.start();
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(h.request).toHaveBeenCalledTimes(1);
+    expect(h.request).toHaveBeenCalledTimes(4);
+    await expect(h.getLoginState()).resolves.toMatchObject({ state: { step: 'identifier', canRetrySavedLogin: true } });
+    h.loadProviders.mockClear();
     h.request.mockResolvedValue(h.ok);
     await expect(h.reset()).resolves.toMatchObject({ success: true, state: { step: 'completed' } });
-    expect(h.request).toHaveBeenCalledTimes(2);
+    expect(h.request).toHaveBeenCalledTimes(5);
     expect(h.loadProviders).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(120_000);
-    expect(h.request).toHaveBeenCalledTimes(2);
+    expect(h.request).toHaveBeenCalledTimes(5);
   });
 
   it('preserves only the old saved account rotation after an owner change', async () => {
@@ -543,9 +881,6 @@ describe('saved login recovery after startup network failure', () => {
     expect(h.deps.notifyAuthListeners).not.toHaveBeenCalled();
   });
 
-  // PR #7737: stopping publication must not lose a rotating request's result or
-  // its server deadline. Existing tests only stopped a timer or changed owner.
-  // Minimal sequences below execute initialize/reset with an in-flight reply (unit).
   it.each(['network', 'vault'])(
     'keeps the rotation when manual login stops publication during %s',
     async (phase) => {
@@ -622,6 +957,7 @@ describe('saved login recovery after startup network failure', () => {
     void h.start();
     await vi.advanceTimersByTimeAsync(0);
     await h.manualLogin();
+    h.loadProviders.mockClear();
     const reset = h.reset();
     resolve({ ok: false, status: 0, data: null });
     h.request.mockResolvedValue(h.ok);
@@ -664,9 +1000,6 @@ describe('saved login recovery after startup network failure', () => {
     },
   );
 
-  // PR #7737 replacement-token regression (unit): existing deadline tests keep
-  // the same token. initialize must retain both Retry-After and failure history
-  // when A fails, another instance writes B, and the replacement request is limited.
   it.each([
     { status: 429, resume: false },
     { status: 503, resume: true },
@@ -701,8 +1034,6 @@ describe('saved login recovery after startup network failure', () => {
       await reset;
       expect(h.loadProviders).not.toHaveBeenCalled();
     }
-    // The second failure adds 60s of jitter after the 240s server deadline.
-    // Resetting the failure count would retry 30s early; retaining A's key retries now.
     await vi.advanceTimersByTimeAsync(299_999 - (resume ? 20_000 : 0));
     expect(h.request).toHaveBeenCalledTimes(3);
     expect(h.saved.session.refreshToken).toBe('test-replacement');
@@ -743,8 +1074,6 @@ describe('saved login recovery after startup network failure', () => {
     'keeps server cooldown and jitter across retry clicks ($status, $serverWait)',
     async ({ status, serverWait }) => {
       const h = setup(0.5);
-      // Exercise HTTP header parsing too: the old path dropped Retry-After on
-      // 503, so injecting retryAt directly would miss the premature retry bug.
       h.deps.net.fetch.mockResolvedValue(
         new Response('{}', {
           status,
@@ -777,8 +1106,346 @@ describe('saved login recovery after startup network failure', () => {
     expect(h.request).not.toHaveBeenCalled();
     h.deps.loadClientEndpointsForRealm.mockResolvedValue();
     h.request.mockResolvedValue(h.ok);
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(75_000);
     expect(h.state()).toMatchObject({ isAuthenticated: true });
+  });
+
+  it('recovers automatically within the startup gate after brief boot offline via short ramp', async () => {
+    const h = setup();
+    h.request
+      .mockResolvedValueOnce({ ok: false, status: 0, data: null })
+      .mockResolvedValueOnce({ ok: false, status: 0, data: null })
+      .mockResolvedValueOnce(h.ok);
+    const startup = h.start();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(startup).resolves.toMatchObject({
+      isAuthenticated: true,
+      recoveringSession: false,
+      user: { id: 'original' },
+    });
+    expect(h.deps.onStartupFallback).not.toHaveBeenCalled();
+    expect(h.request).toHaveBeenCalledTimes(3);
+    expect(h.isNetworkWatchActive()).toBe(false);
+  });
+
+  it.each(['network-change', 'system-resume', 'providers-reachable'] as const)(
+    'keeps recoveringSession on timeout and wakes pure-network wait on %s',
+    async (trigger) => {
+      const h = setup(0.5);
+      const startup = h.start();
+      await vi.advanceTimersByTimeAsync(20_000);
+      await expect(startup).resolves.toMatchObject({
+        isAuthenticated: false,
+        recoveringSession: true,
+      });
+      expect(h.isNetworkWatchActive()).toBe(true);
+      const attemptsBeforeTrigger = h.request.mock.calls.length;
+      expect(attemptsBeforeTrigger).toBe(4);
+      h.request.mockResolvedValue(h.ok);
+
+      if (trigger === 'network-change') {
+        h.triggerNetworkChange();
+      } else if (trigger === 'system-resume') {
+        h.handleResume();
+      } else {
+        await h.getLoginState();
+      }
+
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(h.request).toHaveBeenCalledTimes(attemptsBeforeTrigger);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.state()).toMatchObject({
+        isAuthenticated: true,
+        recoveringSession: false,
+        user: { id: 'original' },
+      });
+      expect(h.isNetworkWatchActive()).toBe(false);
+    },
+  );
+
+  it.each([
+    { status: 429, retryAfterMs: 120_000 },
+    { status: 503, retryAfterMs: undefined },
+  ])(
+    'never shortens server cooldown ($status) on network change, resume, or provider fetch',
+    async ({ status, retryAfterMs }) => {
+      const h = setup(0.5);
+      h.request.mockResolvedValueOnce({
+        ok: false,
+        status,
+        data: {},
+        ...(retryAfterMs === undefined ? {} : { retryAt: Date.now() + retryAfterMs }),
+      });
+      const startup = h.start();
+      await vi.advanceTimersByTimeAsync(20_000);
+      await expect(startup).resolves.toMatchObject({
+        isAuthenticated: false,
+        recoveringSession: true,
+      });
+      expect(h.request).toHaveBeenCalledTimes(1);
+      h.request.mockResolvedValue(h.ok);
+
+      h.triggerNetworkChange();
+      h.handleResume();
+      await h.getLoginState();
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.request).toHaveBeenCalledTimes(1);
+      expect(h.state()).toMatchObject({ isAuthenticated: false, recoveringSession: true });
+
+      const remaining = (retryAfterMs ?? 60_000) + 30_000 - 30_000;
+      await vi.advanceTimersByTimeAsync(remaining - 1);
+      expect(h.request).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.state()).toMatchObject({ isAuthenticated: true, recoveringSession: false });
+    },
+  );
+
+  it('retries transient credential reconciliation lock failures without dropping login', async () => {
+    const h = setup();
+    h.deps.reconcileDesktopActiveAuthSession
+      .mockRejectedValueOnce(new Error('lock busy'))
+      .mockRejectedValueOnce(new Error('lock busy'))
+      .mockResolvedValue(h.saved.session);
+    h.request.mockResolvedValue(h.ok);
+
+    const startup = h.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await expect(startup).resolves.toMatchObject({
+      isAuthenticated: true,
+      recoveringSession: false,
+      user: { id: 'original' },
+    });
+    expect(h.deps.reconcileDesktopActiveAuthSession).toHaveBeenCalledTimes(3);
+    expect(h.clear).not.toHaveBeenCalled();
+    expect(h.deps.onStartupFallback).not.toHaveBeenCalled();
+  });
+
+  it('reuses a single credential-reconciliation recovery task across concurrent initialize calls', async () => {
+    const h = setup();
+    let rejectFirst!: (error: Error) => void;
+    let rejectSecond!: (error: Error) => void;
+    h.deps.reconcileDesktopActiveAuthSession
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectFirst = reject; }))
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectSecond = reject; }))
+      .mockResolvedValue(h.saved.session);
+    h.request.mockResolvedValue(h.ok);
+
+    const first = h.start();
+    const second = h.start();
+    rejectFirst(new Error('lock busy'));
+    rejectSecond(new Error('lock busy'));
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(first).resolves.toMatchObject({
+      isAuthenticated: true,
+      recoveringSession: false,
+      user: { id: 'original' },
+    });
+    await expect(second).resolves.toMatchObject({
+      isAuthenticated: true,
+      recoveringSession: false,
+      user: { id: 'original' },
+    });
+    expect(h.deps.watchNetworkChanges).toHaveBeenCalledTimes(1);
+    expect(h.request).toHaveBeenCalledTimes(1);
+    expect(h.isNetworkWatchActive()).toBe(false);
+  });
+
+  it('keeps recoveringSession across timeout when credential reconciliation stays temporarily locked, then recovers', async () => {
+    const h = setup();
+    h.deps.reconcileDesktopActiveAuthSession.mockRejectedValue(new Error('lock busy'));
+
+    const startup = h.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await expect(startup).resolves.toMatchObject({
+      isAuthenticated: false,
+      recoveringSession: true,
+    });
+    expect(h.clear).not.toHaveBeenCalled();
+
+    h.deps.reconcileDesktopActiveAuthSession.mockResolvedValue(h.saved.session);
+    h.request.mockResolvedValue(h.ok);
+    h.triggerNetworkChange();
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(h.state()).toMatchObject({
+      isAuthenticated: true,
+      recoveringSession: false,
+      user: { id: 'original' },
+    });
+  });
+
+  it('notifies renderer and leaves recoveringSession if backend becomes unavailable or token is revoked after timeout', async () => {
+    const unavailableHarness = setup();
+    unavailableHarness.deps.reconcileDesktopActiveAuthSession.mockRejectedValue(new Error('lock busy'));
+    const unavailableStart = unavailableHarness.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await expect(unavailableStart).resolves.toMatchObject({ recoveringSession: true });
+    unavailableHarness.deps.notifyRenderer.mockClear();
+
+    unavailableHarness.setCredentialEncryptionUnavailable(true);
+    unavailableHarness.deps.reconcileDesktopActiveAuthSession.mockRejectedValue(
+      new AuthApiError('CREDENTIAL_STORE_UNAVAILABLE', 503, 'unavailable'),
+    );
+    unavailableHarness.triggerNetworkChange();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(unavailableHarness.state()).toMatchObject({
+      isAuthenticated: false,
+      recoveringSession: false,
+    });
+    expect(unavailableHarness.credentialStoreHealth.unavailable).toBe(true);
+    expect(unavailableHarness.deps.notifyRenderer).toHaveBeenCalled();
+
+    const expiredHarness = setup();
+    const expiredStart = expiredHarness.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await expect(expiredStart).resolves.toMatchObject({ recoveringSession: true });
+    expiredHarness.deps.notifyRenderer.mockClear();
+
+    expiredHarness.request.mockResolvedValue({
+      ok: false,
+      status: 401,
+      data: { error: { code: 'REFRESH_TOKEN_EXPIRED' } },
+    });
+    expiredHarness.triggerNetworkChange();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(expiredHarness.state()).toMatchObject({
+      isAuthenticated: false,
+      recoveringSession: false,
+    });
+    expect(expiredHarness.deps.notifyRenderer).toHaveBeenCalled();
+
+    const undecryptableHarness = setup();
+    undecryptableHarness.deps.reconcileDesktopActiveAuthSession.mockRejectedValue(
+      new Error('lock busy'),
+    );
+    const undecryptableStart = undecryptableHarness.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await expect(undecryptableStart).resolves.toMatchObject({ recoveringSession: true });
+    undecryptableHarness.deps.notifyRenderer.mockClear();
+
+    undecryptableHarness.deps.reconcileDesktopActiveAuthSession.mockRejectedValue(
+      new UndecryptableCredentialError(),
+    );
+    undecryptableHarness.triggerNetworkChange();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(undecryptableHarness.state()).toMatchObject({
+      isAuthenticated: false,
+      recoveringSession: false,
+    });
+    expect(undecryptableHarness.credentialStoreHealth.unavailable).toBe(false);
+    expect(undecryptableHarness.deps.notifyRenderer).toHaveBeenCalled();
+  });
+
+  it('exits cold-start recovery immediately on permanently undecryptable credentials without clearing files or blocking login', async () => {
+    const h = setup();
+    h.deps.reconcileDesktopActiveAuthSession.mockRejectedValue(new UndecryptableCredentialError());
+
+    await expect(h.start()).resolves.toMatchObject({
+      isAuthenticated: false,
+      recoveringSession: false,
+    });
+    expect(h.credentialStoreHealth.unavailable).toBe(false);
+    expect(h.isNetworkWatchActive()).toBe(false);
+    expect(h.clear).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.deps.reconcileDesktopActiveAuthSession).toHaveBeenCalledTimes(1);
+    expect(h.request).not.toHaveBeenCalled();
+  });
+
+  it.each(['cancel-recovery', 'stop-recovery', 'local-mode'] as const)(
+    'ignores a late UndecryptableCredentialError when initial reconcile is superseded by %s',
+    async (action) => {
+      const h = setup();
+      let rejectReconcile!: (error: Error) => void;
+      h.deps.reconcileDesktopActiveAuthSession.mockImplementationOnce(
+        () => new Promise((_, reject) => { rejectReconcile = reject; }),
+      );
+
+      const startup = h.start();
+      await vi.advanceTimersByTimeAsync(0);
+      if (action === 'cancel-recovery') {
+        h.cancelRecovery();
+      } else if (action === 'stop-recovery') {
+        h.stop();
+      } else {
+        await h.enterLocalMode();
+      }
+      h.deps.onStartupFallback.mockClear();
+      h.clear.mockClear();
+
+      rejectReconcile(new UndecryptableCredentialError());
+      await expect(startup).resolves.toMatchObject({
+        isAuthenticated: false,
+        recoveringSession: false,
+      });
+      expect(h.deps.onStartupFallback).not.toHaveBeenCalled();
+      expect(h.clear).not.toHaveBeenCalled();
+    },
+  );
+
+  it('back action stops recovery, clears recoveringSession, preserves credentials, and notifies renderer', async () => {
+    const h = setup();
+    const startup = h.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await expect(startup).resolves.toMatchObject({
+      isAuthenticated: false,
+      recoveringSession: true,
+    });
+    h.deps.notifyRenderer.mockClear();
+
+    await expect(h.dispatchLoginAction({ type: 'back' })).resolves.toMatchObject({
+      success: true,
+      state: { step: 'entry' },
+    });
+    expect(h.state()).toMatchObject({
+      isAuthenticated: false,
+      recoveringSession: false,
+    });
+    expect(h.isNetworkWatchActive()).toBe(false);
+    expect(h.deps.notifyRenderer).toHaveBeenCalledOnce();
+    expect(h.saved.session?.refreshToken).toBe('test-refresh');
+    expect(h.clear).not.toHaveBeenCalled();
+  });
+
+  it('back action supersedes a pending recovery retry without firing a late startup fallback', async () => {
+    const h = setup();
+    let resolveHungRequest!: (value: unknown) => void;
+    h.request.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveHungRequest = resolve;
+        }),
+    );
+    const startup = h.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await expect(startup).resolves.toMatchObject({ recoveringSession: true });
+    h.deps.onStartupFallback.mockClear();
+    h.deps.notifyRenderer.mockClear();
+
+    const retry = h.reset();
+    await vi.advanceTimersByTimeAsync(0);
+
+    await expect(h.dispatchLoginAction({ type: 'back' })).resolves.toMatchObject({
+      success: true,
+      state: { step: 'entry' },
+    });
+    expect(h.state()).toMatchObject({ isAuthenticated: false, recoveringSession: false });
+    expect(h.deps.notifyRenderer).toHaveBeenCalledOnce();
+    h.deps.notifyRenderer.mockClear();
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    await expect(retry).resolves.toMatchObject({
+      success: false,
+      code: 'AUTH_FLOW_SUPERSEDED',
+    });
+    expect(h.deps.onStartupFallback).not.toHaveBeenCalled();
+    expect(h.deps.notifyRenderer).not.toHaveBeenCalled();
+
+    resolveHungRequest({ ok: false, status: 0, data: null });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.state()).toMatchObject({ isAuthenticated: false, recoveringSession: false });
   });
 
   it.each(['REFRESH_TOKEN_EXPIRED', 'DEVICE_MISMATCH'])(
@@ -794,11 +1461,6 @@ describe('saved login recovery after startup network failure', () => {
   );
 });
 
-// Unit regression: runtime refresh + its real timer must recover within 3 seconds
-// after three transport failures and a trusted 401 (2026-11-04 outage). Existing
-// cold-start tests and admission-only backoff tests never ran this timer path.
-// Each quick attempt now needs evidence received after the previous launch;
-// without it the original long deadline must resume (2026-11-04 follow-up).
 describe('runtime token rejection after an offline backoff', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
@@ -818,8 +1480,6 @@ describe('runtime token rejection after an offline backoff', () => {
     expect(h.request).toHaveBeenCalledTimes(4);
     expect(Date.now() + h.backoff.remaining(0)).toBe(longDeadline);
 
-    // No new evidence: the timer returns to the original long deadline, even
-    // though the quick tier's earliest retry time has already passed.
     await vi.advanceTimersByTimeAsync(65_000);
     expect(h.request).toHaveBeenCalledTimes(4);
     expect(Date.now() + h.backoff.runtimeRemaining(0)).toBe(longDeadline);
@@ -831,13 +1491,10 @@ describe('runtime token rejection after an offline backoff', () => {
     let finish!: (result: unknown) => void;
     h.request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     await h.runtimeRefresh({ serverRejectedToken: true });
-    // Tier retained across the 65s outage: the next floor is 3s, not 1.5s.
     await vi.advanceTimersByTimeAsync(3_000);
     expect(h.request).toHaveBeenCalledTimes(5);
     await vi.advanceTimersByTimeAsync(1_500);
     expect(h.request).toHaveBeenCalledTimes(6);
-    // Evidence received after launch (even while in flight) may authorize the
-    // following attempt, but never a concurrent request or a second deadline.
     const concurrent = [h.runtimeRefresh(), h.runtimeRefresh({ serverRejectedToken: true })];
     finish({ ok: false, status: 0, data: null });
     await expect(Promise.all(concurrent)).resolves.toEqual([false, false]);
@@ -855,13 +1512,12 @@ describe('runtime token rejection after an offline backoff', () => {
     h.activateRuntime();
     await h.runtimeRefresh();
     await h.runtimeRefresh({ serverRejectedToken: true });
-    await vi.advanceTimersByTimeAsync(1_500); // One quick transport failure.
+    await vi.advanceTimersByTimeAsync(1_500);
     const retryAt = Date.now() + 600_000;
     h.request.mockResolvedValue({ ok: false, status, retryAt, data: null });
     await h.runtimeRefresh({ serverRejectedToken: true });
     await vi.advanceTimersByTimeAsync(2_250);
     expect(h.request).toHaveBeenCalledTimes(3);
-    // The failed quick request consumes only the next long tier (2–4m).
     const deadline = retryAt + 60_000;
     expect(Date.now() + h.backoff.remaining(0)).toBe(deadline);
     for (let i = 0; i < 5; i++) await h.runtimeRefresh({ serverRejectedToken: true });
@@ -872,8 +1528,6 @@ describe('runtime token rejection after an offline backoff', () => {
   });
 });
 
-// Regression: explicit Host login must establish the process-local data owner,
-// without writing a second account record or rotating credentials from Desktop.
 describe('delegated Host owner state', () => {
   it('incidental client 401 cannot sign out the Host or write its credentials', async () => {
     const h = setup();
@@ -882,7 +1536,7 @@ describe('delegated Host owner state', () => {
     await h.start();
     const original = structuredClone(h.saved);
     await Promise.all([h.invalidateSession('resource-unauthorized-after-refresh'), h.invalidateSession('account-unavailable')]);
-    expect(reader).toHaveBeenCalledTimes(2); // startup plus one coalesced authority read
+    expect(reader).toHaveBeenCalledTimes(2);
     expect(h.deps.commitVolatileAppSession).toHaveBeenLastCalledWith('cloud', 'host-owner');
     expect(h.saved).toEqual(original);
     expect(h.clear).not.toHaveBeenCalled();
@@ -895,11 +1549,24 @@ describe('delegated Host owner state', () => {
     expect(h.deps.commitVolatileAppSession).toHaveBeenLastCalledWith('signed-out');
     expect(h.saved).toEqual(original);
   });
+  it('reports the connected Host device without importing the desktop identity into its history', async () => {
+    const h = setup();
+    expect(h.getDeviceId()).toBe('test-device');
+    h.hostAuth(async () => ({ isAuthenticated: true, user: { id: 'host-owner' }, deviceId: 'service-device' }));
+    await h.start();
+    expect(h.getDeviceId()).toBe('service-device');
+    expect(h.getRetiredDeviceIds()).toEqual([]);
+    h.receiveHostAuthState({ isAuthenticated: false, user: null, deviceId: null });
+    expect(h.getDeviceId()).toBe('test-device');
+  });
+
   it('commits the remote owner at startup and clears it on a logout event', async () => {
     const h = setup();
     const state = { isAuthenticated: true, user: { id: 'host-owner' } };
-    h.hostAuth(async () => state);
+    const refreshHost = vi.fn(async () => state);
+    h.hostAuth(refreshHost);
     await expect(h.start()).resolves.toEqual(state);
+    expect(refreshHost).toHaveBeenCalledOnce();
     expect(h.deps.commitVolatileAppSession).toHaveBeenLastCalledWith('cloud', 'host-owner');
     h.receiveHostAuthState({ isAuthenticated: false, user: null });
     expect(h.deps.commitVolatileAppSession).toHaveBeenLastCalledWith('signed-out');
@@ -915,9 +1582,6 @@ describe('delegated Host owner state', () => {
     expect(h.deps.commitVolatileAppSession).toHaveBeenCalledWith('cloud', 'host-owner');
   });
 
-  // §3.5 / S6: once Host owns sign-in, the temporary hostNotStartedInClientMode gate is removed,
-  // while S6 refuses local dispatchLoginAction and enterLocalMode with CLIENT_MODE_AUTH_DELEGATED
-  // whenever authRefreshOverride is installed.
   it('replaces hostNotStartedInClientMode with S6 CLIENT_MODE_AUTH_DELEGATED refusal in client mode', async () => {
     const h = setup();
     h.hostAuth(async () => ({ isAuthenticated: false, user: null }));
@@ -930,7 +1594,6 @@ describe('delegated Host owner state', () => {
     expect(h.deps.withAccountFreeOwnerCommit).not.toHaveBeenCalled();
   });
 
-  // §8.6: direct A -> B (or A -> signed-out) auth_changed push clears per-account main state.
   it('clears per-account main-process state on direct A to B receiveHostAuthState push', () => {
     const h = setup();
     h.hostAuth(async () => ({ isAuthenticated: true, user: { id: 'owner-a' } }));
@@ -964,8 +1627,12 @@ describe('delegated Host owner state', () => {
     const h = setup();
     await expect(h.dispatchLoginAction({ type: 'not-an-action' }))
       .resolves.toMatchObject({ success: false, code: 'INVALID_AUTH_ACTION' });
-    await h.enterLocalMode();
+    const documentCurrent = () => true;
+    await h.enterLocalMode(documentCurrent);
     expect(h.deps.withAccountFreeOwnerCommit).toHaveBeenCalledOnce();
+    expect(h.deps.withAccountFreeOwnerCommit).toHaveBeenCalledWith(expect.objectContaining({
+      nextMode: 'local', validateBeforeCommit: documentCurrent,
+    }));
   });
 
   it('rejects an event without explicit Host mode', () => {
@@ -975,9 +1642,6 @@ describe('delegated Host owner state', () => {
     expect(h.deps.commitVolatileAppSession).not.toHaveBeenCalled();
   });
 
-  // S6 second line of defense: when authRefreshOverride is installed, every local credential
-  // write, vault mutation, login completion, and durable owner commit in authManager.ts refuses
-  // with CLIENT_MODE_AUTH_DELEGATED before touching disk or locks.
   it('S6 second line of defense refuses every local auth write and owner commit in client mode', async () => {
     const guardNames = new Set([
       'assertNotClientModeLocalAuthWrite',
@@ -1114,22 +1778,7 @@ return {
   });
 });
 
-/*
- * C (reviewer, 2026-11-17): a login the Host renewed, then used by this desktop on the same data.
- * The Host renews with its production refreshHostSession (apps/host/src/auth/refresh.mjs) on the
- * records this harness keeps: the v1 session (`saved.session`) and the account vault (`vault`).
- * Reproduced on 2026-11-17 before the fix: the Host wrote only the v1 record, so the vault copy of
- * the account stayed at the token the server had already rotated out. Scenario 1: switching back to
- * that account loads it from the vault copy, which the server rejects, so the saved account is
- * removed and the switch asks for a new sign-in. Scenario 2: the desktop's cold start reads v1 and
- * recovered even then. Production entry for scenario 1: switchSavedAccount (authManager.ts) renews
- * the account with refreshSavedResourceSession, run here as switchSavedAccount calls it;
- * switchSavedAccount itself is not compiled into this harness (its completeLogin runs the owner
- * commit, teardown and renderer), so this is the closest production entry. Unit; a fake auth server,
- * no real account or store.
- */
 describe('a login the Host renewed, then used by the desktop', () => {
-  // A non-literal specifier keeps the Host sources out of the desktop typecheck.
   const hostRefreshModule = '../../../../host/src/auth/refresh.mjs';
   type RefreshHostSession = (deps: Record<string, unknown>) => Promise<unknown>;
   let refreshHostSession: RefreshHostSession;
@@ -1142,7 +1791,6 @@ describe('a login the Host renewed, then used by the desktop', () => {
   const membership = { id: 'original', kind: 'personal', role: 'owner', displayName: 'Fixture', email: null,
     orgId: null, orgName: null, passportId: 'passport-original' };
 
-  /** One account server: only the latest refresh token works; each refresh rotates it. */
   function fakeServer() {
     let current = 'test-refresh';
     let next = 0;
@@ -1168,7 +1816,6 @@ describe('a login the Host renewed, then used by the desktop', () => {
     };
   }
 
-  /** The Host's production renewal over the records the harness keeps. */
   async function hostRenews(h: ReturnType<typeof setup>, server: ReturnType<typeof fakeServer>, times: number) {
     const store = {
       read: (key: string) => {
@@ -1219,8 +1866,6 @@ describe('a login the Host renewed, then used by the desktop', () => {
     expect([h.saved.session.refreshToken, h.vault.resources[ORIGINAL_KEY].refreshToken]).toEqual(['rotated-4', 'rotated-4']);
   });
 
-  // An account signed in only on the Host (`cindy-host login` writes only v1): the vault has no
-  // account. The cold start's commit may claim an uninitialized vault (canClaimUninitializedVault).
   it('an account signed in only on the Host is taken over by the desktop cold start, which claims the empty vault', async () => {
     const server = fakeServer();
     const h = setup();
@@ -1236,18 +1881,6 @@ describe('a login the Host renewed, then used by the desktop', () => {
   });
 });
 
-/*
- * C (reviewer, 2026-11-17): the saved-account vault after a Host renewal. The vault holds every
- * saved account's credentials and the Host writes it with its own read and write (auth/refresh.mjs),
- * so this is the riskiest write of the line. The vault and the logout tombstones are made and read
- * back by the desktop's production functions (writePassportSessionToVault, writeAuthAccountVault,
- * readAuthAccountVault, listSavedAccounts, compiled from authManager.ts); only the encrypted record
- * store under them is an in-memory map, shared with the Host's store as the profile's
- * safe-storage files are. Rule: apart from the renewed account's refreshToken, metadata and
- * lastUsedAt, the vault stays byte for byte, and the tombstones are untouched. Gap: the Host tests
- * use hand-written vaults. Minimal failure: writing back the normalized view drops a field the Host
- * does not know. Unit; no real account or store.
- */
 describe('the saved-account vault after a Host renewal', () => {
   const hostRefreshModule = '../../../../host/src/auth/refresh.mjs';
   const vaultNames = new Set([
@@ -1296,7 +1929,6 @@ return { readAuthAccountVault, writeAuthAccountVault, emptyAuthAccountVault, wri
     const { refreshHostSession } = (await import(/* @vite-ignore */ hostRefreshModule)) as {
       refreshHostSession: (deps: Record<string, unknown>) => Promise<unknown> };
     records.clear();
-    // Three accounts on one passport: A current, B saved, C logged out on this device.
     const vault = desktop.emptyAuthAccountVault();
     vault.loggedOutAccountKeys = [keyOf('member-c')];
     writeResourceSessionToVault(vault, { accessToken: 'a', refreshToken: 'a-token', membership: member('member-a', 'A') },
@@ -1306,7 +1938,6 @@ return { readAuthAccountVault, writeAuthAccountVault, emptyAuthAccountVault, wri
     desktop.writePassportSessionToVault(vault, { realm: 'global', passportId: 'passport-1', accountRefreshToken: 'passport-token',
       memberships: [member('member-a', 'A'), member('member-b', 'B'), member('member-c', 'C')] });
     expect(desktop.writeAuthAccountVault(vault)).toBe(true);
-    // Fields a later desktop may add: one at the top level, one in a saved account.
     const written = JSON.parse(records.get(AUTH_ACCOUNT_VAULT_KEY)!);
     written.laterTopLevelField = { kept: true };
     written.resources[keyOf('member-b')].laterResourceField = 'kept';
@@ -1331,7 +1962,6 @@ return { readAuthAccountVault, writeAuthAccountVault, emptyAuthAccountVault, wri
     const renewed = after.resources[keyOf('member-a')];
     expect(renewed.refreshToken).toBe('a-rotated');
     expect(renewed.metadata.displayName).toBe('A renamed');
-    // Everything else, byte for byte: the vault before with only those three fields replaced.
     const expected = JSON.parse(vaultBefore);
     Object.assign(expected.resources[keyOf('member-a')],
       { refreshToken: renewed.refreshToken, metadata: renewed.metadata, lastUsedAt: renewed.lastUsedAt });
@@ -1341,7 +1971,6 @@ return { readAuthAccountVault, writeAuthAccountVault, emptyAuthAccountVault, wri
     expect(Object.values(after.passports)).toMatchObject([{ accountRefreshToken: 'passport-token' }]);
     expect(records.get(AUTH_ACCOUNT_LOGOUT_TOMBSTONES_KEY)).toBe(tombstonesBefore);
 
-    // Read back by the desktop: the same accounts, the current one with the new token.
     const readBack = desktop.readAuthAccountVault();
     expect(readBack.activeAccountKey).toBe(keyOf('member-a'));
     expect(readBack.resources[keyOf('member-a')].refreshToken).toBe('a-rotated');
@@ -1352,10 +1981,6 @@ return { readAuthAccountVault, writeAuthAccountVault, emptyAuthAccountVault, wri
   });
 });
 
-// #8694, unit: real refresh orchestration + commit with memory ports. Existing
-// startup/backoff tests never exercised INVALID after a lost rotation response.
-// Minimal failure: status=0, then INVALID with the same active Resource/Passport.
-// Reuse the file-level production-function harness; no extra eval or real waits.
 describe('active Passport recovery after an uncertain Resource rotation', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -1408,7 +2033,6 @@ describe('active Passport recovery after an uncertain Resource rotation', () => 
     });
     if (phase === 'runtime') await fresh.runtimeRefresh();
     else void fresh.start();
-    // Include the second runtime backoff after C's own transport failure.
     await vi.advanceTimersByTimeAsync(185_000);
     expect(fresh.request.mock.calls.map(([token]: unknown[]) => token)).toEqual(target === 'projection'
       ? ['test-refresh', 'test-other-candidate', 'test-other-candidate', 'test-refresh']
@@ -1531,7 +2155,6 @@ describe('active Passport recovery after an uncertain Resource rotation', () => 
       expect(h.deps.expireRuntimeAuth).not.toHaveBeenCalled();
       expect(h.vault.activeAccountKey).toBe(ORIGINAL_KEY);
       expect(h.vault.resources[ORIGINAL_KEY].refreshToken).toBe('test-refresh');
-      // A different projection still cannot authorize runtime Passport recovery.
       expect(h.authClient.exchangeAccountMembership).not.toHaveBeenCalled();
       h.saved.session.refreshToken = 'test-refresh';
       await vi.advanceTimersByTimeAsync(500_000);
@@ -1643,7 +2266,6 @@ describe('active Passport recovery after an uncertain Resource rotation', () => 
     }
     expect(fresh.deps.refreshPassportSessionSingleFlight).toHaveBeenCalledTimes(1);
     const resourceRequests = fresh.request.mock.calls.length;
-    // A redundant refresh would now hit a transport outage and postpone Passport.
     fresh.request.mockResolvedValue({ ok: false, status: 0, data: null });
     await vi.advanceTimersByTimeAsync(122_500);
     expect(fresh.deps.refreshPassportSessionSingleFlight).toHaveBeenCalledTimes(2);
@@ -1678,7 +2300,6 @@ describe('active Passport recovery after an uncertain Resource rotation', () => 
     fresh.saved.session.refreshToken = 'test-other';
     fresh.request.mockImplementation(async (token: unknown) => {
       if (token === 'test-other') {
-        // Exercise real CAS discard, not a mocked commit outcome.
         if (commit === 'discarded') fresh.vault.resources[otherKey].refreshToken = 'test-other-concurrent';
         return { ...fresh.ok, data: { ...fresh.ok.data, refreshToken: 'test-other-rotated',
           membership: { id: 'other', kind: 'personal', passportId: 'passport-other' } } };
@@ -1791,8 +2412,6 @@ describe('active Passport recovery after an uncertain Resource rotation', () => 
     },
   );
 
-  // The real Passport single-flight and CAS run here too; only disk I/O is an
-  // in-memory transaction port. No server replay grace exists for this token.
   it('persists a pending Passport rotation before refreshing it again, without reusing its stale access token', async () => {
     const { h } = recoverySetup();
     const passportKey = passportVaultKey('global', 'passport-original');
@@ -1990,7 +2609,7 @@ describe('active Passport recovery after an uncertain Resource rotation', () => 
       status: 401,
       data: { error: { code: 'INVALID_REFRESH_TOKEN' } },
     });
-    await vi.advanceTimersByTimeAsync(41_250);
+    await vi.advanceTimersByTimeAsync(51_750);
     expect(fresh.saved.session?.refreshToken).toBe('test-rotated');
     expect(fresh.state()).toMatchObject({ isAuthenticated: true, user: { id: 'original' } });
     expect(fresh.clear).not.toHaveBeenCalled();
@@ -2030,7 +2649,6 @@ describe('active Passport recovery after an uncertain Resource rotation', () => 
   it.each(['passive', 'tombstone', 'missing-passport'])('does not recover an ineligible %s account', async condition => {
     const { h, exchange } = recoverySetup();
     if (condition === 'passive') h.deps.isPassiveSharedUserDataInstance.mockReturnValue(true);
-    // The captured port remains stable; configure its mock before runtime admission.
     if (condition === 'tombstone') h.vault.loggedOutAccountKeys = [ORIGINAL_KEY];
     if (condition === 'missing-passport') h.vault.passports = {};
     await rejectAfterLoss(h);
@@ -2053,20 +2671,11 @@ describe('active Passport recovery after an uncertain Resource rotation', () => 
   );
 });
 
-// Test value (unit): the production refresh() and initialize() entries rotate one saved
-// session at startup. 2026-11-28 cloud desktop incident (auto-update to 0.1.149): a startup
-// caller's runtime refresh and cold-start initialize() both sent the same refresh token; the
-// server's 12h grace replay rotated the first replacement away, cold start discarded its own
-// (live) rotation, retried the dead replacement and cleared the whole login. Existing cold-start
-// tests never ran a runtime refresh concurrently with initialize(). Minimal input: a runtime
-// refresh in flight when initialize() starts, against a server with grace-replay rotation.
 describe('startup refresh callers sharing one saved session', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
   function rotatingServer(h: ReturnType<typeof setup>) {
-    // Mirrors auth-server refresh(): the consumed generation may be replayed once within the
-    // grace window, which rotates again and deletes the replacement issued the first time.
     let live = 'test-refresh';
     let previous: string | null = null;
     let issued = 0;
@@ -2110,8 +2719,6 @@ describe('startup refresh callers sharing one saved session', () => {
   it.each([false, true])('adopts its own lost rotation once the competing saved token is rejected (first renewal 503: %s)', async (transientFirst) => {
     const h = setup();
     const server = rotatingServer(h);
-    // The renewal of the parked rotation may first fail transiently; the rejection of the
-    // saved competitor must still hold when the retry succeeds (PR #13802 review P1).
     const serverRequest = h.request.getMockImplementation()!;
     let failed = !transientFirst;
     h.request.mockImplementation((token: unknown) => {
@@ -2121,8 +2728,6 @@ describe('startup refresh callers sharing one saved session', () => {
       }
       return serverRequest(token);
     });
-    // A process outside this single-flight (shared-profile instance) rotates the same
-    // token first and saves its replacement while this cold start is still waiting.
     const peer = server.rotate('test-refresh')!;
     setTimeout(() => {
       h.saved.session = { version: 1, realm: 'global', refreshToken: peer };
@@ -2147,5 +2752,283 @@ describe('startup refresh callers sharing one saved session', () => {
     await expect(startup).resolves.toMatchObject({ isAuthenticated: true });
     expect(h.clear).not.toHaveBeenCalled();
     expect(h.saved.session.refreshToken).toBe('test-refresh');
+  });
+
+  describe('cold-start stage diagnostic', () => {
+    const allowedStages = new Set([
+      'initialize-enter',
+      'reconcile-start',
+      'reconcile-end',
+      'refresh-start',
+      'realm-ready',
+      'refresh-request-start',
+      'refresh-response',
+      'credential-commit-start',
+      'credential-commit-end',
+      'owner-transition-start',
+      'owner-transition-end',
+      'initialize-return',
+    ]);
+    type LogEntry = { at: number; level: 'debug' | 'info' | 'warn' | 'error'; args: unknown[] };
+    const recordLogs = (h: ReturnType<typeof setup>) => {
+      const entries: LogEntry[] = [];
+      for (const level of ['debug', 'info', 'warn', 'error'] as const) {
+        h.deps.log[level].mockImplementation((...args: unknown[]) => {
+          entries.push({ at: Date.now(), level, args });
+        });
+      }
+      return entries;
+    };
+    const isStageEntry = (entry: LogEntry) => entry.args[0] === 'cold-start auth stage';
+    const stageTimeline = (entries: LogEntry[], startedAt: number) =>
+      entries.filter(isStageEntry).map((entry) => [
+        (entry.args[1] as { stage: string }).stage,
+        entry.at - startedAt,
+      ]);
+    const legacyTimeline = (entries: LogEntry[], startedAt: number) =>
+      entries.filter((entry) => !isStageEntry(entry)).map((entry) => ({
+        level: entry.level,
+        args: entry.args,
+        at: entry.at - startedAt,
+      }));
+    const stages = (h: ReturnType<typeof setup>): string[] =>
+      h.deps.log.info.mock.calls
+        .filter((call: unknown[]) => call[0] === 'cold-start auth stage')
+        .map((call: unknown[]) => (call[1] as { stage: string }).stage);
+    const expectSanitizedStages = (entries: LogEntry[]) => {
+      const stageEntries = entries.filter(isStageEntry);
+      expect(stageEntries.length).toBeGreaterThan(0);
+      for (const entry of stageEntries) {
+        expect(entry.level).toBe('info');
+        expect(entry.args).toHaveLength(2);
+        const payload = entry.args[1] as Record<string, unknown>;
+        expect(Object.keys(payload)).toEqual(['stage']);
+        expect(allowedStages.has(payload.stage as string)).toBe(true);
+        expect(JSON.stringify(payload)).not.toMatch(
+          /test-refresh|test-rotated|test-access|original|test-user-data|Error|status/,
+        );
+      }
+    };
+    const recordTimeoutScenario = async (
+      stall: 'realm-discovery' | 'refresh-request' | 'credential-commit' | 'owner-transition',
+    ) => {
+      const h = setup();
+      const entries = recordLogs(h);
+      const startedAt = Date.now();
+      if (stall === 'realm-discovery') {
+        h.deps.loadClientEndpointsForRealm.mockReturnValueOnce(new Promise<void>(() => {}));
+      } else if (stall === 'refresh-request') {
+        h.request.mockReturnValueOnce(new Promise<typeof h.ok>(() => {}));
+      } else if (stall === 'credential-commit') {
+        h.request.mockResolvedValueOnce(h.ok);
+        h.transaction.mockReturnValueOnce(new Promise<never>(() => {}));
+      } else {
+        h.request.mockResolvedValueOnce(h.ok);
+        h.deps.withCloudOwnerCommit.mockReturnValueOnce(new Promise<never>(() => {}));
+      }
+      const startup = h.start();
+      await vi.advanceTimersByTimeAsync(20_000);
+      await expect(startup).resolves.toMatchObject({ isAuthenticated: false, recoveringSession: true });
+      return { h, entries, startedAt };
+    };
+
+    it('legacy logs cannot distinguish stalled realm discovery, refresh request, credential commit, or owner transition at the gate timeout', async () => {
+      const realm = await recordTimeoutScenario('realm-discovery');
+      const refresh = await recordTimeoutScenario('refresh-request');
+      const commit = await recordTimeoutScenario('credential-commit');
+      const owner = await recordTimeoutScenario('owner-transition');
+
+      const expectedLegacy = [{
+        level: 'warn',
+        args: ['cold-start auth still pending after 20000ms — recovering the account-free projection before startup continues'],
+        at: 20_000,
+      }];
+      for (const scenario of [realm, refresh, commit, owner]) {
+        expect(legacyTimeline(scenario.entries, scenario.startedAt)).toEqual(expectedLegacy);
+        expectSanitizedStages(scenario.entries);
+      }
+
+      expect(stageTimeline(realm.entries, realm.startedAt)).toEqual([
+        ['initialize-enter', 0],
+        ['reconcile-start', 0],
+        ['reconcile-end', 0],
+        ['refresh-start', 0],
+        ['initialize-return', 20_000],
+      ]);
+      expect(stageTimeline(refresh.entries, refresh.startedAt)).toEqual([
+        ['initialize-enter', 0],
+        ['reconcile-start', 0],
+        ['reconcile-end', 0],
+        ['refresh-start', 0],
+        ['realm-ready', 0],
+        ['refresh-request-start', 0],
+        ['initialize-return', 20_000],
+      ]);
+      expect(stageTimeline(commit.entries, commit.startedAt)).toEqual([
+        ['initialize-enter', 0],
+        ['reconcile-start', 0],
+        ['reconcile-end', 0],
+        ['refresh-start', 0],
+        ['realm-ready', 0],
+        ['refresh-request-start', 0],
+        ['refresh-response', 0],
+        ['credential-commit-start', 0],
+        ['initialize-return', 20_000],
+      ]);
+      expect(stageTimeline(owner.entries, owner.startedAt)).toEqual([
+        ['initialize-enter', 0],
+        ['reconcile-start', 0],
+        ['reconcile-end', 0],
+        ['refresh-start', 0],
+        ['realm-ready', 0],
+        ['refresh-request-start', 0],
+        ['refresh-response', 0],
+        ['credential-commit-start', 0],
+        ['credential-commit-end', 0],
+        ['owner-transition-start', 0],
+        ['initialize-return', 20_000],
+      ]);
+    });
+
+    it('marks the first credential reconcile as pending when it outlasts the gate window before the timeout gate is armed', async () => {
+      const h = setup();
+      const entries = recordLogs(h);
+      const startedAt = Date.now();
+      const reconcileGate = Promise.withResolvers<typeof h.saved.session>();
+      h.deps.reconcileDesktopActiveAuthSession.mockReturnValueOnce(reconcileGate.promise);
+      const startup = h.start();
+      let settled = false;
+      void startup.then(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(legacyTimeline(entries, startedAt)).toEqual([]);
+      expect(stageTimeline(entries, startedAt)).toEqual([
+        ['initialize-enter', 0],
+        ['reconcile-start', 0],
+      ]);
+      expect(settled).toBe(false);
+
+      h.request.mockResolvedValueOnce(h.ok);
+      reconcileGate.resolve(h.saved.session);
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(startup).resolves.toMatchObject({ isAuthenticated: true, user: { id: 'original' } });
+      expectSanitizedStages(entries);
+    });
+
+    it('marks initialize entry and return for early branches and the existing-login owner transition', async () => {
+      const shell = setup();
+      shell.deps.isOwnerChangeShellPending.mockReturnValue(true);
+      const shellEntries = recordLogs(shell);
+      const shellAt = Date.now();
+      await expect(shell.start()).resolves.toMatchObject({ isAuthenticated: false });
+      expect(stageTimeline(shellEntries, shellAt)).toEqual([
+        ['initialize-enter', 0],
+        ['initialize-return', 0],
+      ]);
+
+      const local = setup();
+      local.deps.getActiveAppSession.mockReturnValue({ mode: 'local', dataOwnerId: 'test-local' });
+      const localEntries = recordLogs(local);
+      const localAt = Date.now();
+      await expect(local.start()).resolves.toMatchObject({ isAuthenticated: false });
+      expect(stageTimeline(localEntries, localAt)).toEqual([
+        ['initialize-enter', 0],
+        ['initialize-return', 0],
+      ]);
+
+      const cloud = setup();
+      cloud.activateRuntime();
+      const cloudEntries = recordLogs(cloud);
+      const cloudAt = Date.now();
+      await expect(cloud.start()).resolves.toMatchObject({ isAuthenticated: true, user: { id: 'original' } });
+      expect(stageTimeline(cloudEntries, cloudAt)).toEqual([
+        ['initialize-enter', 0],
+        ['owner-transition-start', 0],
+        ['owner-transition-end', 0],
+        ['initialize-return', 0],
+      ]);
+      expectSanitizedStages(shellEntries);
+      expectSanitizedStages(localEntries);
+      expectSanitizedStages(cloudEntries);
+    });
+
+    it('marks the request stage when the gate times out before the refresh response arrives', async () => {
+      const h = setup();
+      const entries = recordLogs(h);
+      const startedAt = Date.now();
+      const refreshGate = Promise.withResolvers<typeof h.ok>();
+      h.request.mockReturnValueOnce(refreshGate.promise);
+      const startup = h.start();
+      await vi.advanceTimersByTimeAsync(20_000);
+      await expect(startup).resolves.toMatchObject({ isAuthenticated: false, recoveringSession: true });
+      expect(stageTimeline(entries, startedAt)).toEqual([
+        ['initialize-enter', 0],
+        ['reconcile-start', 0],
+        ['reconcile-end', 0],
+        ['refresh-start', 0],
+        ['realm-ready', 0],
+        ['refresh-request-start', 0],
+        ['initialize-return', 20_000],
+      ]);
+
+      refreshGate.resolve(h.ok);
+      await vi.advanceTimersByTimeAsync(0);
+      const afterLateResponse = stages(h);
+      expect(afterLateResponse).toContain('refresh-response');
+      expect(afterLateResponse).toContain('owner-transition-end');
+      expectSanitizedStages(entries);
+    });
+  });
+
+});
+
+describe('delegated profile avatar picker', () => {
+  async function signedInPicker() {
+    const h = setup();
+    const state = {
+      isAuthenticated: true, canEnterApp: true, dataOwnerId: 'avatar-owner', ownerGeneration: 1,
+      user: { id: 'avatar-owner' },
+    };
+    h.hostAuth(async () => state);
+    expect(await h.start()).toEqual(state);
+    expect(h.getCurrentUserId()).toBeNull();
+    const readFile = vi.fn(async () => Buffer.from([1, 2, 3]));
+    const toSdrAvatar = vi.fn(async (image: { buffer: Buffer; mimeType: string }) => image);
+    const owner = { dataOwnerId: state.dataOwnerId, ownerGeneration: state.ownerGeneration };
+    const choose = (showAvatarOpenDialog: () => Promise<string | null>, requestedOwner = owner) =>
+      chooseAvatarFile({ getCurrentUserId: h.getCurrentUserId, showAvatarOpenDialog, readFile, toSdrAvatar }, {
+        requestedOwner,
+        readAuth: () => h.inspectPerAccountState().delegatedAuthState,
+        isBoundaryPending: () => false,
+        assertTrustedSender() {},
+      });
+    return { h, state, choose, readFile };
+  }
+
+  it('opens the native picker after a delegated cold start', async () => {
+    const f = await signedInPicker();
+    const dialog = vi.fn(async () => 'fixture.png');
+    await expect(f.choose(dialog)).resolves.toEqual({ canceled: false, previewDataUrl: 'data:image/png;base64,AQID' });
+    expect(dialog).toHaveBeenCalledOnce();
+  });
+
+  it('refuses a delayed request from the previous generation before opening the dialog', async () => {
+    const f = await signedInPicker();
+    const dialog = vi.fn(async () => 'fixture.png');
+    f.h.receiveHostAuthState({ ...f.state, ownerGeneration: 2 });
+    await expect(f.choose(dialog)).rejects.toThrow('[OWNER_CHANGED]');
+    expect(dialog).not.toHaveBeenCalled();
+    expect(f.readFile).not.toHaveBeenCalled();
+  });
+
+  it('does not read the selected image after the window owner changes', async () => {
+    const f = await signedInPicker();
+    const selection = Promise.withResolvers<string>();
+    const dialog = vi.fn(() => selection.promise);
+    const pending = expect(f.choose(dialog)).rejects.toThrow('[OWNER_CHANGED]');
+    expect(dialog).toHaveBeenCalledOnce();
+    f.h.receiveHostAuthState({ ...f.state, dataOwnerId: 'other', ownerGeneration: 2, user: { id: 'other' } });
+    selection.resolve('fixture.png');
+    await pending;
+    expect(f.readFile).not.toHaveBeenCalled();
   });
 });

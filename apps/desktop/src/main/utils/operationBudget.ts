@@ -104,7 +104,6 @@ export class SnapshotOperationDeadlineError extends Error {
   }
 }
 
-/** The deadline expired before the host could confirm durable dispatch intent. */
 export class SnapshotDispatchIntentDeadlineError extends SnapshotOperationDeadlineError {
   constructor(cause: SnapshotOperationDeadlineError) {
     super(
@@ -159,8 +158,6 @@ export class OperationBudget {
         try {
           return await operationWait(Promise.resolve().then(task));
         } finally {
-          // Git owns termination and its bounded cleanup. Returning from a
-          // cancelled scope must not merely abandon still-running children.
           await this.drain();
         }
       });
@@ -179,11 +176,9 @@ export function operationCheckpoint(): void {
   current.getStore()?.check();
 }
 
-/** Only for interruptible waits/reads; writes must retain their cleanup owner. */
 export async function operationWait<T>(promise: T | PromiseLike<T>): Promise<T> {
   const scope = current.getStore();
   if (!scope) return promise;
-  // Attach handlers even when already aborted: the caller may have started IO.
   let abort!: () => void;
   const cancelled = new Promise<never>((_, reject) => {
     abort = () => reject(scope.signal.reason);
@@ -199,7 +194,6 @@ export async function operationWait<T>(promise: T | PromiseLike<T>): Promise<T> 
   }
 }
 
-/** Give Stop/deadline timers a turn during long cached filesystem scans. */
 export async function operationYield(index: number): Promise<void> {
   operationCheckpoint();
   if (current.getStore() && index % 256 === 0) {

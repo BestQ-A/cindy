@@ -1,13 +1,3 @@
-/*
- * 测试价值
- * - 生产入口：Host 通用 IPC route → 生产 plugin-market 绑定 → Host 市场读核心 → 共享
- *   PluginMarketApi → createServerApiClient（生产 logger 配置），上游是真实回环 HTTP 替身。
- * - 依据／缺口：4C-1 只发布 author-usage 与 git-preflight。既有 route 测试没有市场读通道，
- *   也没有「读路径零业务写」「hold 期间 401 不写凭据」「切号统一 owner_scope_changed」
- *   「断连后不再发上游请求」「允许列表业务码穿透」这些反例。
- * - 最小失败输入：上游 401/403/500、读途中换 owner、boundary pending、capabilities 挂起后 abort。
- * - tier：进程内联调，隔离 HOME、临时 profile 与临时 Host 日志目录，零真实市场、零 Electron。
- */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -35,20 +25,17 @@ function tree(root) {
   });
 }
 
-/** Seven UTC days ending today, every count unavailable: a valid aggregate the authors can publish. */
 function authorUsageFixture() {
   const asOf = new Date().toISOString();
   const today = Date.parse(`${asOf.slice(0, 10)}T00:00:00.000Z`);
-  const unavailable = { state: 'unavailable' };
-  const counts = () => ({ total: unavailable, byKind: Object.fromEntries(
-    ['tool', 'execution', 'main-view', 'panel', 'task-view', 'card-action', 'control-point', 'engine-turn']
-      .map(kind => [kind, unavailable])) });
   return {
-    schemaVersion: 1, timeZone: 'UTC', asOf,
-    days: Array.from({ length: 7 }, (_, index) => ({
-      date: new Date(today - (7 - index) * 86_400_000).toISOString().slice(0, 10), ...counts(),
+    schemaVersion: 2, timeZone: 'UTC', asOf, metrics: ['installs', 'updates'],
+    days: Array.from({ length: 14 }, (_, index) => ({
+      date: new Date(today - (14 - index) * 86_400_000).toISOString().slice(0, 10),
+      counts: index === 0 ? null : index === 1 ? { installs: null, updates: 2 } : {
+        installs: 7, updates: 2, sources: { home: 1, browse: 0, search: 2, share: 0, proactive: 3 },
+      },
     })),
-    dailyAverage: counts(),
   };
 }
 
@@ -60,8 +47,6 @@ test('Plugin market reads keep the contract, the owner and the profile intact', 
   const profile = path.join(root, 'profile');
   const hostLogDir = path.join(root, 'host-logs');
   fs.mkdirSync(profile, { recursive: true });
-  // The Host profile is its own directory (CindyHost/<region>), separate from the desktop
-  // profile; its diagnostics go to this Host log directory and nowhere else.
   initLogger({ logDir: hostLogDir, level: 'debug', isPackaged: true, version: 'batch4c1-fixture' });
 
   const requests = [];
@@ -88,7 +73,7 @@ test('Plugin market reads keep the contract, the owner and the profile intact', 
         return;
       }
       if (capabilitiesFailure) return json(capabilitiesFailure.status, capabilitiesFailure.body);
-      return json(200, { schemaVersion: 1, authorUsageSchemaVersion: 1 });
+      return json(200, { schemaVersion: 1, authorUsageSchemaVersion: 2 });
     }
     if (request.url === `/api/plugins/${PLUGIN_ID}/author-usage`) {
       if (usageStatus !== 200) return json(usageStatus, { error: usageStatus === 401 ? 'UNAUTHORIZED' : 'INTERNAL' });
@@ -142,6 +127,7 @@ test('Plugin market reads keep the contract, the owner and the profile intact', 
   const logs = [];
   const route = createHostIpcRoute({
     instanceId: 'fixture-host', readOwnerStamp: () => owner, isOwnerBoundaryPending: () => boundaryPending,
+    assertWritable: assert.fail,
     bindings, entries: PLUGIN_MARKET_IPC, log: event => logs.push(event),
   });
   const exercised = new Set();
@@ -165,28 +151,29 @@ test('Plugin market reads keep the contract, the owner and the profile intact', 
   }
 
   const before = tree(profile);
-  const usageResult = await call('author-usage', PLUGIN_ID);
+  assert.equal(await call('author-usage', PLUGIN_ID), null);
+  const usageResult = await call('author-installations', PLUGIN_ID);
   assert.equal(usageResult.timeZone, 'UTC');
-  assert.equal(usageResult.days.length, 7);
+  assert.equal(usageResult.days.length, 14);
+  assert.equal(usageResult.days[1].counts.installs, null);
+  assert.deepEqual(usageResult.days[2].counts, { installs: 7, updates: 2, uninstalls: null });
+  assert.deepEqual(usageResult.metrics, ['installs', 'updates']);
   const preflight = await call('git-preflight');
   assert.equal(typeof preflight.ok, 'boolean');
   assert.deepEqual(tree(profile), before, 'market reads must not write the profile');
   assert.deepEqual(before, [], 'the fixture profile has no state to begin with');
 
-  // Every market request goes through the shared redacted fetcher.
   assert.ok(fetchOptions.length > 0);
   for (const options of fetchOptions) {
     assert.equal(options.redactErrorDetails, true);
     assert.equal(options.baseUrl(), baseUrl);
   }
 
-  // A read that straddles an account switch answers the wire code the desktop proxy refreshes on,
-  // never the previous owner's result or business code.
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
   beforeRead = async () => { entered.resolve(); await release.promise; };
   owner = { dataOwnerId: 'owner-b', ownerGeneration: 2 };
-  const pending = invoke('author-usage', [PLUGIN_ID]);
+  const pending = invoke('author-installations', [PLUGIN_ID]);
   await entered.promise;
   owner = { dataOwnerId: 'owner-c', ownerGeneration: 3 };
   release.resolve();
@@ -197,20 +184,17 @@ test('Plugin market reads keep the contract, the owner and the profile intact', 
   beforeRead = async () => {};
   owner = { dataOwnerId: 'owner-a', ownerGeneration: 1 };
 
-  // Boundary pending refuses before any upstream request.
   boundaryPending = true;
   const beforeBoundary = requests.length;
-  const boundary = await invoke('author-usage', [PLUGIN_ID]);
+  const boundary = await invoke('author-installations', [PLUGIN_ID]);
   assert.equal(boundary.status, 409);
   assert.equal(boundary.body.error?.code, 'owner_scope_changed');
   boundaryPending = false;
   assert.equal(requests.length, beforeBoundary);
 
-  // A 401 is a read result (null), never a credential refresh or session invalidation, and its
-  // only diagnostic is a redacted line in the Host log directory.
   usageStatus = 401;
   const beforeAggregate401 = count(`/api/plugins/${PLUGIN_ID}/author-usage`);
-  assert.equal(await call('author-usage', PLUGIN_ID), null);
+  assert.equal(await call('author-installations', PLUGIN_ID), null);
   assert.equal(count(`/api/plugins/${PLUGIN_ID}/author-usage`), beforeAggregate401 + 1);
   assert.equal(refreshCalls, 0);
   assert.equal(invalidateCalls, 0);
@@ -226,24 +210,20 @@ test('Plugin market reads keep the contract, the owner and the profile intact', 
   assert.deepEqual(tree(profile), before, 'diagnostics live outside the business profile');
   usageStatus = 200;
 
-  // An allowlisted market business code survives the Host transport (desktop registerIpc parity).
-  // A new owner scope forces a fresh capabilities probe.
   owner = { dataOwnerId: 'owner-d', ownerGeneration: 4 };
   capabilitiesFailure = { status: 403, body: { error: { code: 'PLUGIN_ORGANIZATION_CONTEXT_UNAVAILABLE' } } };
-  const passthrough = await invoke('author-usage', [PLUGIN_ID]);
+  const passthrough = await invoke('author-installations', [PLUGIN_ID]);
   assert.equal(passthrough.body.ok, false);
   assert.equal(passthrough.body.error?.code, 'PLUGIN_ORGANIZATION_CONTEXT_UNAVAILABLE');
   capabilitiesFailure = null;
   owner = { dataOwnerId: 'owner-a', ownerGeneration: 1 };
 
-  // An unknown failure stays INTERNAL and never carries upstream text.
   usageStatus = 500;
-  const internal = await invoke('author-usage', [PLUGIN_ID]);
+  const internal = await invoke('author-installations', [PLUGIN_ID]);
   assert.equal(internal.body.ok, false);
   assert.deepEqual(internal.body.error, { code: 'INTERNAL', message: 'Host handler failed' });
   usageStatus = 200;
 
-  // Disconnecting a read stops the upstream work: the capabilities probe is the only request.
   owner = { dataOwnerId: 'owner-e', ownerGeneration: 5 };
   delayCapabilities = true;
   const beforeAbort = count('/api/plugins/usage/capabilities');
@@ -252,7 +232,7 @@ test('Plugin market reads keep the contract, the owner and the profile intact', 
   const optionsBeforeAbort = fetchOptions.length;
   const arrived = Promise.withResolvers();
   capabilitiesArrived = arrived.resolve;
-  const aborted = invoke('author-usage', [PLUGIN_ID], controller.signal);
+  const aborted = invoke('author-installations', [PLUGIN_ID], controller.signal);
   await arrived.promise;
   assert.equal(count('/api/plugins/usage/capabilities'), beforeAbort + 1);
   assert.notEqual(fetchOptions.at(-1).signal, controller.signal,
@@ -273,19 +253,13 @@ test('Plugin market reads keep the contract, the owner and the profile intact', 
   assert.equal(refreshCalls, 0);
   assert.equal(invalidateCalls, 0);
 
-  // Both channels answered against their declared shape: the route logs result_mismatch as an outcome.
   assert.ok(logs.length > 0);
   assert.ok(logs.every(event => typeof event.outcome === 'string'), JSON.stringify(logs));
   assert.equal(logs.some(event => event.outcome === 'result_mismatch'), false, JSON.stringify(logs));
-  for (const name of ['author-usage', 'git-preflight'])
+  for (const name of ['author-installations', 'git-preflight'])
     assert.equal(exercised.has(`plugin-market:${name}`), true, name);
 });
 
-/*
- * 复审反例：共享 capabilities 探针此前直接使用第一个窗口的 ctx.signal。
- * 取消第一笔会连带取消第二笔正在等待的探针（第二笔 500 INTERNAL）；取消第二笔则要等
- * 第一笔的探针跑完才返回。下面两个方向都经过真实 Host 路由与共享 PluginMarketApi。
- */
 test('concurrent author-usage callers cancel independently', { timeout: 30_000 }, async context => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-plugin-market-usage-cancel-')));
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -307,7 +281,7 @@ test('concurrent author-usage callers cancel independently', { timeout: 30_000 }
       response.on('close', () => { if (!response.writableFinished) capabilitiesClosedEarly += 1; });
       const waiting = gate;
       if (waiting) await waiting.promise;
-      return json(200, { schemaVersion: 1, authorUsageSchemaVersion: 1 });
+      return json(200, { schemaVersion: 1, authorUsageSchemaVersion: 2 });
     }
     if (request.url === `/api/plugins/${PLUGIN_ID}/author-usage`) return json(200, authorUsageFixture());
     return json(500, { error: 'unexpected fixture route' });
@@ -348,14 +322,15 @@ test('concurrent author-usage callers cancel independently', { timeout: 30_000 }
   });
   const route = createHostIpcRoute({
     instanceId: 'fixture-host', readOwnerStamp: () => owner, isOwnerBoundaryPending: () => false,
+    assertWritable: assert.fail,
     bindings: pluginMarketIpcBindings({ pluginMarket: {
       reads, owner: () => owner, isBoundaryPending: () => false,
     } }),
     entries: PLUGIN_MARKET_IPC,
   });
-  const entry = PLUGIN_MARKET_IPC.find(item => item.channel === 'plugin-market:author-usage');
+  const entry = PLUGIN_MARKET_IPC.find(item => item.channel === 'plugin-market:author-installations');
   const invoke = signal => route.handle({
-    channel: 'plugin-market:author-usage',
+    channel: 'plugin-market:author-installations',
     caller: 'local-api:fixture',
     headers: {
       [HOST_INSTANCE_HEADER]: 'fixture-host',
@@ -366,7 +341,6 @@ test('concurrent author-usage callers cancel independently', { timeout: 30_000 }
     body: { args: [PLUGIN_ID], owner },
   });
 
-  // Direction 1: cancelling the first caller must not cancel the probe the second caller still waits on.
   gate = makeGate();
   const first = new AbortController();
   const second = new AbortController();
@@ -382,11 +356,10 @@ test('concurrent author-usage callers cancel independently', { timeout: 30_000 }
   gate.release();
   const secondResponse = await secondCall;
   assert.equal(secondResponse.status, 200, JSON.stringify(secondResponse.body));
-  assert.equal(secondResponse.body.result.days.length, 7);
+  assert.equal(secondResponse.body.result.days.length, 14);
   assert.equal(count('/api/plugins/usage/capabilities'), 1, 'same owner still shares one probe');
   assert.equal(count(`/api/plugins/${PLUGIN_ID}/author-usage`), 1);
 
-  // Direction 2: cancelling the second caller returns 499 at once, without waiting for the probe.
   owner = { dataOwnerId: 'owner-cancel-b', ownerGeneration: 2 };
   gate = makeGate();
   const third = new AbortController();
@@ -403,7 +376,7 @@ test('concurrent author-usage callers cancel independently', { timeout: 30_000 }
   gate.release();
   const thirdResponse = await thirdCall;
   assert.equal(thirdResponse.status, 200, JSON.stringify(thirdResponse.body));
-  assert.equal(thirdResponse.body.result.days.length, 7);
+  assert.equal(thirdResponse.body.result.days.length, 14);
   assert.equal(count('/api/plugins/usage/capabilities'), 2);
   assert.equal(count(`/api/plugins/${PLUGIN_ID}/author-usage`), 2);
   assert.deepEqual(tree(profile), [], 'the fixture profile stays untouched');

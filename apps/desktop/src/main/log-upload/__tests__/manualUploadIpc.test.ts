@@ -203,6 +203,19 @@ describe('manual log upload IPC (privacy build)', () => {
     expect(JSON.parse(readFileSync(consentFile(), 'utf8'))).toBe(LEGAL_TERMS_VERSION);
   });
 
+  it('resets crash auto-upload safely to false in the privacy build even if channel settings are corrupt', async () => {
+    writeFileSync(settingsFile(), JSON.stringify({ crashAutoUploadEnabled: true }));
+    writeFileSync(join(mocks.userData, 'update-channel-settings.json'), '{corrupt');
+    await expect(resetCrashAuto()).resolves.toMatchObject({
+      targetConfigured: false,
+      crashAutoUploadEnabled: false,
+      crashAutoUploadCustomized: false,
+      autoDiagnosticsDefaultEnabled: false,
+      autoDiagnosticsDefaultSource: 'stable',
+    });
+    expect(mocks.clearAllMarkers).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps remote upload unavailable even when analytics privacy consent is already saved', async () => {
     mocks.readAnalytics.mockReturnValue({ privacyConsentAccepted: true });
     mocks.readAnalyticsConsent.mockResolvedValue(true);
@@ -326,8 +339,6 @@ describe('manual log upload IPC (privacy build)', () => {
     expect(mocks.send).not.toHaveBeenCalled();
   });
 
-  // PR #14626 review P2: abandoned preview snapshots must be actively evicted when TTL expires
-  // without waiting for another upload, and refreshing resets the eviction timer.
   it('actively evicts cached manual preview on TTL expiry and resets timer on refresh', async () => {
     vi.useFakeTimers();
     try {
@@ -335,16 +346,13 @@ describe('manual log upload IPC (privacy build)', () => {
       await previewManual();
       expect(logUploadTesting.hasCachedManualPreviewForTests()).toBe(true);
 
-      // Refresh at +5 min: replaces snapshot and resets the 10 min eviction timer.
       vi.advanceTimersByTime(5 * 60 * 1000);
       await previewManual();
       expect(logUploadTesting.hasCachedManualPreviewForTests()).toBe(true);
 
-      // At +11 min (past first snapshot's TTL, within refreshed snapshot's TTL): still cached.
       vi.advanceTimersByTime(6 * 60 * 1000);
       expect(logUploadTesting.hasCachedManualPreviewForTests()).toBe(true);
 
-      // At +15 min (+10 min after refresh): timer actively clears cache without calling upload.
       vi.advanceTimersByTime(4 * 60 * 1000);
       expect(logUploadTesting.hasCachedManualPreviewForTests()).toBe(false);
     } finally {

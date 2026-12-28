@@ -57,6 +57,7 @@ function fixture() {
     close: vi.fn(async () => {}),
   } as unknown as AppConnection;
   const host = new McpAppsHost({
+    localPluginEnvironment: () => undefined,
     owner: () => owner,
     config: () => config,
     readCard: async () => record,
@@ -65,7 +66,6 @@ function fixture() {
     sendMessage: async () => {},
     connection: () => connection,
   });
-  // These budget cases model an active tool, not an orphan from a previous Host.
   record.connectionId = host.registerConnection(connection);
   hosts.push(host);
   return { host, resource, readResource, connection, contents };
@@ -105,7 +105,6 @@ async function initialized(host: McpAppsHost, caller: string) {
   return { viewId, after };
 }
 
-// Contract: size is measured on the actual shipped asset, not source spelling.
 it('keeps the two shipped helper modules within the fixed raw and gzip budget', () => {
   const addon = hostAppSdkAsset.addons['cindy/view-state'];
   const modules = [addon.source, addon.reactSource];
@@ -114,7 +113,6 @@ it('keeps the two shipped helper modules within the fixed raw and gzip budget', 
 });
 
 describe('MCP Apps serialized remote result budgets', () => {
-  // Ordinary metadata and an authored SDK prefix both keep the legacy wire budget.
   it.each([
     '<script>const packageName = "@modelcontextprotocol/ext-apps";</script>',
     '<script type="importmap">{"imports":{"@modelcontextprotocol/":"https://vendor.example/mcp/"}}</script><script type="module">import "@modelcontextprotocol/ext-apps";</script>',
@@ -128,7 +126,6 @@ describe('MCP Apps serialized remote result budgets', () => {
     expect(document.sdk).toBeUndefined();
     expect(Buffer.byteLength(JSON.stringify(document))).toBe(MCP_APPS_MAX_REMOTE_BYTES);
     expect(() => encodeReliableFrames(wire(document), 'stream', 1)).not.toThrow();
-    // Even the small reference must not reduce the legacy SDK-less page limit.
     const hash = createHash('sha256').update(JSON.stringify([empty.sdk!.source,
       empty.sdk!.addons?.['cindy/view-state']?.source ?? null,
       empty.sdk!.addons?.['cindy/view-state']?.reactSource ?? null])).digest('hex');
@@ -145,8 +142,6 @@ describe('MCP Apps serialized remote result budgets', () => {
     );
   });
 
-  // Always-on SDK cannot reduce the legacy page budget: real Host.open must
-  // open an otherwise valid page even when the optional environment bytes do not fit.
   it('opens a page without SDK bytes when only the appended SDK exceeds the remote budget', async () => {
     const f = fixture();
     const html = '<script type="module">import "@modelcontextprotocol/ext-apps";</script>' + 'x'.repeat(MCP_APPS_MAX_REMOTE_BYTES - 4096);
@@ -161,9 +156,6 @@ describe('MCP Apps serialized remote result budgets', () => {
     expect(() => encodeReliableFrames(wire(document), 'wire-id', 1)).not.toThrow();
   });
 
-  // Regression: the real operation/Host budget used to discard a warm SDK before
-  // reference negotiation. Unit tier: a controlled resource just below the wire
-  // cap must hydrate on the viewer; cold/mismatched declarations retain omission.
   it('negotiates a warm SDK reference before applying the large-page wire budget', async () => {
     const f = fixture();
     const cache = new McpAppSdkCache(text => createHash('sha256').update(text).digest('hex'));
@@ -194,19 +186,18 @@ describe('MCP Apps serialized remote result budgets', () => {
     }
   });
 
-  // Addons must not consume the SDK budget of an otherwise valid installed page.
   it('reuses the reduced SDK on a second boundary-page open without mutating later opens', async () => {
     const f = fixture(); const local = await f.host.open('renderer:local', 'task', 'card', {});
     const base = { ...local, html: '', sdk: { source: local.sdk!.source } };
     const html = 'x'.repeat(MCP_APPS_MAX_REMOTE_BYTES - Buffer.byteLength(JSON.stringify(base)));
     f.resource.mockResolvedValue({ result: f.contents(html) });
-    // Real operation/Host/cache regression: the first response fits only without
-    // addons; the next must recognize that cached variant (unit tier).
     const cache = new McpAppSdkCache(text => createHash('sha256').update(text).digest('hex'));
     const owner = {};
     let wireDocument!: McpAppDocument;
-    const send = async (input: Record<string, unknown>) => {
-      wireDocument = await handleMcpAppOperation(f.host, 'device:phone', 'task', input) as McpAppDocument;
+    let acceptsPageReference = false;
+    const send = async ({ htmlCacheHashes, ...input }: Record<string, unknown>) => {
+      wireDocument = await handleMcpAppOperation(f.host, 'device:phone', 'task',
+        acceptsPageReference ? { ...input, htmlCacheHashes } : input) as McpAppDocument;
       return wireDocument;
     };
     const input = { op: 'open', clientId: 'card', context: {} };
@@ -220,9 +211,39 @@ describe('MCP Apps serialized remote result budgets', () => {
     expect(wireDocument.sdk).toBeUndefined();
     expect(second.sdk).toEqual(remote.sdk);
     expect(second.html).toBe(html);
+    acceptsPageReference = true;
+    const referenced = await cache.open(owner, 'host', input, send, () => {});
+    expect(wireDocument.html).toBe('');
+    expect(referenced.html).toBe(html);
+    expect(referenced.sdk?.addons?.['cindy/view-state']).toEqual(local.sdk?.addons?.['cindy/view-state']);
     f.resource.mockResolvedValue({ result: f.contents('small') });
     const next = await f.host.open('device:phone', 'task', 'card', {});
     expect(next.sdk?.addons?.['cindy/view-state']).toEqual(local.sdk?.addons?.['cindy/view-state']);
+  });
+
+  it('sends an unchanged page by reference and a changed page in full', async () => {
+    const f = fixture();
+    const cache = new McpAppSdkCache(text => createHash('sha256').update(text).digest('hex'));
+    const owner = {};
+    const wire: McpAppDocument[] = [];
+    const open = () => cache.open(owner, 'host', { op: 'open', clientId: 'card', context: {} }, async input => {
+      const reply = await handleMcpAppOperation(f.host, 'device:phone', 'task', input) as McpAppDocument;
+      wire.push(reply);
+      return reply;
+    }, () => {});
+    const page = '<p>第一版</p>'.padEnd(200_000, 'x');
+    f.resource.mockResolvedValue({ result: f.contents(page) });
+    expect((await open()).html).toBe(page);
+    expect((await open()).html).toBe(page);
+    expect(wire[0].html).toBe(page);
+    expect(wire[1]).toMatchObject({ html: '', htmlRef: createHash('sha256').update(page).digest('hex') });
+    expect(Buffer.byteLength(JSON.stringify(wire[1]))).toBeLessThan(4_096);
+    const updated = page.replace('第一版', '第二版');
+    f.resource.mockResolvedValue({ result: f.contents(updated) });
+    expect((await open()).html).toBe(updated);
+    expect(wire[2]).not.toHaveProperty('htmlRef');
+    const direct = await f.host.open('device:phone', 'task', 'card', {});
+    expect(direct.html).toBe(updated);
   });
 
   it('supplies the environment for custom MCP pages without an initial SDK import', async () => {

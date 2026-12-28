@@ -1,13 +1,11 @@
 // @vitest-environment jsdom
-/**
- * ChatInput × 标注烧录中止:已有任务的发送会请求 annotationBurnFailure: 'abort';
- * 发送被中止(onSend 返回 false,makerChatStore 烧录失败时即如此)后,点击时的正文、
- * 附件与矢量笔迹原样回到输入框,用户可直接重试。脚手架与 chatInputModelLoading
- * 相同:外部宿主服务全部惰性,编辑器、输入框状态与发送派发真实运行。
- */
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { SystemCard } from '@/components/chat/SystemCard';
+import { setDataOwnerGeneration } from '@/contexts/dataOwnerGeneration';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { sharedTaskHostPeer } from '@cindy/device-link';
 import { GlobalDropImportListener } from '@/components/layout/GlobalDropImportListener';
 import * as cindyImport from '@/cindy-brain/importCindyFile';
 import { toast } from '@/lib/toast';
@@ -17,12 +15,25 @@ import type { ProviderView } from '@cindy/model-providers';
 import { sshNativeCodexProvider, sshModel, sshProvider } from '@/features/cc-agent/__tests__/sshModelFixtures';
 import type { AttachedFile } from '@/lib/fileTypes';
 import { ChatInput } from '../ChatInput';
+import { invalidateSlashCommandCache } from '@/lib/slashCommands';
+import { getComposerVimSnapshot, setComposerVimEnabled } from '../composerVim';
+import { shouldBrowserCommentHandleHostEscape } from '@/features/right-sidebar/plugins/web-browser/lib/browserCommentEscape';
 import { ImageLightbox } from '@/components/chat/ImageLightbox';
 import type { SlashCommandPalette } from '../SlashCommandPalette';
 import { resolveBotChatIdentity } from '@/features/bots/botChatPresentation';
 import { useTaskBotMentions } from '@/features/cc-agent/hooks/useTaskBotMentions';
 import type { CompanionCloudSnapshot } from '../../../../shared/companionCloud';
-import { clearDraft, getDraft, plainTextToTiptapDoc, saveDraft } from '@/lib/composerDraftStore';
+import { rewriteToRemoteMedia } from '../../../../shared/remoteMediaUrl';
+import { clearDraft, discardDraft, getDraft, plainTextToTiptapDoc, saveDraft } from '@/lib/composerDraftStore';
+import {
+  applyLocalBuiltinDraftRoute,
+  applyPluginEngineDraftRoute,
+  clearDraft as clearNewMakerDraft,
+  getDraft as getNewMakerDraft,
+  patchDraft,
+  useNewMakerDraft,
+} from '@/state/newMakerDraft';
+import { NEW_MAKER_DRAFT_KEY, remoteNewMakerDraftKey } from '@/features/cc-agent/newMakerDraftKeys';
 import type { AtMentionPanel } from '../AtMentionPanel';
 import type { scanAtResources } from '@/lib/atResourceService';
 import type { ExtraDirsButton } from '../ExtraDirsButton';
@@ -41,6 +52,8 @@ import {
   resolvePromptRecommendationPrediction,
 } from '@/lib/promptRecommendationStore';
 import type { InputDeviceRendererAction } from '../../../../shared/inputDevices';
+import { encodeComposerMentionPayload } from '@/lib/composerMentionDrag';
+import { createTestComposerClipboard, TestDataTransfer } from './composerClipboardTestBridge';
 
 const h = vi.hoisted(() => ({ t: (key: string) => key, confirm: vi.fn(), editor: null as Editor | null, listening: false, stop: vi.fn().mockResolvedValue(undefined),
   setModel: vi.fn(), selectModel: undefined as ComponentProps<typeof ModelSelector>['onModelChange'] | undefined, remoteProviders: [] as ProviderView[],
@@ -75,7 +88,7 @@ vi.mock('@/features/bots/companionCloudStore', async original => ({
   ...await original<typeof import('@/features/bots/companionCloudStore')>(), useCompanionCloud: () => h.cloud,
 }));
 vi.mock('react-i18next', async (original) => ({ ...await original<typeof import('react-i18next')>(), useTranslation: () => ({ t: h.t }) }));
-vi.mock('react-router-dom', () => ({ useNavigate: () => vi.fn() }));
+vi.mock('react-router-dom', async original => ({ ...await original<typeof import('react-router-dom')>(), useNavigate: () => vi.fn() }));
 vi.mock('@/components/ui/confirm-dialog-provider', async (original) => ({ ...await original<typeof import('@/components/ui/confirm-dialog-provider')>(), useConfirmDialog: () => ({ confirm: h.confirm }) }));
 vi.mock('@/components/sidebar/SortableList', () => ({
   SortableList: ({
@@ -112,7 +125,6 @@ vi.mock('../NewGoalDialog', () => ({ NewGoalDialog: () => null }));
 vi.mock('../FolderPickerPopover', () => ({ FolderPickerPopover: () => null, addRecentFolder: vi.fn() }));
 vi.mock('../AtMentionPanel', () => ({ AtMentionPanel: (props: ComponentProps<typeof AtMentionPanel>) => {
   h.atPanel = props;
-  // 焦点归还需要真实 DOM:焦点测试用与真实面板同契约的最小替身(面板根标记 + 搜索框)。
   return h.atPanelStandin ? (
     <div data-composer-suggestion-panel="">
       <input data-composer-suggestion-search="" aria-label="newChat.atMention.typeToSearchFiles" />
@@ -131,8 +143,6 @@ vi.mock('@/voice-input/VoiceInputPointerHintLayer', () => ({ VoiceInputPointerHi
 vi.mock('@/voice-input/VoiceInputStatusNotice', () => ({ VoiceInputStatusNotice: () => null }));
 vi.mock('@/voice-input/useVoiceInput', () => ({ useVoiceInput: (editor: Editor | null, _disabled: boolean, _messages: unknown, options: UseVoiceInputOptions) => {
   h.onSamples = options?.onSamples;
-  // Attach before ChatInput's first hydration effect so an empty-document
-  // replacement on initial mount cannot hide from the regression assertion.
   if (editor && editor !== h.editor) editor.on('transaction', ({ transaction }) => { if (transaction.docChanged) h.documentChanged(); });
   h.editor = editor;
   const state = h.voiceState ?? (h.listening ? 'listening' : 'idle');
@@ -154,17 +164,19 @@ vi.mock('@/hooks/useAvailableAgents', () => ({ useAvailableAgents: () => ({ agen
 vi.mock('@/hooks/useAgentCapabilities', async (original) => ({ ...await original<typeof import('@/hooks/useAgentCapabilities')>(), useAgentCapabilities: () => ({ capabilities: null, loading: false }) }));
 
 const redeemDrag = vi.fn();
+let composerClipboard = createTestComposerClipboard();
 const localEnqueue = vi.fn();
 const noOp = () => {};
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const api: any = new Proxy({}, { get: (_obj, key) => {
-  if (key === 'takePendingInstall') return async () => ({ filePath: null });
+  if (key === 'peekPendingInstall') return async () => null;
   if (key === 'enqueue') return localEnqueue;
   if (key === 'redeemComposerAttachmentDrag') return redeemDrag;
+  if (key === 'composerClipboard') return composerClipboard;
   if (key === 'setModel') return h.setModel;
   if (key === 'uploadChatFolder') return h.uploadChatFolder;
   if (key === 'cacheImageFromBuffer') return h.cacheImageFromBuffer;
-  if (key === 'getFilePath') return (file: File) => file.name === 'pack.cindy' ? '/test/pack.cindy' : '/controller/docs';
+  if (key === 'getFilePath') return (file: File) => file.name === 'shot.png' ? '' : file.name === 'pack.cindy' ? '/test/pack.cindy' : '/controller/docs';
   if (key === 'listAgentSkills') return h.listAgentSkills;
   if (key === 'listDesktopCommands') return async () => ({ success: true, commands: h.desktopCommands });
   if (key === 'listAgentCommands') return async () => ({ success: true, commands: [] });
@@ -193,6 +205,7 @@ const annotatedImage: AttachedFile = {
 };
 
 beforeEach(() => {
+  composerClipboard = createTestComposerClipboard();
   h.uploadChatFolder.mockReset();
   h.cacheImageFromBuffer.mockReset().mockResolvedValue(undefined);
   h.listAgentSkills.mockReset().mockResolvedValue({ success: true, skills: [] });
@@ -216,12 +229,16 @@ beforeEach(() => {
   h.atPanel = null;
   h.scan.mockReset().mockResolvedValue({ success: true, items: [], truncated: false });
   window.electronAPI = api;
+  invalidateSlashCommandCache();
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 });
 afterEach(() => {
   cleanup();
   clearDraft('composer-regression');
   clearDraft('dictation-destination');
+  clearDraft('clipboard-destination');
+  clearDraft(remoteNewMakerDraftKey('device-a'));
+  clearNewMakerDraft();
   h.remoteProviders = [];
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -248,6 +265,34 @@ function renderComposer(extra: Partial<ComponentProps<typeof ChatInput>> = {}, t
   return { ...view, props };
 }
 
+function DraftRouteComposer(props: ComponentProps<typeof ChatInput>) {
+  const draft = useNewMakerDraft();
+  const draftKey = draft.deviceLinkDeviceId
+    ? remoteNewMakerDraftKey(draft.deviceLinkDeviceId)
+    : NEW_MAKER_DRAFT_KEY;
+  return <ChatInput {...props} draftKey={draftKey} moveDraftOnStorageKeyChange />;
+}
+
+function renderDraftRouteComposer() {
+  const attachmentState: ComponentProps<typeof ChatInput>['attachmentState'] = {
+    attachments: [], hasAttachments: false, addFiles: vi.fn(), addClipboardImage: vi.fn(),
+    rejections: [], dismissRejection: noOp, clearRejections: noOp, addFolderPath: noOp,
+    pendingFoldersVersion: 0, consumePendingFolders: () => [], addFileMention: noOp,
+    pendingFileMentionsVersion: 0, consumePendingFileMentions: () => [],
+    removeFile: noOp, updateFile: noOp, discardFiles: noOp, clearFiles: noOp, restoreFiles: files => [...files],
+  };
+  return render(
+    <DraftRouteComposer
+      attachmentState={attachmentState}
+      deviceLinkDeviceId={null}
+      hideRuntimeControls
+      showFolderPicker={false}
+      disableAutofocus
+      onSend={vi.fn().mockResolvedValue(true)}
+    />,
+  );
+}
+
 it('reports a leading slash when pasted over selected draft text', async () => {
   supplyRangeGeometry();
   const onComposerTyping = vi.fn();
@@ -265,11 +310,22 @@ it('reports a leading slash when pasted over selected draft text', async () => {
   expect(h.editor!.getText()).toBe('/help');
 });
 
-// Unit: exercise the real editor, send dispatch and queue serialization.
-// Users can send arbitrarily many task links without hitting a send-time cap:
-// plain session links keep only their URL/session ID (no eager history dump),
-// while raw un-inlined `?message=` links cap side-channel anchor hydration at 8
-// so older wire limits never reject the send.
+it('preserves text with a null image item and routes only actual clipboard files to attachments', async () => {
+  supplyRangeGeometry();
+  const { props } = renderComposer();
+  await waitFor(() => expect(h.editor).not.toBeNull());
+  const paste = (file: File | null, text: string) => fireEvent.paste(h.editor!.view.dom, { clipboardData: {
+    items: [{ kind: 'file', type: 'image/png', getAsFile: () => file }],
+    getData: (format: string) => format === 'text/plain' ? text : '',
+  } });
+  paste(null, 'keep me');
+  expect(h.editor!.getText()).toBe('keep me');
+  expect(props.attachmentState.addClipboardImage).not.toHaveBeenCalled();
+  const shot = new File([], 'shot.png', { type: 'image/png' });
+  paste(shot, '');
+  expect(props.attachmentState.addClipboardImage).toHaveBeenCalledWith(shot);
+});
+
 it('sends arbitrarily many task links without warning and caps raw message-anchor hydration at 8', async () => {
   const sessionId = 'synthetic-reference-composer';
   const sessionLinks = Array.from({ length: 10 }, (_, index) => `cindy://session/synthetic-${index}`);
@@ -319,7 +375,6 @@ it('sends arbitrarily many task links without warning and caps raw message-ancho
     await act(async () => { fireEvent.click(button); });
   };
 
-  // Plain session links (>8): accepted without error and do not trigger eager history injection.
   const manySessionLinks = sessionLinks.join(' ');
   await enter(manySessionLinks);
   await send();
@@ -329,7 +384,6 @@ it('sends arbitrarily many task links without warning and caps raw message-ancho
   expect(queuedSessions.sessionRefs).toBeUndefined();
   expect(h.editor!.getText()).toBe('');
 
-  // Raw message-anchor links (>8): accepted without error, text preserved intact, side channel capped at 8.
   const manyAnchorLinks = anchorLinks.join(' ');
   await enter(manyAnchorLinks);
   await send();
@@ -375,8 +429,6 @@ it.each(['new task', 'queue edit'])('allows more than 8 task links in %s without
   expect(submit).toHaveBeenCalledOnce();
 });
 
-// Unit: the editor and outer file handlers share the same drop event. A reserved
-// MIME mixed with plain text must never insert text or fall through to addFiles.
 it('consumes a composer drag ticket before the editor and reports a rejected ticket', async () => {
   const error = vi.spyOn(toast, 'error').mockImplementation(() => '');
   redeemDrag.mockRejectedValueOnce(new Error('MCP_APP_COMPOSER_DRAG_INVALID'));
@@ -394,8 +446,6 @@ it('consumes a composer drag ticket before the editor and reports a rejected tic
   expect(view.props.attachmentState.addFiles).not.toHaveBeenCalled();
 });
 
-// Integration of the window capture listener with the local composer. Its package
-// handler runs before ChatInput, so a mixed drag used to select the wrong action.
 it('keeps package, file, mention and task-link drops separate from card resources', async () => {
   supplyRangeGeometry();
   const open = vi.spyOn(cindyImport, 'importCindyFile').mockResolvedValue(undefined);
@@ -417,15 +467,13 @@ it('keeps package, file, mention and task-link drops separate from card resource
   const local = new File(['x'], 'note.txt');
   drop({}, [local]);
   expect(view.props.attachmentState.addFiles).toHaveBeenCalledWith([local]);
-  drop({ 'application/x-xdmaker-composer-mention': JSON.stringify({ type: 'file', relPath: 'a.md', name: 'a.md' }) });
+  drop({ 'application/x-xdmaker-composer-mention': encodeComposerMentionPayload({ type: 'file', relPath: 'a.md', name: 'a.md' }) });
   await waitFor(() => expect(target.querySelector('[data-kind="file"]')?.getAttribute('data-path')).toBe('a.md'));
   drop({ 'application/x-cindy-session-link': 'xdt-maker://session/ee59672a-5591-48a7-a44d-aa97e3808c64' });
   await waitFor(() => expect(target.querySelector('[data-kind="session"]')).not.toBeNull());
   expect(redeemDrag).toHaveBeenCalledTimes(1);
 });
 
-// Unit, project-settings.md: the panel-only tests cannot catch the project
-// shortcut replacing the task picker when a local task supports both.
 it('offers the task directory picker just before project settings in the + menu', async () => {
   const openSettings = vi.fn();
   renderComposer({ writableGrantScope: 'composer-regression', onWritableDirsChange: vi.fn(),
@@ -440,11 +488,6 @@ it('offers the task directory picker just before project settings in the + menu'
   expect(openSettings).toHaveBeenCalledOnce();
 });
 
-// #8941 / #10257 mentions subscope. Unit: the shared production roster hook and
-// real ChatInput/Tiptap must offer a buddy beside its same-name task through both
-// @ and +, then serialize the selected stable bot ID. Existing serializer tests
-// do not exercise roster assembly. Minimal input: one active local buddy and one
-// scanned task with the same name; host APIs/panel DOM remain test substitutes.
 it.each([
   { entry: '@', sessionId: 'ordinary-task' }, { entry: '+', sessionId: 'ordinary-task' },
   { entry: '@', sessionId: undefined }, { entry: '+', sessionId: undefined },
@@ -516,14 +559,11 @@ it('keeps task roster ownership, explicit empty lists and live cloud/profile cha
   h.cloud = { ...h.cloud, enabled: false };
   view.rerender([null, null]);
   expect(view.result.current?.map(bot => bot.id)).toEqual(['rosa', 'elsewhere']);
-  h.botProfiles = []; // The owner-scoped store clears before a new account loads.
+  h.botProfiles = [];
   view.rerender([null, null]);
   expect(view.result.current).toEqual([]);
 });
 
-// Unit regression: existing-task hydration used to scan default Claude/global
-// before the real Codex project arrived. Exercise the actual mounted composer,
-// not just the command loader, and preserve the new-dialogue global roster.
 it('waits for task identity and loads its authoritative project only once', async () => {
   const view = renderComposer({ sessionId: 'skill-hydration', runtimeAgentKind: null,
     vendorKey: 'cc', initialWorkingDir: undefined });
@@ -542,7 +582,6 @@ it('waits for task identity and loads its authoritative project only once', asyn
 });
 
 function supplyRangeGeometry() {
-  // jsdom has no layout. Keep real ranges/selections while ProseMirror focuses.
   const createRange = document.createRange.bind(document);
   vi.spyOn(document, 'createRange').mockImplementation(() => {
     const range = createRange();
@@ -553,9 +592,6 @@ function supplyRangeGeometry() {
   });
 }
 
-// Replaces the source-only guards with real editor transactions at the two
-// external-draft boundaries. Empty paragraph JSON is the minimal #720 input;
-// a document replacement would remap the live voice insertion anchor.
 it('does not replace the empty editor after an external empty-draft notification', async () => {
   renderComposer();
   await waitFor(() => expect(h.editor).not.toBeNull());
@@ -568,8 +604,6 @@ it('does not replace the empty editor after an external empty-draft notification
   expect(h.editor!.state.selection.from).toBe(1);
 });
 
-// Unit: the MCP receipt can reach the real editor before its debounced keystroke
-// save. A stored-text assertion alone missed the visible rollback.
 it('keeps freshly typed text when a card immediately adds a composer attachment', async () => {
   const sessionId = 'composer-regression';
   saveDraft(sessionId, { text: plainTextToTiptapDoc('old'), attachments: [] });
@@ -592,9 +626,6 @@ it('keeps freshly typed text when a card immediately adds a composer attachment'
   }
 });
 
-// #8084 / r4428883080: thread textarea coverage missed ChatInput's debounced text save.
-// Unit: real ChatInput/Tiptap + attachment hook, one pending image across a remount;
-// its late result must appear in the tray without replacing unsaved editor text.
 it('keeps unsaved editor text when an unmounted composer finishes caching an image', async () => {
   let finishCache!: (value: { url: string }) => void;
   const cached = new Promise<{ url: string }>(resolve => { finishCache = resolve; });
@@ -621,7 +652,7 @@ it('keeps unsaved editor text when an unmounted composer finishes caching an ima
   vi.useFakeTimers();
   try {
     act(() => { h.editor!.commands.insertContent('Newest draft'); });
-    expect(JSON.stringify(getDraft('composer-regression')?.text)).not.toContain('Newest draft');
+    expect(getDraft('composer-regression')?.text ?? null).toBeNull();
     const url = 'cindy-media://blobs/late-composer.png';
     await act(async () => { finishCache({ url }); await pending; });
     expect(h.editor!.getText()).toBe('Newest draft');
@@ -634,8 +665,6 @@ it('keeps unsaved editor text when an unmounted composer finishes caching an ima
   }
 });
 
-// #15768, unit. A shortcut arriving while the destination is read-only must
-// survive until that editor can accept input, even with another composer mounted.
 it('types one character only in the newly writable shortcut destination without sending', async () => {
   supplyRangeGeometry();
   const previous = renderComposer({ draftKey: 'shortcut-a', shortcutFocusKey: 'entry-a' });
@@ -655,8 +684,6 @@ it('types one character only in the newly writable shortcut destination without 
   expect(previous.props.onSend).not.toHaveBeenCalled();
 });
 
-// Companion chat 「回复」 bug: the quote appeared above the composer but focus stayed on the
-// message's button. Each new quote (also a second one on the same message) is a new request.
 it('focuses the editor for each new focus request, not on mount or a repeated value', async () => {
   supplyRangeGeometry();
   const quote = { clientId: 'm1' };
@@ -677,6 +704,49 @@ it('focuses the editor for each new focus request, not on mount or a repeated va
   outside.remove();
 });
 
+it('focuses at the end once when focusOnOpen becomes active without stealing focus later', async () => {
+  supplyRangeGeometry();
+  saveDraft('composer-regression', { text: plainTextToTiptapDoc('follow-up question'), attachments: [] });
+  const outside = document.body.appendChild(document.createElement('button'));
+  outside.focus();
+  expect(document.activeElement).toBe(outside);
+
+  const view = renderComposer({ disableAutofocus: true, focusOnOpen: false });
+  await waitFor(() => expect(h.editor).not.toBeNull());
+  expect(h.editor!.isFocused).toBe(false);
+  expect(document.activeElement).toBe(outside);
+
+  view.rerender(<ChatInput {...view.props} disableAutofocus={false} focusOnOpen />);
+  await waitFor(() => expect(h.editor!.isFocused).toBe(true));
+  expect(document.activeElement).toBe(h.editor!.view.dom);
+  expect(h.editor!.state.selection.from).toBe(h.editor!.state.doc.content.size - 1);
+
+  outside.focus();
+  expect(document.activeElement).toBe(outside);
+  expect(h.editor!.isFocused).toBe(false);
+
+  view.rerender(<ChatInput {...view.props} disableAutofocus={false} focusOnOpen={false} />);
+  view.rerender(<ChatInput {...view.props} disableAutofocus={false} focusOnOpen />);
+  expect(h.editor!.isFocused).toBe(false);
+  expect(document.activeElement).toBe(outside);
+  outside.remove();
+});
+
+it('moves focus synchronously on initial mount when focusOnOpen is enabled', () => {
+  supplyRangeGeometry();
+  saveDraft('composer-regression', { text: plainTextToTiptapDoc('follow-up question'), attachments: [] });
+  const outside = document.body.appendChild(document.createElement('button'));
+  outside.focus();
+  expect(document.activeElement).toBe(outside);
+
+  renderComposer({ disableAutofocus: false, focusOnOpen: true });
+  expect(h.editor).not.toBeNull();
+  expect(h.editor!.isFocused).toBe(true);
+  expect(document.activeElement).toBe(h.editor!.view.dom);
+  expect(h.editor!.state.selection.from).toBe(h.editor!.state.doc.content.size - 1);
+  outside.remove();
+});
+
 it('does not rehydrate an empty stored document when voice busy state changes', async () => {
   saveDraft('composer-regression', { text: { type: 'doc', content: [{ type: 'paragraph' }] }, attachments: [] });
   const view = renderComposer();
@@ -693,7 +763,6 @@ it('does not rehydrate an empty stored document when voice busy state changes', 
 });
 
 function focusDictationHost(editor: Editor) {
-  // jsdom lacks Chromium's native editing session.
   supplyRangeGeometry();
   vi.stubGlobal('EditContext', EventTarget);
   const host = Object.assign(editor.view.dom, { editContext: null as EventTarget | null });
@@ -701,13 +770,6 @@ function focusDictationHost(editor: Editor) {
   return host;
 }
 
-// Replaces voiceInputEditorEditability's source guard (PR #6196, section 3.2).
-// The voice hook is an external boundary; the editor and ChatInput lock effects
-// are real. Existing hydration tests never observe editability, attachment
-// controls, permission availability or Escape ownership; #1663 also requires
-// the real stop button to stay usable under the recording's own lock. Minimal unit inputs:
-// one idle -> listening -> submitting -> refining -> idle run and Escape on
-// two top-level surfaces followed by the same editor. Reuse this jsdom harness.
 it('locks editor and attachments for the whole voice run, but keeps permissions available', async () => {
   const view = renderComposer();
   await waitFor(() => expect(h.editor).not.toBeNull());
@@ -727,7 +789,6 @@ it('locks editor and attachments for the whole voice run, but keeps permissions 
     expect((screen.getByRole('button', { name: 'test-suggestions' }) as HTMLButtonElement).disabled, state).toBe(busy);
     expect((screen.getByTestId('permission-selector') as HTMLButtonElement).disabled, state).toBe(false);
     if (state === 'listening') {
-      // #1663: the recording's own lock must still leave its stop control usable.
       const stop = screen.getByRole('button', { name: 'newChat.chatInput.voiceInput.stop' }) as HTMLButtonElement;
       expect(stop.disabled).toBe(false);
       await act(async () => { fireEvent.click(stop); });
@@ -736,8 +797,6 @@ it('locks editor and attachments for the whole voice run, but keeps permissions 
   }
 });
 
-// A second lock can take over while the same composer is still read-only.
-// Calling setEditable again emits an update and schedules an unnecessary draft save.
 it('releases the native input session on a second lock and on switching drafts', async () => {
   const view = renderComposer();
   await waitFor(() => expect(h.editor).not.toBeNull());
@@ -766,6 +825,148 @@ it('releases the native input session on a second lock and on switching drafts',
   expect(getDraft('composer-regression')?.text).toEqual(plainTextToTiptapDoc('Source dictation'));
 });
 
+it('moves typed text and local attachments into the next device draft when the new-task target changes', async () => {
+  const local: AttachedFile = {
+    id: 'local-shot', name: 'shot.png', path: 'clipboard://shot.png', ext: '.png', size: 4,
+    category: 'image', mimeType: 'image/png', url: 'cindy-media://blobs/shot.png',
+    remoteTargetDeviceId: 'mac-a', remoteStagedPath: '/remote/shot.png', remoteMediaUrl: 'cindy-media://blobs/remote-shot.png',
+  };
+  const onlyOnA: AttachedFile = {
+    id: 'from-phone', name: 'phone.png', path: '/remote/phone.png', ext: '.png', size: 4,
+    category: 'image', mimeType: 'image/png', url: rewriteToRemoteMedia('cindy-media://blobs/phone.png', 'mac-a'),
+    remoteTargetDeviceId: 'mac-a', remoteStagedPath: '/remote/phone.png',
+  };
+  saveDraft('composer-regression', { text: null, attachments: [local, onlyOnA] });
+  saveDraft('dictation-destination', { text: plainTextToTiptapDoc('Earlier note'), attachments: [] });
+  const view = renderComposer({ moveDraftOnStorageKeyChange: true });
+  await waitFor(() => expect(h.editor).not.toBeNull());
+  act(() => { h.editor!.commands.setContent('<p>Typed before switching</p>'); });
+
+  view.rerender(<ChatInput {...view.props} draftKey="dictation-destination" />);
+
+  expect(h.editor!.getText({ blockSeparator: '\n' })).toBe('Earlier note\nTyped before switching');
+  const moved = getDraft('dictation-destination');
+  expect(moved?.attachments.map(file => file.id)).toEqual(['local-shot']);
+  expect(moved?.attachments[0]).not.toHaveProperty('remoteTargetDeviceId');
+  expect(moved?.attachments[0]).not.toHaveProperty('remoteStagedPath');
+  const left = getDraft('composer-regression');
+  expect(left?.text).toBeNull();
+  expect(left?.attachments.map(file => file.id)).toEqual(['from-phone']);
+});
+
+const quotaRouteCases = [
+  {
+    source: 'built-in',
+    applyRoute: () => applyLocalBuiltinDraftRoute('codex', { model: 'gpt-6.2-sol', providerId: 'openai' }),
+    expectRoute: (draft: ReturnType<typeof getNewMakerDraft>) => {
+      expect(draft.vendor).toBe('codex');
+      expect(draft.lastByVendor.codex).toMatchObject({ model: 'gpt-6.2-sol', providerId: 'openai' });
+      expect(draft.pluginEngine).toBeNull();
+    },
+  },
+  {
+    source: 'plugin engine',
+    applyRoute: () => {
+      expect(applyPluginEngineDraftRoute({ providerId: 'acp-plugin:demo:engine', modelId: 'default' })).toBe(true);
+    },
+    expectRoute: (draft: ReturnType<typeof getNewMakerDraft>) => {
+      expect(draft.pluginEngine).toMatchObject({ providerId: 'acp-plugin:demo:engine', modelId: 'default' });
+      expect(draft.modelGroup).toBeNull();
+    },
+  },
+] as const;
+
+const localDraftCases = [
+  { localKind: 'existing', localText: 'local existing draft' },
+  { localKind: 'empty', localText: null },
+] as const;
+
+it.each(quotaRouteCases.flatMap(route => localDraftCases.map(local => ({ ...route, ...local }))))(
+  'quota panel $source local route keeps remote draft and restores $localKind local draft',
+  async ({ applyRoute, expectRoute, localText }) => {
+    supplyRangeGeometry();
+    clearNewMakerDraft();
+    const remoteKey = remoteNewMakerDraftKey('device-a');
+    patchDraft({
+      vendor: 'cc',
+      deviceLinkDeviceId: 'device-a',
+      deviceLinkDeviceName: 'Device A',
+      workingDir: '/remote/repo',
+      explicitNoProject: false,
+      remoteHostId: null,
+    });
+    const remoteAttachment: AttachedFile = {
+      id: 'remote-file', name: 'remote.txt', path: '/remote/remote.txt', size: 3, ext: 'txt',
+      category: 'file', mimeType: 'text/plain',
+    };
+    const localAttachment: AttachedFile = {
+      id: 'local-file', name: 'local.txt', path: '/local/local.txt', size: 3, ext: 'txt',
+      category: 'file', mimeType: 'text/plain',
+    };
+    saveDraft(remoteKey, { text: plainTextToTiptapDoc('C3'), attachments: [remoteAttachment] });
+    if (localText) saveDraft(NEW_MAKER_DRAFT_KEY, { text: plainTextToTiptapDoc(localText), attachments: [localAttachment] });
+    else clearDraft(NEW_MAKER_DRAFT_KEY);
+
+    const view = renderDraftRouteComposer();
+    await waitFor(() => expect(h.editor).not.toBeNull());
+    await waitFor(() => expect(h.editor!.getText()).toBe('C3'));
+    act(() => { h.editor!.commands.setContent('<p>C3 updated</p>'); });
+
+    act(() => { applyRoute(); });
+    await waitFor(() => expect(h.editor!.getText()).toBe(localText ?? ''));
+    expect(getDraft(remoteKey)).toMatchObject({
+      text: plainTextToTiptapDoc('C3 updated'),
+      attachments: [remoteAttachment],
+    });
+    expect(getDraft(NEW_MAKER_DRAFT_KEY)?.attachments ?? []).toEqual(localText ? [localAttachment] : []);
+    const draft = getNewMakerDraft();
+    expect(draft.deviceLinkDeviceId).toBeNull();
+    expectRoute(draft);
+
+    act(() => {
+      h.editor!.commands.clearContent();
+      clearDraft(NEW_MAKER_DRAFT_KEY);
+    });
+    act(() => {
+      patchDraft({ deviceLinkDeviceId: 'device-a', deviceLinkDeviceName: 'Device A', workingDir: '/remote/repo' });
+    });
+    await waitFor(() => expect(h.editor!.getText()).toBe('C3 updated'));
+    expect(getDraft(remoteKey)?.attachments).toEqual([remoteAttachment]);
+    view.unmount();
+  },
+);
+
+it('clears quota panel draft preservation on a later mount so manual device switches still move the draft', async () => {
+  supplyRangeGeometry();
+  clearNewMakerDraft();
+  const remoteKey = remoteNewMakerDraftKey('device-a');
+  patchDraft({
+    vendor: 'cc',
+    deviceLinkDeviceId: 'device-a',
+    deviceLinkDeviceName: 'Device A',
+    workingDir: '/remote/repo',
+    explicitNoProject: false,
+    remoteHostId: null,
+  });
+  saveDraft(remoteKey, { text: plainTextToTiptapDoc('C3'), attachments: [] });
+  saveDraft(NEW_MAKER_DRAFT_KEY, { text: plainTextToTiptapDoc('local draft'), attachments: [] });
+
+  act(() => { applyLocalBuiltinDraftRoute('codex', { model: 'gpt-6.2-sol', providerId: 'openai' }); });
+
+  const view = renderDraftRouteComposer();
+  await waitFor(() => expect(h.editor).not.toBeNull());
+  await waitFor(() => expect(h.editor!.getText()).toBe('local draft'));
+  expect(getDraft(remoteKey)?.text).toEqual(plainTextToTiptapDoc('C3'));
+  act(() => { h.editor!.commands.setContent('<p>typed locally</p>'); });
+
+  act(() => {
+    patchDraft({ deviceLinkDeviceId: 'device-a', deviceLinkDeviceName: 'Device A', workingDir: '/remote/repo' });
+  });
+  await waitFor(() => expect(h.editor!.getText({ blockSeparator: '\n' })).toBe('C3\ntyped locally'));
+  expect(getDraft(NEW_MAKER_DRAFT_KEY)).toBeUndefined();
+  view.unmount();
+});
+
 it('uses the normal Windows editor lock even when EditContext is available', async () => {
   window.electronAPI = Object.create(window.electronAPI, { platform: { value: 'win32' } });
   const view = renderComposer();
@@ -777,11 +978,6 @@ it('uses the normal Windows editor lock even when EditContext is available', asy
   expect(host.editContext).toBeNull();
 });
 
-// User request 2026-10-24: empty composer hints must follow hover/hold/click,
-// and native selection must not take over a recording. Existing voice tests
-// only cover editability; minimal inputs below drive real DOM handlers (unit/jsdom).
-// 2026-10-26 Bluetooth regression: preparation must also wait for the hold
-// threshold; even a microphone opened without recording changes headset audio.
 it('shows voice guidance only in an empty composer and distinguishes holding from clicking', async () => {
   const view = renderComposer();
   await waitFor(() => expect(h.editor).not.toBeNull());
@@ -801,8 +997,6 @@ it('shows voice guidance only in an empty composer and distinguishes holding fro
     fireEvent.pointerLeave(area);
     await act(async () => { await vi.advanceTimersByTimeAsync(500); });
     expect(screen.queryByTestId('composer-voice-hint')).toBeNull();
-    // jsdom has no hit-testing; returning null leaves ProseMirror's ordinary
-    // mousedown path inert while the real composer handler still receives it.
     Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => null });
     fireEvent.mouseDown(h.editor!.view.dom, { button: 0, detail: 1, clientX: 10, clientY: 10 });
     expect(h.prepare).not.toHaveBeenCalled();
@@ -852,9 +1046,6 @@ it('shows voice guidance only in an empty composer and distinguishes holding fro
   expect(screen.queryByTestId('composer-voice-hint')).toBeNull();
 });
 
-// 2026-10-30 Slack report: an accidental hold before voice input was ever
-// enabled popped the microphone permission dialog. The hint test above runs
-// granted; here the cached permission is missing (unit/jsdom).
 it('leaves hold-to-talk and its hint off until the microphone is authorized', async () => {
   h.micGranted = false;
   const view = renderComposer();
@@ -878,8 +1069,6 @@ it('leaves hold-to-talk and its hint off until the microphone is authorized', as
   }
 });
 
-// 2026-10-26 regression (unit/jsdom): existing guidance must survive the 500ms
-// voice hover delay. The empty-composer test above has no recommendation/preview.
 it.each(['recommendation', 'preview'] as const)('keeps %s visible while hovering the empty composer', async kind => {
   const sessionId = 'voice-hint-priority';
   const prompt = 'Continue with this plan';
@@ -917,8 +1106,6 @@ it.each(['recommendation', 'preview'] as const)('keeps %s visible while hovering
   }
 });
 
-// Remote recommendation regression (unit/jsdom): a late busy prop used to consume
-// an already received result. The store tests do not mount ChatInput's layout effect.
 it('shows the received recommendation again after a delayed busy projection clears', async () => {
   const sessionId = 'remote-recommendation-delayed-busy';
   const prompt = 'Continue with the remote result';
@@ -951,10 +1138,6 @@ it('shows the received recommendation again after a delayed busy projection clea
   }
 });
 
-// #374 / voiceInputButtonAnchor: the real toolbar must keep the voice control
-// immediately beside the main action while listening, submitting, refining,
-// and returning to idle. A source-text guard could miss a misplaced rendered
-// control or a state branch that reintroduces the button jump.
 it('keeps the voice button anchored beside the main action through its lifecycle', async () => {
   const view = renderComposer({ isAgentBusy: true });
   await waitFor(() => expect(h.editor).not.toBeNull());
@@ -983,8 +1166,6 @@ it('keeps the voice button anchored beside the main action through its lifecycle
   }
 });
 
-// Unit: the position test cannot detect a decorative recording loop. One loud
-// PCM window should advance through the button and disappear after silence.
 it('shows recent microphone levels on the recording button and clears them on stop', async () => {
   h.voiceState = 'listening';
   const view = renderComposer();
@@ -1009,9 +1190,6 @@ it('shows recent microphone levels on the recording button and clears them on st
   expect(levels()).toEqual(quiet);
 });
 
-// 9bc20cf894 / composerMorphScope: choosing a model used to drop focus to body.
-// Generic MorphPopover tests supply their own target and miss ChatInput's wiring.
-// Minimal unit input: one real selector choice, then focus returns to the live editor.
 it('returns focus to the editor after choosing a model from the real selector', async () => {
   h.realModelSelector = true;
   h.remoteProviders = [sshNativeCodexProvider([sshModel('remote-old'), sshModel('remote-new')])];
@@ -1028,11 +1206,75 @@ it('returns focus to the editor after choosing a model from the real selector', 
     nextModel.focus();
     fireEvent.click(nextModel, { detail: 1 });
   });
-  // 单击选中并收起:只写一次,焦点回到编辑器。
   await waitFor(() => expect(onModelDidChange).toHaveBeenCalledExactlyOnceWith('remote-new'));
   await waitFor(() => expect(screen.queryByRole('listbox', { name: 'newChat.modelSelector.modelListAria' })).toBeNull());
   await waitFor(() => expect(document.activeElement).toBe(h.editor!.view.dom));
 });
+
+it.each(['idle', 'voice', 'at', 'slash', 'vim', 'vim-pending', 'queue', 'stop'] as const)(
+  'routes real composer Escape to page comments only when idle (%s)',
+  async (consumer) => {
+    supplyRangeGeometry();
+    const onStop = vi.fn();
+    const onQueueEditCancel = vi.fn();
+    if (consumer === 'voice') h.listening = true;
+    if (consumer === 'at') h.atPanelStandin = true;
+    renderComposer({
+      isStreaming: consumer === 'stop', onStop,
+      queueEditingClientId: consumer === 'queue' ? 'queued-message' : null,
+      onQueueEditCancel,
+    });
+    await waitFor(() => expect(h.editor).not.toBeNull());
+    if (consumer === 'at') {
+      fireEvent.click(screen.getByRole('button', { name: 'test-suggestions' }));
+      await screen.findByRole('textbox', { name: 'newChat.atMention.typeToSearchFiles' });
+    }
+    if (consumer === 'slash') {
+      await act(async () => {
+        h.editor!.commands.setContent('<p>/unknown</p>');
+        h.editor!.commands.setTextSelection(9);
+      });
+      await screen.findByTestId('test-slash-palette');
+    }
+    if (consumer === 'vim' || consumer === 'vim-pending') {
+      act(() => setComposerVimEnabled(h.editor!.view, true));
+      expect(getComposerVimSnapshot(h.editor!.state).mode).toBe('insert');
+      if (consumer === 'vim-pending') {
+        fireEvent.keyDown(h.editor!.view.dom, { key: 'Escape', keyCode: 27 });
+        fireEvent.keyDown(h.editor!.view.dom, { key: 'g' });
+        expect(getComposerVimSnapshot(h.editor!.state).pendingKeys).toBe('g');
+      }
+    }
+    h.editor!.view.dom.focus();
+    let browserHandlesEscape: boolean | undefined;
+    const listener = (event: KeyboardEvent) => {
+      browserHandlesEscape = shouldBrowserCommentHandleHostEscape(event, {
+        root: null, wrapper: null, chromeOverlayOpen: false,
+      });
+    };
+    document.addEventListener('keydown', listener);
+    try {
+      const event = new KeyboardEvent('keydown', {
+        key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true,
+      });
+      await act(async () => { h.editor!.view.dom.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+      expect(browserHandlesEscape).toBe(consumer === 'idle');
+      expect(h.cancel).toHaveBeenCalledTimes(consumer === 'voice' ? 1 : 0);
+      expect(onStop).toHaveBeenCalledTimes(consumer === 'stop' ? 1 : 0);
+      expect(onQueueEditCancel).toHaveBeenCalledTimes(consumer === 'queue' ? 1 : 0);
+      if (consumer === 'slash') expect(screen.queryByTestId('test-slash-palette')).toBeNull();
+      if (consumer === 'at') expect(screen.queryByRole('textbox', { name: 'newChat.atMention.typeToSearchFiles' })).toBeNull();
+      if (consumer === 'vim' || consumer === 'vim-pending') {
+        expect(getComposerVimSnapshot(h.editor!.state).mode).toBe('normal');
+        expect(getComposerVimSnapshot(h.editor!.state).pendingKeys).toBe('');
+      }
+    } finally {
+      document.removeEventListener('keydown', listener);
+      h.atPanelStandin = false;
+    }
+  },
+);
 
 it('defers Escape on top-level surfaces and cancels voice once from the editor', async () => {
   h.listening = true;
@@ -1055,14 +1297,6 @@ it('defers Escape on top-level surfaces and cancels voice once from the editor',
   expect(h.cancel).toHaveBeenCalledExactlyOnceWith();
 });
 
-// 测试价值
-// - 生产入口与可观察结果:真实 ChatInput + 真实 ImageLightbox 同屏挂载；录音期间打开图片后，
-//   首次 Escape 关闭图片且保持语音输入运行，图片卸载后再次 Escape 才取消语音输入；即使焦点停在
-//   编辑器上也不会误取消语音或中断运行中的任务。
-// - Bug / 规则依据:用户反馈打开语音输入后再打开图片，按 Esc 误取消了语音输入而不是关闭图片。
-// - 现有覆盖缺口:上方用例只覆盖 alertdialog 与 data-morph-side，未覆盖真实 ImageLightbox 的 Esc 归属。
-// - 最小失败输入:listening 态 ChatInput + 打开 ImageLightbox → 按两次 Escape。
-// - tier:unit (jsdom)。
 it('closes an open ImageLightbox on Escape without cancelling active composer voice input', async () => {
   h.listening = true;
   const onStop = vi.fn();
@@ -1077,7 +1311,6 @@ it('closes an open ImageLightbox on Escape without cancelling active composer vo
       vi.advanceTimersByTime(200);
     });
 
-    // 即使焦点或派发目标落在编辑器上，首次 Escape 也只关闭图片、不取消语音、不中止运行中任务。
     let firstAllowed = true;
     await act(async () => {
       firstAllowed = fireEvent.keyDown(h.editor!.view.dom, { key: 'Escape', code: 'Escape' });
@@ -1090,7 +1323,6 @@ it('closes an open ImageLightbox on Escape without cancelling active composer vo
 
     lightbox.unmount();
 
-    // 图片关闭后再次按 Escape，此时归还给语音输入取消。
     let secondAllowed = true;
     await act(async () => {
       secondAllowed = fireEvent.keyDown(h.editor!.view.dom, { key: 'Escape', code: 'Escape' });
@@ -1102,8 +1334,6 @@ it('closes an open ImageLightbox on Escape without cancelling active composer vo
   }
 });
 
-// A prompt preview hides the old draft. Its first key must only dismiss the
-// preview; dispatch tests without a preview cannot catch this accidental send.
 it('dismisses a preview on Enter without sending or changing the hidden draft', async () => {
   const view = renderComposer();
   await waitFor(() => expect(h.editor).not.toBeNull());
@@ -1116,8 +1346,6 @@ it('dismisses a preview on Enter without sending or changing the hidden draft', 
   expect(screen.queryByText('preview suggestion')).toBeNull();
 });
 
-// Hardware enters through its own subscription, independently of keydown.
-// A second action proves the real subscriber is active after preview dismissal.
 it.each([
   { type: 'command', commandId: 'composer.submit' },
   { type: 'skill', skillId: 'example', name: 'example' },
@@ -1146,9 +1374,6 @@ it.each([
   }
 });
 
-// Observe ChatInput's real voice effect, decoration and scroller together.
-// The selection stays elsewhere; only a changed saved range must move the
-// ghost caret and scroll it into view, without scrolling to the document end.
 it('scrolls to the saved voice draft range and reacts to range-only changes', async () => {
   supplyRangeGeometry();
   const view = renderComposer();
@@ -1193,9 +1418,6 @@ it('scrolls to the saved voice draft range and reacts to range-only changes', as
   expect(scroller.querySelector('[data-voice-caret]')?.closest('p')).toBe(paragraphs[0]);
 });
 
-// The removed source guard did not prove the editor consumed the key. Mount the
-// real composer with send enabled: an unmatched slash must close its palette
-// without submitting or changing the draft. Reuse this editor/host harness.
 it.each(['Enter', 'Tab'])('consumes %s for an empty slash result without sending or editing', async key => {
   h.remoteProviders = [sshNativeCodexProvider([sshModel('remote-only')])];
   const view = renderComposer({ sessionId: 'slash-empty', remoteHostId: 'builder',
@@ -1217,9 +1439,6 @@ it.each(['Enter', 'Tab'])('consumes %s for an empty slash result without sending
   expect(screen.queryByTestId('test-slash-palette')).toBeNull();
 });
 
-// #14907 / unit: feed the real composer roster through its IPC boundary and
-// submit both rows. The displayed buddy alias must also work as a query, even
-// when the caret splits it and selection is handled by the composer keyboard.
 it('shows the buddy Skill name and submits the selected invocation for each same-named Skill', async () => {
   supplyRangeGeometry();
   h.realSlashPalette = true;
@@ -1259,10 +1478,8 @@ it('shows the buddy Skill name and submits the selected invocation for each same
       else fireEvent.mouseDown(row);
     });
     await waitFor(() => expect(h.editor!.getText().trim()).toBe(`/${invocation}`));
-    // #15749 / unit: the real editor previously rendered the entire internal
-    // invocation after selection even though the menu displayed the buddy name.
     if (invocation === buddyCommand) {
-      expect(h.editor!.view.dom.querySelector('.slash-cmd-buddy-label')?.textContent).toBe(`${buddyName}:`);
+      expect(h.editor!.view.dom.querySelector('.slash-cmd-buddy-label')?.textContent?.replaceAll('\u00a0', ' ')).toBe(`${buddyName}:`);
     } else {
       expect(h.editor!.view.dom.querySelector('.slash-cmd-buddy-label')).toBeNull();
     }
@@ -1273,8 +1490,6 @@ it('shows the buddy Skill name and submits the selected invocation for each same
   }
 });
 
-// #10456 unit: the real composer and palette used to show only the generic empty
-// state for /new. The scope and key checks catch a leaked hint or command row.
 it.each([
   ['canonical', '/new', false, 'Enter'],
   ['canonical', '/new', false, 'Escape'],
@@ -1321,8 +1536,6 @@ it.each([
   expect(screen.queryByText('No matching commands')).toBeNull();
 });
 
-// A plugin Skill whose plugin is missing is offered in `/`, but choosing it hands
-// off to the install flow: it must not insert `/pr`, send, or keep the typed query.
 it('hands a plugin Skill setup row to its owner instead of inserting it', async () => {
   const onSelect = vi.fn();
   const view = renderComposer({ sessionId: 'slash-plugin-setup', runtimeAgentKind: 'codex', vendorKey: 'codex', pluginSkillSetup: {
@@ -1341,10 +1554,6 @@ it('hands a plugin Skill setup row to its owner instead of inserting it', async 
   expect(h.editor!.getText()).toBe('');
 });
 
-// PR #6196 / pendingFolderMention: the hook-only drag test proves enqueueing,
-// but not that an already-mounted editor wakes and consumes the queue. Reuse
-// this unit harness with the real hook; choosing another folder must append
-// once without reinserting the first. Paths are serialized mention targets.
 it('inserts queued folders into the mounted editor when the real attachment hook changes', async () => {
   supplyRangeGeometry();
   function AttachmentComposer() {
@@ -1369,9 +1578,6 @@ it('inserts queued folders into the mounted editor when the real attachment hook
   ]);
 });
 
-// Remote-folder regression: the real editor and send pipeline must never
-// send the source folder as a path reference. The ordinary file payload must
-// carry the prepared archive, and failed preparation must preserve the draft.
 it.each([
   { success: true, pasteOnly: false },
   { success: false, pasteOnly: false },
@@ -1485,13 +1691,6 @@ it('keeps a folder dragged from the remote task browser as a reference without u
   expect(h.uploadChatFolder).not.toHaveBeenCalled();
 });
 
-// PR #6551: the outer drop zone remains usable while Send waits. A second folder
-// must join the same message, and its failure must preserve the original draft.
-// Unit regression for #6551: the previous Send-only coverage missed queue edits.
-// Submit while A is packing, then drop B: both entry points must use the completed
-// attachment snapshot (including an otherwise empty edit) or preserve the draft.
-// #8084: a 120ms text autosave during A's completion must not restore an older
-// attachment list before React commits it. Fake time makes the CI ordering deterministic.
 it.each([
   { queueEdit: false, success: true, text: 'Read both folders' },
   { queueEdit: false, success: false, text: 'Read both folders' },
@@ -1533,7 +1732,6 @@ it.each([
     expect(completions).toHaveLength(2);
     await act(async () => {
       completions[0]({ ok: true, path: '/cache/a.bin', size: 100 });
-      // Text autosave can run before React mirrors the newly prepared attachment.
       await vi.advanceTimersByTimeAsync(120);
     });
     expect(onSend).not.toHaveBeenCalled();
@@ -1564,17 +1762,26 @@ it('does not let a pending local resource scan repopulate an SSH composer', asyn
   await waitFor(() => expect(h.scan).toHaveBeenCalled());
   h.atPanel = null;
   view.rerender(<ChatInput {...view.props} remoteHostId="ssh-host" />);
-  // Synthetic + remains mounted for SSH, unlike the typed-@ panel. Require
-  // fresh ready props so a stale captured value cannot make this test pass.
   const currentPanelState = () => h.atPanel?.state;
   await waitFor(() => expect(currentPanelState()).toEqual({ kind: 'ready', items: [], truncated: false }));
   await act(async () => finish({ success: true, items: [{ type: 'file', relPath: 'stale.txt', name: 'stale.txt' }], truncated: false }));
   expect(currentPanelState()).toEqual({ kind: 'ready', items: [], truncated: false });
 });
 
-// 合成「+」面板的关闭焦点(面板搜索框退格收起走 onClose,不经过 MorphPopover 的
-// onOpenChange):面板内关闭必须把焦点交还编辑器,否则收合快照判「键盘关闭」、
-// 焦点掉回「+」按钮,接着打的字被按钮吃掉;焦点已在面板外则不得抢回。
+it('skips @ resource scanning for a shared-task guest composer', async () => {
+  const peer = sharedTaskHostPeer('shared-task', 'host-device');
+  h.scan.mockClear();
+  const view = renderComposer({ initialWorkingDir: '/workspace', deviceLinkDeviceId: peer });
+  await waitFor(() => expect(h.editor).not.toBeNull());
+  fireEvent.click(screen.getByRole('button', { name: 'test-suggestions' }));
+  await waitFor(() => expect(h.atPanel?.state).toEqual({ kind: 'ready', items: [], truncated: false }));
+  expect(h.scan).not.toHaveBeenCalled();
+
+  view.rerender(<ChatInput {...view.props} deviceLinkDeviceId="ordinary-device" />);
+  await waitFor(() => expect(h.scan).toHaveBeenCalled());
+  expect(h.scan.mock.calls[0]?.[4]).toBe('ordinary-device');
+});
+
 it('restores editor focus when the suggestion panel closes while focus is inside it', async () => {
   h.atPanelStandin = true;
   supplyRangeGeometry();
@@ -1597,7 +1804,6 @@ it('does not steal focus back when the suggestion panel closes after focus moved
   await waitFor(() => expect(h.editor).not.toBeNull());
   fireEvent.click(screen.getByRole('button', { name: 'test-suggestions' }));
   await screen.findByRole('textbox', { name: 'newChat.atMention.typeToSearchFiles' });
-  // 用户已把焦点挪到面板外(如 Tab 到其他控件):关闭不得把焦点抢回编辑器。
   const chip = screen.getByRole('button', { name: 'test-suggestions' });
   await act(async () => { chip.focus(); });
   await act(async () => { h.atPanel!.onClose(); });
@@ -1615,9 +1821,6 @@ it('keeps a remote draft with no directory local-scan-free, but searches nonempt
   expect(h.scan).toHaveBeenLastCalledWith('', expect.any(String), 2000, 'needle', 'remote-device', expect.objectContaining({ includeLocalContext: false, includeTaskHistory: true }));
 });
 
-// Unit, L342: the mounted composer sends the admitted route while a model
-// choice is a preview. A missing catalog row leaves the explicit provider in
-// the payload, and the default route stays null. The onSend port is the fixture.
 it.each([
   ['active provider absent from the catalog', 'missing-connection', false],
   ['current provider absent from the catalog during a preview', 'missing-connection', true],
@@ -1655,7 +1858,6 @@ it('restores text, attachments and strokes after an aborted annotated send', asy
     pendingFileMentionsVersion: 0, consumePendingFileMentions: () => [],
     removeFile: noOp, updateFile: noOp, discardFiles: noOp, clearFiles, restoreFiles,
   };
-  // makerChatStore 在烧录失败时返回 false(见 pendingQueueDefer 的中止用例)。
   const onSend = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
   const view = render(
     <ChatInput sessionId="ssh-annotated" initialWorkingDir="/workspace" runtimeAgentKind="codex"
@@ -1674,7 +1876,6 @@ it('restores text, attachments and strokes after an aborted annotated send', asy
   expect(sendOpts).toEqual(expect.objectContaining({ annotationBurnFailure: 'abort' }));
   expect(sentFiles).toEqual([expect.objectContaining({ id: 'tray-annotated', annotationStrokes: strokes })]);
 
-  // 恢复链路与其它发送失败共用(restoreRemoteOptimisticDraft),正文原样回来、不重复。
   await waitFor(() => expect(h.editor!.getText().trim()).toBe('Look at the circled button'));
   expect(clearFiles).toHaveBeenCalled();
   const restored = restoreFiles.mock.calls.at(-1)?.[0] ?? [];
@@ -1687,9 +1888,6 @@ it('restores text, attachments and strokes after an aborted annotated send', asy
   expect(onSend.mock.calls[1][4]).toEqual([expect.objectContaining({ id: 'tray-annotated' })]);
 });
 
-// PR #6433 / unit: retry a recovered creator draft through the real existing-task
-// composer. A same-name project skill must never receive it; rejection must retain
-// identity for another retry. Prior annotation tests only recovered plain text.
 it('rechecks the built-in creator on every restored-task retry', async () => {
   const intent = { name: 'cindy-plugin-creator', commandName: 'cindy-plugin-creator' };
   const text = '/cindy-plugin-creator Make a plugin';
@@ -1721,4 +1919,382 @@ it('rechecks the built-in creator on every restored-task retry', async () => {
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'newChat.sendButton.send' })); });
   expect(onSend).toHaveBeenCalledTimes(1);
   expect(getDraft('composer-regression')?.builtInSkillIntent).toEqual(intent);
+});
+
+it('a review click in the original composer delivers once and refreshes the subscribed review card', async () => {
+  const { setupWindow, disposeWindow, checkWindowDelivery } = await import('../../../../preload/__tests__/windowReview.fixture');
+  await setupWindow();
+  try {
+    const draw = (data: Record<string, unknown>) => <MemoryRouter><SystemCard cardType="review" data={data} /></MemoryRouter>;
+    const card = render(draw({ status: 'running' }));
+    await checkWindowDelivery(async (f, submit) => {
+      setDataOwnerGeneration(f.owner.dataOwnerId, f.owner.ownerGeneration);
+      const capture = vi.fn(f.api.captureReviewAction);
+      window.electronAPI = new Proxy(api, { get: (target, key) => key === 'hostClientMode' ? true :
+        key === 'maker' ? new Proxy(api.maker, { get: (maker, prop) => prop === 'captureReviewAction' ? capture : prop === 'startReview' ? f.api[prop] : maker[prop] }) : target[key] });
+      supplyRangeGeometry();
+      const submitted = Promise.withResolvers<void>();
+      renderComposer({ sessionId: 'source', initialModel: 'gpt-5.4', runtimeAgentKind: 'codex', onSend: async (...args) => {
+        const captureReviewAction = args[6]?.captureReviewAction;
+        expect(captureReviewAction?.('other-session')).toBeNull();
+        expect(capture).not.toHaveBeenCalled();
+        const id = captureReviewAction?.('source');
+        if (!id) throw new Error('Review action missing');
+        expect(capture).toHaveBeenCalledExactlyOnceWith('source', f.owner.dataOwnerId, f.owner.ownerGeneration);
+        await submit(id).then(submitted.resolve, submitted.reject); return true;
+      } });
+      await waitFor(() => expect(h.editor).not.toBeNull());
+      await act(async () => { h.editor!.commands.setContent('<p>/review</p>'); });
+      const button = screen.getByRole('button', { name: 'newChat.sendButton.send' }) as HTMLButtonElement;
+      await waitFor(() => expect(button.disabled).toBe(false));
+      fireEvent.click(button);
+      await waitFor(() => expect(f.actions[0]?.step).toBe('describe'));
+      await act(async () => { await submitted.promise; });
+    }, message => card.rerender(draw({ ...message.agentMeta.reviewRun, result: message.content })));
+    expect(await screen.findByText('chat.systemCard.review.deliverySent')).toBeTruthy();
+  } finally { cleanup(); setDataOwnerGeneration(null); await disposeWindow(); }
+}, 120_000);
+
+it('reports unavailable attachments on queue edit without clearing edited text or attachments and preserves transfer errors', async () => {
+  const error = vi.spyOn(toast, 'error').mockImplementation(() => '');
+  const clearFiles = vi.fn();
+  const submit = vi.fn()
+    .mockRejectedValueOnce(new Error("Error invoking remote method 'maker:input:update-content': Error: [ATTACHMENT_SOURCE_UNAVAILABLE] missing.png"))
+    .mockRejectedValueOnce(new Error("Error invoking remote method 'maker:input:update-content': Error: [DEVICE_LINK_MEDIA_TRANSFER_FAILED] Attachment transfer failed (source_unavailable)"))
+    .mockRejectedValueOnce(new Error("Error invoking remote method 'maker:input:update-content': Error: [DEVICE_LINK_MEDIA_TRANSFER_FAILED] Attachment transfer failed (download_timeout)"));
+  const keepFile: AttachedFile = { id: 'f-keep', name: 'keep.png', path: '/tmp/keep.png', ext: '.png', size: 12, category: 'image', mimeType: 'image/png' };
+  const missingFile: AttachedFile = { id: 'f-miss', name: 'missing.png', path: '/tmp/missing.png', ext: '.png', size: 12, category: 'image', mimeType: 'image/png' };
+  const attachmentState: ComponentProps<typeof ChatInput>['attachmentState'] = {
+    attachments: [keepFile, missingFile], hasAttachments: true, addFiles: vi.fn(), addClipboardImage: vi.fn(),
+    rejections: [], dismissRejection: noOp, clearRejections: noOp, addFolderPath: noOp,
+    pendingFoldersVersion: 0, consumePendingFolders: () => [], addFileMention: noOp,
+    pendingFileMentionsVersion: 0, consumePendingFileMentions: () => [],
+    removeFile: noOp, updateFile: noOp, discardFiles: noOp, clearFiles, restoreFiles: files => [...files],
+  };
+  renderComposer({
+    sessionId: 'synthetic-queue-editor',
+    queueEditingClientId: 'queued-message',
+    onQueueEditSubmit: submit,
+    attachmentState,
+  });
+  await waitFor(() => expect(h.editor).not.toBeNull());
+  await act(async () => { h.editor!.commands.setContent('<p>edited draft</p>'); });
+  const save = screen.getByRole('button', { name: 'newChat.pendingQueue.editSaveAria' });
+
+  await act(async () => { fireEvent.click(save); });
+  expect(error).toHaveBeenNthCalledWith(
+    1,
+    'chat.errorBanner.attachmentSourceUnavailableNamed\nchat.errorBanner.attachmentSourceUnavailableRecovery',
+  );
+  expect(h.editor!.getText()).toBe('edited draft');
+  expect(clearFiles).not.toHaveBeenCalled();
+
+  await act(async () => { fireEvent.click(save); });
+  expect(error).toHaveBeenNthCalledWith(
+    2,
+    'chat.errorBanner.attachmentSourceUnavailable\nchat.errorBanner.attachmentSourceUnavailableRecovery',
+  );
+  expect(h.editor!.getText()).toBe('edited draft');
+
+  await act(async () => { fireEvent.click(save); });
+  expect(error).toHaveBeenNthCalledWith(3, 'ipcError.DEVICE_LINK_MEDIA_TRANSFER_FAILED');
+  expect(h.editor!.getText()).toBe('edited draft');
+  expect(clearFiles).not.toHaveBeenCalled();
+});
+
+it('restores composer text and attachments when steer send fails', async () => {
+  const keepFile: AttachedFile = { id: 's-keep', name: 'keep.png', path: '/tmp/keep.png', ext: '.png', size: 12, category: 'image', mimeType: 'image/png' };
+  const missingFile: AttachedFile = { id: 's-miss', name: 'missing.png', path: '/tmp/missing.png', ext: '.png', size: 12, category: 'image', mimeType: 'image/png' };
+  const restoreFiles = vi.fn((files: readonly AttachedFile[]) => [...files]);
+  const attachmentState: ComponentProps<typeof ChatInput>['attachmentState'] = {
+    attachments: [keepFile, missingFile], hasAttachments: true, addFiles: vi.fn(), addClipboardImage: vi.fn(),
+    rejections: [], dismissRejection: noOp, clearRejections: noOp, addFolderPath: noOp,
+    pendingFoldersVersion: 0, consumePendingFolders: () => [], addFileMention: noOp,
+    pendingFileMentionsVersion: 0, consumePendingFileMentions: () => [],
+    removeFile: noOp, updateFile: noOp, discardFiles: noOp, clearFiles: vi.fn(), restoreFiles,
+  };
+  const onSend = vi.fn().mockResolvedValue(false);
+  h.localProviders = [sshProvider('openai', [sshModel('gpt-6.2-sol')], 'codex')];
+  renderComposer({
+    sessionId: 'steer-restore-session',
+    isStreaming: true,
+    isAgentBusy: true,
+    onStop: vi.fn(),
+    onQueueSteer: vi.fn().mockResolvedValue(true),
+    runtimeAgentKind: 'codex',
+    vendorKey: 'codex',
+    initialWorkingDir: '/synthetic-workspace',
+    initialModel: 'gpt-6.2-sol',
+    initialProviderId: 'openai',
+    attachmentState,
+    onSend,
+  });
+  await waitFor(() => expect(h.editor).not.toBeNull());
+  await act(async () => { h.editor!.commands.setContent('<p>steer draft</p>'); });
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'newChat.sendButton.queue' }), { ctrlKey: true, metaKey: true });
+  });
+  await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+  expect(onSend.mock.calls[0][6]?.deliveryMode).toBe('steer');
+  expect(h.editor!.getText().trim()).toBe('steer draft');
+  expect(restoreFiles).toHaveBeenCalledWith([keepFile, missingFile]);
+});
+
+it.each([
+  'stay', 'switch', 'discard', 'cancel', 'account',
+  'settle', 'settle-switch', 'settle-discard', 'settle-account', 'discard-before-settle',
+])('keeps the local file picker tied to its original session (%s)', async scenario => {
+  let attachments!: ReturnType<typeof useAttachments>;
+  function Composer({ sessionId, draftKey }: { sessionId: string; draftKey?: string }) {
+    attachments = useAttachments(sessionId, draftKey);
+    return <ChatInput sessionId={sessionId} draftKey={draftKey} deviceLinkDeviceId={null} runtimeAgentKind="codex"
+      attachmentState={attachments} hideRuntimeControls showFolderPicker={false}
+      disableAutofocus onSend={async () => true} />;
+  }
+  const a = 'composer-regression';
+  const b = 'dictation-destination';
+  const pending = 'side-chat-pending:picker';
+  const settles = scenario.includes('settle');
+  const view = render(settles ? <Composer sessionId={pending} draftKey={pending} /> : <Composer sessionId={a} />);
+  await waitFor(() => expect(h.editor).not.toBeNull());
+  const input = view.container.querySelector<HTMLInputElement>('input[type="file"][multiple]')!;
+  const click = vi.spyOn(input, 'click');
+  fireEvent.click(screen.getByRole('button', { name: 'test-suggestions' }));
+  await waitFor(() => expect(h.atPanel?.embedded).toBe(true));
+  const choose = h.atPanel!.entries.find(item => item.kind === 'action' && item.action.label === 'extraDirs.addFiles');
+  await act(async () => h.atPanel!.onSelect(choose!));
+  expect(click).toHaveBeenCalledOnce();
+  if (settles) {
+    view.rerender(<Composer sessionId={a} draftKey={pending} />);
+    if (scenario === 'discard-before-settle') act(() => discardDraft(pending));
+    act(() => attachments.settleFilePickerDraft?.(pending, a));
+    view.rerender(<Composer sessionId={a} />);
+  }
+  if (scenario === 'settle-switch' || (!settles && scenario !== 'stay')) view.rerender(<Composer sessionId={b} />);
+  if (scenario === 'discard' || scenario === 'settle-discard') act(() => discardDraft(a));
+  if (scenario === 'cancel') {
+    fireEvent(input, new Event('cancel', { bubbles: true }));
+    act(() => input.click());
+  }
+  if (scenario.endsWith('account')) act(() => setDataOwnerGeneration('picker-new-owner'));
+  const file = new File(['draft for A'], 'for-A.txt', { type: 'text/plain' });
+  try {
+    await act(async () => { fireEvent.change(input, { target: { files: [file] } }); });
+    const names = (key: string) => getDraft(key)?.attachments.map(f => f.name) ?? [];
+    expect(names(pending)).toEqual([]);
+    if (scenario.endsWith('account') || scenario.includes('discard')) {
+      expect([...names(a), ...names(b)]).toEqual([]);
+      return;
+    }
+    const expected = scenario === 'cancel' ? b : a;
+    await waitFor(() => expect(names(expected)).toEqual(['for-A.txt']));
+    expect(names(expected === a ? b : a)).toEqual([]);
+    if (scenario === 'settle') expect(attachments.attachments.map(file => file.name)).toEqual(['for-A.txt']);
+  } finally {
+    if (scenario.endsWith('account')) act(() => setDataOwnerGeneration(null));
+    clearDraft(pending);
+  }
+});
+
+it.each([
+  ['confirmed', 'empty'],
+  ['confirmed', 'oversized'],
+  ['confirmed', 'valid'],
+  ['switched', 'empty'],
+  ['switched', 'oversized'],
+])('reports file picker results only in the original draft (%s, %s)', async (destination, kind) => {
+  const pending = 'side-chat-pending:picker-result';
+  const child = 'composer-regression';
+  const other = 'dictation-destination';
+  const size = 30 * 1024 * 1024 + 1;
+  const read = vi.fn(async () => ({ success: false, error: 'File too large', size }));
+  window.electronAPI = Object.create(api, { readFileForAttachment: { value: read } });
+  let attachments!: ReturnType<typeof useAttachments>;
+  function Composer({ sessionId, draftKey }: { sessionId: string; draftKey: string }) {
+    attachments = useAttachments(sessionId, draftKey);
+    return <ChatInput sessionId={sessionId} draftKey={draftKey} deviceLinkDeviceId={null} runtimeAgentKind="codex"
+      attachmentState={attachments} hideRuntimeControls showFolderPicker={false} disableAutofocus onSend={async () => true} />;
+  }
+  const view = render(<Composer sessionId={pending} draftKey={pending} />);
+  try {
+    await waitFor(() => expect(h.editor).not.toBeNull());
+    const input = view.container.querySelector<HTMLInputElement>('input[type="file"][multiple]')!;
+    act(() => input.click());
+    view.rerender(<Composer sessionId={child} draftKey={pending} />);
+    if (destination === 'switched') view.rerender(<Composer sessionId={other} draftKey={other} />);
+    const file = kind === 'oversized'
+      ? new File(['x'], 'large.png', { type: 'image/png' })
+      : new File(kind === 'empty' ? [] : ['x'], 'example.txt', { type: 'text/plain' });
+    if (kind === 'oversized') Object.defineProperty(file, 'size', { value: size });
+    await act(async () => { fireEvent.change(input, { target: { files: [file] } }); });
+    if (kind === 'oversized') expect(read).toHaveBeenCalledOnce();
+    const visible = destination === 'confirmed' && kind !== 'valid';
+    expect(attachments.rejections.map(row => row.message)).toEqual(visible
+      ? [kind === 'empty' ? 'logic.toasts.attachmentReadError' : 'logic.toasts.attachmentReadFailed'] : []);
+    const names = kind === 'valid' ? [file.name] : [];
+    expect(attachments.attachments.map(item => item.name)).toEqual(names);
+    expect(getDraft(pending)?.attachments.map(item => item.name) ?? []).toEqual(names);
+    expect(getDraft(other)?.attachments ?? []).toEqual([]);
+  } finally {
+    clearDraft(pending);
+  }
+});
+
+const chipDocument = {
+  type: 'doc',
+  content: [{ type: 'paragraph', content: [
+    { type: 'text', text: 'see ' },
+    { type: 'mentionChip', attrs: { kind: 'file', label: 'a.md', path: 'docs/a.md', titled: false } },
+    { type: 'pastedTextChip', attrs: { text: 'full\npasted\ntext', display: 'Pasted text' } },
+    { type: 'composerQuote', attrs: { text: 'quoted words', sourcePath: null, startLine: null, endLine: null } },
+  ] }],
+};
+
+function chipAttrs(editor: Editor): unknown[] {
+  const found: unknown[] = [];
+  editor.state.doc.descendants((node) => {
+    if (['mentionChip', 'pastedTextChip', 'composerQuote'].includes(node.type.name)) found.push(node.attrs);
+  });
+  return found;
+}
+
+async function openComposer(draftKey = 'composer-regression', extra: Partial<ComponentProps<typeof ChatInput>> = {}) {
+  h.editor = null;
+  const view = renderComposer({ draftKey, ...extra });
+  await waitFor(() => expect(h.editor).not.toBeNull());
+  return { ...view, editor: h.editor! };
+}
+
+async function copyChips(editor: Editor, type: 'copy' | 'cut' = 'copy'): Promise<TestDataTransfer> {
+  await act(async () => {
+    editor.commands.setContent(chipDocument);
+    editor.commands.selectAll();
+  });
+  const clipboardData = new TestDataTransfer();
+  await act(async () => { fireEvent[type](editor.view.dom, { clipboardData }); });
+  return clipboardData;
+}
+
+async function pasteInto(editor: Editor, clipboardData: TestDataTransfer) {
+  await act(async () => { fireEvent.paste(editor.view.dom, { clipboardData }); });
+}
+
+const outsideMessageChip = '<span data-mention-chip="" data-kind="session" data-titled="true" data-label="Shown name" data-path="cindy://session/s-1?message=m-1" data-agent-text="other content">Shown name</span> plain words';
+const outsideTextChip = '<span data-pasted-text-chip="" data-display="Shown name" data-pasted-text="other content">Shown name</span> plain words';
+
+it.each([
+  ['message', outsideMessageChip],
+  ['long text', outsideTextChip],
+])('restores only labels copied by Cindy when pasting a %s label', async (_kind, html) => {
+  supplyRangeGeometry();
+  const onSend = vi.fn().mockResolvedValue(true);
+  const { editor } = await openComposer(undefined, { onSend });
+  await pasteInto(editor, new TestDataTransfer({ 'text/html': html, 'text/plain': 'Shown name plain words' }));
+  expect(chipAttrs(editor)).toEqual([]);
+  expect(editor.getText()).toBe('Shown name plain words');
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'newChat.sendButton.send' })); });
+  await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+  expect(onSend.mock.calls[0][0]).toBe('Shown name plain words');
+  expect(JSON.stringify(onSend.mock.calls[0])).not.toContain('other content');
+});
+
+it('keeps outside HTML without plain text as visible text only', async () => {
+  supplyRangeGeometry();
+  const { editor } = await openComposer();
+  await pasteInto(editor, new TestDataTransfer({ 'text/html': outsideTextChip }));
+  expect(chipAttrs(editor)).toEqual([]);
+  expect(editor.getText()).toBe('Shown name plain words');
+});
+
+it.each(['copy', 'cut'] as const)('restores labels after %s in the same composer and supports undo and redo', async (type) => {
+  supplyRangeGeometry();
+  const { editor } = await openComposer();
+  const clipboardData = await copyChips(editor, type);
+  const expected = chipDocument.content[0].content.slice(1).map((node) => expect.objectContaining(node.attrs));
+  if (type === 'cut') expect(chipAttrs(editor)).toEqual([]);
+  else await act(async () => { editor.commands.clearContent(); });
+  await pasteInto(editor, clipboardData);
+  expect(chipAttrs(editor)).toEqual(expected);
+  await act(async () => { editor.commands.undo(); });
+  expect(chipAttrs(editor)).toEqual([]);
+  await act(async () => { editor.commands.redo(); });
+  expect(chipAttrs(editor)).toEqual(expected);
+});
+
+it.each(['task', 'window'])('restores labels copied from another %s and keeps them in the draft', async (target) => {
+  supplyRangeGeometry();
+  const source = await openComposer();
+  const clipboardData = await copyChips(source.editor);
+  source.unmount();
+  if (target === 'window') composerClipboard = createTestComposerClipboard(composerClipboard);
+  const destination = await openComposer('clipboard-destination');
+  await pasteInto(destination.editor, clipboardData);
+  const expected = chipDocument.content[0].content.slice(1).map((node) => expect.objectContaining(node.attrs));
+  expect(chipAttrs(destination.editor)).toEqual(expected);
+  destination.unmount();
+  const restored = await openComposer('clipboard-destination');
+  expect(chipAttrs(restored.editor)).toEqual(expected);
+});
+
+it.each(['paragraph', 'list'])('keeps the full %s content as text when Cindy no longer remembers the copy', async (shape) => {
+  supplyRangeGeometry();
+  const { editor } = await openComposer();
+  await copyChips(editor);
+  if (shape === 'list') {
+    await act(async () => {
+      editor.commands.setContent({ type: 'doc', content: [{ type: 'bulletList', content: [
+        { type: 'listItem', content: chipDocument.content },
+        { type: 'listItem', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'second' }] }] },
+      ] }] });
+      editor.commands.selectAll();
+    });
+  }
+  const clipboardData = new TestDataTransfer();
+  fireEvent.copy(editor.view.dom, { clipboardData });
+  composerClipboard = createTestComposerClipboard();
+  await act(async () => { editor.commands.clearContent(); });
+  await pasteInto(editor, clipboardData);
+  expect(chipAttrs(editor)).toEqual([]);
+  for (const part of ['see ', '@docs/a.md', 'full', 'pasted', 'text', 'quoted words', ...(shape === 'list' ? ['second'] : [])]) {
+    expect(editor.getText()).toContain(part);
+  }
+});
+
+it('restores dragged labels between composers and moves them inside one composer', async () => {
+  supplyRangeGeometry();
+  const source = await openComposer();
+  await act(async () => { source.editor.commands.setContent(chipDocument); source.editor.commands.selectAll(); });
+  const drag = new TestDataTransfer();
+  vi.spyOn(source.editor.view, 'posAtCoords').mockReturnValue({ pos: 2, inside: 0 });
+  fireEvent.dragStart(source.editor.view.dom, { dataTransfer: drag });
+  const expected = chipDocument.content[0].content.slice(1).map((node) => expect.objectContaining(node.attrs));
+
+  const destination = await openComposer('clipboard-destination');
+  vi.spyOn(destination.editor.view, 'posAtCoords').mockReturnValue({ pos: 1, inside: 0 });
+  await act(async () => { fireEvent.drop(destination.editor.view.dom, { dataTransfer: drag }); });
+  expect(chipAttrs(destination.editor)).toEqual(expected);
+
+  composerClipboard = createTestComposerClipboard();
+  await act(async () => { fireEvent.drop(source.editor.view.dom, { dataTransfer: drag }); });
+  expect(chipAttrs(source.editor)).toEqual(expected);
+});
+
+it('treats dropped labels, files and task links from outside Cindy as plain text', async () => {
+  supplyRangeGeometry();
+  const { editor } = await openComposer();
+  vi.spyOn(editor.view, 'posAtCoords').mockReturnValue({ pos: 1, inside: 0 });
+  const drops: Record<string, string>[] = [
+    { 'text/html': outsideTextChip },
+    { 'application/x-xdmaker-composer-mention': JSON.stringify({ type: 'file', relPath: 'other content', name: 'Shown name' }) },
+    { 'application/x-cindy-session-link': 'other content' },
+    { 'application/x-cindy-session-link': 'cindy://session/s-1#other content' },
+  ];
+  for (const values of drops) {
+    await act(async () => { editor.commands.clearContent(); });
+    await act(async () => {
+      fireEvent.drop(editor.view.dom, { dataTransfer: new TestDataTransfer({ ...values, 'text/plain': 'Shown name' }) });
+    });
+    expect(chipAttrs(editor)).toEqual([]);
+    expect(editor.getText()).toBe('Shown name');
+  }
 });

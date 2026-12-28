@@ -1,15 +1,7 @@
-/**
- * helpThreadStore — single-thread state for the Help Assistant chat.
- *
- * One module-level thread (no "recent list"): the user either sees last time's
- * conversation or explicitly starts a new one. State is mirrored to localStorage
- * (renderer-only, no IPC, no main dependency) so the thread survives panel
- * close and app restart. Hydration runs on module load so the panel never
- * flashes empty-then-restore.
- */
 import { useSyncExternalStore } from 'react';
 import { createId } from '@paralleldrive/cuid2';
 
+import { getDataOwnerGeneration, subscribeDataOwnerGeneration } from '@/contexts/dataOwnerGeneration';
 import { createLogger } from '@/lib/logger';
 import {
   truncateHelpHistory,
@@ -28,10 +20,9 @@ export interface HelpThreadState {
 }
 
 let state: HelpThreadState = { messages: [], pending: false };
+let ownerId = getDataOwnerGeneration().dataOwnerId;
 const listeners = new Set<() => void>();
 
-// Bumped on reset(); an in-flight ask() compares against it on resolve so a late
-// answer from a discarded thread never repopulates a fresh one.
 let askEpoch = 0;
 
 function emit(): void {
@@ -43,27 +34,32 @@ function setState(next: HelpThreadState): void {
   emit();
 }
 
-// ---- persistence (renderer-only) ----
-
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function storageKey(): string | null {
+  return ownerId ? `${STORAGE_KEY}:${encodeURIComponent(ownerId)}` : null;
+}
+
+function persistNow(): void {
+  persistTimer = null;
+  const key = storageKey();
+  if (!key) return;
+  try {
+    localStorage.setItem(key, JSON.stringify({ messages: state.messages }));
+  } catch (err) {
+    log.warn('persist failed', { error: err instanceof Error ? err.message : String(err) });
+  }
+}
 
 function persistDebounced(): void {
   if (persistTimer) clearTimeout(persistTimer);
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    try {
-      // Only stable messages are persisted; pending is intentionally dropped so
-      // a reopened panel never shows a half-finished spinner.
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ messages: state.messages }));
-    } catch (err) {
-      log.warn('persist failed', { error: err instanceof Error ? err.message : String(err) });
-    }
-  }, PERSIST_DEBOUNCE_MS);
+  persistTimer = setTimeout(persistNow, PERSIST_DEBOUNCE_MS);
 }
 
-function clearPersisted(): void {
+function clearPersisted(key: string | null): void {
+  if (!key) return;
   try {
-    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(key);
   } catch (err) {
     log.warn('clear persisted failed', { error: err instanceof Error ? err.message : String(err) });
   }
@@ -75,18 +71,6 @@ function isHelpMessage(value: unknown): value is HelpMessage {
   return (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string';
 }
 
-/**
- * Mark an assistant message (by its stable id) as "the user reported this
- * answer via the feedback flow". The draftId comes from main's
- * HELP_FEEDBACK_CREATE. The mark is persisted with the thread so the
- * "已记录反馈" indicator survives reopens / restarts. No-op if the id isn't
- * found or refers to a user row (defensive — UI should never call this on
- * a user row).
- *
- * Why by id, not by index: the array can shift between click and dispatch
- * (a queued user message lands, truncation kicks in, etc.). Index lookups
- * could then mark the WRONG message; id is stable.
- */
 export function markMessageFeedbackSubmitted(messageId: string, draftId: string): void {
   const index = state.messages.findIndex((m) => m.id === messageId);
   if (index < 0) return;
@@ -100,29 +84,39 @@ export function markMessageFeedbackSubmitted(messageId: string, draftId: string)
 }
 
 function hydrate(): void {
+  clearPersisted(STORAGE_KEY);
+  const key = storageKey();
+  if (!key) return;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(key);
     if (!raw) return;
     const parsed = JSON.parse(raw) as { messages?: unknown };
     if (!parsed || !Array.isArray(parsed.messages)) return;
-    // Backfill stable ids on any persisted message that pre-dates the id field.
-    // Without this the renderer would fall back to array-index keys, which
-    // breaks across truncation (feedback edit state could bleed to a different
-    // message after the array shifts).
     const messages = parsed.messages
       .filter(isHelpMessage)
       .map((m) => (m.id ? m : { ...m, id: createId() }));
     if (messages.length === 0) return;
     state = { messages: truncateHelpHistory(messages), pending: false };
   } catch (err) {
-    // Bad JSON / localStorage disabled → stay empty (silent degrade to memory).
     log.warn('hydrate failed', { error: err instanceof Error ? err.message : String(err) });
   }
 }
 
 hydrate();
 
-// ---- mutations ----
+subscribeDataOwnerGeneration(() => {
+  const nextOwnerId = getDataOwnerGeneration().dataOwnerId;
+  if (nextOwnerId === ownerId) return;
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistNow();
+  }
+  askEpoch += 1;
+  ownerId = nextOwnerId;
+  state = { messages: [], pending: false };
+  hydrate();
+  emit();
+});
 
 export function appendUserMessage(content: string): void {
   const message: HelpMessage = { id: createId(), role: 'user', content };
@@ -133,11 +127,6 @@ export function appendUserMessage(content: string): void {
   persistDebounced();
 }
 
-/**
- * Append the assistant turn. `no-answer` is stored as an empty-content assistant
- * message; the UI renders the localized fallback for empty content. Dropped if
- * the thread was reset out from under an in-flight ask (length 0 guard).
- */
 export function appendAssistantMessage(result: HelpAnswerResult): void {
   if (state.messages.length === 0) return;
   const id = createId();
@@ -163,17 +152,12 @@ export function resetHelpThread(): void {
     persistTimer = null;
   }
   setState({ messages: [], pending: false });
-  clearPersisted();
+  clearPersisted(storageKey());
 }
 
-/**
- * Orchestrates one turn: append the user message, call main, append the answer.
- * Guards against double-send (pending) and against a late answer landing in a
- * thread that was reset/replaced while the IPC was in flight (epoch check).
- */
 export async function askHelp(content: string, locale: HelpLocale): Promise<void> {
   const trimmed = content.trim();
-  if (!trimmed || state.pending) return;
+  if (!trimmed || state.pending || !ownerId) return;
   appendUserMessage(trimmed);
   setPending(true);
   const epoch = askEpoch;
@@ -185,12 +169,10 @@ export async function askHelp(content: string, locale: HelpLocale): Promise<void
     log.warn('helpAsk failed', { error: err instanceof Error ? err.message : String(err) });
     result = { kind: 'no-answer' };
   }
-  if (epoch !== askEpoch) return; // thread was reset during flight — drop result
+  if (epoch !== askEpoch) return;
   appendAssistantMessage(result);
   setPending(false);
 }
-
-// ---- subscription ----
 
 function subscribe(callback: () => void): () => void {
   listeners.add(callback);
@@ -211,6 +193,7 @@ export function __resetHelpThreadStoreForTest(): void {
     persistTimer = null;
   }
   askEpoch = 0;
+  ownerId = getDataOwnerGeneration().dataOwnerId;
   state = { messages: [], pending: false };
 }
 

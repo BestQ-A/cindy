@@ -3,15 +3,12 @@ import Database from 'better-sqlite3';
 import { writeModelUsage } from '../../localDb/worker/opHandlers/modelUsageTx.js';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import type { ApiFetchOptions } from '../../serverApiClient.js';
 
 const require = createRequire(import.meta.url);
 const migrateHarness = require('../../../../drizzle/scripts/0167_token_usage_harness.ts') as {
   run: (db: Database.Database) => void;
 };
 
-// DB tier: real UTC ledger and grant persistence semantics. The transport is the
-// only network boundary; fixtures never leave the process.
 const state = vi.hoisted(() => ({
   user: 'member',
   text: null as string | null,
@@ -20,9 +17,19 @@ const state = vi.hoisted(() => ({
   calls: [] as unknown[],
   fail: false,
 }));
-vi.mock('electron', () => ({ app: { getPath: () => '/fixture' } }));
+vi.mock('electron', () => ({
+  app: { getPath: () => '/fixture' },
+  net: { fetch: async (url: string, init: RequestInit) => {
+    expect(url).toBe('https://region.invalid/api/model-access/product-token-usage');
+    expect(init.method).toBe('POST');
+    state.calls.push(JSON.parse(String(init.body)));
+    if (state.fail) throw new Error('Offline');
+    return Response.json({ accepted: true });
+  } },
+}));
+vi.mock('../../i18n.desktop.js', () => ({ getResolvedMainLocale: () => 'zh-CN' }));
 vi.mock('../../authManager.js', () => ({
-  getActiveAuthRealm: () => 'cn',
+  getAccessToken: () => null, getActiveAuthRealm: () => 'cn',
   getCurrentUserId: () => state.user,
   isLocalMode: () => false,
 }));
@@ -37,14 +44,6 @@ vi.mock('../../utils/atomicWriteFile.js', () => ({
   readAtomicFileSync: () => state.text,
   atomicWriteFileSync: (_p: string, s: string) => {
     state.text = s;
-  },
-}));
-vi.mock('../../serverApiClient.desktop.js', () => ({
-  serverApiFetch: async (_p: string, opts: ApiFetchOptions) => {
-    opts.beforeHop?.('https://region.invalid');
-    state.calls.push(opts.body);
-    if (state.fail) throw new Error('Offline');
-    return { accepted: true };
   },
 }));
 import { BUNDLED_CATALOG, buildUserProvider } from '@cindy/model-providers';
@@ -78,7 +77,6 @@ it('starts at consent, retries snapshots, attributes harness and auxiliary recei
     db.exec(`CREATE TABLE auxiliary_usage_receipts(recorded_at INTEGER,day TEXT,provider_id TEXT,model TEXT,
       input_tokens INTEGER,output_tokens INTEGER,cache_read_tokens INTEGER,cache_create_tokens INTEGER)`);
     const day = new Date().toISOString().slice(0, 10);
-    // Pre-migration historical rows must migrate to harness='unknown' and preserve legacy 5-tuple cell keys.
     const addLegacy = db.prepare('INSERT INTO daily_token_attribution VALUES(?,?,?,?,?,?,?,?)');
     addLegacy.run(day, 'preset:magpie', 'provider', 'gpt-6.2-sol', 100, 10, 500, 3);
     migrateHarness.run(db);
@@ -90,9 +88,9 @@ it('starts at consent, retries snapshots, attributes harness and auxiliary recei
       },
     };
     await reportTokenUsage();
-    // Simulate an existing aggregate-only installation whose baseline/acknowledged used legacy 5-tuple keys.
     const previous = JSON.parse(state.text!);
     const owner = Object.keys(previous)[0];
+    expect(owner).toBe('503d7ee5e34c981f7411780d7586dbf38362615deec0b959e1f49a577269eb17');
     delete previous[owner].account;
     previous[owner].baseline = {};
     state.text = JSON.stringify(previous);
@@ -103,7 +101,6 @@ it('starts at consent, retries snapshots, attributes harness and auxiliary recei
         cells: [expect.objectContaining({ source: 'preset:magpie', billing: 'provider', harness: 'unknown', counts: [100, 10, 500, 3] })],
       },
     ]);
-    // Re-running without new usage must not replay migrated 'unknown' rows.
     state.calls = [];
     await reportTokenUsage();
     expect(state.calls).toHaveLength(0);
@@ -132,7 +129,7 @@ it('starts at consent, retries snapshots, attributes harness and auxiliary recei
         ...overrides,
       });
     const start: number = JSON.parse(state.text!)[owner].account.startsAt;
-    record(start - 1, 1000, 0); // Late receipt from before enrollment, on the same UTC day.
+    record(start - 1, 1000, 0);
     record(start, 3, 50);
     record(start, 5, 0, {
       agentKind: 'acp', model: 'gemini-4-neon-xhigh',
@@ -148,8 +145,6 @@ it('starts at consent, retries snapshots, attributes harness and auxiliary recei
     await captureModelChoice('byok-private-organization/deepseek-v4p1-flash-1017', 'codex')?.();
     await captureModelChoice('byok-private-organization/gpt-6.2-sol', 'codex')?.();
     await captureModelChoice('byok-second-organization/gpt-6.2-sol', 'codex')?.();
-    // DB tier, PR #14779: the public provider catalog has two independently priced editions.
-    // Exercise both wire sections and deduplicate a context-marked alias of the free choice.
     record(start, 13, 0, { model: 'minimax/minimax-m2.7' });
     record(start, 17, 0, { model: 'minimax/minimax-m2.7:free' });
     await captureModelChoice('minimax/minimax-m2.7', 'codex')?.();
@@ -236,7 +231,7 @@ it('retains bundled, runtime official, built-in auxiliary/embedding, and unwrapp
   expect(publicModel('k3.1-pro')).toBe('moonshotai/kimi-k3.1-pro');
   expect(publicModel('qwen3-coder-next')).toBe('qwen3-coder-next');
   expect(publicModel('ark-code-latest')).toBe('ark-code-latest');
-  expect(publicModel('LongCat-2.0')).toBe('LongCat-2.0');
+  expect(publicModel('LongCat-2.0')).toBe('longcat/LongCat-2.0');
   expect(publicModel('deepseek-v4.1-flash-20261017')).toBe('deepseek/deepseek-v4.1-flash');
   expect(publicModel('cindy/auto-review')).toBe('cindy/auto-review');
   expect(publicModel('cindy/web-search')).toBe('cindy/web-search');
@@ -247,7 +242,6 @@ it('retains bundled, runtime official, built-in auxiliary/embedding, and unwrapp
   expect(publicModel('private-custom-model')).toBe('other');
   expect(publicModel('unknown')).toBe('unknown');
 
-  // Newer official catalog snapshots expand the allowlist without touching user custom providers.
   const newerCatalog = {
     ...BUNDLED_CATALOG,
     presets: [
@@ -268,19 +262,53 @@ it.each([
   ['global.anthropic.claude-opus-5-5', 'anthropic/claude-opus-5-5'],
   ['gemini-4-neon-xhigh', 'google/gemini-4-neon'],
   ['xai/grok-4.7-build-fast', 'xai/grok-4.7-build-fast'],
-  // The provider catalog lists 1017 separately; the full-date alias below remains a fallback.
-  ['deepseek-v4p1-flash-1017', 'deepseek-v4.1-flash-1017'],
+  ['deepseek-v4p1-flash-1017', 'aliyun-model-studio-global/deepseek-v4.1-flash-1017'],
   ['US.anthropic.claude-opus-5.5-v1:0[1m]', 'anthropic/claude-opus-5-5'],
-  ['workers-ai/@cf/deepseek-ai/deepseek-v4p1-flash-20261017', 'deepseek/deepseek-v4.1-flash'],
+  ['workers-ai/@cf/deepseek-ai/deepseek-v4p1-flash-20261017', 'deepseek-ai/DeepSeek-V4.1-Flash'],
+  ['deepseek/deepseek-flash:discount', 'deepseek/deepseek-v4.1-flash'],
+  ['deepseek/deepseek-flash:discount[1m]', 'deepseek/deepseek-v4.1-flash'],
+  ['deepseek/deepseek-v4.1-flash-promo', 'deepseek/deepseek-v4.1-flash'],
+  ['deepseek/deepseek-v4.1-flash-promo-60', 'deepseek/deepseek-v4.1-flash'],
+  ['deepseek/deepseek-v4-flash-promo', 'deepseek/deepseek-v4-flash'],
+  ['byok-org1/deepseek-flash:discount', 'byok'],
+  ['byok-org1/deepseek-v4.1-flash-promo', 'byok'],
+  ['private-custom-model:discount', 'other'],
+  ['private-custom-model-promo', 'other'],
 ])('normalizes the public model variant %s', (raw, expected) => {
   expect(publicModel(raw)).toBe(expected);
 });
 
-it('uses public catalog refs and unambiguous groups to classify new model codenames', () => {
+it('keeps models listed only in the delivered recognition list public instead of reporting them as custom', () => {
+  const registry = BUNDLED_CATALOG.modelRegistry!;
+  const gated = {
+    ...BUNDLED_CATALOG,
+    modelRegistry: {
+      ...registry,
+      modelIdentity: {
+        ...registry.modelIdentity!,
+        models: [...(registry.modelIdentity!.models ?? []), { id: 'claude-opus-9-1', name: 'Opus 9.1' }],
+      },
+    },
+  };
+  expect(publicModel('claude-opus-9-1')).toBe('other');
+  expect(publicModel('claude-opus-9-1', gated)).toBe('claude-opus-9-1');
+  expect(publicModel('claude-opus-9-1[1m]', gated)).toBe('claude-opus-9-1');
+  expect(resolveModelFamily('claude-opus-9-1', publicModel('claude-opus-9-1', gated), undefined, gated)).toBe('anthropic');
+});
+
+it('classifies new model codenames from the model families delivered with the catalog', () => {
+  const registry = BUNDLED_CATALOG.modelRegistry!;
   const catalog = {
     ...BUNDLED_CATALOG,
     modelRegistry: {
-      ...BUNDLED_CATALOG.modelRegistry!,
+      ...registry,
+      modelIdentity: {
+        ...registry.modelIdentity!,
+        families: [
+          { id: 'newco', label: 'NewCo', vendors: ['new-vendor'], groups: ['new-group'] },
+          ...registry.modelIdentity!.families,
+        ],
+      },
       baseModels: [
         { id: 'new-vendor/codename', aliases: [], defaults: { group: 'new-group' } },
         { id: 'plain-codename', aliases: [], defaults: { group: 'new-group' } },
@@ -290,9 +318,29 @@ it('uses public catalog refs and unambiguous groups to classify new model codena
       ],
     },
   };
-  expect(resolveModelFamily('router/deployment', publicModel('router/deployment', catalog), undefined, catalog)).toBe('new-vendor');
-  expect(resolveModelFamily('plain-codename', publicModel('plain-codename', catalog), undefined, catalog)).toBe('new-vendor');
+  expect(resolveModelFamily('router/deployment', publicModel('router/deployment', catalog), undefined, catalog)).toBe('newco');
+  expect(resolveModelFamily('plain-codename', publicModel('plain-codename', catalog), undefined, catalog)).toBe('newco');
+  expect(resolveModelFamily('router/deployment', publicModel('router/deployment'))).toBe('other');
   expect(resolveModelFamily('private-route', 'other', undefined, catalog, 'my-private-org')).toBe('other');
+});
+
+it.each([
+  { owners: ['x-ai-prod'], family: 'xai' },
+  { owners: ['z-ai-cn'], family: 'glm' },
+  { owners: [' X-AI-GROK.prod_eu ', 'x-ai-prod'], family: 'xai' },
+  { owners: ['x-ai-prod', 'openai'], family: 'mixed' },
+  { owners: ['openai', 'z-ai-cn'], family: 'mixed' },
+  { owners: ['x-ai-prod', 'z-ai-cn'], family: 'mixed' },
+  { owners: ['team-x-ai-prod'], family: 'other' },
+  { owners: ['z-aicn'], family: 'other' },
+  { owners: ['anthropic-prod', 'unknown-prod'], family: 'anthropic' },
+])('classifies Magpie owners $owners as $family', ({ owners, family }) => {
+  expect(resolveModelFamily('deployment', 'other', owners)).toBe(family);
+});
+
+it('recognizes mixed Magpie owners on a known model', () => {
+  expect(resolveModelFamily('gpt-6.2-sol', 'openai/gpt-6.2-sol', ['openai', 'z-ai-cn'])).toBe('mixed');
+  expect(resolveModelFamily('gpt-6.2-sol', 'openai/gpt-6.2-sol', ['z-ai-cn'])).toBe('openai');
 });
 
 it('classifies closed modelFamily for Magpie owned_by, BYOK stems, and opaque choices without leaking private labels', async () => {
@@ -338,27 +386,31 @@ it('classifies closed modelFamily for Magpie owned_by, BYOK stems, and opaque ch
     model: 'other',
     modelFamily: 'mixed',
   });
-  // Unrecognized private owned_by falls back to 'other' and never leaves the closed taxonomy.
   expect(contribution(grant, makeRow('preset:magpie', 'opaque-internal'), { magpieHints })).toMatchObject({
     source: 'preset:magpie',
     model: 'other',
     modelFamily: 'other',
   });
-  // Magpie hints must not bleed into non-Magpie custom providers.
   expect(contribution(grant, makeRow('custom-proxy', 'team-alpha'), { magpieHints })).toMatchObject({
     source: 'other',
     model: 'other',
     modelFamily: 'other',
   });
-  // BYOK strips org slug locally before closed-enum family inference.
   expect(resolveModelFamily('byok-kimi-org/claude-opus-4-7', 'other')).toBe('anthropic');
   expect(resolveModelFamily('byok-org1/internal-secret', 'other')).toBe('other');
-  expect(resolveModelFamily('gpt-6.2-sol', 'openai/gpt-6.2-sol', ['anthropic'])).toBe('anthropic');
+  expect(resolveModelFamily('gpt-6.2-sol', 'openai/gpt-6.2-sol', ['anthropic'])).toBe('openai');
+  expect(resolveModelFamily('deployment', 'other', ['team-claude'])).toBe('other');
+  expect(resolveModelFamily('deployment', 'other', ['anthropic-prod'])).toBe('anthropic');
+  expect(resolveModelFamily('deployment', 'other', ['other', 'anthropic'])).toBe('anthropic');
+  expect(resolveModelFamily('deployment', 'other', ['unknown-owner'], undefined, 'anthropic')).toBe('anthropic');
+  for (const [owner, family] of [['vertexai', 'google'], ['vertex_ai', 'google'], ['dashscope', 'qwen'], ['bailian', 'qwen'], ['bigmodel', 'glm'], ['volcengine', 'seed'], ['doubao', 'seed']] as const) {
+    expect(resolveModelFamily('deployment', 'other', [owner]), owner).toBe(family);
+  }
+  expect(resolveModelFamily('dashscope/kimi-k2.9-preview', 'other', ['dashscope'])).toBe('kimi');
   expect(resolveModelFamily('nvidia/llama-3.1-nemotron-70b-instruct', 'other')).toBe('nvidia');
   expect(resolveModelFamily('meta.llama3-1-70b-instruct-v1:0', 'other')).toBe('meta');
   expect(resolveModelFamily('us.meta.llama4-scout-17b-instruct-v1:0', 'other')).toBe('meta');
 
-  // Verify Magpie choices with different closed families deduplicate separately in reportTokenUsage.
   const magpieProvider = buildUserProvider(
     {
       id: 'my-magpie',
@@ -408,7 +460,6 @@ it('classifies closed modelFamily for Magpie owned_by, BYOK stems, and opaque ch
     await captureModelChoice('team-alpha', 'claude-code', 'my-magpie')?.();
     await captureModelChoice('smart-router', 'claude-code', 'my-magpie')?.();
     await captureModelChoice('gpt-6.2-sol', 'claude-code', 'my-magpie')?.();
-    // A later selection of the same public ID must not replay this day's choice.
     setCustomProviders([]);
     await captureModelChoice('gpt-6.2-sol', 'claude-code')?.();
     await reportTokenUsage();

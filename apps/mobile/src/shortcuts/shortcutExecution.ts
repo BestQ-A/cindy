@@ -3,17 +3,22 @@ import type { RemoteSessionLiveActivity } from '@cindy/maker-shared/session-list
 import type { ChatActor } from '@/chat/chatServerClient';
 import { selectCarPlayCompanion } from '@/carplay/companion';
 import type { MobileMakerTransport } from '@/device-link/mobileMakerTransport';
+import { formatCompactTokens as formatSharedCompactTokens } from '@cindy/maker-shared/usage-format';
 import {
   defaultPermissionModeForNewSessionAgent,
   hostDraftRuntimeFromDefaults,
   NEW_SESSION_AGENT_OPTIONS,
   pickAgentDefaultRuntime,
+  resolvePermissionModeForNewSessionAgent,
   serializeNewSessionDeviceOptions,
   type NewSessionAgentKind,
+  type NewTaskDefaultPermission,
 } from '@/session/newSession';
 import { buildMobileModelSections, flattenProviderSections } from '@/session/providerModelSections';
 import { buildQueuedTextMessage } from '@/session/inputProjection';
+import { trackSessionStart } from '@/session/sessionStarting';
 import type { RemoteSerializedAttachment, RemoteSession } from '@/session/types';
+import { quotaOverviewSources } from '@/widgets/usageQuota';
 import type { UsageWidgetStore } from '@/widgets/usageWidgetSync';
 import type {
   ShortcutBackgroundRequest,
@@ -50,6 +55,7 @@ export interface ShortcutBackgroundDeps {
   cindyPresetIds: (actors: readonly ChatActor[]) => Promise<readonly string[]>;
   getPreferredDeviceId: () => string | null;
   getPreferredAgentKind?: () => NewSessionAgentKind | null;
+  readDefaultPermission?: () => Promise<NewTaskDefaultPermission | null>;
   uploadAttachment: (
     file: ShortcutStagedAttachment,
     deviceId: string,
@@ -79,10 +85,8 @@ function deviceLabel(device: DeviceView): string {
 
 function formatCompactTokens(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return '0';
-  if (tokens >= 1_000_000_000) return `${(tokens / 1_000_000_000).toFixed(1)}B`;
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
-  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
-  return String(Math.round(tokens));
+  if (tokens < 1_000) return String(Math.round(tokens));
+  return formatSharedCompactTokens(tokens).replace(/k$/, 'K');
 }
 
 function notYetConnected(error: unknown): boolean {
@@ -94,13 +98,10 @@ function notYetConnected(error: unknown): boolean {
   return /not connected|peer.*offline|link.*not.*ready|disconnected/i.test(message);
 }
 
-/**
- * Resolves a valid `(agentKind, model, effort, providerId, permissionMode)` on the target computer
- * without requiring interactive form state, honoring the host's configured defaults when present.
- */
 async function resolveHeadlessSessionRuntime(
   maker: ShortcutMakerClient,
   preferredAgent: NewSessionAgentKind | null,
+  defaultPermission: NewTaskDefaultPermission | null,
 ): Promise<{
   agentKind: NewSessionAgentKind;
   model: string;
@@ -112,6 +113,10 @@ async function resolveHeadlessSessionRuntime(
     maker.listAvailableAgents().catch(() => null),
     maker.listProviders().catch(() => null),
   ]);
+
+  const permissionFor = (agentKind: NewSessionAgentKind) => defaultPermission
+    ? resolvePermissionModeForNewSessionAgent(agentKind, defaultPermission)
+    : defaultPermissionModeForNewSessionAgent(agentKind);
 
   const orderedAgents: NewSessionAgentKind[] = [];
   if (preferredAgent && DEFAULT_AGENT_ORDER.includes(preferredAgent)) {
@@ -153,7 +158,7 @@ async function resolveHeadlessSessionRuntime(
         model,
         ...(picked.effort ? { effort: picked.effort } : {}),
         ...(picked.providerId ? { providerId: picked.providerId } : {}),
-        permissionMode: defaultPermissionModeForNewSessionAgent(picked.agentKind),
+        permissionMode: permissionFor(picked.agentKind),
       };
     }
   }
@@ -162,7 +167,7 @@ async function resolveHeadlessSessionRuntime(
   return {
     agentKind: fallbackAgent,
     model: 'default',
-    permissionMode: defaultPermissionModeForNewSessionAgent(fallbackAgent),
+    permissionMode: permissionFor(fallbackAgent),
   };
 }
 
@@ -208,11 +213,6 @@ async function matchCompanionActor(
   return preset ?? selectCarPlayCompanion(bots, null, await resolveCindyPresetIds(bots));
 }
 
-/**
- * Executes a background App Intent request (`send_task`, `message_companion`, `get_task_status`,
- * `get_quota_summary`) within a strict wall-clock deadline (`untilMs`). Always cleans up staged
- * shortcut attachments before returning.
- */
 export async function executeShortcutBackgroundRequest(
   request: ShortcutBackgroundRequest,
   deps: ShortcutBackgroundDeps,
@@ -271,6 +271,7 @@ export async function executeShortcutBackgroundRequest(
       const runtime = await resolveHeadlessSessionRuntime(
         maker,
         deps.getPreferredAgentKind?.() ?? null,
+        await deps.readDefaultPermission?.().catch(() => null) ?? null,
       );
 
       const abortController = new AbortController();
@@ -292,36 +293,40 @@ export async function executeShortcutBackgroundRequest(
         permissionMode: runtime.permissionMode,
         workspaceKind: 'dialogue' as const,
       };
-      const created = await maker.createSession(createOpts);
-      checkDeadline();
-      const resolvedSessionId = created.sessionId || sessionId;
-      const remoteSession: RemoteSession = await maker.getSession(resolvedSessionId).catch(() => ({
-        id: resolvedSessionId,
-        userId: '',
-        title: prompt.slice(0, 60) || targetName,
-        workingDir: created.workDir ?? '',
-        workspaceKind: 'dialogue' as const,
-        model: runtime.model,
-        effort: runtime.effort ?? '',
-        permissionMode: runtime.permissionMode,
-        fastMode: false,
-        agentKind: runtime.agentKind === 'claude-code' ? 'cc' : runtime.agentKind,
-        providerId: runtime.providerId,
-        status: 'active' as const,
-        createdAt: new Date(now()).toISOString(),
-        updatedAt: new Date(now()).toISOString(),
-        userSendAt: null,
-        deviceLinkDeviceId: target.deviceId,
-      }));
-      const item = buildQueuedTextMessage(
-        remoteSession,
-        prompt,
-        new Date(now()),
-        `shortcut:${request.id}`,
-        { attachments: uploaded },
-      );
-      checkDeadline();
-      await maker.input.enqueue(resolvedSessionId, item, { sendAtMs: now() });
+      const clientId = `shortcut:${request.id}`;
+      const resolvedSessionId = await trackSessionStart(sessionId, clientId, async () => {
+        const created = await maker.createSession(createOpts);
+        checkDeadline();
+        const resolvedSessionId = created.sessionId || sessionId;
+        const remoteSession: RemoteSession = await maker.getSession(resolvedSessionId).catch(() => ({
+          id: resolvedSessionId,
+          userId: '',
+          title: prompt.slice(0, 60) || targetName,
+          workingDir: created.workDir ?? '',
+          workspaceKind: 'dialogue' as const,
+          model: runtime.model,
+          effort: runtime.effort ?? '',
+          permissionMode: runtime.permissionMode,
+          fastMode: false,
+          agentKind: runtime.agentKind === 'claude-code' ? 'cc' : runtime.agentKind,
+          providerId: runtime.providerId,
+          status: 'active' as const,
+          createdAt: new Date(now()).toISOString(),
+          updatedAt: new Date(now()).toISOString(),
+          userSendAt: null,
+          deviceLinkDeviceId: target.deviceId,
+        }));
+        const item = buildQueuedTextMessage(
+          remoteSession,
+          prompt,
+          new Date(now()),
+          clientId,
+          { attachments: uploaded },
+        );
+        checkDeadline();
+        await maker.input.enqueue(resolvedSessionId, item, { sendAtMs: now() });
+        return resolvedSessionId;
+      }, () => false);
       const deepLink = deps.buildSessionLink(target.deviceId, resolvedSessionId);
       return {
         ok: true,
@@ -458,7 +463,7 @@ export async function executeShortcutBackgroundRequest(
         state.deviceName ||
         store.computers.find((c) => c.id === targetId)?.name ||
         targetId;
-      const sources = state.snapshot.sources ?? [];
+      const sources = quotaOverviewSources(state.snapshot);
       const parts = sources.slice(0, 4).map((source) => {
         const value = source.value ?? source.label ?? '—';
         const unit = source.value == null ? '' : (source.unit ?? '');
@@ -512,8 +517,6 @@ export async function executeShortcutBackgroundRequest(
     }
   }
 }
-
-// MARK: - Foreground Action Execution
 
 export interface ShortcutForegroundDeps {
   navigate: (route: { pathname: string; params?: Record<string, string> }) => void;
@@ -569,10 +572,6 @@ async function buildNewSessionRouteParams(
   return params;
 }
 
-/**
- * Executes a foreground Shortcut or Action Button Control action once the user is signed in
- * and navigation is ready.
- */
 export async function executeShortcutForegroundAction(
   action: ShortcutForegroundAction,
   deps: ShortcutForegroundDeps,
@@ -651,7 +650,6 @@ export async function executeShortcutForegroundAction(
         return;
       }
     } catch {
-      // Fall through to Home when the Buddy's host computer is offline or unreachable.
     }
     deps.navigate({ pathname: '/devices' });
     return;

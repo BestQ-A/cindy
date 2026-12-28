@@ -1,7 +1,6 @@
 import { TAB_LABEL_KEY } from '@/lib/tabLabels';
 import { defineSettings, type SettingsSearchModule } from './settingsSearchTypes';
 
-/** Static search metadata owned by this settings module; no component mounting or IPC. */
 export const computerUseSettings = defineSettings({
   computerUse: {
     id: 'computerUse',
@@ -19,6 +18,7 @@ export const computerUseSettings = defineSettings({
     sectionKey: 'settings.tabs.computerUse',
     descriptionKey: 'settings.computerUse.browser.description',
     keywordKeys: [
+      'settings.computerUse.browser.userDefaultScopeHint',
       'settings.computerUse.browser.userDefaultToggleHint',
       'settings.computerUse.browser.toggleHint',
     ],
@@ -31,6 +31,7 @@ export const computerUseSettings = defineSettings({
     titleKey: 'settings.computerUse.directControl.title',
     sectionKey: 'settings.tabs.computerUse',
     descriptionKey: 'settings.computerUse.directControl.description',
+    keywordKeys: ['settings.computerUse.directControl.toggleHint'],
   },
   androidTitle: {
     id: 'settings.computerUse.android.title',

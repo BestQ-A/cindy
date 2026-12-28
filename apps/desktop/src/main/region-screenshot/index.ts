@@ -3,7 +3,6 @@ import {
   clipboard,
   desktopCapturer,
   dialog,
-  globalShortcut,
   ipcMain,
   screen,
   shell,
@@ -16,14 +15,8 @@ import { measureTraceOperation } from '../performance-trace/measure';
 import { activeOwnerScopeKey, isAppSessionBoundaryPending } from '../appSessionState';
 import { t } from '../i18n.desktop';
 import type { SupportedLocale } from '../../shared/locale';
-import {
-  getAppShortcutStore,
-  setGlobalShortcutRegistrationFailures,
-  subscribeAppShortcutRecording,
-} from '../app-shortcuts';
 import { enumerateDesktopSources } from '../remote-desktop/captureSource';
 import { MAC_SCREEN_RECORDING_SETTINGS_URL } from '../computer-permission-guide/request';
-import { comboToElectronAccelerator } from '../../shared/appShortcuts';
 import {
   isRegionScreenshotAiAction,
   REGION_SCREENSHOT_CHANNEL as C,
@@ -46,26 +39,10 @@ import { captureScreenshotDisplays, nativeScreenshotPrecheck } from './liveCaptu
 import { REGION_CAPTURE_CHANNEL as LIVE } from '../../shared/regionCapture';
 import { registerRecordingAudioIpc } from './recordingAudio';
 
-/**
- * 全局框选截图: 用户在「键盘快捷键」里可改的 region-screenshot 快捷键 →
- * 定格所有显示器 (同时拍下窗口列表) → 每块屏一个按需创建、隐藏复用的框选浮层 → 选区、标注后
- * 复制 / 保存 / 贴图, 或交给 Cindy 新任务 (问 / 翻译 / 解释 / 提取文字)、添加到输入框。
- * 主窗口输入框「+」菜单也能发起截图, 完成 (✓) 时除复制外还添加到发起的输入框。
- *
- * 快捷键仅在 macOS / Windows / Linux X11 启用; 输入框「+」入口只认 macOS / Windows
- * (Linux 没有窗口识别 helper, 该入口也未在 Linux 验证)。快捷键在设置页录制
- * 期间暂时注销, 让录制能收到当前组合; 注册失败 (多为被其它应用占用) 上报给
- * app-shortcuts, 设置页在该行提示。
- */
-
 const log = createLogger('region-screenshot');
-const DISABLE_GLOBAL_SHORTCUTS = process.env.XDT_DISABLE_GLOBAL_SHORTCUTS === '1';
-const SHORTCUT_ID = 'region-screenshot' as const;
 const CAPTURE_TIMEOUT_MS = 5000;
 
 let initialized = false;
-let registeredAccelerator: string | null = null;
-let recording = false;
 let starting = false;
 let active: RegionScreenshotSession | null = null;
 const pool = new OverlayPool();
@@ -74,7 +51,6 @@ const editor = new ScreenshotEditor((result) => {
   lastRegions.set(result.display.id, result.selection);
   void runAction(result);
 });
-/** 每块显示器上一次截图的选区 (DIP), 供「重复上次区域」; 只在本次运行内记住。 */
 const lastRegions = new Map<number, RegionRect>();
 const disposers: Array<() => void> = [];
 
@@ -94,13 +70,6 @@ export function initRegionScreenshot(): void {
   pool.setGoneHandler((overlay) => {
     if (active?.owns(overlay)) active.close();
   });
-  disposers.push(getAppShortcutStore().subscribe(syncShortcut));
-  disposers.push(
-    subscribeAppShortcutRecording((isRecording) => {
-      recording = isRecording;
-      syncShortcut();
-    }),
-  );
   const onDisplaysChanged = () => {
     active?.close();
     pool.reset();
@@ -116,56 +85,15 @@ export function initRegionScreenshot(): void {
     screen.removeListener('display-removed', onDisplaysChanged);
     screen.removeListener('display-metrics-changed', onMetricsChanged);
   });
-  syncShortcut();
 }
 
 export function stopRegionScreenshot(): void {
   for (const dispose of disposers.splice(0)) dispose();
-  if (registeredAccelerator) globalShortcut.unregister(registeredAccelerator);
-  registeredAccelerator = null;
   active?.close();
   pool.destroyAll();
   editor.dispose();
   recordingPreview.dispose();
   closeAllPins();
-}
-
-function desiredAccelerator(): string | null {
-  const combo = getAppShortcutStore().getEffectiveCombos(SHORTCUT_ID)[0];
-  return combo ? comboToElectronAccelerator(combo, process.platform) : null;
-}
-
-function syncShortcut(): void {
-  if (!initialized) return;
-  if (DISABLE_GLOBAL_SHORTCUTS) {
-    setGlobalShortcutRegistrationFailures([]);
-    return;
-  }
-  const desired = recording ? null : desiredAccelerator();
-  if (desired === registeredAccelerator) return;
-  if (registeredAccelerator) globalShortcut.unregister(registeredAccelerator);
-  registeredAccelerator = null;
-  // 录制期间只是暂时让出按键, 不改变「是否被占用」的提示。
-  if (recording) return;
-  if (!desired) {
-    setGlobalShortcutRegistrationFailures([]);
-    return;
-  }
-  let ok = false;
-  try {
-    ok = globalShortcut.register(desired, () => {
-      void startRegionScreenshot();
-    });
-  } catch (error) {
-    log.warn('screenshot shortcut registration threw', { accelerator: desired, error });
-  }
-  if (ok) {
-    registeredAccelerator = desired;
-    setGlobalShortcutRegistrationFailures([]);
-  } else {
-    log.warn('screenshot shortcut is unavailable', { accelerator: desired });
-    setGlobalShortcutRegistrationFailures([SHORTCUT_ID]);
-  }
 }
 
 function registerIpc(): void {
@@ -181,7 +109,6 @@ function registerIpc(): void {
   ipcMain.handle(LIVE.SAVE, (event, token: unknown, bytes: unknown, format: unknown) => active?.saveRecording(event.sender, event.senderFrame, token, bytes, format) ?? false);
   ipcMain.handle(LIVE.EDIT, (event, token: unknown, image: unknown) => active?.restoreEditor(event.sender, event.senderFrame, token, image) ?? false);
   ipcMain.handle(LIVE.HOLD, (event, token: unknown) => active?.holdCapture(event.sender, event.senderFrame, token));
-  // 所有通道都按 sender 反查浮层, 再由当前会话核对 token; 无会话或来源不符一律忽略。
   ipcMain.on(C.SHELL_READY, (event) => pool.markShellReady(event.sender, event.senderFrame));
   ipcMain.on(C.PAINTED, (event, token: unknown) =>
     active?.painted(event.sender, event.senderFrame, token),
@@ -225,7 +152,7 @@ function startFromComposer(target: RegionScreenshotComposeTarget): boolean {
   return true;
 }
 
-async function startRegionScreenshot(composerTarget: RegionScreenshotComposeTarget | null = null): Promise<void> {
+export async function startRegionScreenshot(composerTarget: RegionScreenshotComposeTarget | null = null): Promise<void> {
   if (isAppSessionBoundaryPending()) return;
   const ownerScope = activeOwnerScopeKey();
   if (active || starting) return;
@@ -239,7 +166,6 @@ async function startRegionScreenshot(composerTarget: RegionScreenshotComposeTarg
   let abandoned = false;
   try {
     if (process.platform === 'darwin' && !(await ensureMacScreenRecordingPermission())) return;
-    // 首次开发编译不阻塞截图，本次降级为手动框选；不拿迟到的窗口列表匹配旧定格画面。
     const helperReady = SnapshotHelper.start(false).then((value) => {
       if (abandoned) value.dispose();
       else helper = value;
@@ -250,15 +176,7 @@ async function startRegionScreenshot(composerTarget: RegionScreenshotComposeTarg
     const displays = screen.getAllDisplays();
     let releaseHelper!: () => void;
     const helperFree = new Promise<void>((resolve) => { releaseHelper = resolve; });
-    // Register the window queries first: when Electron capture is chosen up
-    // front, captureScreenshotDisplays reaches getSources' synchronous work
-    // without yielding, so a later-registered query would wait behind it.
     const snapshot = helperReady.then(async (h) => {
-      // Windows frames and window queries share one serial native helper. Do
-      // not let a slow optional query consume a queued frame's timeout (or kill
-      // its helper): finish every native frame first. Electron capture (macOS,
-      // unsupported colors, or after native frames fail) does not use the helper,
-      // so the queries stay parallel with it.
       if (!nativeScreenshotPrecheck(displays, h)) await helperFree;
       const result = await measureTraceOperation('region-screenshot:windows', async () => ({
         windows: await h.windows(),
@@ -309,7 +227,6 @@ async function startRegionScreenshot(composerTarget: RegionScreenshotComposeTarg
       },
       onClosed: () => {
         if (active === session) active = null;
-        // export() 先结束会话再回传结果, 等这一轮同步代码走完再决定焦点去向。
         queueMicrotask(() => {
           const action = (result as RegionScreenshotResult | null)?.action ?? null;
           if (snap.frontmostPid !== null && !session.hasEditor && !takesFocus(action, composerTarget)) {
@@ -325,7 +242,6 @@ async function startRegionScreenshot(composerTarget: RegionScreenshotComposeTarg
     const opened = await session.open();
     log.info('screenshot opened', {
       opened,
-      // Keeps its original meaning (frames + window queries) for comparable logs.
       captureMs: capturedAt - startedAt,
       frameMs: captureMs,
       snapshotMs,
@@ -344,7 +260,6 @@ async function startRegionScreenshot(composerTarget: RegionScreenshotComposeTarg
   }
 }
 
-/** 这些动作之后焦点本该留在 Cindy (主窗口 / 保存框), 不还给截图前的应用。 */
 function takesFocus(action: RegionScreenshotAction | null, composerTarget: RegionScreenshotComposeTarget | null): boolean {
   return action === 'save' || isRegionScreenshotAiAction(action) || (action === 'copy' && !!composerTarget);
 }
@@ -353,7 +268,6 @@ async function runAction({ action, image, display, selection, ownerScope, transl
   try {
     if (action === 'copy') {
       clipboard.writeImage(image);
-      // 从输入框发起的截图: 完成时同时添加回该输入框。
       if (composerTarget) await handOffScreenshotToTask(image, 'attach', ownerScope, undefined, composerTarget);
     } else if (action === 'save') {
       await saveScreenshotImage(image);
@@ -372,10 +286,6 @@ async function runAction({ action, image, display, selection, ownerScope, transl
   }
 }
 
-/**
- * Give macOS a real capture request before offering Settings. Whether a prompt
- * appears or the application is already listed is up to the system.
- */
 async function ensureMacScreenRecordingPermission(): Promise<boolean> {
   if (systemPreferences.getMediaAccessStatus('screen') === 'granted') return true;
   await enumerateDesktopSources(

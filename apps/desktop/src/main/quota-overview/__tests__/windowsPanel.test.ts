@@ -49,6 +49,7 @@ const mocks = vi.hoisted(() => {
       listeners.delete(channel);
     }),
     hasSwitch: vi.fn(() => true),
+    trackIsolatedRenderer: vi.fn(),
   };
 });
 
@@ -77,6 +78,7 @@ vi.mock('../../security/trustedAppRenderer.js', () => ({
   isTrustedAppRendererEvent: () => true,
   isTrustedAppRendererWindow: () => true,
 }));
+vi.mock('../../lifecycle.js', () => ({ trackIsolatedRenderer: mocks.trackIsolatedRenderer }));
 vi.mock('../../menubar/settingsStore.js', () => ({
   sanitizeMenubarSettingsPatch: (v: unknown) => v,
 }));
@@ -154,7 +156,11 @@ vi.mock('../../resource-usage-window/controller.js', () => ({
     markRendererReady() {}
     markPresentationReady() {}
     resetPresentation() {}
-    destroyWindow() {}
+    destroyWindow() {
+      this.hideWithOwner();
+      this.win?.emit('closed');
+      this.win = null;
+    }
     dispose() {}
   },
 }));
@@ -175,16 +181,10 @@ vi.mock('../panelController.js', () => ({
   },
 }));
 
-import { TRAY_EVENT } from '../../../shared/quotaTray.js';
+import { TRAY_EVENT, TRAY_VIEW } from '../../../shared/quotaTray.js';
 import type { MenubarView } from '../../../shared/menubarQuota.js';
 import { WindowsQuotaPanel, widestQuotaPanelTubes } from '../windowsPanel.js';
 
-// Review (#14381): on Linux, opening the quota card via toggle() passes no anchor
-// rectangle; position() must keep the anchor captured at open time across subsequent
-// resize / view-refresh calls until the card is dismissed, then sample fresh on reopen.
-// Gap: existing quota-overview tests only tested pure placeTrayCard geometry.
-// Minimal failing input: toggle() at cursor (1700, 950), move cursor to (300, 200), trigger resize.
-// Tier: unit.
 describe('WindowsQuotaPanel anchor pinning', () => {
   let panel: WindowsQuotaPanel;
 
@@ -203,13 +203,84 @@ describe('WindowsQuotaPanel anchor pinning', () => {
     panel.dispose();
   });
 
+  describe('Windows hover card', () => {
+    const platform = process.platform;
+    const anchor = { x: 1690, y: 940, width: 20, height: 20 };
+
+    beforeEach(() => {
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      vi.useFakeTimers();
+      panel.hover(anchor, mocks.getCursor());
+      vi.advanceTimersByTime(100);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      Object.defineProperty(process, 'platform', { value: platform });
+    });
+
+    it('keeps a pinned card visible and updates it at the dragged position until unpinned', () => {
+      const win = mocks.getWin()!;
+      const ipc = mocks.listeners.get(TRAY_EVENT)!;
+      const event = { sender: win.webContents };
+      ipc(event, 'set-pinned', true);
+      panel.leaveTray();
+      mocks.setCursor({ x: 0, y: 0 });
+      vi.advanceTimersByTime(1000);
+      expect(win.visible).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+      win.emit('focus');
+      win.isFocused = () => false;
+      win.emit('blur');
+      expect(win.visible).toBe(true);
+
+      win.bounds = { ...win.bounds, x: 150, y: 200 };
+      const updated = { sources: [], tasks: [], activities: [{ attention: true }] };
+      mocks.getPublish()?.(updated);
+      expect(win.webContents.send).toHaveBeenLastCalledWith(TRAY_VIEW, updated, true);
+      expect(win.bounds).toMatchObject({ x: 150, y: 200 });
+      ipc(event, 'resize', 420);
+      expect(win.bounds).toMatchObject({ x: 150, y: 200, height: 420 });
+      win.bounds = { ...win.bounds, x: -40, y: 900 };
+      ipc(event, 'resize', 400);
+      expect(win.bounds).toMatchObject({ x: 0, y: 632 });
+      ipc(event, 'set-pinned', false);
+      vi.advanceTimersByTime(1000);
+      expect(win.visible).toBe(false);
+    });
+
+    it('ignores other senders and malformed pin requests', () => {
+      const win = mocks.getWin()!;
+      const ipc = mocks.listeners.get(TRAY_EVENT)!;
+      ipc({ sender: {} }, 'set-pinned', true);
+      ipc({ sender: win.webContents }, 'set-pinned', 'true');
+      mocks.setCursor({ x: 0, y: 0 });
+      vi.advanceTimersByTime(1000);
+      expect(win.visible).toBe(false);
+    });
+
+    it('drops the pin when disabled and hides on blur after reopening', () => {
+      const win = mocks.getWin()!;
+      mocks.listeners.get(TRAY_EVENT)!({ sender: win.webContents }, 'set-pinned', true);
+      panel.setEnabled(false);
+      expect(win.visible).toBe(false);
+      panel.setEnabled(true);
+      panel.hover(anchor, mocks.getCursor());
+      vi.advanceTimersByTime(100);
+      const reopened = mocks.getWin()!;
+      expect(reopened.visible).toBe(true);
+      reopened.isFocused = () => false;
+      reopened.emit('blur');
+      expect(reopened.visible).toBe(false);
+    });
+  });
+
   it('pins the cursor anchor on open without anchor and refreshes it only after dismiss', () => {
     panel.toggle();
     const win = mocks.getWin()!;
     const openedBounds = { ...win.getBounds() };
     expect(openedBounds.x).toBeGreaterThan(1000);
 
-    // Move cursor to the opposite corner while the card stays open and trigger resize + view refresh.
     mocks.setCursor({ x: 200, y: 150 });
     const onEvent = mocks.listeners.get(TRAY_EVENT)!;
     onEvent({ sender: win.webContents }, 'resize', 420);
@@ -217,11 +288,17 @@ describe('WindowsQuotaPanel anchor pinning', () => {
 
     expect(win.getBounds().x).toBe(openedBounds.x);
 
-    // After dismissing and reopening at the new cursor position, the card re-anchors there.
     panel.dismiss();
     mocks.setCursor({ x: 200, y: 150 });
     panel.toggle();
     expect(win.getBounds().x).toBeLessThan(400);
+  });
+
+  it('tracks the quota panel renderer as isolated', () => {
+    panel.prewarm();
+    const win = mocks.getWin()!;
+
+    expect(mocks.trackIsolatedRenderer).toHaveBeenCalledWith(win.webContents, 'Windows quota panel');
   });
 });
 

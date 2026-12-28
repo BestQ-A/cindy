@@ -1,6 +1,7 @@
+import { ORG_BYOK_PREFIX, stripContextWindowSuffix } from '@cindy/model-providers/model-identity';
 import { isCodexGatewayWireModel, stripCodexGatewayWirePrefix } from '@cindy/model-providers/classification';
 import { modelPriceQuoteCandidates } from './modelPriceQuote.js';
-import { BYOK_PREFIX, MODEL_CONTEXT_WINDOW_SUFFIX, modelCandidates, publicUsagePolicyModel } from './usageModelIdentity.js';
+import { canonicalUsageModelId as canonicalModelId, publicUsagePolicyModel } from './usageModelIdentity.js';
 
 interface UsageModelEntry {
   id: string;
@@ -8,26 +9,18 @@ interface UsageModelEntry {
 }
 
 function localModelId(raw: string): string {
-  return raw.trim().replace(/#billing=(?:api|subscription)$/, '').replace(BYOK_PREFIX, '').toLowerCase();
+  return raw.trim().replace(/#billing=(?:api|subscription)$/, '').replace(ORG_BYOK_PREFIX, '').toLowerCase();
 }
 
-function canonicalModelId(id: string, mode: 'aliases' | 'all'): string {
-  let key = id;
-  for (const candidate of modelCandidates([id], mode)) key = candidate;
-  return key;
-}
-
-// Normalize route aliases and spelling without collapsing separately registered editions.
 export function usageModelIdentity(raw: string): string {
   return canonicalModelId(localModelId(raw), 'aliases');
 }
 
-/** Routes retain the selected window, while native usage receipts use the base pricing model. */
 export function usageModelSelection(raw: string | null | undefined) {
   const id = localModelId(raw ?? '');
   const discounted = isCodexGatewayWireModel(id);
-  const window = id.match(MODEL_CONTEXT_WINDOW_SUFFIX)?.[0] ?? '';
-  const baseId = stripCodexGatewayWirePrefix(id).replace(MODEL_CONTEXT_WINDOW_SUFFIX, '');
+  const window = id.slice(stripContextWindowSuffix(id).length);
+  const baseId = stripContextWindowSuffix(stripCodexGatewayWirePrefix(id));
   const model = canonicalModelId(baseId, 'aliases');
   const stable = model.startsWith('claude-') ? modelPriceQuoteCandidates('anthropic', model)[1] : undefined;
   const usageId = discounted ? `codex/${model}` : model;
@@ -66,13 +59,11 @@ export function createUsageModelResolver(entries: Iterable<UsageModelEntry>) {
   };
 }
 
-/** Local fallback for models that have no name in the current catalog. */
 export function formatModelShort(id: string): string {
   if (typeof id !== 'string' || !id.trim()) return id;
   return formatCanonicalModel(canonicalModelId(localModelId(id), 'all')) || id;
 }
 
-/** Cost rows already have separate amounts, so retain edition suffixes without a catalog lookup. */
 export function formatItemizedUsageModelLabel(id: string): string {
   return formatCanonicalModel(usageModelIdentity(id)) || id;
 }

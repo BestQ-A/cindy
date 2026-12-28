@@ -19,6 +19,7 @@ const ports = vi.hoisted(() => ({
   token: vi.fn(),
   subscribe: vi.fn(),
   useRealPrivacyBuildPreference: false,
+  refreshAuth: vi.fn(),
 }));
 vi.mock('electron', () => ({ app: { getPath: ports.getPath, isPackaged: true }, net: { fetch: ports.fetch } }));
 vi.mock('../../analytics-settings-store.js', async (importOriginal) => {
@@ -45,6 +46,7 @@ vi.mock('../../authManager.js', () => ({
   getAuthState: ports.getAuthState,
   getAccessToken: ports.token,
   onAuthStateChange: ports.subscribe,
+  refresh: ports.refreshAuth,
 }));
 vi.mock('../../clientEndpointsService.js', () => ({
   getClientEndpointForRealm: () => 'https://tenant.invalid',
@@ -100,6 +102,7 @@ beforeEach(() => {
   ports.getAuthState.mockReturnValue(state);
   ports.token.mockReturnValue('test');
   ports.subscribe.mockReturnValue(() => undefined);
+  ports.refreshAuth.mockResolvedValue(false);
   service = createCompanyTokenReporting(subscribeSettings);
 });
 afterEach(() => {
@@ -160,13 +163,13 @@ it('delivers enterprise SSO usage without granting personal analytics consent', 
     expect(startCompanyUsage()).toBeUndefined();
     expect(ports.fetch).not.toHaveBeenCalled();
     ports.getAuthState.mockReturnValue(state);
-    onAuthChange(); // Enterprise SSO finishes without going through the personal consent dialog.
+    onAuthChange();
     await vi.advanceTimersByTimeAsync(0);
     const record = startCompanyUsage();
     expect(record).toBeTypeOf('function');
     record!([{ model: 'gpt-5', ...counts }]);
     expect(isAnalyticsAllowed()).toBe(false);
-    settingsChanged(isAnalyticsAllowed()); // Auth replay with the personal statistics gate still closed.
+    settingsChanged(isAnalyticsAllowed());
     const opens = vi.spyOn(fs, 'openSync');
     try {
       for (let i = 0; i < 100; i++) startCompanyUsage();
@@ -185,8 +188,6 @@ it('delivers enterprise SSO usage without granting personal analytics consent', 
   } finally { vi.useRealTimers(); }
 });
 
-// Unit, PR #14779: the ACP eligibility test covered an unknown engine, but a known
-// engine without reportsUsage must also be denied before a public model can reach the outbox.
 it('captures only reported public usage from registered ACP engines that declare usage', async () => {
   const batches: unknown[] = [];
   ports.fetch.mockImplementation(async (url, options) => {
@@ -302,9 +303,6 @@ it('keeps the policy until its 12-hour recheck and ignores unchanged identity no
   }
 });
 
-// Unit regression for discussion_r4654181708: the public service previously waited 12 hours
-// after a single offline request. Existing delivery tests only retried via manual refresh.
-// Fake time and synthetic responses verify recovery, durable withdrawal and batch idempotency.
 it.each(['policy', 'withdrawal', 'batch'] as const)(
   'automatically retries a failed %s after five minutes and restores the normal cadence',
   async (failure) => {
@@ -350,7 +348,6 @@ it.each(['policy', 'withdrawal', 'batch'] as const)(
         const file = path.join(dir, 'analytics-settings.json');
         const saved = JSON.parse(readFileSync(file, 'utf8'));
         expect(saved).toMatchObject({ analyticsEnabled: false, privacyConsentAccepted: true });
-        // A durable withdrawal from an older client must also retry while settings are unreadable.
         writeFileSync(file, JSON.stringify({ ...saved, legacyConsentMigrationClosed: 'bad' }));
       }
       await vi.advanceTimersByTimeAsync(5 * 60_000 - 1);
@@ -641,4 +638,497 @@ it('keeps one slow handshake in flight, then backs off failed sends for 30 secon
     now.mockRestore();
     installExecutionReporting(undefined);
   }
+});
+
+it('isolates rejected and damaged receipt queues while delivering local and healthy delegated batches', async () => {
+  const { CompanyTokenQueue } = await import('../companyTokenQueue');
+  const receipts = Array.from({ length: 6 }, (_, i) => `00000000-0000-4000-8000-00000000000${i}`);
+  const [denied, revoked, badRequest, conflict, damaged, healthy] = receipts;
+  const root = path.join(dir, 'company-token-executor');
+  const scope = { owner: JSON.stringify(['cn', org.orgId, org.id]), orgRevision: 2, memberRevision: 1 };
+  const row = { day: '2020-01-01', model: 'gpt-5', ...counts };
+  fs.mkdirSync(root);
+  for (const receipt of receipts) new CompanyTokenQueue(path.join(root, receipt)).add(scope, [row]);
+  writeFileSync(path.join(root, damaged), '{');
+  new CompanyTokenQueue(path.join(dir, 'company-token-outbox.json')).add(scope, [row]);
+  const checked: string[][] = [];
+  const uploads: string[] = [];
+  ports.fetch.mockImplementation(async (url, opts) => {
+    if (url.endsWith('/api/me')) return Response.json(me(true));
+    if (url.endsWith('/receipts/check')) {
+      const ids: string[] = JSON.parse(opts.body).receipts;
+      checked.push(ids);
+      return Response.json({ receipts: checked.length === 1 ? ids : ids.filter(id => id !== revoked) });
+    }
+    const id = url.split('/').at(-2);
+    uploads.push(id);
+    return new Response(null, { status: id === denied || id === revoked ? 403
+      : id === badRequest ? 400 : id === conflict ? 409 : 204 });
+  });
+  service.refresh();
+  await vi.waitFor(() => {
+    expect(checked).toEqual([receipts, [denied, revoked]]);
+    expect(uploads).toEqual(['company-token-reporting', denied, revoked, badRequest, conflict, healthy]);
+    expect(readdirSync(root)).toEqual([denied, badRequest, conflict, damaged]);
+  });
+  const saved = [badRequest, conflict].map(id => readFileSync(path.join(root, id), 'utf8'));
+  expect(saved.map(value => JSON.parse(value).pending.batchId)).toEqual([expect.any(String), expect.any(String)]);
+  expect(companyExecutionReporting()?.available()).toBe(true);
+  service.refresh();
+  await vi.waitFor(() => expect(checked).toHaveLength(3));
+  expect(uploads).toHaveLength(6);
+  expect([badRequest, conflict].map(id => readFileSync(path.join(root, id), 'utf8'))).toEqual(saved);
+});
+
+it('preserves receipt files when the check response contains invalid entries', async () => {
+  const { CompanyTokenQueue } = await import('../companyTokenQueue');
+  const root = path.join(dir, 'company-token-executor');
+  const receipt = '00000000-0000-4000-8000-000000000000';
+  const scope = { owner: JSON.stringify(['cn', org.orgId, org.id]), orgRevision: 2, memberRevision: 1 };
+  const row = { day: '2020-01-01', model: 'gpt-5', ...counts };
+  fs.mkdirSync(root);
+  new CompanyTokenQueue(path.join(root, receipt)).add(scope, [row]);
+  ports.fetch.mockImplementation(async url => url.endsWith('/api/me')
+    ? Response.json(me(true)) : Response.json({ receipts: [null] }));
+  service.refresh();
+  await vi.waitFor(() => expect(ports.fetch).toHaveBeenCalledTimes(2));
+  expect(new CompanyTokenQueue(path.join(root, receipt)).next(scope, row.day)?.rows).toEqual([row]);
+  expect(companyExecutionReporting()?.available()).toBe(true);
+});
+
+it('shares executor Retry-After while keeping collection and direct uploads available', async () => {
+  const { CompanyTokenQueue } = await import('../companyTokenQueue');
+  service.dispose();
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date('2026-01-01T12:00:00Z'));
+    const calls: string[] = [];
+    ports.fetch.mockImplementation(async url => {
+      calls.push(url.split('/').at(-1));
+      if (url.endsWith('/api/me')) return Response.json(me(true));
+      if (url.endsWith('/grants')) return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+      if (url.endsWith('/redeem')) return Response.json({});
+      return new Response(null, { status: 204 });
+    });
+    service = createCompanyTokenReporting(subscribeSettings);
+    service.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    const execution = companyExecutionReporting()!;
+    await expect(execution.issue({ nonce: 'nonce', recipient: 'recipient' })).rejects.toThrow('deferred');
+    const scope = { owner: JSON.stringify(['cn', org.orgId, org.id]), orgRevision: 2, memberRevision: 1 };
+    new CompanyTokenQueue(path.join(dir, 'company-token-outbox.json')).add(scope, [{ day: '2020-01-01', model: 'gpt-5', ...counts }]);
+    service.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toEqual(['me', 'grants', 'me', 'batches']);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await expect(execution.redeem('nonce', 'grant')).rejects.toThrow('deferred');
+    expect(execution.available()).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(execution.redeem('nonce', 'grant')).resolves.toBeUndefined();
+    expect(calls.at(-1)).toBe('redeem');
+  } finally {
+    service.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it('wakes at the upload slot after the first enqueue and backs off a failed delivery', async () => {
+  const { dailyUploadSlot } = await import('../enterpriseDailyUpload');
+  service.dispose();
+  vi.useFakeTimers();
+  try {
+    const midnight = Date.parse('2026-01-02T00:00:00Z');
+    const slot = dailyUploadSlot(state.deviceId);
+    vi.setSystemTime(midnight - 1_000);
+    service = createCompanyTokenReporting(subscribeSettings);
+    const attempts: number[] = [];
+    ports.fetch.mockImplementation(async url => {
+      if (url.endsWith('/api/me')) return Response.json(me(true));
+      attempts.push(Date.now());
+      return new Response(null, { status: attempts.length === 1 ? 503 : 204 });
+    });
+    service.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    startCompanyUsage()!([{ model: 'gpt-5', ...counts }]);
+    await vi.advanceTimersByTimeAsync(slot + 1_000);
+    expect(attempts).toEqual([]);
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(attempts).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(attempts).toEqual([attempts[0], attempts[0] + 5 * 60_000]);
+  } finally {
+    service.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it('refreshes the account and preserves pending uploads when the server rejects the access token', async () => {
+  const { CompanyTokenQueue } = await import('../companyTokenQueue');
+  const scope = { owner: JSON.stringify(['cn', org.orgId, org.id]), orgRevision: 2, memberRevision: 1 };
+  const file = path.join(dir, 'company-token-outbox.json');
+  new CompanyTokenQueue(file).add(scope, [{ day: '2020-01-01', model: 'gpt-5', ...counts }]);
+  ports.fetch.mockImplementation(async url => url.endsWith('/api/me')
+    ? Response.json(me(true)) : new Response(null, { status: 401 }));
+  service.refresh();
+  await vi.waitFor(() => expect(ports.refreshAuth).toHaveBeenCalledExactlyOnceWith({ serverRejectedToken: true }));
+  expect(companyExecutionReporting()?.available()).toBe(false);
+  expect(JSON.parse(readFileSync(file, 'utf8')).pending.batchId).toEqual(expect.any(String));
+});
+
+it('renews an acknowledged pre-open authorization after the host reservation window', async () => {
+  const { createCompanyReportingRenewal } = await import('../../remote-agent/controller/companyReportingRenewal');
+  const { installExecutionReporting } = await import('../companyTokenFacts');
+  const issue = vi.fn().mockResolvedValue('grant');
+  installExecutionReporting({ available: () => true, issue, challenge: () => null,
+    redeem: async () => undefined, direct: () => true });
+  const invoke = vi.fn(async ([request]) => request.op === 'company-reporting-challenge'
+    ? { nonce: '0'.repeat(36), recipient: 'a'.repeat(64) } : { authorized: true });
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date('2026-11-18T12:00:00Z'));
+    const renew = createCompanyReportingRenewal(invoke);
+    await renew('run-a', () => true, true);
+    await vi.advanceTimersByTimeAsync(54_000);
+    expect(renew('run-a', () => true)).toBeUndefined();
+    expect(issue).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(6_000);
+    await renew('run-a', () => true);
+    await renew('run-b', () => true);
+    expect(issue).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+    installExecutionReporting(undefined);
+  }
+});
+
+it('drops late challenge results after timeout or run replacement and does not carry failure across midnight', async () => {
+  const { createCompanyReportingRenewal } = await import('../../remote-agent/controller/companyReportingRenewal');
+  const { installExecutionReporting } = await import('../companyTokenFacts');
+  const issue = vi.fn().mockResolvedValue('grant');
+  installExecutionReporting({ available: () => true, issue, challenge: () => null,
+    redeem: async () => undefined, direct: () => true });
+  const challenge = { nonce: '0'.repeat(36), recipient: 'a'.repeat(64) };
+  let finish!: (value: unknown) => void;
+  const invoke = vi.fn().mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce(challenge)
+    .mockResolvedValueOnce({ authorized: true });
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date('2026-11-18T23:59:12Z'));
+    const renew = createCompanyReportingRenewal(invoke);
+    const first = renew('run-a', () => true);
+    await vi.advanceTimersByTimeAsync(45_000);
+    await first;
+    await renew('run-b', () => true);
+    finish(challenge);
+    await Promise.resolve();
+    expect(issue).not.toHaveBeenCalled();
+    expect(renew('run-b', () => true)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(3_001);
+    await renew('run-b', () => true);
+    expect(issue).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+    installExecutionReporting(undefined);
+  }
+});
+
+it('keeps the longest live receipt expiry without extending the shorter record callback', async () => {
+  service.dispose();
+  vi.useFakeTimers();
+  try {
+    const now = Date.parse('2026-02-01T12:00:00Z');
+    vi.setSystemTime(now);
+    service = createCompanyTokenReporting(subscribeSettings);
+    const receipt = '00000000-0000-4000-8000-000000000000';
+    const check = vi.fn();
+    let expiry = now + 120_000;
+    ports.fetch.mockImplementation(async (url, options) => {
+      if (url.endsWith('/api/me')) return Response.json(me(true));
+      if (url.endsWith('/redeem')) return Response.json({
+        receipt, day: '2026-02-01', expires: expiry, orgRevision: 2, memberRevision: 1,
+      });
+      check(JSON.parse(options.body));
+      return Response.json({ receipts: [receipt] });
+    });
+    service.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    const execution = companyExecutionReporting()!;
+    const longer = await execution.redeem('nonce', 'long');
+    expiry = now + 60_000;
+    const shorter = await execution.redeem('nonce', 'short');
+    await vi.advanceTimersByTimeAsync(60_001);
+    service.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(check).toHaveBeenCalledExactlyOnceWith({ receipts: [receipt] });
+    shorter!.record([{ model: 'gpt-5', ...counts }]);
+    const file = path.join(dir, 'company-token-executor', receipt);
+    expect(existsSync(file)).toBe(false);
+    longer!.record([{ model: 'gpt-5', ...counts }]);
+    expect(JSON.parse(readFileSync(file, 'utf8')).rows).toEqual([{ day: '2026-02-01', model: 'gpt-5', ...counts }]);
+  } finally {
+    service.dispose();
+    vi.useRealTimers();
+  }
+});
+
+const fixtureReceipt = '00000000-0000-4000-8000-000000000001';
+const fixtureScope = { owner: JSON.stringify(['cn', org.orgId, org.id]), orgRevision: 2, memberRevision: 1 };
+const fixtureRow = { day: '2020-01-01', model: 'gpt-5', ...counts };
+
+function reportingOutboxes() {
+  const local = path.join(dir, 'company-token-outbox.json');
+  const delegatedDir = path.join(dir, 'company-token-executor');
+  fs.mkdirSync(delegatedDir);
+  return { local, delegated: path.join(delegatedDir, fixtureReceipt) };
+}
+
+it.each(['/api/me', '/receipts/check', '/batches', '/grants'])(
+  'pauses reporting without discarding either queue when %s denies access',
+  async deniedRoute => {
+    const { CompanyTokenQueue } = await import('../companyTokenQueue');
+    service.dispose();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-02T12:00:00Z'));
+      service = createCompanyTokenReporting(subscribeSettings);
+      const files = reportingOutboxes();
+      new CompanyTokenQueue(files.local).add(fixtureScope, [{
+        ...fixtureRow, day: deniedRoute === '/batches' ? fixtureRow.day : '2026-12-02',
+      }]);
+      new CompanyTokenQueue(files.delegated).add(fixtureScope, [{ ...fixtureRow, day: '2026-12-02' }]);
+      const saved = [files.local, files.delegated].map(file => readFileSync(file, 'utf8'));
+      ports.fetch.mockImplementation(async url => {
+        if (url.endsWith(deniedRoute)) return new Response(null, { status: deniedRoute === '/batches' ? 403 : 404 });
+        if (url.endsWith('/api/me')) return Response.json(me(true));
+        if (url.endsWith('/receipts/check')) return Response.json({ receipts: [fixtureReceipt] });
+        return new Response(null, { status: 204 });
+      });
+      service.refresh();
+      await vi.advanceTimersByTimeAsync(0);
+      if (deniedRoute === '/grants') {
+        await expect(companyExecutionReporting()!.issue({ nonce: 'nonce', recipient: 'recipient' })).rejects.toThrow('Company request failed');
+      }
+      expect(companyExecutionReporting()?.available()).toBe(false);
+      expect(readFileSync(files.delegated, 'utf8')).toBe(saved[1]);
+      if (deniedRoute === '/batches') {
+        expect(ports.fetch.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual(['me', 'batches']);
+        expect(JSON.parse(readFileSync(files.local, 'utf8')).pending.rows).toEqual([fixtureRow]);
+      } else {
+        expect(readFileSync(files.local, 'utf8')).toBe(saved[0]);
+      }
+      const count = ports.fetch.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(ports.fetch).toHaveBeenCalledTimes(count);
+    } finally {
+      service.dispose();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each([{ day: '9/1/2000', pending: false }, { day: '2026-02-30', pending: true }])(
+  'quarantines an invalid queue day ($day, pending=$pending) without a refresh loop',
+  async ({ day, pending }) => {
+    service.dispose();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-02T12:00:00Z'));
+      service = createCompanyTokenReporting(subscribeSettings);
+      const { delegated } = reportingOutboxes();
+      const rows = [{ ...fixtureRow, day }];
+      const saved = JSON.stringify({
+        ...fixtureScope, rows: pending ? [] : rows,
+        pending: pending ? { ...fixtureScope, batchId: 'original', rows } : null,
+      });
+      writeFileSync(delegated, saved);
+      ports.fetch.mockImplementation(async url => url.endsWith('/api/me')
+        ? Response.json(me(true)) : Response.json({ receipts: [fixtureReceipt] }));
+      service.refresh();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(ports.fetch.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual(['me', 'check']);
+      expect(readFileSync(delegated, 'utf8')).toBe(saved);
+      expect(companyExecutionReporting()?.available()).toBe(true);
+    } finally {
+      service.dispose();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it('loads the new account while recovery of the old account is still pending', async () => {
+  const oldRecovery = Promise.withResolvers<boolean>();
+  const newUser = { ...org, id: 'member2' };
+  ports.refreshAuth.mockReturnValue(oldRecovery.promise);
+  ports.fetch.mockResolvedValueOnce(new Response(null, { status: 401 }))
+    .mockResolvedValueOnce(Response.json({ ...me(true), membership: { ...me(true).membership, id: newUser.id } }));
+  try {
+    service.refresh();
+    await vi.waitFor(() => expect(ports.refreshAuth).toHaveBeenCalledOnce());
+    ports.getAuthState.mockReturnValue({ ...state, user: newUser, ownerGeneration: 2 });
+    ports.subscribe.mock.lastCall![0]();
+    await vi.waitFor(() => expect(companyExecutionReporting()?.available()).toBe(true));
+    oldRecovery.resolve(false);
+    await Promise.resolve();
+    expect(ports.fetch).toHaveBeenCalledTimes(2);
+    expect(companyExecutionReporting()?.available()).toBe(true);
+  } finally {
+    oldRecovery.resolve(false);
+  }
+});
+
+it.each([400, 409, 'damaged'] as const)(
+  'quarantines a bad direct batch (%s) while continuing delegated uploads',
+  async status => {
+    const { CompanyTokenQueue } = await import('../companyTokenQueue');
+    const files = reportingOutboxes();
+    if (status === 'damaged') writeFileSync(files.local, '{');
+    else new CompanyTokenQueue(files.local).add(fixtureScope, [fixtureRow]);
+    new CompanyTokenQueue(files.delegated).add(fixtureScope, [fixtureRow]);
+    const requests: string[] = [];
+    ports.fetch.mockImplementation(async url => {
+      if (url.endsWith('/api/me')) return Response.json(me(true));
+      if (url.endsWith('/receipts/check')) return Response.json({ receipts: [fixtureReceipt] });
+      requests.push(url.split('/').at(-2)!);
+      return new Response(null, { status: url.includes('/receipts/') ? 204 : Number(status) });
+    });
+    service.refresh();
+    await vi.waitFor(() => expect(existsSync(files.delegated)).toBe(false));
+    const first = readFileSync(files.local, 'utf8');
+    if (status !== 'damaged') expect(JSON.parse(first).pending.batchId).toEqual(expect.any(String));
+    new CompanyTokenQueue(files.delegated).add(fixtureScope, [fixtureRow]);
+    service.refresh();
+    await vi.waitFor(() => expect(existsSync(files.delegated)).toBe(false));
+    expect(requests).toEqual([...(status === 'damaged' ? [] : ['company-token-reporting']), fixtureReceipt, fixtureReceipt]);
+    expect(readFileSync(files.local, 'utf8')).toBe(first);
+  },
+);
+
+it('waits on an active grant without reloading company policy every second', async () => {
+  const { CompanyTokenQueue } = await import('../companyTokenQueue');
+  service.dispose();
+  vi.useFakeTimers();
+  const grant = Promise.withResolvers<Response>();
+  try {
+    vi.setSystemTime(new Date('2026-12-02T12:00:00Z'));
+    service = createCompanyTokenReporting(subscribeSettings);
+    const { delegated } = reportingOutboxes();
+    const calls: string[] = [];
+    ports.fetch.mockImplementation(async url => {
+      calls.push(url.split('/').at(-1)!);
+      if (url.endsWith('/api/me')) return Response.json(me(true));
+      if (url.endsWith('/grants')) return grant.promise;
+      if (url.endsWith('/receipts/check')) return Response.json({ receipts: [fixtureReceipt] });
+      return new Response(null, { status: 204 });
+    });
+    service.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    const issuing = companyExecutionReporting()!.issue({ nonce: 'nonce', recipient: 'recipient' });
+    new CompanyTokenQueue(delegated).add(fixtureScope, [fixtureRow]);
+    service.refresh();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(calls).toEqual(['me', 'grants', 'me']);
+    grant.resolve(Response.json({ grant: 'test' }));
+    await expect(issuing).resolves.toBe('test');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toEqual(['me', 'grants', 'me', 'check', 'batches']);
+  } finally {
+    grant.resolve(Response.json({ grant: 'test' }));
+    service.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it('keeps a delegated queue on a malformed policy but clears it on confirmed closure before restart', async () => {
+  const { CompanyTokenQueue } = await import('../companyTokenQueue');
+  vi.useFakeTimers();
+  try {
+    const { delegated } = reportingOutboxes();
+    new CompanyTokenQueue(delegated).add(fixtureScope, [fixtureRow]);
+    const saved = readFileSync(delegated, 'utf8');
+    ports.fetch.mockImplementation(async url => url.endsWith('/api/me')
+      ? Response.json({ ...me(true), membership: { ...member, companyTokenReporting: { participating: true } } })
+      : Response.json({ receipts: [fixtureReceipt] }));
+    service.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(companyExecutionReporting()?.available()).toBe(false);
+    expect(readFileSync(delegated, 'utf8')).toBe(saved);
+
+    ports.fetch.mockImplementation(async url => url.endsWith('/api/me')
+      ? Response.json(me(false))
+      : Response.json({ receipts: [fixtureReceipt] }));
+    service.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(existsSync(delegated)).toBe(false);
+
+    service.dispose();
+    service = createCompanyTokenReporting(subscribeSettings);
+    ports.fetch.mockImplementation(async url => url.endsWith('/api/me')
+      ? Response.json({ ...me(true), membership: { ...member, companyTokenReporting: { ...rule, orgRevision: 3 } } })
+      : Response.json({ receipts: [fixtureReceipt] }));
+    service.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(companyExecutionReporting()?.available()).toBe(true);
+    expect(ports.fetch.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual(['me', 'me', 'me']);
+    expect(existsSync(delegated)).toBe(false);
+  } finally {
+    service.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it('discards a late redeem after the executor policy changes revisions', async () => {
+  service.dispose();
+  vi.useFakeTimers();
+  const late = Promise.withResolvers<Response>();
+  try {
+    const now = Date.parse('2026-12-02T12:00:00Z');
+    vi.setSystemTime(now);
+    service = createCompanyTokenReporting(subscribeSettings);
+    let orgRevision = 1;
+    let redeemSignal: AbortSignal | undefined;
+    const receipt = { receipt: fixtureReceipt, day: '2026-12-02', expires: now + 60_000, orgRevision: 7, memberRevision: 8 };
+    ports.fetch.mockImplementation(async (url, options) => {
+      if (url.endsWith('/api/me')) return Response.json({
+        ...me(true), membership: { ...member, companyTokenReporting: { ...rule, orgRevision } },
+      });
+      if (url.endsWith('/redeem')) {
+        redeemSignal = options.signal;
+        return late.promise;
+      }
+      return Response.json({ receipts: [fixtureReceipt] });
+    });
+    service.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    const execution = companyExecutionReporting()!;
+    const redeeming = execution.redeem('nonce', 'old');
+    expect(redeemSignal?.aborted).toBe(false);
+    orgRevision = 2;
+    service.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(redeemSignal?.aborted).toBe(true);
+    expect(execution.available()).toBe(true);
+
+    late.resolve(Response.json(receipt));
+    await expect(redeeming).resolves.toBeUndefined();
+    service.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ports.fetch.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual(['me', 'redeem', 'me', 'me']);
+    expect(existsSync(path.join(dir, 'company-token-executor'))).toBe(false);
+  } finally {
+    late.resolve(Response.json({}));
+    service.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it('classifies only usage-capable standalone ACP harnesses as direct', () => {
+  const reporting = companyExecutionReporting()!;
+  const antigravity = 'acp-plugin:_root__cindy-antigravity-acp:agy';
+  expect(reporting.direct(antigravity, 'acp')).toBe(true);
+  expect(reporting.direct(antigravity + '@byok-tenant', 'acp')).toBe(false);
+  expect(reporting.direct(antigravity + '@xd', 'acp')).toBe(false);
+  expect(reporting.direct(antigravity + '@openai', 'acp')).toBe(false);
+  expect(reporting.direct('acp-plugin:registered:without-usage', 'acp')).toBe(false);
 });

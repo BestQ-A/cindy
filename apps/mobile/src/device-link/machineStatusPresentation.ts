@@ -1,4 +1,5 @@
 import type { MachineStatus } from '@cindy/device-link';
+import { isMobilePlatform } from '@cindy/maker-shared/device-list';
 
 export type TranslateFn = (key: string, options?: Record<string, unknown>) => string;
 
@@ -6,15 +7,13 @@ const BYTES_PER_MB = 1024 ** 2;
 const BYTES_PER_GB = 1024 ** 3;
 const BYTES_PER_TB = 1024 ** 4;
 
-/** High-load visual accent threshold (matches calm grayscale default below 85%). */
 export const HIGH_LOAD_PERCENT_THRESHOLD = 85;
-/** Disk alert threshold for list-level anomaly surfacing. */
 export const HIGH_DISK_PERCENT_THRESHOLD = 90;
 
 export function isDesktopDevicePlatform(platform: string | null | undefined): boolean {
   if (!platform) return true;
   const normalized = platform.toLowerCase();
-  return normalized !== 'ios' && normalized !== 'android';
+  return !isMobilePlatform(normalized);
 }
 
 export function clampPercent(value: number): number {
@@ -98,10 +97,6 @@ export function formatRunningTasksLabel(runningTasks: number | null, t: Translat
   return t('devices.management.liveStatus.runningTasksCount', { count: runningTasks });
 }
 
-/**
- * Compact 1-line telemetry summary for the multi-computer management list.
- * Omits any null fields rather than fabricating placeholder values.
- */
 export function formatDeviceListLiveMetrics(status: MachineStatus, t: TranslateFn): string {
   const parts: string[] = [];
   if (status.cpu.busyPercent !== null) {
@@ -121,10 +116,6 @@ export function formatDeviceListLiveMetrics(status: MachineStatus, t: TranslateF
   return parts.join(' · ');
 }
 
-/**
- * Concise status line for an online controllable computer when live status is available:
- * e.g. "2 个任务运行中 · 正在使用" or "空闲 · 12 分钟未操作".
- */
 export function formatDeviceListLiveHeadline(status: MachineStatus, t: TranslateFn): string | null {
   const parts: string[] = [];
   const tasks = formatRunningTasksLabel(status.runningTasks, t);
@@ -138,11 +129,6 @@ export function isHighLoadPercent(percent: number | null): boolean {
   return percent !== null && percent >= HIGH_LOAD_PERCENT_THRESHOLD;
 }
 
-/**
- * Surfaces a single subtle alert label on the multi-computer management list
- * ONLY when a machine is under high load (CPU >= 85%, memory >= 85%, or disk >= 90%).
- * Returns null for healthy devices so the list stays calm and uncluttered.
- */
 export function formatDeviceListHighLoadAlert(
   status: MachineStatus,
   t: TranslateFn,
@@ -184,10 +170,6 @@ export function formatDeviceListHighLoadAlert(
   return `${top.label} ${top.percent}%`;
 }
 
-/**
- * 结合实时探测与列表已知态判断电脑是否忙碌:
- * 实时 runningTasks 为有效数字时以其为准;为 null(不可读)或尚未探测时保留列表已知态。
- */
 export function resolveLiveDeviceBusy(
   liveStatus: Pick<MachineStatus, 'runningTasks'> | null | undefined,
   fallbackBusy: boolean,

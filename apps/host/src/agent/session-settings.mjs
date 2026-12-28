@@ -1,18 +1,20 @@
 import { setSessionEffort, setSessionFastMode } from '../../../desktop/src/main/maker-host/session-effort-store.js';
 const appliedSettings = new WeakMap();
+const MODEL_SWITCH_REBUILD_ERROR_CODES = new Set([
+  'CODEX_MODEL_SWITCH_REQUIRES_REBUILD',
+  'CLAUDE_MODEL_SWITCH_REQUIRES_REBUILD',
+]);
 
-/** Initial facts come from the same options that constructed the live Session. */
+function isModelSwitchRebuildError(error) {
+  return Boolean(error && typeof error === 'object' && MODEL_SWITCH_REBUILD_ERROR_CODES.has(error.code));
+}
+
 export function rememberLiveSessionSettings(live, options) {
   appliedSettings.set(live, { ...options, providerId: options.providerId ?? null,
     planModeEnabled: options.planMode });
 }
 
-/** Reused sessions must apply current task settings, not keep the first
- * turn's model. Skip unchanged options so unsupported live switches are not
- * invoked for an ordinary continuation. Direct settings edits update this same
- * snapshot below. Plan is per-message intent at dispatch, not an instruction
- * to overwrite the runtime's armed state; only direct picker edits do that. */
-export async function applyQueuedSessionSettings(live, options, stored) {
+export async function applyQueuedSessionSettings(live, options, stored, control = undefined) {
   const previous = appliedSettings.get(live) ?? stored;
   const desired = { ...options, providerId: options.providerId ?? null };
   const current = { ...previous,
@@ -23,10 +25,26 @@ export async function applyQueuedSessionSettings(live, options, stored) {
   for (const key of ['model', 'providerId', 'permissionMode', 'effort', 'fastMode']) {
     if (desired[key] !== undefined && desired[key] !== current[key]) patch[key] = desired[key];
   }
-  await applyLiveSessionSettings(live, patch, stored);
+  const storedForApply = typeof desired.model === 'string' && desired.model !== stored?.model
+    ? { ...stored, model: desired.model }
+    : stored;
+  const allowRebuild = control?.allowRebuild === true;
+  if (allowRebuild && (typeof patch.model === 'string' || Object.hasOwn(patch, 'providerId'))) {
+    const nextModel = patch.model ?? storedForApply?.model;
+    const nextModelOptions = Object.hasOwn(patch, 'providerId') ? { providerId: patch.providerId } : undefined;
+    if (typeof nextModel === 'string' && await live.requiresModelSwitchRebuild?.(nextModel, nextModelOptions)) {
+      return 'rebuild-required';
+    }
+  }
+  try {
+    await applyLiveSessionSettings(live, patch, storedForApply);
+  } catch (error) {
+    if (allowRebuild && isModelSwitchRebuildError(error)) return 'rebuild-required';
+    throw error;
+  }
+  return 'applied';
 }
 
-/** Apply preferences to an existing execution session before persisting them. */
 export async function applyLiveSessionSettings(live, patch, stored) {
   if (!live) return;
   const remember = fields => appliedSettings.set(live, { ...(appliedSettings.get(live) ?? stored), ...fields });
@@ -42,7 +60,6 @@ export async function applyLiveSessionSettings(live, patch, stored) {
     remember({ model: patch.model ?? stored.model,
       ...(Object.hasOwn(patch, 'providerId') ? { providerId: patch.providerId } : {}),
       ...(typeof patch.effort === 'string' ? { effort: patch.effort } : {}) });
-    // The proxy's provider bridges read this store, as on the desktop (register.ts).
     if (typeof patch.effort === 'string' && typeof live.id === 'string') setSessionEffort(live.id, patch.effort);
   } else if (typeof patch.effort === 'string') {
     await live.setEffort(patch.effort);
@@ -51,7 +68,6 @@ export async function applyLiveSessionSettings(live, patch, stored) {
   }
   if (typeof patch.fastMode === 'boolean' || patch.fastMode === 'ultrafast') {
     await live.setFastMode(patch.fastMode);
-    // Pi's price tier reads this store, as on the desktop (start-options.ts).
     if (typeof live.id === 'string') setSessionFastMode(live.id, patch.fastMode);
     remember({ fastMode: patch.fastMode });
   }

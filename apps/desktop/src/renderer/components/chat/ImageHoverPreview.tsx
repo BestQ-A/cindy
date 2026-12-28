@@ -22,22 +22,17 @@ interface ImageHoverPreviewProps {
   anchorRef: RefObject<HTMLElement | null>;
   src: string;
   alt: string;
-  /** 托盘里带标注的图片:叠加矢量笔迹(与烧录同一分层渲染),所见即将发送的。 */
   annotationStrokes?: readonly AnnotationStroke[];
+  annotationImageSize?: ImageDimensions;
 }
 
-/**
- * 输入附件与消息图片文件 chip 共用的小图预览。
- *
- * portal 到 body，避免被消息流 / composer 的 overflow 裁掉；默认位于锚点上方
- * 12px，空间不足时翻到下方，并始终收在视口内。最大 224×168。
- */
 export function ImageHoverPreview({
   open,
   anchorRef,
   src,
   alt,
   annotationStrokes,
+  annotationImageSize,
 }: ImageHoverPreviewProps) {
   const [position, setPosition] = useState<PreviewPosition | null>(null);
   const [naturalSize, setNaturalSize] = useState<ImageDimensions | null>(null);
@@ -130,12 +125,10 @@ export function ImageHoverPreview({
         }}
       />
       {annotationStrokes?.length && naturalSize && displaySize ? (
-        // 与图片盒同尺寸(img 是 contain 结果,宽高比与自然尺寸一致),不用 inset:0——
-        // 行内 img 的基线留白会让容器比图片略高。
         <AnnotationStrokesSvg
           strokes={annotationStrokes}
-          naturalWidth={naturalSize.width}
-          naturalHeight={naturalSize.height}
+          naturalWidth={annotationImageSize?.width ?? naturalSize.width}
+          naturalHeight={annotationImageSize?.height ?? naturalSize.height}
           style={{
             position: 'absolute',
             top: 0,

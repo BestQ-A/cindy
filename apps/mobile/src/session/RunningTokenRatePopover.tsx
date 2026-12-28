@@ -36,7 +36,6 @@ export function formatTokenRate(rate: number | null): string {
       : rate.toFixed(1).replace(/\.0$/, "");
 }
 
-/** Key this component by account/device/session so gestures and counters never cross tasks. */
 export function RunningTokenRatePopover({
   sessionKey,
   startedAt,
@@ -49,7 +48,10 @@ export function RunningTokenRatePopover({
   label,
   availableRegion,
   enabled = true,
+  inline = false,
   history: managedHistory,
+  tokenCountHint,
+  tokenCountText,
 }: {
   sessionKey: string;
   startedAt: number | null;
@@ -62,8 +64,10 @@ export function RunningTokenRatePopover({
   label: string;
   availableRegion?: LayoutRect;
   enabled?: boolean;
-  /** When the status row already sampled, reuse that history instead of recording twice. */
+  inline?: boolean;
   history?: RateHistory;
+  tokenCountHint?: string;
+  tokenCountText?: string;
 }) {
   const styles = useThemedStyles(makeStyles);
   const { colors } = useTheme();
@@ -73,7 +77,6 @@ export function RunningTokenRatePopover({
   const insets = useSafeAreaInsets();
   const anchorRef = useRef<ViewInstance>(null);
   const triggerRef = useRef<ViewInstance>(null);
-  // Plain Views are not accessibility elements; focus the card's first label.
   const cardFocusTarget = useRef<TextInstance>(null);
   const [anchor, setAnchor] = useState({ x: 0, y: 0, width: 0, height: 0 });
   const [cardHeight, setCardHeight] = useState(0);
@@ -81,7 +84,6 @@ export function RunningTokenRatePopover({
     anchorRef.current?.measureInWindow((x, y, width, height) => {
       setAnchor({ x, y, width, height });
     });
-  // The composer owns region selection, including folds, occlusions and keyboard.
   const region = availableRegion ?? {
     x: insets.left,
     y: insets.top,
@@ -112,10 +114,14 @@ export function RunningTokenRatePopover({
     ),
   );
   const [mode, setMode] = useState<"closed" | "pinned" | "held">("closed");
+  const previousEnabled = useRef(enabled);
   useEffect(() => {
-    if (!enabled) setMode("closed");
+    if (previousEnabled.current !== enabled) setMode("closed");
+    previousEnabled.current = enabled;
   }, [enabled]);
-  // A pane can move or resize without changing the native window dimensions.
+  useEffect(() => {
+    if (!enabled && !tokenCountHint) setMode("closed");
+  }, [enabled, tokenCountHint]);
   useEffect(
     () => setMode("closed"),
     [
@@ -131,8 +137,6 @@ export function RunningTokenRatePopover({
       region.height,
     ],
   );
-  // Pinned cards float without a backdrop: the conversation keeps scrolling
-  // underneath, and only a tap outside the card and its trigger closes it.
   const within = (
     x: number,
     y: number,
@@ -157,9 +161,6 @@ export function RunningTokenRatePopover({
       setMode("closed");
     },
   );
-  // The card is not an accessibility modal, so the chat stays usable. Screen
-  // reader focus moves into it on open and, however it closes, back to the
-  // trigger; only an outside tap keeps focus wherever that tap went.
   const cardFocused = useRef(false);
   const closedByOutsideTap = useRef(false);
   useEffect(() => {
@@ -214,11 +215,7 @@ export function RunningTokenRatePopover({
     if (managedHistory) return;
     saveCachedRateHistory(sessionKey, internalHistory);
   }, [managedHistory, sessionKey, internalHistory]);
-  // Keep observing counters before the first rate is available. Only the
-  // interaction surface is conditional; it must not own sampling lifetime.
-  if (!enabled) return <View pointerEvents="none">{children}</View>;
-  // The turn's last measured reading, at any age: the card describes the turn, not this
-  // instant. An unreliable or withdrawn measurement has already cleared it in the history.
+  if (!enabled && !tokenCountHint) return <View pointerEvents="none">{children}</View>;
   const recent =
     startedAt === null || startedAt === history.startedAt
       ? history.latestRate
@@ -250,6 +247,9 @@ export function RunningTokenRatePopover({
     rate === null
       ? "—"
       : t("session.screen.tokenRate", { rate: formatTokenRate(rate) });
+  const hintText = tokenCountHint
+    ? `${tokenCountText ? `${tokenCountText} ` : ""}${tokenCountHint}`
+    : undefined;
   const card = (
     <View
       pointerEvents={mode === "held" ? "none" : "auto"}
@@ -280,70 +280,84 @@ export function RunningTokenRatePopover({
           opacity: cardHeight > 0 ? 1 : 0,
         },
       ]}
-      accessibilityLabel={t("session.screen.tokenRateDescription")}
+      accessibilityLabel={
+        enabled ? t("session.screen.tokenRateDescription") : hintText
+      }
     >
       <ScrollView
         style={{ maxHeight: maxCardHeight - 2 }}
         contentContainerStyle={styles.cardContent}
       >
-        <View style={styles.top}>
-          <View style={styles.metric}>
-            <Text ref={cardFocusTarget} style={styles.label}>
-              {t(history.latestKind === "request" && recent !== null ? "session.screen.lastRequestRate" : "session.screen.currentRate")}
-            </Text>
-            <Text style={styles.value}>
-              {formatTokenRate(recent)}{" "}
-              <Text style={styles.label}>
-                {t("session.screen.tokenRateUnit")}
-              </Text>
-            </Text>
-          </View>
-          <Svg
-            width={120}
-            height={48}
-            viewBox="0 0 120 48"
-            accessibilityLabel={t("session.screen.rateHistory")}
-          >
-            <Path d="M4 44H112" stroke={colors.textPrimary} opacity={0.12} />
-            {points.length > 1 && (
-              <>
-                <Path
-                  d={`${line} L112,44 L${points[0].x},44 Z`}
-                  fill={colors.textPrimary}
-                  opacity={0.08}
-                />
-                <Path
-                  d={line}
-                  fill="none"
-                  stroke={colors.textPrimary}
-                  strokeWidth={iconStroke.thin}
-                  strokeLinejoin="round"
-                />
-              </>
-            )}
-          </Svg>
-        </View>
-        <View style={thinkingShare !== null ? styles.metricsSpread : styles.top}>
-          {[
-            ["averageRate", rateText(average)],
-            [
-              "outputTotal",
-              t("session.screen.tokenCount", {
-                tokens:
-                  totalOutputTokens >= 1000
-                    ? `${(totalOutputTokens / 1000).toFixed(1)}k`
-                    : totalOutputTokens,
-              }),
-            ],
-            ["observedPeak", rateText(samples.length || history.peak > 0 ? history.peak : null)],
-            ...(thinkingShare !== null ? [["thinkingShare", thinkingShare]] : []),
-          ].map(([key, value]) => (
-            <View style={thinkingShare !== null ? styles.metricCompact : styles.metric} key={key}>
-              <Text style={styles.label}>{t(`session.screen.${key}`)}</Text>
-              <Text style={styles.detail}>{value}</Text>
+        {enabled ? (
+          <>
+            <View style={styles.top}>
+              <View style={styles.metric}>
+                <Text ref={cardFocusTarget} style={styles.label}>
+                  {t(history.latestKind === "request" && recent !== null ? "session.screen.lastRequestRate" : "session.screen.currentRate")}
+                </Text>
+                <Text style={styles.value}>
+                  {formatTokenRate(recent)}{" "}
+                  <Text style={styles.label}>
+                    {t("session.screen.tokenRateUnit")}
+                  </Text>
+                </Text>
+              </View>
+              <Svg
+                width={120}
+                height={48}
+                viewBox="0 0 120 48"
+                accessibilityLabel={t("session.screen.rateHistory")}
+              >
+                <Path d="M4 44H112" stroke={colors.textPrimary} opacity={0.12} />
+                {points.length > 1 && (
+                  <>
+                    <Path
+                      d={`${line} L112,44 L${points[0].x},44 Z`}
+                      fill={colors.textPrimary}
+                      opacity={0.08}
+                    />
+                    <Path
+                      d={line}
+                      fill="none"
+                      stroke={colors.textPrimary}
+                      strokeWidth={iconStroke.thin}
+                      strokeLinejoin="round"
+                    />
+                  </>
+                )}
+              </Svg>
             </View>
-          ))}
-        </View>
+            <View style={thinkingShare !== null ? styles.metricsSpread : styles.top}>
+              {[
+                ["averageRate", rateText(average)],
+                [
+                  "outputTotal",
+                  t("session.screen.tokenCount", {
+                    tokens:
+                      totalOutputTokens >= 1000
+                        ? `${(totalOutputTokens / 1000).toFixed(1)}k`
+                        : totalOutputTokens,
+                  }),
+                ],
+                ["observedPeak", rateText(samples.length || history.peak > 0 ? history.peak : null)],
+                ...(thinkingShare !== null ? [["thinkingShare", thinkingShare]] : []),
+              ].map(([key, value]) => (
+                <View style={thinkingShare !== null ? styles.metricCompact : styles.metric} key={key}>
+                  <Text style={styles.label}>{t(`session.screen.${key}`)}</Text>
+                  <Text style={styles.detail}>{value}</Text>
+                </View>
+              ))}
+            </View>
+          </>
+        ) : null}
+        {hintText ? (
+          <Text
+            ref={enabled ? undefined : cardFocusTarget}
+            style={styles.hint}
+          >
+            {hintText}
+          </Text>
+        ) : null}
       </ScrollView>
     </View>
   );
@@ -351,13 +365,14 @@ export function RunningTokenRatePopover({
     <View
       ref={anchorRef}
       collapsable={false}
-      style={styles.anchor}
+      style={[styles.anchor, inline && styles.inlineAnchor]}
       onLayout={measureAnchor}
     >
       <Pressable
         ref={triggerRef}
         accessibilityRole="button"
         accessibilityLabel={label}
+        accessibilityHint={tokenCountHint}
         accessibilityState={{ expanded: mode !== "closed" }}
         testID="session.tokenRate.trigger"
         style={({ pressed }) => [styles.trigger, pressed && styles.pressed]}
@@ -403,8 +418,6 @@ export function RunningTokenRatePopover({
       >
         {children}
       </Pressable>
-      {/* A window-sized host keeps the card hit-testable on Android, where
-          touches outside a parent's bounds never reach its children. */}
       {mode !== "closed" && <RootOverlay>{card}</RootOverlay>}
     </View>
   );
@@ -412,6 +425,7 @@ export function RunningTokenRatePopover({
 
 const makeStyles = (colors: ThemeColors) =>
   StyleSheet.create({
+    inlineAnchor: { flexShrink: 1, minWidth: 0 },
     anchor: { position: "relative", flexShrink: 0 },
     trigger: {
       minHeight: 44,
@@ -459,5 +473,10 @@ const makeStyles = (colors: ThemeColors) =>
       lineHeight: lineHeight.caption,
       fontWeight: fontWeight.medium,
       fontVariant: ["tabular-nums"],
+    },
+    hint: {
+      color: colors.textSecondary,
+      fontSize: typeScale.caption,
+      lineHeight: lineHeight.caption,
     },
   });

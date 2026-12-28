@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CloudMcpAuthorization } from '../CloudMcpAuthorization';
 import { createTrialCloudSettingsClient } from '../trialClient';
@@ -50,7 +50,6 @@ describe('native cloud MCP credentials', () => {
     expect(screen.getByText('https://example.com/mcp')).toBeTruthy();
     expect(screen.getByText('X-API-Key')).toBeTruthy();
     expect(f.manage.mock.calls.filter(([c]) => c.operation !== 'list')).toHaveLength(0);
-    // The page header reloads the category; the section offers a retry only after a failure.
     expect(screen.queryByRole('button', { name: 'cloudSettings.reload' })).toBeNull();
   });
   it('does not interpret blank token or closing the form as credential removal', async () => {
@@ -70,7 +69,6 @@ describe('native cloud MCP credentials', () => {
     const save = screen.getAllByRole('button', { name: 'settings.mcp.save' })[0];
     fireEvent.click(save);
     fireEvent.click(save);
-    // How it ended is a toast, as the client's MCP page says a save.
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith('settings.mcp.toast.updated'));
     expect(toast.success).toHaveBeenCalledTimes(1);
     expect(f.manage.mock.calls.filter(([c]) => c.operation === 'run')).toHaveLength(1);
@@ -105,7 +103,6 @@ describe('native cloud MCP credentials', () => {
     });
     fireEvent.change(f.token, { target: { value: 'synthetic-secret' } });
     fireEvent.click(screen.getAllByRole('button', { name: 'settings.mcp.save' })[0]);
-    // Read back on its own from the operation 2 s later (no 「检查授权状态」 button).
     await waitFor(
       () => expect(spy.mock.calls.some(([c]) => c.operation === 'status')).toBe(true),
       { timeout: 4_000 },
@@ -116,7 +113,162 @@ describe('native cloud MCP credentials', () => {
   }, 10_000);
 });
 
-// Add, edit and delete use the local dialog and delete confirmation.
+describe('remote MCP recovery', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  const check = () => screen.getByRole('button', { name: 'cloudSettings.authCheck' });
+  const edits = () => screen.queryAllByRole('button', { name: 'settings.mcp.editAria' });
+  const click = async (button: HTMLElement) => {
+    await act(async () => { fireEvent.click(button); });
+  };
+  const submit = async () => {
+    fireEvent.change(screen.getByLabelText('settings.mcp.fields.token'), { target: { value: 'test-value' } });
+    await click(screen.getAllByRole('button', { name: 'settings.mcp.save' })[0]);
+  };
+  const prepare = async (mode: 'expired' | 'unknown' | 'running' | 'unreachable') => {
+    const f = await setup();
+    f.manage.mockRestore();
+    const base = f.client.manage!.bind(f.client);
+    const manage = vi.spyOn(f.client, 'manage').mockImplementation(async command => {
+      if (command.operation === 'run' || command.operation === 'status') {
+        if (command.operation === 'run' && mode === 'expired') throw Error('MANAGEMENT_ACTION_EXPIRED');
+        if (mode === 'unreachable') throw Error('OFFLINE');
+        return {
+          kind: 'operation', operationId: command.operationId,
+          phase: command.operation === 'run' && mode === 'running' ? 'running' : 'unknown',
+        };
+      }
+      return base(command);
+    });
+    vi.useFakeTimers();
+    await submit();
+    const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    if (mode === 'running') await advance(800);
+    await advance(120_000);
+    return { ...f, base, manage };
+  };
+
+  it.each(['expired', 'unknown', 'running'] as const)('bounds checks after %s and only unlocks after a fresh list', async mode => {
+    const f = await prepare(mode);
+    const calls = (op: string) => f.manage.mock.calls.filter(([c]) => c.operation === op);
+    expect(calls('status')).toHaveLength(mode === 'running' ? 6 : 5);
+    expect(edits()).toHaveLength(0);
+    expect(f.token.value).toBe('');
+    await act(async () => f.view.rerender(<CloudMcpAuthorization {...props} client={f.client} refresh={2} />));
+    expect(edits()).toHaveLength(0);
+    f.manage.mockImplementationOnce(async command => {
+      if (command.operation !== 'status') throw Error('EXPECTED_STATUS');
+      return { kind: 'operation', phase: 'unknown', operationId: command.operationId };
+    }).mockRejectedValueOnce(Error('LIST_FAILED'));
+    await click(check());
+    expect(calls('list')).toHaveLength(2);
+    expect(edits()).toHaveLength(0);
+    await click(check());
+    expect(calls('list')).toHaveLength(3);
+    expect(edits().length).toBeGreaterThan(0);
+    expect(calls('run')).toHaveLength(1);
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('keeps the manual check available on status failure or an unrelated operation response', async () => {
+    const f = await prepare('unreachable');
+    await click(check());
+    f.manage.mockResolvedValueOnce({ kind: 'operation', phase: 'succeeded', operationId: 'different' });
+    await click(check());
+    expect(edits()).toHaveLength(0);
+    expect(check()).toBeTruthy();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(f.manage.mock.calls.some(([c]) => c.operation === 'list')).toBe(false);
+  });
+
+  it('retains the check if the device goes offline while a status reply is in flight', async () => {
+    const f = await prepare('expired');
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    f.manage.mockImplementationOnce(async command => {
+      if (command.operation !== 'status') throw Error('EXPECTED_STATUS');
+      await gate;
+      return { kind: 'operation', phase: 'succeeded', operationId: command.operationId };
+    });
+    await click(check());
+    f.view.rerender(<CloudMcpAuthorization {...props} client={f.client} online={false} />);
+    await act(async () => { release(); });
+    await act(async () => f.view.rerender(<CloudMcpAuthorization {...props} client={f.client} />));
+    expect(check()).toBeTruthy();
+    expect(edits()).toHaveLength(0);
+    expect(toast.success).not.toHaveBeenCalled();
+    await click(check());
+    expect(edits().length).toBeGreaterThan(0);
+  });
+
+  it('keeps recovery available when disconnecting after the final list page', async () => {
+    const f = await prepare('unknown');
+    const page = await f.base({ operation: 'list', section: 'mcp', offset: 0 });
+    let finish!: () => void;
+    const response = new Promise<typeof page>(resolve => { finish = () => resolve(page); });
+    f.manage.mockImplementationOnce(async command => {
+      if (command.operation !== 'status') throw Error('EXPECTED_STATUS');
+      return { kind: 'operation', phase: 'unknown', operationId: command.operationId };
+    }).mockImplementationOnce(() => response);
+    await click(check());
+    expect(f.manage.mock.calls.at(-1)?.[0].operation).toBe('list');
+    await act(async () => {
+      finish();
+      await response;
+      f.view.rerender(<CloudMcpAuthorization {...props} client={f.client} online={false} />);
+    });
+    await act(async () => f.view.rerender(<CloudMcpAuthorization {...props} client={f.client} />));
+    expect(edits()).toHaveLength(0);
+    await click(check());
+    expect(edits().length).toBeGreaterThan(0);
+    expect(f.manage.mock.calls.filter(([c]) => c.operation === 'run')).toHaveLength(1);
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('keeps a newer write locked when an older read completes on the same device', async () => {
+    const f = await prepare('unknown');
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    f.manage.mockImplementationOnce(async command => {
+      await gate;
+      return f.base(command);
+    });
+    await act(async () => f.view.rerender(<CloudMcpAuthorization {...props} client={f.client} refresh={2} />));
+    await act(async () => f.view.rerender(<CloudMcpAuthorization {...props} client={f.client} refresh={3} />));
+    await click(check());
+    expect(edits().length).toBeGreaterThan(0);
+    await submit();
+    expect(edits()).toHaveLength(0);
+    await act(async () => { release(); });
+    expect(edits()).toHaveLength(0);
+    expect(f.manage.mock.calls.filter(([c]) => c.operation === 'run')).toHaveLength(2);
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('ignores the old device list while the next device has an unresolved write', async () => {
+    const f = await prepare('expired');
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    f.manage.mockImplementationOnce(async command => {
+      if (command.operation !== 'status') throw Error('EXPECTED_STATUS');
+      return { kind: 'operation', phase: 'unknown', operationId: command.operationId };
+    }).mockImplementationOnce(async command => { await gate; return f.base(command); });
+    await click(check());
+    expect(f.manage.mock.calls.at(-1)?.[0].operation).toBe('list');
+    const next = createTrialCloudSettingsClient();
+    await act(async () => f.view.rerender(<CloudMcpAuthorization {...props} client={next} />));
+    expect(edits().length).toBeGreaterThan(0);
+    vi.spyOn(next, 'manage').mockRejectedValue(Error('OFFLINE'));
+    await click(screen.getAllByRole('button', { name: 'cloudSettings.mcpCredentials' })[0]);
+    await submit();
+    await act(async () => { release(); });
+    expect(edits()).toHaveLength(0);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(check()).toBeTruthy();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+});
+
 describe('native cloud MCP servers', () => {
   const open = async () => {
     Object.assign(window, {
@@ -164,7 +316,6 @@ describe('native cloud MCP servers', () => {
     expect(f.runs()[0]).toMatchObject({
       values: { name: 'Team Tools 2', url: 'https://example.com/sse', transport: 'sse' },
     });
-    // The first server has a token and a header: the dialog says why its URL cannot move yet.
     fireEvent.click(screen.getAllByRole('button', { name: 'settings.mcp.editAria' })[0]);
     expect(screen.getByText(/cloudSettings\.mcpClearCredentialsBeforeUrl/)).toBeTruthy();
     fireEvent.change(field('url'), { target: { value: 'https://example.org/mcp' } });

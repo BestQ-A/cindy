@@ -1,8 +1,11 @@
+import { removeGlobalWallpaper } from './wallpaperSettingsOwnerCore.js';
+import { wallpaperRequests } from './companionWallpaperCommandsCore.js';
 import { dialog, type BrowserWindow } from 'electron';
 import path from 'node:path';
 import { wallpaperPlaylist } from './wallpaper-playlist-store.js';
 import { nextPlaylistKey, isPlaylistBuiltin, type PlaylistAction, type WallpaperPlaylist } from '../shared/wallpaperPlaylist.js';
-import { getSharp } from './utils/lazySharp.js';
+import { prepareWallpaperImage } from './appearance/wallpaperImageCore.js';
+export { prepareWallpaperImage };
 
 import { readBoundedFileNoFollow } from './utils/readBoundedFile.js';
 import { throwIpcError } from './utils/ipcValidate.js';
@@ -20,6 +23,7 @@ import {
 } from './companion-wallpaper-settings.js';
 import type { CompanionWallpaperMap } from '../shared/companionWallpapers.js';
 import { sniffMediaMime } from './cindy-media/sniffMediaMime.js';
+import { isHostClientMode } from './host-client-mode.js';
 import { createLogger } from './logger.js';
 import type { PluginAppearanceSource } from '../shared/pluginAppearance.js';
 
@@ -27,27 +31,7 @@ const log = createLogger('custom-wallpaper');
 const MAX_BYTES = 20 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
 
-/** Decode real raster bytes, apply orientation, strip metadata and retain a static 4K preview. */
-export async function prepareWallpaperImage(bytes: Buffer): Promise<Buffer> {
-  if (!bytes.length || bytes.length > MAX_BYTES)
-    throwIpcError('INVALID_PARAMS', 'Choose a PNG, JPEG or WebP image up to 20 MB');
-  try {
-    const image = getSharp()(bytes, { limitInputPixels: 40_000_000 });
-    const metadata = await image.metadata();
-    if (!['png', 'jpeg', 'webp'].includes(metadata.format ?? ''))
-      throw new Error('Unsupported image');
-    return await image
-      .rotate()
-      .resize({ width: 3840, height: 3840, fit: 'inside', withoutEnlargement: true })
-      .webp({ quality: 90 })
-      .toBuffer();
-  } catch {
-    throwIpcError('INVALID_PARAMS', 'Choose a valid PNG, JPEG or WebP image up to 40 megapixels');
-  }
-}
-
-/** Paths come only from this native picker, never from the renderer or remote peers. */
-async function pickAndPrepareCustomWallpaper(
+export async function pickAndPrepareCustomWallpaper(
   parent: BrowserWindow,
 ): Promise<{ buffer: Buffer; mimeType: 'image/webp' | 'video/mp4' } | null> {
   const paths = await pickWallpaperPaths(parent, false);
@@ -67,9 +51,6 @@ async function prepareWallpaperFile(file: string): Promise<{ buffer: Buffer; mim
   try {
     const read = await readBoundedFileNoFollow(file, MAX_VIDEO_BYTES, {
       nonBlocking: true,
-      // Reject known oversized images before allocating their full contents.
-      // Unknown prefixes retain the outer limit (e.g. a large ftyp box);
-      // full-byte sniffing and image decoding still validate them below.
       maxBytesForPrefix: (prefix) =>
         sniffMediaMime(prefix)?.startsWith('image/') ? MAX_BYTES : MAX_VIDEO_BYTES,
     });
@@ -83,8 +64,8 @@ async function prepareWallpaperFile(file: string): Promise<{ buffer: Buffer; mim
   return { buffer, mimeType: isVideo ? 'video/mp4' : 'image/webp' };
 }
 
-/** Paths come only from this native picker, never from the renderer or remote peers. */
 export async function importCustomWallpaper(parent: BrowserWindow): Promise<boolean> {
+  if (isHostClientMode()) throwIpcError('PRECONDITION_FAILED', 'Host owns custom wallpaper storage');
   const prepared = await pickAndPrepareCustomWallpaper(parent);
   if (!prepared) return false;
   return withClientWallpaperLock(async () => {
@@ -92,8 +73,6 @@ export async function importCustomWallpaper(parent: BrowserWindow): Promise<bool
     try {
       await customWallpaperStore.writePatchAtomic({ url: media.url, fallbackUrl: undefined, pluginSource: undefined });
     } catch (error) {
-      // A reported failure may follow publication: re-read durable references.
-      // Unreadable references defer cleanup rather than risking the current media.
       await recycleUnusedWallpapers();
       throw error;
     }
@@ -102,18 +81,16 @@ export async function importCustomWallpaper(parent: BrowserWindow): Promise<bool
   });
 }
 
-export async function removeCustomWallpaper(): Promise<void> {
-  return withClientWallpaperLock(async () => {
-    await customWallpaperStore.resetAtomic();
-    await recycleUnusedWallpapers();
-  });
+export async function removeCustomWallpaper(assertWritable?: () => void, updateSelection?: () => Promise<void>): Promise<void> {
+  return removeGlobalWallpaper(withClientWallpaperLock, customWallpaperStore, recycleUnusedWallpapers,
+    assertWritable, updateSelection);
 }
 
-/** Reuses the exact app custom wallpaper picker, validation, media store and lock for a buddy. */
 export async function importCompanionCustomWallpaper(
   parent: BrowserWindow,
   key: string,
 ): Promise<CompanionWallpaperMap | null> {
+  if (isHostClientMode()) throwIpcError('PRECONDITION_FAILED', 'Host owns companion wallpaper storage');
   const prepared = await pickAndPrepareCustomWallpaper(parent);
   if (!prepared) return null;
   return withClientWallpaperLock(async () => {
@@ -131,22 +108,23 @@ export async function importCompanionCustomWallpaper(
 }
 
 export async function removeCompanionCustomWallpaper(key: string): Promise<CompanionWallpaperMap> {
+  const check = wallpaperRequests.getStore();
   return withClientWallpaperLock(async () => {
-    const next = await clearCompanionCustomWallpaperUrl(key);
-    await recycleUnusedWallpapers();
+    const next = await clearCompanionCustomWallpaperUrl(key, check);
+    await recycleUnusedWallpapers(check);
     return next;
-  });
+  }, check);
 }
 
 export async function deleteCompanionWallpaper(key: string): Promise<CompanionWallpaperMap> {
+  const check = wallpaperRequests.getStore();
   return withClientWallpaperLock(async () => {
-    const next = await deleteCompanionWallpaperEntry(key);
-    await recycleUnusedWallpapers();
+    const next = await deleteCompanionWallpaperEntry(key, check);
+    await recycleUnusedWallpapers(check);
     return next;
-  });
+  }, check);
 }
 
-/** Resource bytes have already passed the plugin ownership and media guards. */
 export async function savePluginWallpaper(bytes: Buffer, options: {
   fallback?: Buffer; pluginSource: PluginAppearanceSource; assertCurrent(): void;
   commit(publish: () => void): Promise<void>;
@@ -159,8 +137,6 @@ export async function savePluginWallpaper(bytes: Buffer, options: {
     try {
       const fallback = options.fallback ? await ingestClientWallpaper({ buffer: options.fallback, mimeType: 'image/webp' }) : undefined;
       options.assertCurrent();
-      // The existing media lock serializes wallpaper writers. Publish synchronously
-      // inside the appearance owner's CAS, then recycle only after both files commit.
       await options.commit(() => {
         options.assertCurrent();
         published = true;
@@ -192,25 +168,26 @@ export async function revokePluginWallpaper(isCurrent: (source: PluginAppearance
   });
 }
 
-async function recycleUnusedWallpapers(): Promise<void> {
+export async function recycleUnusedWallpapers(assertWritable?: () => void): Promise<void> {
+  if (isHostClientMode()) return;
   try {
     const keep = readReferencedClientWallpaperUrls();
-    await recycleClientWallpapers(keep, '.webp');
-    await recycleClientWallpapers(keep, '.mp4');
+    await recycleClientWallpapers(keep, '.webp', assertWritable);
+    await recycleClientWallpapers(keep, '.mp4', assertWritable);
   } catch {
     log.warn('Unused client wallpaper cleanup deferred');
   }
 }
 
-/** Appearance changes release theme references through the same media owner. */
 export async function recycleAppearanceWallpapers(): Promise<void> {
+  if (isHostClientMode()) return;
   try { await withClientWallpaperLock(recycleUnusedWallpapers); }
   catch { log.warn('Unused client wallpaper cleanup deferred'); }
 }
 
-/** Batch publication and reclamation share the existing client-media lock. */
 export async function changeWallpaperPlaylist(action: PlaylistAction, parent?: BrowserWindow): Promise<WallpaperPlaylist> {
   if (action.type === 'get') return wallpaperPlaylist.readStrict();
+  if (isHostClientMode()) throwIpcError('PRECONDITION_FAILED', 'Host owns wallpaper playlist storage');
   let files: string[] = [];
   if (action.type === 'import') {
     if (!parent) throwIpcError('INVALID_PARAMS', 'Wallpaper picker requires a window');

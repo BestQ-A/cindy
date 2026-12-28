@@ -26,7 +26,7 @@ interface FakeHistoryMessage {
   clientId?: string;
   role: 'user' | 'assistant';
   content: unknown;
-  agentMeta?: { parentUuid?: string; autoResume?: boolean };
+  agentMeta?: { parentUuid?: string; autoResume?: boolean; delivery?: 'turn' | 'steer' };
 }
 
 interface FakeDevice {
@@ -80,7 +80,6 @@ function setup(device: Partial<FakeDevice> = {}) {
           sdkSessionId: 'sdk-1',
         };
       case 'local-db:history:messages': {
-        // 与运行设备的入参校验一致(localDb/ipc/history.ts)。
         const limit = (args[0] as { contentCharLimit?: number | null }).contentCharLimit;
         if (limit != null && (!Number.isInteger(limit) || limit < 1 || limit > 8_000)) {
           throw new Error('[INVALID_PARAMS] contentCharLimit must be an integer between 1 and 8000 or null');
@@ -166,8 +165,6 @@ function setup(device: Partial<FakeDevice> = {}) {
 }
 
 describe('orca remote worker runtime', () => {
-  // #13817, unit: a durable pending receipt used to hide a failed lazy create indefinitely.
-  // Exercise dispatch and polling across an unrelated recovery, a blocked head and its eventual reply.
   it.each(['LAZY_CREATE_FAILED', 'REHYDRATE_FAILED'])('notifies the Lead once about its %s head and still bridges the recovered input', async code => {
     const { runtime, deps, state } = setup();
     await runtime.dispatch({ proxySessionId: ref.proxySessionId, rawContent: 'Run', clientId: 'original', initialTask: code === 'LAZY_CREATE_FAILED' });
@@ -193,7 +190,6 @@ describe('orca remote worker runtime', () => {
     expect(state.enqueued).toHaveLength(1);
   });
 
-  // #14549, unit: A is withdrawn while the proxy still awaits A+B; only B executes.
   it('settles a withdrawn head with the following assignment after its reply', async () => {
     const { runtime, deps, state } = setup();
     for (const clientId of ['a', 'b']) {
@@ -213,8 +209,6 @@ describe('orca remote worker runtime', () => {
     expect(state.enqueued).toHaveLength(2);
   });
 
-  // #9346 P1, unit: the Lead queue survives but remote retirement fails/crashes.
-  // Previous tests only restored pending inputs, never this ownership-transfer gap.
   it.each(['pending', 'accepted', 'removed', 'unknown'] as const)(
     'reconciles a persisted report handoff with a %s Lead receipt while the Worker is offline', async receipt => {
       const first = setup();
@@ -225,7 +219,7 @@ describe('orca remote worker runtime', () => {
         saved = structuredClone(pending);
       });
       const deliver = vi.fn(async (id: string) => {
-        expect(saved?.delivery?.clientId).toBe(id); // intent precedes the actual handoff
+        expect(saved?.delivery?.clientId).toBe(id);
         return { accepted: true };
       });
       await expect(first.runtime.runReportDelivery('proxy-1', ['c-1'], deliver, r => r.accepted))
@@ -264,7 +258,6 @@ describe('orca remote worker runtime', () => {
       clientIds: ['b'], baselineMessageId: 'msg-0',
     }, 'error-reply');
     expect(h.runtime.get('proxy-1')?.lastBridgedMessageId).toBe('error-reply');
-    // Explicit reports are different messages, not a hash of the assigned input.
     const ids: string[] = [];
     for (let i = 0; i < 2; i++) await h.runtime.runReportDelivery('proxy-1', ['b'], async id => {
       ids.push(id); return true;
@@ -325,10 +318,6 @@ describe('orca remote worker runtime', () => {
     h.runtime.stop();
   });
 
-  // Unknown does not authorize replay, but a new explicit report must have an
-  // atomic recovery exit. Disk failure keeps the old intent and its input debt.
-  // A rejected new report must not turn the previous unknown handoff into a
-  // proven rejection. This persistence branch was missing from the crash cases.
   it.each(['accepted', 'rejected', 'write-failed', 'crash-after-write'] as const)('atomically replaces an unknown report for a new explicit send: %s', async mode => {
     const h = setup({ offline: true });
     const old: OrcaRemotePendingReport = { clientIds: ['a'], baselineMessageId: null,
@@ -361,7 +350,6 @@ describe('orca remote worker runtime', () => {
       expect(send).not.toHaveBeenCalled();
       expect(saved?.delivery?.clientId).toBe(mode === 'write-failed' ? 'old-report' : 'report-1');
       expect(saved?.clientIds).toEqual(['a']);
-      // Recreate from the durable state; neither crash window auto-replays A.
       h.runtime.untrack('proxy-1');
       h.runtime.track({ ...ref, pendingReport: saved });
       await h.runtime.pollNow();
@@ -370,9 +358,6 @@ describe('orca remote worker runtime', () => {
     h.runtime.stop();
   });
 
-  // #9346, unit: a rejected replacement after restart must retain the prior
-  // unknown ID and only its overlapping debt; the exclusive old input was
-  // already atomically retired by the explicit replacement.
   it('keeps overlapping unknown handoffs across restart and another explicit rejection', async () => {
     const h = setup({ offline: true });
     h.runtime.untrack('proxy-1');
@@ -421,7 +406,7 @@ describe('orca remote worker runtime', () => {
     await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'B', clientId: 'b' });
     runtime.confirmDispatchAccepted('proxy-1', 'b');
     await runtime.pollNow();
-    expect(send).not.toHaveBeenCalled(); // B merely enqueued does not unlock A.
+    expect(send).not.toHaveBeenCalled();
     h.state.receipts.b = 'accepted';
     h.state.history.push({ id: 'input-b', clientId: 'b', role: 'user', content: 'B' },
       { id: 'reply-b', role: 'assistant', content: 'Completed B' });
@@ -451,9 +436,6 @@ describe('orca remote worker runtime', () => {
       expect(h.deps.readLeadReportReceipt).not.toHaveBeenCalled();
     } finally { release(); await report; h.runtime.stop(); }
   });
-  // Production entry: pollNow -> modelIdentity/worker change. Existing status/dispatch tests
-  // had no identity update case. An idle Worker can detach a route or be served by a legacy
-  // device; the next existing poll must clear the star without an extra request. Unit tier.
   it('refreshes an idle remotely executed Worker model identity on the existing poll', async () => {
     const h = setup({ modelIdentity: { agentKind: 'codex', model: 'gpt-5', effort: 'high',
       providerId: 'openai', modelGroupRouteName: 'Research route' } });
@@ -496,6 +478,34 @@ describe('orca remote worker runtime', () => {
     expect(runtime.hasPendingReport('proxy-1')).toBe(true);
   });
 
+  it('lists the Lead of a remote Worker only while its turn runs on a reachable computer', async () => {
+    const { runtime, state } = setup();
+    await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: '转写', clientId: 'c-1' });
+    expect(runtime.runningLeadSessionIds()).toEqual([]);
+    state.running = true;
+    await runtime.pollNow();
+    expect(runtime.runningLeadSessionIds()).toEqual(['lead-1']);
+    state.offline = true;
+    await runtime.pollNow();
+    expect(runtime.runningLeadSessionIds()).toEqual([]);
+    state.offline = false;
+    state.running = false;
+    await runtime.pollNow();
+    expect(runtime.runningLeadSessionIds()).toEqual([]);
+  });
+
+  it('refreshes the Lead when a remote Worker is removed while its turn runs', async () => {
+    const { runtime, deps, state } = setup();
+    await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: '转写', clientId: 'c-1' });
+    state.running = true;
+    await runtime.pollNow();
+    const seen: string[][] = [];
+    vi.mocked(deps.onWorkerStateChanged).mockReset().mockImplementation(() => { seen.push(runtime.runningLeadSessionIds()); });
+    runtime.untrack('proxy-1');
+    expect(deps.onWorkerStateChanged).toHaveBeenCalledExactlyOnceWith('lead-1');
+    expect(seen).toEqual([[]]);
+  });
+
   it('reports the turn start once and the final reply once after the message was consumed', async () => {
     const { runtime, deps, state } = setup();
     await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: '转写', clientId: 'c-1' });
@@ -521,8 +531,6 @@ describe('orca remote worker runtime', () => {
     expect(deps.onTurnEnded).toHaveBeenCalledTimes(1);
   });
 
-  // A manual bridge report must retire the same persisted poll identity, even before
-  // the first running poll; otherwise the next poll reopens running and reports twice.
   it('retires a manual report before the first running poll without auto-reporting it again', async () => {
     const { runtime, deps, state } = setup();
     await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'report', clientId: 'c-1' });
@@ -548,10 +556,6 @@ describe('orca remote worker runtime', () => {
     expect(runtime.hasPendingReport('proxy-1')).toBe(true);
   });
 
-  // Unit regression for the 2026-10-21 review: capture used to retire the whole A+B
-  // group when A reported after B was already queued. The older test captured before B.
-  // Public dispatch/settlement/poll must keep B's durable identity and deliver its result,
-  // including after track restores the saved pending record; no timers or real device IO.
   it.each([false, true])('reports queued B after A reports, restored=%s', async (restore) => {
     const { runtime, deps, state } = setup();
     await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'A', clientId: 'a' });
@@ -607,8 +611,6 @@ describe('orca remote worker runtime', () => {
     });
   });
 
-  // The settlement save can overlap a new dispatch; its failed enqueue must not roll
-  // back to already reported A. Public dispatch/poll and persisted state are the contract.
   it('does not resurrect reported A when B is prepared during settlement then rejected', async () => {
     const { runtime, deps, state, invoke } = setup();
     await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'A', clientId: 'a' });
@@ -645,9 +647,6 @@ describe('orca remote worker runtime', () => {
     expect(deps.onTurnEnded).toHaveBeenCalledTimes(1);
   });
 
-  // The Team commit callback adds an asynchronous boundary to report retirement.
-  // Public dispatch/settlement/poll must preserve B prepared while that callback waits;
-  // the old save-only races did not exercise this boundary. Unit, no real IO/timers.
   it('preserves B prepared while the Team settlement is waiting', async () => {
     const { runtime, deps, invoke, state } = setup();
     await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'A', clientId: 'a' });
@@ -812,6 +811,33 @@ describe('orca remote worker runtime', () => {
     expect(deps.saveReport).toHaveBeenCalledWith('worker-1', null, 'reply-2');
   });
 
+  it.each([
+    { progress: true, leadDelivery: 'turn', status: 'done' },
+    { progress: false, leadDelivery: 'steer', status: 'done' },
+    { progress: false, leadDelivery: 'turn', status: 'error' },
+  ] as const)('keeps the reply after a local steer ($leadDelivery, $status)', async ({ progress, leadDelivery, status }) => {
+    const { runtime, deps, state } = setup({ history: [] });
+    await runtime.dispatch({ proxySessionId: ref.proxySessionId, rawContent: 'Lead task', clientId: 'lead' });
+    state.receipts.lead = 'accepted';
+    state.history = [
+      { id: 'request', clientId: 'lead', role: 'user', content: 'Lead task', agentMeta: { delivery: leadDelivery } },
+    ];
+    if (progress) state.history.push({ id: 'draft', role: 'assistant', content: 'Still working' });
+    state.history.push(
+      { id: 'steer', clientId: 'local', role: 'user', content: 'Include totals', agentMeta: { delivery: 'steer' } },
+      { id: 'final', role: 'assistant', content: 'Total: 42' },
+    );
+    if (status === 'done') state.history.push(
+      { id: 'next', clientId: 'phone', role: 'user', content: 'Another task', agentMeta: { delivery: 'turn' } },
+      { id: 'other', role: 'assistant', content: 'Unrelated reply' },
+    );
+    state.terminalError = true;
+    for (let i = 0; i < 16; i += 1) await runtime.pollNow();
+    expect(deps.onTurnEnded).toHaveBeenCalledExactlyOnceWith(ref.proxySessionId, { status, finalText: 'Total: 42' });
+    expect(deps.saveReport).toHaveBeenCalledWith(ref.workerId, null, 'final');
+    expect(state.enqueued).toHaveLength(1);
+  });
+
   it('reports the reply after an automatic continue (usage reset or provider group switch) as the Lead result', async () => {
     const { runtime, deps, state } = setup({ history: [] });
     await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'Lead task', clientId: 'c-1' });
@@ -827,10 +853,6 @@ describe('orca remote worker runtime', () => {
     expect(deps.saveReport).toHaveBeenCalledWith('worker-1', null, 'final');
   });
 
-  // Test value: dispatch/pollNow must keep the Lead input through overload recovery
-  // (Orca contract 5a and the 2026-10-21 capacity failure). The existing autoResume
-  // test polls only after the final. These unit cases poll during recovery first;
-  // they verify no premature report, then one recovered final or one surfaced error.
   const recoveryInfo = { attempt: 1, maxAttempts: 5, sessionTotal: 1 };
   const recoveringProjections: Array<{ phase: string; projection: Partial<AgentInputProjection> }> = [
     { phase: 'backoff', projection: { autoResumePending: recoveryInfo } },
@@ -969,9 +991,6 @@ describe('orca remote worker runtime', () => {
     expect(deps.onTurnEnded).toHaveBeenCalledExactlyOnceWith('proxy-1', { status: 'done', finalText: 'Lead final' });
   });
 
-  // PR #6787 / Orca contract 5a, unit: the active-turn case above misses a phone
-  // input rejected before acceptance. pollNow must report the completed Lead input
-  // once even while that unrelated queue head waits for its provider group quota.
   it.each([false, true])('reports a completed Lead reply while an unrelated queue head waits for quota (continuation=%s)', async continuation => {
     const { runtime, deps, state } = setup({ history: [] });
     await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'Lead task', clientId: 'c-1' });
@@ -1063,6 +1082,14 @@ describe('orca remote worker runtime', () => {
     expect(runtime.hasPendingReport('proxy-1')).toBe(true);
   });
 
+  it('keeps the plugin engine kind when the Lead hands work to a plugin engine Worker on another computer', async () => {
+    const { runtime, state, invoke } = setup({ agentKind: 'acp' });
+    await expect(runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'x', clientId: 'c-1' }))
+      .resolves.toMatchObject({ ok: true, agentKind: 'acp' });
+    expect(invoke.mock.calls.filter(([, channel]) => channel === 'maker:input:enqueue')).toHaveLength(1);
+    expect(state.enqueued[0]).toMatchObject({ createOpts: { agentKind: 'acp' } });
+  });
+
   const kinds = ['cc', 'codex', 'pi'] as const;
   it.each(kinds.flatMap(from => kinds.filter(to => to !== from).map(to => ({ from, to }))))(
     'reports the accepted input Agent after a pending $from → $to switch, even if the task switches again', async ({ from, to }) => {
@@ -1073,7 +1100,7 @@ describe('orca remote worker runtime', () => {
         if (channel === 'maker:input:enqueue') {
           state.acceptedAgents['c-1'] = to;
           state.receipts['c-1'] = 'accepted';
-          state.agentKind = from; // A later switch must not relabel this accepted input.
+          state.agentKind = from;
         }
         return result;
       });
@@ -1104,7 +1131,6 @@ describe('orca remote worker runtime', () => {
     expect(runtime.isReachable('proxy-1')).toBe(true);
   });
 
-  // #13619, unit: a lost ACK with no delivery evidence must retain the input for later reconciliation.
   it.each(['unknown', 'old-peer', 'read-error'])('reconciles the original input after %s', async reason => {
     const { runtime, state, deps, invoke } = setup({ enqueueError: Object.assign(new Error('lost'), { inFlight: true }) });
     const original = invoke.getMockImplementation()!;
@@ -1169,6 +1195,122 @@ describe('orca remote worker runtime', () => {
     );
     expect(deps.onTurnReport).toHaveBeenCalledExactlyOnceWith({
       proxySessionId: 'proxy-1', inputClientIds: ['c-1'], ...(anchor ? { senderMessageClientId: anchor } : {}),
+    });
+  });
+
+  it.each([1, 2])('retires a restored report when projection %i confirms its session is gone', async missingAt => {
+    const { runtime, deps, invoke, state } = setup({
+      receipts: { a: 'accepted' }, assistant: { id: 'reply-a', content: 'Unverified candidate' },
+    });
+    runtime.stop();
+    const original = invoke.getMockImplementation()!;
+    let projections = 0;
+    invoke.mockImplementation(async (device, channel, args) => {
+      if (channel === 'maker:list-active') return { sessions: [] };
+      if (channel === 'maker:input:get-projection' && ++projections === missingAt) {
+        throw new Error('[NOT_FOUND] Session remote-1 not found');
+      }
+      return original(device, channel, args);
+    });
+    const restored = createOrcaRemoteWorkerRuntime(deps);
+    restored.track({ ...ref, pendingReport: { clientIds: ['a'], baselineMessageId: null } });
+    const scheduled = vi.mocked(deps.setTimeout).mock.lastCall!;
+    expect(scheduled[1]).toBe(2_000);
+    scheduled[0]();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(deps.setTimeout).toHaveBeenLastCalledWith(expect.any(Function), 15_000);
+    expect(deps.onTurnEnded).toHaveBeenCalledExactlyOnceWith('proxy-1', {
+      status: 'error', finalText: '', diagnostic: expect.stringContaining('无法确认'),
+    });
+    expect(deps.onTurnReport).toHaveBeenCalledWith({ proxySessionId: 'proxy-1', inputClientIds: ['a'] });
+    expect(deps.saveReport).toHaveBeenCalledExactlyOnceWith('worker-1', null, undefined);
+    expect(restored.hasPendingReport('proxy-1')).toBe(false);
+    expect(restored.isRemote('proxy-1')).toBe(true);
+    await restored.pollNow();
+    restored.stop();
+    const restarted = createOrcaRemoteWorkerRuntime(deps);
+    restarted.track({ ...ref, pendingReport: vi.mocked(deps.saveReport).mock.lastCall![1] });
+    await restarted.pollNow();
+    expect(restarted.hasPendingReport('proxy-1')).toBe(false);
+    expect(projections).toBe(missingAt);
+    expect(deps.onTurnEnded).toHaveBeenCalledOnce();
+    expect(deps.log.warn).not.toHaveBeenCalled();
+    expect(state.enqueued).toHaveLength(0);
+    restarted.stop();
+  });
+
+  it('keeps a matching history error retryable while a missing peer on the same device settles', async () => {
+    const { runtime, deps, invoke, state } = setup({ receipts: { a: 'accepted' } });
+    const pendingReport = { clientIds: ['a'], baselineMessageId: null };
+    runtime.untrack('proxy-1');
+    runtime.track({ ...ref, pendingReport });
+    runtime.track({ ...ref, workerId: 'worker-2', proxySessionId: 'proxy-2', remoteSessionId: 'remote-2', pendingReport });
+    const original = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (device, channel, args) => {
+      if (channel === 'maker:input:get-projection' && args[0] === 'remote-1') {
+        throw new Error('[NOT_FOUND] Session remote-1 not found');
+      }
+      if (channel === 'local-db:history:messages') throw new Error('[NOT_FOUND] Session remote-2 not found');
+      return original(device, channel, args);
+    });
+    await runtime.pollNow();
+    expect(deps.onTurnEnded).toHaveBeenCalledExactlyOnceWith('proxy-1', expect.objectContaining({ status: 'error' }));
+    expect(runtime.hasPendingReport('proxy-2')).toBe(true);
+    expect(runtime.isReachable('proxy-2')).toBe(true);
+    invoke.mockImplementation(original);
+    state.assistant = { id: 'reply', content: 'Recovered' };
+    await runtime.pollNow();
+    expect(deps.onTurnEnded).toHaveBeenLastCalledWith('proxy-2', { status: 'done', finalText: 'Recovered' });
+    expect(runtime.hasPendingReport('proxy-2')).toBe(false);
+  });
+
+  it.each([
+    '[NOT_FOUND] Session other not found',
+    '[NOT_FOUND] Session does not exist',
+    '[NOT_FOUND] Channel maker:input:get-projection not found',
+    '[PERMISSION_DENIED] Session remote-1 not found',
+    '[INTERNAL] Session remote-1 not found',
+    '[DEVICE_OFFLINE] target offline',
+  ])('keeps the pending input and recovers after a projection error: %s', async message => {
+    const { runtime, deps, invoke, state } = setup();
+    await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'A', clientId: 'a' });
+    invoke.mockResolvedValueOnce({ sessions: [] }).mockRejectedValueOnce(new Error(message));
+    await runtime.pollNow();
+    expect(runtime.hasPendingReport('proxy-1')).toBe(true);
+    expect(deps.onTurnEnded).not.toHaveBeenCalled();
+    state.receipts.a = 'accepted';
+    state.assistant = { id: 'reply', content: 'Recovered' };
+    await runtime.pollNow();
+    expect(deps.onTurnEnded).toHaveBeenCalledExactlyOnceWith('proxy-1', { status: 'done', finalText: 'Recovered' });
+    expect(state.enqueued).toHaveLength(1);
+  });
+
+  it.each(['dispatch', 'owner', 'target', 'handoff'])('ignores a late missing session after a change of %s', async change => {
+    const { runtime, deps, invoke } = setup();
+    await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'A', clientId: 'a' });
+    invoke.mockResolvedValueOnce({ sessions: [] }).mockImplementationOnce(async () => {
+      if (change === 'dispatch') await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'B', clientId: 'b' });
+      if (change === 'owner') runtime.reset();
+      if (change === 'target') runtime.track({ ...ref, deviceId: 'other-device' });
+      if (change === 'handoff') await runtime.runReportDelivery('proxy-1', ['a'], async () => false, Boolean);
+      throw new Error('[NOT_FOUND] Session remote-1 not found');
+    });
+    await runtime.pollNow();
+    expect(deps.onTurnEnded).not.toHaveBeenCalled();
+    expect(runtime.hasPendingReport('proxy-1')).toBe(change !== 'owner');
+    expect(vi.mocked(deps.saveReport).mock.lastCall![1]?.clientIds).toEqual(change === 'dispatch' ? ['a', 'b'] : ['a']);
+  });
+
+  it('does not replace an unconfirmed report when the session for a later input disappears', async () => {
+    const { runtime, deps, invoke } = setup();
+    await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'A', clientId: 'a' });
+    await runtime.runReportDelivery('proxy-1', ['a'], async () => false, Boolean);
+    await runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'B', clientId: 'b' });
+    invoke.mockResolvedValueOnce({ sessions: [] }).mockRejectedValueOnce(new Error('[NOT_FOUND] Session remote-1 not found'));
+    await runtime.pollNow();
+    expect(deps.onTurnEnded).not.toHaveBeenCalled();
+    expect(vi.mocked(deps.saveReport).mock.lastCall![1]).toMatchObject({
+      clientIds: ['a', 'b'], delivery: { inputClientIds: ['a'] },
     });
   });
 
@@ -1280,7 +1422,6 @@ describe('orca remote worker runtime', () => {
     const poll = runtime.pollNow();
     await writing;
     const dispatch = runtime.dispatch({ proxySessionId: 'proxy-1', rawContent: 'second', clientId: 'c-2' });
-    // Let the dispatch reach its prewrite while the previous write is in flight.
     await vi.waitFor(() => expect(deps.saveReport).toHaveBeenCalledTimes(2));
     release();
     await Promise.all([poll, dispatch]);

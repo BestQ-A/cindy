@@ -1,11 +1,5 @@
 import type { BotModelRoute } from './botModelChain.js';
-
-/**
- * Per-group × companion local execution settings (host-local, never shared chat state).
- * Mirrors the WeChat plugin's per-group controls (project, model, system prompt,
- * guest memory, who can ask, guest permission tier, idle guest reply limit) for
- * Cindy group chat companions owned on this computer.
- */
+import type { ModelGroupsConfig } from './modelGroups.js';
 
 export type GroupBotProjectMode = 'follow' | 'project' | 'none';
 export type GroupBotWhoCanAsk = 'all' | 'trusted';
@@ -34,23 +28,27 @@ export function groupBotModelRoute(override: GroupBotModelRouteOverride): BotMod
   };
 }
 
+export function groupBotModelRouteOverrideOf(route: BotModelRoute): GroupBotModelRouteOverride {
+  return {
+    agentKind: route.harness === 'claude' ? 'claude-code' : route.harness,
+    model: route.model,
+    providerId: route.providerId ?? null,
+    effort: route.effort || null,
+    ...(route.fastMode ? { fastMode: true } : {}),
+    agentDeviceId: route.agentDeviceId ?? null,
+    modelGroup: route.modelGroup ?? null,
+  };
+}
+
 export interface GroupBotSettings {
-  /** Project binding for this companion in this group: follow group/companion default, pick a specific project, or none. */
   projectMode: GroupBotProjectMode;
   projectDir: string | null;
-  /** Optional model override for this companion in this group; null = follow companion's own model chain. */
   modelRoute: GroupBotModelRouteOverride | null;
-  /** Additional group-scoped system instructions layered on top of the companion's SOUL.md. */
   systemPrompt: string;
-  /** Allow non-owner group members' turns to read this companion's own core memory (read-only; never exposes USER.md). */
   allowGuestMemory: boolean;
-  /** Who besides the owner can ask this companion in the group. */
   whoCanAsk: GroupBotWhoCanAsk;
-  /** Allowed group member actorIds when whoCanAsk === 'trusted'. */
   trustedMemberIds: string[];
-  /** Capability/permission ceiling for non-owner group members when guest access is enabled. */
   guestPermission: GroupBotGuestPermission;
-  /** Pause replying to guests after N consecutive guest replies without an owner message. */
   idleGuestLimitEnabled: boolean;
   idleGuestLimitMax: number;
 }
@@ -71,11 +69,43 @@ export interface GroupBotProjectOption {
   name: string;
 }
 
+export interface GroupBotProfileFallback {
+  agentKind: GroupBotModelAgentKind;
+  model: string;
+  providerId?: string | null;
+  agentDeviceId?: string | null;
+  effort?: string | null;
+  fastMode?: boolean;
+  modelGroup?: string | null;
+}
+
+export function extractGroupBotProfileFallback(capabilities: unknown): GroupBotProfileFallback | undefined {
+  if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) return undefined;
+  const caps = capabilities as Record<string, unknown>;
+  const primary = Array.isArray(caps.modelChain) && caps.modelChain[0] && typeof caps.modelChain[0] === 'object' && !Array.isArray(caps.modelChain[0])
+    ? (caps.modelChain[0] as Record<string, unknown>)
+    : null;
+  const source = primary ?? caps;
+  const harness = source.harness;
+  const agentKind: GroupBotModelAgentKind = harness === 'codex' || harness === 'pi' || harness === 'acp' ? harness : 'claude-code';
+  return {
+    agentKind,
+    model: typeof source.model === 'string' ? source.model : '',
+    providerId: typeof source.providerId === 'string' ? source.providerId : null,
+    agentDeviceId: typeof source.agentDeviceId === 'string' ? source.agentDeviceId : null,
+    effort: typeof source.effort === 'string' ? source.effort : null,
+    ...(typeof source.fastMode === 'boolean' ? { fastMode: source.fastMode } : {}),
+    ...(typeof source.modelGroup === 'string' && source.modelGroup.trim() ? { modelGroup: source.modelGroup.trim() } : {}),
+  };
+}
+
 export interface GroupBotSettingsView {
   settings: GroupBotSettings;
   runtime: GroupBotRuntimeState;
   effectiveProjectDir: string | null;
   availableProjects: GroupBotProjectOption[];
+  botProfile?: GroupBotProfileFallback;
+  modelGroups?: ModelGroupsConfig;
 }
 
 export type GroupBotSettingsPatch = Partial<GroupBotSettings>;

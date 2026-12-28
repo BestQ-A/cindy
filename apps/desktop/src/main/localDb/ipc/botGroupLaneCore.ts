@@ -1,14 +1,18 @@
 import path from 'node:path';
 import { and, eq, isNull } from 'drizzle-orm';
+import { fastModeToStorage } from '@cindy/maker-shared';
 import {
   botGroupLaneRouteKey, botGroupPlanRouteKey, chatGroupLaneRouteKey, chatGroupTalkRouteKey,
-  chatGroupThreadRouteKey, groupLaneGuestPolicy, groupLaneOfRouteKey, groupLaneUsesChatWorkspace,
-  isReadOnlyProjectGroupLane, type ChatLaneAccess,
+  chatGroupThreadRouteKey, effectiveBotLanePermissionMode, groupLaneOfRouteKey, groupLaneUsesChatWorkspace,
+  isReadOnlyLaneEngineUnsupported, isReadOnlyProjectGroupLane, READ_ONLY_ENGINE_UNSUPPORTED_MESSAGE,
+  type ChatLaneAccess,
 } from '../../../shared/botGroupChat.js';
 import { groupBotModelRoute, type GroupBotModelRouteOverride } from '../../../shared/groupBotSettings.js';
 import type { BotModelRoute } from '../../../shared/botModelChain.js';
 import { botProfileDir, ensureBotChatOnlyWorkspaceDir } from '../../maker-ipc/botProfileFolder.js';
+import { isExpandedModelGroupId } from '../../../shared/modelGroups.js';
 import type { readEffectiveBotPrimaryRoute } from '../../maker-host/bot-model-chain-settings-store.js';
+import { SessionEffortUnsupportedError } from '../../maker-ipc/sessionExecutionSelection.js';
 import { resolveBusinessSessionId } from '../../sessionIds.js';
 import type { getDbClient } from '../client/current.js';
 import type { BotGroupsCreateLaneResult } from '../client/tx/types.js';
@@ -19,28 +23,12 @@ import { botSessionAgentKind, botSessionPayload, botSessionRouteFields } from '.
 
 export type EnsureBotGroupLaneResult =
   | { ok: true; sessionId: string; workingDir?: string; created: boolean; replacedSessionId?: string; permissionSynced?: boolean }
-  | { ok: false; errorCode: 'MEMBER_UNAVAILABLE' | 'NO_MODEL'; message: string };
+  | { ok: false; errorCode: 'MEMBER_UNAVAILABLE' | 'NO_MODEL' | 'READ_ONLY_ENGINE_UNSUPPORTED' | 'EFFORT_UNSUPPORTED'; message: string };
 
-/**
- * The Bot's isolated lane for one group chat (docs/product-rules/bot-group-chat.md).
- * Same Profile, Home workspace and model chain as the canonical Chat; never a
- * second canonical Session. Group work is listed under its companion project.
- *
- * With `plan`, the Bot's 分工 Session for that plan instead (§7.4): same Profile and
- * model chain, but it works in the plan's recorded work directory. A worktree plan
- * passes the Session id the worktree was registered for.
- *
- * With `threadRootId` (server groups only), the Bot's own lane for that Thread: same
- * Profile, model chain and working place as the group lane, but its own context.
- *
- * With `talkPlanId` (server groups only), the Bot's own lane for that queue: like a Thread
- * lane, it talks in the group lane's place with its own context; no project folder.
- *
- * With `projectDir` (the group's project folder on this computer), a V2 teammate's group and
- * Thread lanes that answer its owner work in that folder instead of the Home workspace, like an
- * ordinary task there (bot-group-chat.md §7.5). The lane follows the folder: one created
- * elsewhere is archived and replaced.
- */
+const READ_ONLY_ENGINE_UNSUPPORTED = {
+  ok: false, errorCode: 'READ_ONLY_ENGINE_UNSUPPORTED', message: READ_ONLY_ENGINE_UNSUPPORTED_MESSAGE,
+} as const;
+
 export interface BotGroupLaneInput {
   botId: string;
   groupId: string;
@@ -52,7 +40,6 @@ export interface BotGroupLaneInput {
   personalDigest?: boolean;
   projectDir?: string;
   continueConversation?: boolean;
-  /** Optional host-local per-group model override; null/undefined = follow companion's own model chain. */
   modelRoute?: GroupBotModelRouteOverride | null;
 }
 
@@ -114,14 +101,16 @@ export async function ensureBotGroupLane(
   const priorProject = existing?.projectDir ?? (existing?.workspaceKind === 'project' ? existing.workingDir : null);
   const legacyHome = !wantedProject && existing?.workingDir === path.join(botProfileDir(owner.userDataDir, input.botId), 'workspace');
   const overrideRoute = input.modelRoute ? groupBotModelRoute(input.modelRoute) : null;
+  const overrideEffortChosen = input.modelRoute?.effort != null;
 
   let loadedConfig: Record<string, unknown> | null = null;
   let loadedPrimaryRoute: BotModelRoute | null = null;
-  const loadProfileRoute = async (): Promise<
+  let loadedForExisting = false;
+  const loadProfileRoute = async (forExisting = false): Promise<
     | { ok: true; config: Record<string, unknown>; primaryRoute: BotModelRoute }
     | { ok: false; errorCode: 'MEMBER_UNAVAILABLE' | 'NO_MODEL'; message: string }
   > => {
-    if (loadedConfig && loadedPrimaryRoute) {
+    if (loadedConfig && loadedPrimaryRoute && (forExisting || !loadedForExisting)) {
       return { ok: true, config: loadedConfig, primaryRoute: loadedPrimaryRoute };
     }
     const [profile] = await db.select().from(botProfiles).where(eq(botProfiles.id, input.botId)).limit(1);
@@ -138,42 +127,72 @@ export async function ensureBotGroupLane(
       .limit(1);
     if (!profileVersion) return { ok: false, errorCode: 'MEMBER_UNAVAILABLE', message: '伙伴资料版本不存在' };
     const config = parseJson(profileVersion.capabilitiesJson);
-    const primaryRoute = overrideRoute ?? await ports.readPrimaryRoute(config);
+    const primaryRoute = overrideRoute
+      ? (overrideRoute.modelGroup
+          ? (await ports.readPrimaryRoute({ ...config, modelChainOverride: [overrideRoute] }, undefined, {
+              localOnly: isReadOnlyProjectGroupLane(routeKey), ignoreSavedEffort: forExisting && !overrideEffortChosen,
+            })) ?? overrideRoute
+          : overrideRoute)
+      : await ports.readPrimaryRoute(config, undefined, {
+          localOnly: isReadOnlyProjectGroupLane(routeKey), ignoreSavedEffort: forExisting,
+        });
     if (!primaryRoute) return { ok: false, errorCode: 'NO_MODEL', message: '伙伴还没有可用模型' };
     loadedConfig = config;
     loadedPrimaryRoute = primaryRoute;
+    loadedForExisting = forExisting && isExpandedModelGroupId(primaryRoute.modelGroup ?? '');
     return { ok: true, config, primaryRoute };
   };
 
   let modelChanged = false;
   if (existing && overrideRoute) {
+    const resolvedOverride = overrideRoute.modelGroup
+      ? ((await loadProfileRoute(true)).ok ? loadedPrimaryRoute ?? overrideRoute : overrideRoute)
+      : overrideRoute;
+    owner.assertCurrent();
     modelChanged = (
-      existing.model !== overrideRoute.model
-      || existing.agentKind !== botSessionAgentKind(overrideRoute)
-      || (existing.agentDeviceId ?? null) !== (overrideRoute.agentDeviceId ?? null)
-      || (overrideRoute.providerId !== null && existing.providerId !== overrideRoute.providerId)
-      || (input.modelRoute?.effort != null && existing.effort !== overrideRoute.effort)
-      || existing.fastMode !== Boolean(overrideRoute.fastMode)
+      existing.model !== resolvedOverride.model
+      || existing.agentKind !== botSessionAgentKind(resolvedOverride)
+      || (existing.agentDeviceId ?? null) !== (resolvedOverride.agentDeviceId ?? null)
+      || (resolvedOverride.providerId !== null && existing.providerId !== resolvedOverride.providerId)
+      || (overrideEffortChosen && (!resolvedOverride.modelGroup || !!resolvedOverride.effort) && existing.effort !== resolvedOverride.effort)
+      || fastModeToStorage(existing.fastMode) !== fastModeToStorage(resolvedOverride.fastMode)
     );
   } else if (existing && input.modelRoute === null) {
-    // Explicit "follow buddy": detect when a lane previously ran on a custom override
-    // (or stale model) and replace it so resetting to follow buddy takes effect immediately.
-    const loaded = await loadProfileRoute();
+    const loaded = await loadProfileRoute(true);
     owner.assertCurrent();
     if (loaded.ok) {
       const expected = botSessionRouteFields(loaded.config, loaded.primaryRoute);
       modelChanged = (
         existing.model !== expected.model
         || existing.agentKind !== expected.agentKind
+        || (existing.agentDeviceId ?? null) !== (expected.agentDeviceId ?? null)
         || (expected.providerId !== undefined && existing.providerId !== expected.providerId)
         || (expected.effort !== undefined && existing.effort !== expected.effort)
+        || fastModeToStorage(existing.fastMode) !== fastModeToStorage(expected.fastMode)
       );
+    }
+  }
+  const readOnlyLane = isReadOnlyProjectGroupLane(routeKey);
+  if (existing && !overrideRoute && !modelChanged && isReadOnlyLaneEngineUnsupported(routeKey, existing)) {
+    const loaded = await loadProfileRoute(true);
+    owner.assertCurrent();
+    if (loaded.ok && loaded.primaryRoute.modelGroup) {
+      const expected = botSessionRouteFields(loaded.config, loaded.primaryRoute);
+      modelChanged = !isReadOnlyLaneEngineUnsupported(routeKey, expected);
     }
   }
   const moves = !!existing && (chatDir
     ? existing.workingDir !== chatDir || priorProject !== wantedProject || modelChanged
     : (!input.plan && (priorProject !== wantedProject || legacyHome)) || modelChanged);
   if (existing && !moves) {
+    if (readOnlyLane) {
+      const loaded = await loadProfileRoute(true);
+      owner.assertCurrent();
+      if (!loaded.ok) return loaded;
+      if (isReadOnlyLaneEngineUnsupported(routeKey, botSessionRouteFields(loaded.config, loaded.primaryRoute))) {
+        return READ_ONLY_ENGINE_UNSUPPORTED;
+      }
+    }
     await ports.syncLanePermission(existing.sessionId);
     owner.assertCurrent();
     return { ok: true, sessionId: existing.sessionId, workingDir: existing.workingDir ?? undefined, created: false, permissionSynced: true };
@@ -182,16 +201,12 @@ export async function ensureBotGroupLane(
   owner.assertCurrent();
   if (!loaded.ok) return loaded;
   const routeFields = botSessionRouteFields(loaded.config, loaded.primaryRoute);
-  const guestPolicy = groupLaneGuestPolicy(routeKey);
-  if (isReadOnlyProjectGroupLane(routeKey)) {
-    routeFields.permissionMode = 'ask';
-  } else if (guestPolicy === 'auto' && routeFields.permissionMode === 'bypassPermissions') {
-    routeFields.permissionMode = 'auto';
-  }
+  if (isReadOnlyLaneEngineUnsupported(routeKey, routeFields)) return READ_ONLY_ENGINE_UNSUPPORTED;
+  routeFields.permissionMode = effectiveBotLanePermissionMode(routeFields.permissionMode, 'group', routeKey);
   const workspaceKind = wantedProject && !conversationOnly ? ('project' as const) : ('dialogue' as const);
   const now = Date.now();
   const sessionId = resolveBusinessSessionId(input.plan?.sessionId);
-  const { row, value: result } = await openSession({ id: sessionId, now, source: 'bot', assertCurrent: owner.assertCurrent,
+  const opened = await openSession({ id: sessionId, now, source: 'bot', assertCurrent: owner.assertCurrent,
     body: { title: input.title, workspaceKind, projectDir: wantedProject,
       workingDir: chatDir || input.plan?.workDir || wantedProject || undefined, ...routeFields },
   }, async row => client.tx<BotGroupsCreateLaneResult>('bots.createGroupLane', {
@@ -200,8 +215,13 @@ export async function ensureBotGroupLane(
     routeKey,
     ...(moves ? { replaceSessionId: existing.sessionId } : {}),
     session: botSessionPayload(row),
-  }));
+  })).catch((error: unknown) => {
+    if (input.chatAccess && error instanceof SessionEffortUnsupportedError) return null;
+    throw error;
+  });
   owner.assertCurrent();
+  if (!opened) return { ok: false, errorCode: 'EFFORT_UNSUPPORTED', message: 'RUNTIME_ERROR' };
+  const { row, value: result } = opened;
   if (result.permissionRepairCanonicalSessionId) {
     await ports.syncLinkedPermissions(result.permissionRepairCanonicalSessionId);
     owner.assertCurrent();

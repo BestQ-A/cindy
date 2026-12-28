@@ -56,10 +56,6 @@ export function findMessageSearchHits<TMessage extends MessageSearchMessageLike>
   return hits;
 }
 
-/**
- * 在一段纯文本上做与 render-item 搜索一致的匹配(同样的归一化 + 预览窗口),命中返回 hit、否则 null。
- * 供 host 端的额外可搜索文本(如手机端子 agent 卡的 summary / 派活描述)复用,避免各自重写归一化 / 预览逻辑。
- */
 export function findTextSearchHit(
   params: { itemKey: string; sourceKey: string; label: string; text: string },
   query: string,
@@ -124,8 +120,6 @@ function searchItem<TMessage extends MessageSearchMessageLike>(
   }
   if (item.type === 'agent_task') {
     const update = item.update;
-    // 重连后(无 live update)卡片标题/详情来自工具输入、结果摘要来自 secondaryBody;一并纳入搜索,
-    // 与卡片可见内容对齐(否则用户看到的子任务标题 / prompt / 结果搜不到)。
     const content = item.toolCall?.source.content;
     const input = content && typeof content === 'object' && !Array.isArray(content)
       ? (content as Record<string, unknown>).input
@@ -157,12 +151,9 @@ function searchItem<TMessage extends MessageSearchMessageLike>(
       normalizedQuery,
     });
   }
-  // tool_media 是所属 tool_group 内媒体的**再呈现**(同一批 tool 消息引用),
-  // 其文本已随 tool_group → searchMessage 的 mediaText 纳入索引;这里再搜会产生
-  // 同内容双命中,直接跳过。
   if (item.type === 'tool_media') return null;
   for (const child of item.children) {
-    const hit = searchItem(child, item.key, normalizedQuery);
+    const hit = searchItem(child, itemKey, normalizedQuery);
     if (hit) return hit;
   }
   return null;
@@ -189,7 +180,7 @@ function searchMessage<TMessage extends MessageSearchMessageLike>(
     ?.map((attachment) => [
       attachment.name,
       attachment.path,
-      attachment.uri,
+      attachment.uri && !/^data:/i.test(attachment.uri) ? attachment.uri : undefined,
       attachment.mimeType,
     ].filter(Boolean).join(' '))
     .join('\n') ?? '';
@@ -252,20 +243,67 @@ function searchTextBlock({
 }
 
 function buildSearchPreview(text: string, normalizedQuery: string): string {
-  const compact = text.replace(/\s+/g, ' ').trim();
+  const compact = text.normalize('NFC').replace(/\s+/g, ' ').trim();
   if (!compact) return '';
-  const index = normalizeSearchText(compact).indexOf(normalizedQuery);
+  const normalizedText = normalizeSearchText(compact);
+  const index = normalizedText.indexOf(normalizedQuery);
   if (index < 0) return compact.slice(0, 88);
-  const start = Math.max(0, index - 32);
-  const end = Math.min(compact.length, index + normalizedQuery.length + 48);
-  const prefix = start > 0 ? '...' : '';
+  let matchStart = index;
+  let matchEnd = index + normalizedQuery.length;
+  if (normalizedText.length !== compact.length) {
+    [matchStart, matchEnd] = mapNormalizedRangeToOriginal(compact, index, normalizedQuery.length);
+  }
+  const start = Math.max(0, matchStart - 32);
+  let end = Math.min(compact.length, matchEnd + 48);
+  if (
+    end < compact.length &&
+    isHighSurrogate(compact.charCodeAt(end - 1)) &&
+    isLowSurrogate(compact.charCodeAt(end))
+  ) {
+    end += 1;
+  }
   const suffix = end < compact.length ? '...' : '';
-  return `${prefix}${compact.slice(start, end)}${suffix}`;
+  const safeStart = start > 0 &&
+    isLowSurrogate(compact.charCodeAt(start)) &&
+    isHighSurrogate(compact.charCodeAt(start - 1))
+    ? start - 1
+    : start;
+  return `${safeStart > 0 ? '...' : ''}${compact.slice(safeStart, end)}${suffix}`;
+}
+
+function mapNormalizedRangeToOriginal(text: string, start: number, length: number): [number, number] {
+  const end = start + length;
+  let sourceIndex = 0;
+  let normalizedIndex = 0;
+  let sourceStart = -1;
+  let sourceEnd = -1;
+  while (sourceIndex < text.length && normalizedIndex < end) {
+    const codePoint = text.codePointAt(sourceIndex)!;
+    const sourceLength = codePoint > 0xffff ? 2 : 1;
+    const lowered = String.fromCodePoint(codePoint).toLowerCase();
+    const normalizedEnd = normalizedIndex + lowered.length;
+    if (normalizedIndex < end && normalizedEnd > start) {
+      if (sourceStart < 0) sourceStart = sourceIndex;
+      sourceEnd = sourceIndex + sourceLength;
+    }
+    sourceIndex += sourceLength;
+    normalizedIndex = normalizedEnd;
+  }
+  return [sourceStart, sourceEnd];
+}
+
+function isHighSurrogate(value: number): boolean {
+  return value >= 0xd800 && value <= 0xdbff;
+}
+
+function isLowSurrogate(value: number): boolean {
+  return value >= 0xdc00 && value <= 0xdfff;
 }
 
 function normalizeSearchText(value: string): string {
-  return value.trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+  return value.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase().replace(/ς/g, 'σ');
 }
 
-export { isOwnQuestion, isOwnImSender, isFeishuIm, paragraphsAsText, parseOrcaCommunicationContent, resolveUserDisplayText, promptPreviewLine, NAV_RAIL_PROMPT_MAX_CHARS } from './questionPreview.js';
+export { decodeForwardedRequest } from './forwardedRequestDisplay.js';
+export { answeredQuestionPreview, clipPreviewText, isOwnQuestion, isOwnImSender, isFeishuIm, paragraphsAsText, parseOrcaCommunicationContent, resolveUserDisplayText, promptPreviewLine, NAV_RAIL_PROMPT_MAX_CHARS } from './questionPreview.js';
 export type { OrcaCommunicationContent, UserDisplayTextSource } from './questionPreview.js';

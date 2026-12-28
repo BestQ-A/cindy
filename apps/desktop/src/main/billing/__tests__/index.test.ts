@@ -7,18 +7,8 @@ import { ServerApiError } from '../../serverApiClient.desktop.js';
 import { createBillingHandlers } from '../index.js';
 
 vi.mock('../../clientEndpointsService.js', () => ({ getClientEndpoint: vi.fn() }));
-vi.mock('../../serverApiClient.desktop.js', () => {
-  class ServerApiError extends Error {
-    constructor(
-      public readonly code: string,
-      public readonly statusCode: number,
-      message: string,
-      // 与真实 ServerApiError 一致：429 时带 Retry-After 换算出的时间戳。
-      public readonly retryAt?: number,
-    ) {
-      super(message);
-    }
-  }
+vi.mock('../../serverApiClient.desktop.js', async () => {
+  const { ServerApiError } = await vi.importActual<typeof import('../../serverApiClient.js')>('../../serverApiClient.js');
   return { ServerApiError, serverApiFetch: vi.fn() };
 });
 
@@ -101,9 +91,13 @@ function harness() {
     ReturnType<typeof vi.fn>;
   const openExternal = vi.fn(async () => undefined);
   const requirePersonalAccount = vi.fn();
+  const readOwner = vi.fn<Parameters<typeof createBillingHandlers>[0]['readOwner']>(
+    () => ({ dataOwnerId: 'owner', ownerGeneration: 1 }),
+  );
   const handlers = createBillingHandlers({
     getMainWindow: () => mainWindow,
     requirePersonalAccount,
+    readOwner,
     getBaseUrl: () => 'https://model-access.example',
     fetch,
     openExternal,
@@ -120,12 +114,12 @@ function harness() {
     mainFrame,
     mainWebContents,
     openExternal,
+    readOwner,
     requirePersonalAccount,
   };
 }
 
 describe('billing IPC', () => {
-  // 新成功历史必须经固定账号接口取下一页，renderer 不得覆盖账号或请求路径。
   it('passes a bounded history cursor to the fixed personal history endpoint', async () => {
     const { call, fetch } = harness();
     await expect(call('billing:list-payment-history', { limit: 10, cursor: 'previous_page' }))
@@ -139,7 +133,6 @@ describe('billing IPC', () => {
     );
   });
 
-  // 新版桌面端先于服务端上线时，旧服务端不认识 includeGiftCards（400）：订单记录不能因此打不开。
   it('falls back to the plain history request when the server does not know gift cards yet', async () => {
     const { call, fetch } = harness();
     fetch.mockRejectedValueOnce(new ServerApiError('INVALID_PARAMS', 400, 'redacted'));
@@ -151,8 +144,6 @@ describe('billing IPC', () => {
     ]);
   });
 
-  // 评审发现（PR #11412）：别的 400（比如游标过期）回退也会失败，不能因此记成「暂不支持」、10 分钟
-  // 都不带 includeGiftCards。只有不带参数的请求成功了才记下。
   it('only remembers the legacy server once the plain request succeeds', async () => {
     const { call, fetch } = harness();
     fetch.mockRejectedValueOnce(new ServerApiError('INVALID_PARAMS', 400, 'redacted'))
@@ -166,8 +157,6 @@ describe('billing IPC', () => {
     ]);
   });
 
-  // 评审发现（PR #11412）：旧服务端每次读付款记录都要先白跑一趟必然 400 的请求。记下这个地址暂不支持，
-  // 期间直接走原来的请求；过一段时间再试，服务端升级后自动恢复。
   it('remembers for a while that the server does not know gift cards yet', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
@@ -653,6 +642,40 @@ describe('billing IPC', () => {
     expect(openExternal).toHaveBeenCalledWith(url);
   });
 
+  it.each([
+    ['the account is switched', { dataOwnerId: 'other', ownerGeneration: 2 }],
+    ['the same account signs in again', { dataOwnerId: 'owner', ownerGeneration: 3 }],
+    ['the account signs out', { dataOwnerId: null, ownerGeneration: 2 }],
+    ['an account transition is still pending', null],
+  ])('does not open the requested portal when %s in flight', async (_transition, nextOwner) => {
+    const { call, fetch, openExternal, readOwner } = harness();
+    let respond!: (session: { url: string }) => void;
+    fetch.mockImplementationOnce(() => new Promise((resolve) => { respond = resolve; }));
+
+    const pending = call(BILLING_INVOKE.OPEN_SUBSCRIPTION_PORTAL);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    readOwner.mockReturnValue(nextOwner);
+    respond({ url: 'https://billing.stripe.com/p/session/session_fixture' });
+
+    await expect(pending).rejects.toMatchObject({ code: 'OWNER_CHANGED' });
+    expect(openExternal).not.toHaveBeenCalled();
+  });
+
+  it('does not open the portal when the account loses billing access in flight', async () => {
+    const { call, fetch, openExternal, requirePersonalAccount } = harness();
+    fetch.mockImplementationOnce(async () => {
+      requirePersonalAccount.mockImplementation(() => {
+        throw Object.assign(new Error('Billing requires a personal account.'), { code: 'PERMISSION_DENIED' });
+      });
+      return { url: 'https://billing.stripe.com/p/session/session_fixture' };
+    });
+
+    await expect(call(BILLING_INVOKE.OPEN_SUBSCRIPTION_PORTAL)).rejects.toMatchObject({
+      code: 'PERMISSION_DENIED',
+    });
+    expect(openExternal).not.toHaveBeenCalled();
+  });
+
   it('releases a stalled Stripe portal browser launch', async () => {
     vi.useFakeTimers();
     try {
@@ -756,7 +779,6 @@ describe('gift card IPC', () => {
     status: 'AVAILABLE',
     amount: '20',
     faceCode: 'cindy',
-    // 旧服务端不下发卡面：按 faceCode 用内置卡面。
     face: null,
     senderName: 'Cindy Team',
     message: null,
@@ -774,7 +796,6 @@ describe('gift card IPC', () => {
       .resolves.toEqual({ ok: true, card: projected });
 
     const [path, options] = fetch.mock.calls[0]!;
-    // 兑换码不出现在路径里；上游错误细节脱敏，只放行礼品卡状态码。
     expect(path).toBe('/api/gift-cards/preview');
     expect(options).toMatchObject({
       method: 'POST',
@@ -873,7 +894,6 @@ describe('gift card purchase IPC', () => {
     }));
   });
 
-  // 自填面额的方案把单张面额带给服务端；固定面额方案的请求不带这个字段（上一条用例）。
   it('forwards a buyer-entered face value', async () => {
     const { call, fetch } = harness();
     fetch.mockResolvedValueOnce({
@@ -907,8 +927,6 @@ describe('gift card purchase IPC', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  // 发到邮箱：只把收件邮箱放进请求体；服务端明确拒绝的几种情况作为结果交给界面就地说明
-  // （冷却带上可以再发的时间），其它失败沿用统一错误。明显不是单个地址的输入不发请求。
   describe('send a purchased gift card by email', () => {
     const cardId = '1f0c2a4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b';
     const sentCard = {
@@ -965,7 +983,6 @@ describe('gift card purchase IPC', () => {
     );
 
     it.each([
-      // 卡号与读列表、取码同一条规则（isPurchasedGiftCardId）：只挡不是卡号的输入。
       { cardId: '../card_1', email: 'friend@example.com' },
       { cardId, email: 42 },
       { cardId, email: 'friend@example.com', membershipId: 'someone-else' },
@@ -976,7 +993,6 @@ describe('gift card purchase IPC', () => {
     });
   });
 
-  // 购买上限是明确的业务结果，要让界面说清楚，而不是当成「请求失败」。
   it('reports the purchase limit as its own error code', async () => {
     const { call, fetch } = harness();
     fetch.mockRejectedValueOnce(new ServerApiError('GIFT_CARD_PURCHASE_LIMIT_REACHED', 409, 'redacted'));
@@ -985,13 +1001,13 @@ describe('gift card purchase IPC', () => {
     })).rejects.toMatchObject({ code: 'GIFT_CARD_PURCHASE_LIMIT_REACHED' });
   });
 
-  // 兑换码只放在链接的 fragment 里，分享站收不到；分享站地址不可信时不拼链接，只给兑换码。
   it('builds the claim link on the configured share site with the code in the fragment', async () => {
     const { fetch } = harness();
     const sender = { mainFrame: {} };
     const reveal = (shareBaseUrl: string) => createBillingHandlers({
       getMainWindow: () => ({ isDestroyed: () => false, webContents: sender }) as never,
       requirePersonalAccount: () => undefined,
+      readOwner: () => ({ dataOwnerId: 'owner', ownerGeneration: 1 }),
       getBaseUrl: () => 'https://model-access.example',
       getShareBaseUrl: () => shareBaseUrl,
       fetch,
@@ -1017,8 +1033,6 @@ describe('gift card purchase IPC', () => {
     });
   });
 
-  // 生产入口：CREATE_TAX_INVOICE / CANCEL_TAX_INVOICE IPC 边界的参数校验、错误映射与旧服务端 404 降级。
-  // 覆盖缺口：既有测试未覆盖新增的开票申请与撤回通道。最小失败输入：非法邮箱、404 未上线端点、已发财务 409 禁撤回；tier: unit。
   it('validates tax invoice creation and maps unsupported, conflict, and cancel errors', async () => {
     const { fetch } = harness();
     const sender = { mainFrame: {} };
@@ -1026,6 +1040,7 @@ describe('gift card purchase IPC', () => {
     const handlers = createBillingHandlers({
       getMainWindow: () => ({ isDestroyed: () => false, webContents: sender }) as never,
       requirePersonalAccount: () => undefined,
+      readOwner: () => ({ dataOwnerId: 'owner', ownerGeneration: 1 }),
       getBaseUrl: () => 'https://model-access.example',
       fetch,
     });
@@ -1078,14 +1093,64 @@ describe('gift card purchase IPC', () => {
       }),
     );
 
-    fetch.mockRejectedValueOnce(new ServerApiError('NOT_FOUND', 404, 'not found'));
-    await expect(create(event, {
+    const companyRequest = {
       sourceType: 'CREDIT_TOPUP',
       sourceId: 'order_1',
-      titleType: 'personal',
-      title: '张三',
-      deliveryEmail: 'user@example.com',
-    })).resolves.toEqual({ ok: false, reason: 'UNSUPPORTED' });
+      titleType: 'company',
+      title: '测试企业',
+      deliveryEmail: 'invoice@example.com',
+    };
+    await expect(create(event, companyRequest)).resolves.toEqual({ ok: false, reason: 'INVALID_PARAMS' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    const companyInvoice = { ...invoice, titleType: 'company', title: companyRequest.title, deliveryEmail: companyRequest.deliveryEmail };
+    const companyWithTaxId = { ...companyRequest, taxId: ' 91310000ma1k4abc2x ' };
+    fetch.mockResolvedValueOnce({ invoice: companyInvoice });
+    await expect(create(event, companyWithTaxId)).resolves.toEqual({ ok: true, invoice: companyInvoice });
+    expect(fetch).toHaveBeenLastCalledWith(
+      '/api/billing/tax-invoices',
+      expect.objectContaining({
+        method: 'POST',
+        body: { ...companyRequest, taxId: '91310000MA1K4ABC2X' },
+      }),
+    );
+
+    const overseasRequest = {
+      ...companyRequest,
+      extra: { companyAddress: ' 1 Test\nStreet\tSuite 2 ' },
+    };
+    const overseasInvoice = { ...companyInvoice, currency: 'usd' };
+    for (const overseasTaxId of [undefined, ' ab-123\t/\nUS ']) {
+      fetch.mockResolvedValueOnce({ invoice: overseasInvoice });
+      await expect(create(event, { ...overseasRequest, taxId: overseasTaxId }))
+        .resolves.toEqual({ ok: true, invoice: overseasInvoice });
+      expect(fetch).toHaveBeenLastCalledWith(
+        '/api/billing/tax-invoices',
+        expect.objectContaining({
+          body: {
+            ...companyRequest,
+            extra: { companyAddress: '1 Test Street Suite 2' },
+            ...(overseasTaxId ? { taxId: 'ab-123 / US' } : {}),
+          },
+        }),
+      );
+    }
+
+    for (const invalid of [
+      { ...overseasRequest, extra: { companyAddress: ' \n\t\x7f ' } },
+      { ...overseasRequest, extra: { companyAddress: 'a'.repeat(1001) } },
+      { ...overseasRequest, taxId: 'a'.repeat(65) },
+    ]) {
+      await expect(create(event, invalid)).resolves.toEqual({ ok: false, reason: 'INVALID_PARAMS' });
+    }
+    await expect(create(event, {
+      ...overseasRequest,
+      extra: { ...overseasRequest.extra, unknown: 'rejected' },
+    })).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(4);
+
+    fetch.mockRejectedValueOnce(new ServerApiError('NOT_FOUND', 404, 'not found'));
+    await expect(create(event, companyWithTaxId)).resolves.toEqual({ ok: false, reason: 'UNSUPPORTED' });
 
     fetch.mockRejectedValueOnce(new ServerApiError('TAX_INVOICE_NOT_AVAILABLE', 409, 'conflict'));
     await expect(create(event, {
@@ -1107,5 +1172,93 @@ describe('gift card purchase IPC', () => {
       ok: false,
       reason: 'NOT_ALLOWED',
     });
+  });
+});
+
+describe('refund request IPC', () => {
+  const serverRequest = {
+    id: 'rr_1', sourceType: 'CREDIT_TOPUP', sourceId: 'order_1', status: 'SUBMITTED', reason: '买错了',
+    message: null, refundedAmount: null, createdAt: '2026-12-02T02:00:00.000Z', updatedAt: '2026-12-02T02:00:00.000Z',
+  };
+  const shownRequest = {
+    id: 'rr_1', status: 'SUBMITTED', reason: '买错了', message: null, refundedAmount: null,
+    createdAt: '2026-12-02T02:00:00.000Z', updatedAt: '2026-12-02T02:00:00.000Z',
+  };
+
+  it('posts the trimmed reason to the fixed endpoint and returns only the fields the dialog shows', async () => {
+    const { call, fetch } = harness();
+    fetch.mockResolvedValueOnce({ request: serverRequest, created: true });
+    await expect(call(BILLING_INVOKE.CREATE_REFUND_REQUEST, { sourceType: 'CREDIT_TOPUP', sourceId: 'order_1', reason: '  买错了 ' }))
+      .resolves.toEqual({ ok: true, request: shownRequest });
+    expect(fetch).toHaveBeenCalledWith('/api/billing/refund-requests', expect.objectContaining({
+      method: 'POST',
+      body: { sourceType: 'CREDIT_TOPUP', sourceId: 'order_1', reason: '买错了' },
+    }));
+  });
+
+  it.each([
+    [new ServerApiError('NOT_FOUND', 404, 'redacted'), { ok: false, reason: 'UNSUPPORTED' }],
+    [new ServerApiError('REFUND_REQUEST_NOT_AVAILABLE', 409, 'redacted'), { ok: false, reason: 'NOT_AVAILABLE' }],
+  ])('turns %s into a result the dialog can act on', async (error, expected) => {
+    const { call, fetch } = harness();
+    fetch.mockRejectedValueOnce(error);
+    await expect(call(BILLING_INVOKE.CREATE_REFUND_REQUEST, { sourceType: 'GIFT_CARD', sourceId: 'order_1', reason: 'x' }))
+      .resolves.toEqual(expected);
+  });
+
+  it('keeps other failures and malformed responses as billing errors', async () => {
+    const { call, fetch } = harness();
+    fetch.mockRejectedValueOnce(new ServerApiError('INTERNAL', 500, 'redacted'));
+    await expect(call(BILLING_INVOKE.CREATE_REFUND_REQUEST, { sourceType: 'CREDIT_TOPUP', sourceId: 'order_1', reason: 'x' }))
+      .rejects.toMatchObject({ code: 'INTERNAL' });
+    fetch.mockResolvedValueOnce({ request: { ...serverRequest, status: 'SOMETHING_NEW' } });
+    await expect(call(BILLING_INVOKE.CREATE_REFUND_REQUEST, { sourceType: 'CREDIT_TOPUP', sourceId: 'order_1', reason: 'x' }))
+      .rejects.toMatchObject({ code: 'INTERNAL' });
+  });
+
+  it.each([
+    { sourceType: 'CREDIT_TOPUP', sourceId: 'order_1', reason: '   ' },
+    { sourceType: 'CREDIT_TOPUP', sourceId: 'order_1', reason: 'x'.repeat(1001) },
+    { sourceType: 'BALANCE', sourceId: 'order_1', reason: 'x' },
+    { sourceType: 'CREDIT_TOPUP', sourceId: 'order_1', reason: 'x', amount: '1' },
+  ])('rejects a malformed request %j before network access', async (payload) => {
+    const { call, fetch } = harness();
+    await expect(call(BILLING_INVOKE.CREATE_REFUND_REQUEST, payload)).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('accepts the full history ID length for both mutations but rejects oversize IDs before fetching', async () => {
+    const { call, fetch } = harness();
+    const sourceId = 'o'.repeat(191);
+    const requestId = 'r'.repeat(191);
+    const scope = { sourceType: 'CREDIT_TOPUP', reason: 'x' };
+    fetch.mockResolvedValueOnce({ request: { ...serverRequest, sourceId, id: requestId } })
+      .mockResolvedValueOnce({ request: { ...serverRequest, sourceId, id: requestId, status: 'CANCELED' } });
+    await expect(call(BILLING_INVOKE.CREATE_REFUND_REQUEST, { ...scope, sourceId }))
+      .resolves.toMatchObject({ ok: true, request: { id: requestId } });
+    await expect(call(BILLING_INVOKE.CANCEL_REFUND_REQUEST, { requestId }))
+      .resolves.toMatchObject({ ok: true, request: { id: requestId, status: 'CANCELED' } });
+    expect(fetch).toHaveBeenNthCalledWith(1, '/api/billing/refund-requests', expect.objectContaining({
+      body: { ...scope, sourceId },
+    }));
+    expect(fetch).toHaveBeenNthCalledWith(2, `/api/billing/refund-requests/${requestId}/cancel`, expect.anything());
+
+    await expect(call(BILLING_INVOKE.CREATE_REFUND_REQUEST, { ...scope, sourceId: sourceId + 'o' }))
+      .rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+    await expect(call(BILLING_INVOKE.CANCEL_REFUND_REQUEST, { requestId: requestId + 'r' }))
+      .rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('withdraws through the encoded id and reports a request that can no longer be withdrawn', async () => {
+    const { call, fetch } = harness();
+    fetch.mockResolvedValueOnce({ request: { ...serverRequest, status: 'CANCELED' } });
+    await expect(call(BILLING_INVOKE.CANCEL_REFUND_REQUEST, { requestId: 'rr/1' }))
+      .resolves.toEqual({ ok: true, request: { ...shownRequest, status: 'CANCELED' } });
+    expect(fetch).toHaveBeenCalledWith('/api/billing/refund-requests/rr%2F1/cancel', expect.objectContaining({ method: 'POST' }));
+
+    fetch.mockRejectedValueOnce(new ServerApiError('REFUND_REQUEST_NOT_AVAILABLE', 409, 'redacted'));
+    await expect(call(BILLING_INVOKE.CANCEL_REFUND_REQUEST, { requestId: 'rr_1' }))
+      .resolves.toEqual({ ok: false, reason: 'NOT_AVAILABLE' });
   });
 });

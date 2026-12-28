@@ -7,10 +7,6 @@ import { nativeCaptureStream } from '../nativeCaptureStream';
 import { RemoteDesktopHost } from '../RemoteDesktopHost';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock('@/components/ui/confirm-dialog', () => ({
-  ConfirmDialog: ({ open, onOpenChange }: { open: boolean; onOpenChange(open: boolean): void }) =>
-    open ? <button data-testid="permission-guide" onClick={() => onOpenChange(false)} /> : null,
-}));
 vi.mock('@/components/settings/RemoteDesktopPermissions', () => ({
   RemoteDesktopPermissions: () => null,
 }));
@@ -176,7 +172,7 @@ it('exchanges replayable candidates without recapturing, tolerates transient dis
     attemptId: 'a',
   };
   await act(async () => command(offer));
-  expect(reply).toHaveBeenCalledWith('offer', 'answer'); // No gather delay for new endpoints.
+  expect(reply).toHaveBeenCalledWith('offer', 'answer');
   expect(peers[0].configuration.bundlePolicy).toBe('max-bundle');
   const channel = {
     label: 'input-v1',
@@ -233,7 +229,6 @@ it('exchanges replayable candidates without recapturing, tolerates transient dis
   expect(reply).toHaveBeenCalledWith('old', { error: 'DESKTOP_VIDEO_STOPPED' });
   expect(peers[1].addIceCandidate).not.toHaveBeenCalled();
   expect(peers[1].close).not.toHaveBeenCalled();
-  // Link-local host candidates are skipped and excess local candidates are capped without stopping.
   peers[1].onicecandidate({
     candidate: {
       candidate: 'candidate:1 1 udp 2122260223 169.254.49.51 60254 typ host',
@@ -333,7 +328,6 @@ it('reports deduplicated host route, connection states, candidate counts and san
     }),
   );
 
-  // Local link-local skipped, routable candidates counted, remote candidates counted.
   peer.onicecandidate({
     candidate: {
       candidate: 'candidate:1 1 udp 2122260223 169.254.10.2 5000 typ host',
@@ -356,7 +350,6 @@ it('reports deduplicated host route, connection states, candidate counts and san
     },
   });
 
-  // Ice candidate errors are sanitized (no raw URL) and deduplicated per (code, serverKind, transportKind).
   peer.onicecandidateerror({ errorCode: 701, url: 'turns:secret-turn.example:5349?transport=tcp' });
   peer.onicecandidateerror({ errorCode: 701, url: 'turns:another-turn.example:5349?transport=tcp' });
   expect(diagnostic).toHaveBeenCalledTimes(1);
@@ -429,7 +422,6 @@ it('reports deduplicated host route, connection states, candidate counts and san
     },
   });
 
-  // Same selected pair on heartbeat tick does not spam duplicate route reports.
   const callsBeforeTick = diagnostic.mock.calls.length;
   await act(() => vi.advanceTimersByTimeAsync(2000));
   expect(diagnostic.mock.calls.length).toBe(callsBeforeTick);
@@ -478,7 +470,6 @@ it('reports deduplicated host route, connection states, candidate counts and san
   );
   expect(JSON.stringify(diagnostic.mock.calls)).not.toMatch(/relay-pair-2|192\.0\.2\.8/);
 
-  // Pair upgrade to direct reports once with updated transport and types.
   statsMap = new Map<string, any>([
     ['t1', { type: 'transport', selectedCandidatePairId: 'pair2' }],
     ['pair2', { type: 'candidate-pair', localCandidateId: 'lc2', remoteCandidateId: 'rc2', currentRoundTripTime: 0.008 }],
@@ -497,7 +488,6 @@ it('reports deduplicated host route, connection states, candidate counts and san
     }),
   );
 
-  // Disconnect resets route signature and reports state; failed reports state before stopping.
   peer.connectionState = 'disconnected';
   peer.iceConnectionState = 'disconnected';
   peer.onconnectionstatechange();
@@ -515,11 +505,6 @@ it('reports deduplicated host route, connection states, candidate counts and san
   expect(peer.close).toHaveBeenCalledOnce();
 });
 
-// Main window guide (RemoteDesktopHost): it used to call remoteDesktop.state()
-// every 1000ms for the whole life of the main window just to learn whether the
-// permission guide was open. It now reads once on mount and again only when
-// Main pushes a guide open/close change; a burst during a read coalesces into a
-// single follow-up read so the last change is still applied.
 it('reads the permission guide state on mount and on Main pushes instead of polling', async () => {
   vi.useFakeTimers();
   let guide = false;
@@ -554,14 +539,13 @@ it('reads the permission guide state on mount and on Main pushes instead of poll
     const view = render(<RemoteDesktopHost />);
     await act(() => vi.advanceTimersByTimeAsync(60_000));
     expect(state).toHaveBeenCalledTimes(1);
-    expect(view.queryByTestId('permission-guide')).toBeNull();
+    expect(view.queryByRole('dialog')).toBeNull();
 
     guide = true;
     await act(async () => push!());
     expect(state).toHaveBeenCalledTimes(2);
-    expect(view.getByTestId('permission-guide')).toBeTruthy();
+    expect(view.getByRole('dialog', { name: 'remoteDesktop.permissionsTitle' })).toBeTruthy();
 
-    // Three pushes while one read is in flight: one follow-up read, latest state wins.
     holdReads = true;
     act(() => push!());
     act(() => push!());
@@ -571,13 +555,13 @@ it('reads the permission guide state on mount and on Main pushes instead of poll
     holdReads = false;
     await act(async () => pending.shift()!());
     expect(state).toHaveBeenCalledTimes(4);
-    expect(view.queryByTestId('permission-guide')).toBeNull();
+    expect(view.queryByRole('dialog')).toBeNull();
 
     guide = true;
     await act(async () => push!());
-    act(() => view.getByTestId('permission-guide').click());
+    act(() => view.getByRole('button', { name: 'remoteDesktop.closePermissionGuide' }).click());
     expect(dismissPermissionGuide).toHaveBeenCalledOnce();
-    expect(view.queryByTestId('permission-guide')).toBeNull();
+    expect(view.queryByRole('dialog')).toBeNull();
 
     view.unmount();
     expect(unsubscribe).toHaveBeenCalledOnce();

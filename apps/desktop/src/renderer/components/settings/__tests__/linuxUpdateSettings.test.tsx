@@ -13,6 +13,9 @@ vi.mock('react-i18next', () => ({
 vi.mock('@/lib/toast', () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }));
+vi.mock('@/contexts/AuthContext', () => ({
+  useOptionalAuthUser: () => null,
+}));
 
 vi.mock('@/hooks/useExperimentalFeatures', () => ({
   EXPERIMENTAL_FEATURES: [],
@@ -66,8 +69,6 @@ describe('Linux update settings', () => {
     expect(openExternal).toHaveBeenCalledWith('https://github.com/BestQ-A/cindy/tree/privacy/no-telemetry');
   });
 
-  // Exercise the shared capability consumed by preload and the real settings
-  // section: ARM64 used to hide this row. In-memory renderer mocks; tier: unit.
   it.each(['x64', 'arm64'])('shows the beta channel card on Linux %s', (arch) => {
     window.electronAPI.supportsBetaUpdateChannel = supportsBetaUpdateChannel('linux', arch);
     render(<ExperimentalSection />);

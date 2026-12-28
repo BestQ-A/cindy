@@ -1,14 +1,9 @@
-/**
- * diffStats.test.ts
- * ---------------------------------------------------------------------------
- * Unit tests for cc-agent-compact-blocks M2 — Edit/Write/MultiEdit +N -N.
- */
-
 import { describe, it, expect } from 'vitest';
 
 import {
   computeDiffStats,
   computeUnifiedDiffStats,
+  requestDiffDetails,
   requestToolDiffDetails,
   statsForToolCall,
 } from '@/lib/agent-actions/diffStats';
@@ -51,6 +46,40 @@ describe('computeUnifiedDiffStats', () => {
   it('returns null when the unified diff has no changed rows', () => {
     expect(computeUnifiedDiffStats('')).toBeNull();
     expect(computeUnifiedDiffStats('@@ -1 +1 @@\n context')).toBeNull();
+    expect(computeUnifiedDiffStats('--- a/file.ts\n+++ b/file.ts')).toBeNull();
+  });
+
+  it('counts changed content that resembles file headers inside multiple hunks', () => {
+    const diff = [
+      '--- a/first.ts',
+      '+++ b/first.ts',
+      '@@ -0,0 +1 @@',
+      '+++ b/f',
+      '@@ -2 +2,0 @@',
+      '---counter;',
+      '--- a/second.ts',
+      '+++ b/second.ts',
+      '@@ -5 +5,2 @@',
+      ' unchanged',
+      '+ordinary addition',
+    ].join('\n');
+
+    expect(statsForToolCall('file_change', { changes: [{ diff }] })).toEqual({ add: 2, del: 1 });
+  });
+
+  it('preserves CRLF and fragment fallback counting', () => {
+    expect(
+      statsForToolCall('file_change', {
+        changes: [
+          { diff: '--- a/file.ts\r\n+++ b/file.ts\r\n@@ -1 +1 @@\r\n---content\r\n+++content' },
+          { diff: '--- fragment header\n+++ fragment header\n+fragment add\n-fragment del' },
+        ],
+      }),
+    ).toEqual({ add: 2, del: 2 });
+  });
+
+  it('counts available rows in a truncated hunk', () => {
+    expect(computeUnifiedDiffStats('@@ -1,2 +1,2 @@\n-old\n+new')).toEqual({ add: 1, del: 1 });
   });
 
   it('keeps counting a unified diff larger than the Edit input guard', () => {
@@ -92,15 +121,11 @@ describe('statsForToolCall', () => {
     const stats = statsForToolCall('MultiEdit', {
       file_path: '/foo',
       edits: [
-        { old_string: 'a', new_string: 'b' },        // +1 -1
-        { old_string: '', new_string: 'x\ny' },     // +2 -0
-        { old_string: 'p\nq', new_string: 'p' },    // +0 -1 (q removed)
+        { old_string: 'a', new_string: 'b' },
+        { old_string: '', new_string: 'x\ny' },
+        { old_string: 'p\nq', new_string: 'p' },
       ],
     });
-    // Edit 1: +1 -1
-    // Edit 2: +2 -0
-    // Edit 3: 'p\nq' vs 'p' — diffLines treats them as a 2-line vs 1-line block;
-    //          conservative check: combined add >= 3, del >= 2.
     expect(stats).not.toBeNull();
     expect(stats!.add).toBeGreaterThanOrEqual(3);
     expect(stats!.del).toBeGreaterThanOrEqual(2);
@@ -114,8 +139,8 @@ describe('statsForToolCall', () => {
     const stats = statsForToolCall('edit', {
       path: '/foo',
       edits: [
-        { oldText: 'a', newText: 'b' },       // +1 -1
-        { oldText: '', newText: 'x\ny' },     // +2 -0
+        { oldText: 'a', newText: 'b' },
+        { oldText: '', newText: 'x\ny' },
       ],
     });
     expect(stats).toEqual({ add: 3, del: 1 });
@@ -132,9 +157,9 @@ describe('statsForToolCall', () => {
   it('pi edit: top-level pair is counted after edits[] when both are present', () => {
     expect(statsForToolCall('edit', {
       path: '/foo',
-      edits: [{ oldText: 'a', newText: 'b' }], // +1 -1
+      edits: [{ oldText: 'a', newText: 'b' }],
       oldText: 'c',
-      newText: 'd',                            // +1 -1
+      newText: 'd',
     })).toEqual({ add: 2, del: 2 });
   });
 
@@ -176,7 +201,49 @@ describe('statsForToolCall', () => {
   });
 });
 
-describe('requestToolDiffDetails worker fallback', () => {
+describe('diff details worker fallback', () => {
+  it('keeps bounded identical text as context without changing thresholds or unequal previews', async () => {
+    const workerGlobal = globalThis as typeof globalThis & { Worker?: typeof Worker };
+    const previousWorker = workerGlobal.Worker;
+    Object.defineProperty(workerGlobal, 'Worker', {
+      configurable: true,
+      value: undefined,
+      writable: true,
+    });
+    try {
+      const longText = 'same content\n'.repeat(3_000);
+      const identical = await requestDiffDetails(longText, longText);
+      expect(identical.stats).toEqual({ add: 0, del: 0 });
+      expect(identical.rows).toHaveLength(600);
+      expect(identical.rows.every(({ type }) => type === 'ctx')).toBe(true);
+      expect(identical.truncated).toBe(true);
+
+      const nearMatch = await requestDiffDetails(
+        longText,
+        longText.replace('same content', 'same contents'),
+      );
+      expect(nearMatch.stats).toEqual({ add: 600, del: 600 });
+      expect(nearMatch.rows.some(({ type }) => type === 'add')).toBe(true);
+      expect(nearMatch.rows.some(({ type }) => type === 'del')).toBe(true);
+
+      const atThreshold = 'x'.repeat(16_000);
+      const thresholdDetails = await requestDiffDetails(atThreshold, atThreshold);
+      expect(thresholdDetails.stats).toEqual({ add: 0, del: 0 });
+      expect(thresholdDetails.truncated).toBeUndefined();
+
+      const shortDetails = await requestDiffDetails('same', 'same');
+      expect(shortDetails.stats).toEqual({ add: 0, del: 0 });
+      expect(shortDetails.rows.every(({ type }) => type === 'ctx')).toBe(true);
+      expect(shortDetails.truncated).toBeUndefined();
+    } finally {
+      Object.defineProperty(workerGlobal, 'Worker', {
+        configurable: true,
+        value: previousWorker,
+        writable: true,
+      });
+    }
+  });
+
   it('uses bounded previews when the worker is unavailable', async () => {
     const workerGlobal = globalThis as typeof globalThis & { Worker?: typeof Worker };
     const previousWorker = workerGlobal.Worker;

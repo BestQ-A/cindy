@@ -1,10 +1,17 @@
-// Unit: the shared production tool router was previously embedded in Desktop.
-// Cover full profiles, target capability/version and account revocation using
-// fake transport/storage ports; no real devices, Git or user files are touched.
 import { expect, it, vi } from 'vitest';
 import { createProjectToolCallbacks, type ProjectToolPorts } from '../projectToolCallbacks.js';
 import type { HostProjectAliasesSnapshot } from '@cindy/maker-shared/project-alias-sync';
 import { admitPluginTaskAction } from '../../maker-ipc/taskActionAuthorization.js';
+
+it('rejects rich icon colors before sending a write to a version 10 host', async () => {
+  const f = fixture(10);
+  const result = await f.tools.projectManagement!.updateInfo!({
+    callerSessionId: 'task', device: 'remote-host', projectKey: 'local:/repo',
+    field: 'icon', value: 'symbol:Folder:gradient-holo',
+  });
+  expect(result).toMatchObject({ ok: false, errorCode: 'UNSUPPORTED_CAPABILITY' });
+  expect(f.sendWrite).not.toHaveBeenCalled();
+});
 
 function fixture(version = 7) {
   let current = true;
@@ -26,10 +33,9 @@ function fixture(version = 7) {
   let afterRead = () => {};
   let beforeWrite = () => {};
   const sendWrite = vi.fn();
-  const invokeRemote = vi.fn<ProjectToolPorts['invokeRemote']>(
+  const invokeRemote = vi.fn<NonNullable<ProjectToolPorts['invokeRemote']>>(
     async (_device, channel, _args, options) => {
       if (channel !== 'sidebar-settings:get-project-aliases') beforeWrite();
-      // Desktop calls preSend synchronously after reconnecting.
       options?.preSend?.();
       if (channel === 'sidebar-settings:get-project-aliases') {
         afterRead();
@@ -230,8 +236,6 @@ it('does not send a notification-mute write or report a value on a host older th
   if (result.ok) expect(result.project).not.toHaveProperty('notifications_muted');
 });
 
-// Unit, shared project callbacks: owner-scoped plugins do not have a caller task.
-// Exercise the existing pre-send revocation case with and without a caller ID.
 it.each(['task', undefined])('rechecks authority between target lookup and mutation for caller %s', async (callerSessionId) => {
   const f = fixture();
   f.onRead(f.revoke);
@@ -257,4 +261,45 @@ it('blocks a project write when plugin approval is revoked while the Desktop tra
   }))).rejects.toThrow('TASK_ACTION_AUTHORIZATION_EXPIRED');
   expect(f.invokeRemote).toHaveBeenCalledTimes(2);
   expect(f.sendWrite).not.toHaveBeenCalled();
+});
+
+it('names the host as the limit when it cannot reach other computers, and keeps peer refusals as they are', async () => {
+  const listProjects = vi.fn(async () => ({
+    ok: true as const, projects: [], total: 0, nextOffset: null,
+    projectsRoot: { path: '/projects', source: 'default' as const, exists: true },
+  }));
+  const ports = (invokeRemote?: ProjectToolPorts['invokeRemote']): ProjectToolPorts => ({
+    deviceId: () => 'this-host',
+    withAccountDataAccess: async (_id, operation) => operation(async () => {}, () => {}),
+    ...(invokeRemote ? { invokeRemote } : {}),
+    local: { listProjects },
+  });
+  const page = { callerSessionId: 'task', includeHidden: true, offset: 0, limit: 10 };
+  const target = { callerSessionId: 'task', device: 'peer', projectKey: 'local:/repo' };
+
+  const unwired = createProjectToolCallbacks(ports());
+  const management = unwired.projectManagement!;
+  expect(management.crossDeviceAvailable).toBe(false);
+  for (const result of [
+    await management.list({ ...page, device: 'peer' }),
+    await unwired.createProject!({ callerSessionId: 'task', device: 'peer', name: 'Demo' }),
+    await management.readInfo!(target),
+    await management.inspectIcon!(target),
+    await management.updateInfo!({ ...target, field: 'name', value: 'Demo' }),
+  ]) {
+    expect(result).toMatchObject({
+      ok: false, errorCode: 'REMOTE_UNSUPPORTED',
+      message: expect.stringMatching(/当前宿主尚不支持作为发起端.*重连或升级目标电脑均无效/),
+    });
+  }
+  expect(listProjects).not.toHaveBeenCalled();
+  expect(await management.list({ ...page, device: 'this-host' })).toMatchObject({ ok: true });
+
+  const wired = createProjectToolCallbacks(ports(async () => ({
+    ok: false, error: { code: 'CHANNEL_NOT_ALLOWED', message: 'refused by peer' },
+  })));
+  expect(wired.projectManagement!.crossDeviceAvailable).toBeUndefined();
+  expect(await wired.projectManagement!.list({ ...page, device: 'peer' })).toMatchObject({
+    ok: false, errorCode: 'UNSUPPORTED_CAPABILITY', message: expect.stringContaining('Update it and retry'),
+  });
 });

@@ -1,8 +1,14 @@
 import {
   CONTROLLER_COALESCIBLE_LISTING_CHANNELS,
+  isSubscriptionAccountsRead,
   normalizeRemoteListingArgsKey,
   type InvokePriority,
 } from './invokePolicy.js';
+import {
+  COMPOSER_DRAFT_CHANGED_CHANNEL,
+  COMPOSER_DRAFT_GET_CHANNEL,
+  COMPOSER_DRAFT_MUTATE_CHANNEL,
+} from './composerDraft.js';
 import {
   DeviceLinkError,
   DeviceLinkUnsentInvokeError,
@@ -11,11 +17,57 @@ import {
   type InvokeResultPayload,
 } from './protocol.js';
 import { CATALOG_SOURCE_PUSH_CHANNELS } from './metadataContinuity.js';
+import { REMOTE_RESOURCE_CHANGED_CHANNEL, REMOTE_RESOURCE_INVOKE_CHANNEL, REMOTE_RESOURCE_LIST_CHANNEL } from './remoteResources.js';
+import {
+  CONTROLLED_PLUGIN_ENGINES_CHANGED_CHANNEL,
+  PLUGIN_ENGINES_CHANGED_CHANNEL,
+} from './topics.js';
 
 const MAX_FLIGHT_SLOTS = 256;
+const MAX_QUEUED_WAITERS = 128;
+const SUBSCRIPTION_ACCOUNTS_CHANNEL = 'maker:subscription-accounts';
+const SUBSCRIPTION_ACCOUNTS_CHANGED_CHANNEL = 'subscription-accounts:changed';
+const PENDING_INTERACTIONS_CHANNEL = 'maker:get-pending-interactions';
+const INTERACTION_INVALIDATION_PUSH_CHANNELS: ReadonlySet<string> = new Set([
+  'maker:interaction-request',
+  'maker:interaction-dismissed',
+]);
+const INTERACTION_INVALIDATION_INVOKE_CHANNELS: ReadonlySet<string> = new Set([
+  'maker:resolve-interaction',
+  'maker:send',
+  'maker:abort-session',
+  'maker:input:enqueue',
+  'maker:input:steer',
+  'maker:input:stop',
+]);
+const CATALOG_INVALIDATION_PUSH_CHANNELS: ReadonlySet<string> = new Set([
+  ...CATALOG_SOURCE_PUSH_CHANNELS,
+  PLUGIN_ENGINES_CHANGED_CHANNEL,
+  CONTROLLED_PLUGIN_ENGINES_CHANGED_CHANNEL,
+  SUBSCRIPTION_ACCOUNTS_CHANGED_CHANNEL,
+]);
 const CATALOG_LISTING_CHANNELS: ReadonlySet<string> = new Set([
   'maker:provider:list',
   'maker:get-capabilities',
+  'maker:model-catalog:read',
+  'maker:list-available-agents',
+  'maker:list-plugin-engines',
+  'maker:list-agent-commands',
+  'maker:list-agent-skills',
+  SUBSCRIPTION_ACCOUNTS_CHANNEL,
+]);
+const DRAFT_LISTING_CHANNELS: ReadonlySet<string> = new Set([
+  COMPOSER_DRAFT_GET_CHANNEL,
+]);
+const INTERACTION_LISTING_CHANNELS: ReadonlySet<string> = new Set([
+  PENDING_INTERACTIONS_CHANNEL,
+]);
+const RESOURCE_LISTING_CHANNELS: ReadonlySet<string> = new Set([
+  'ghosts:composer-list',
+  'maker:remote-resources:manifest',
+  REMOTE_RESOURCE_LIST_CHANNEL,
+  'maker:list-agent-commands',
+  'maker:list-agent-skills',
 ]);
 
 function admissionBudgetMs(budgetMs: number): number {
@@ -24,17 +76,12 @@ function admissionBudgetMs(budgetMs: number): number {
 
 interface ListingWaiter {
   settled: boolean;
-  enqueuedAt: number;
+  admissionDeadlineAt: number;
   timeoutMs: number;
-  /** Immutable caller deadline from initial `run()` invocation (`enqueuedAt + timeoutMs`). */
   callDeadlineAt: number;
-  /** Active wire deadline on the currently dispatched flight (`dispatchAt + budget`). */
   activeDeadlineAt: number;
-  /** True once this waiter waited behind an earlier flight (follow-up or post-timeout continuation). */
   waitedBehindPriorFlight: boolean;
-  /** True if attached while `flight.dispatched` was already true. */
   joinedAfterDispatch: boolean;
-  /** True once at least one flight carrying this waiter has been dispatched. */
   everDispatched: boolean;
   timer: ReturnType<typeof setTimeout> | null;
   preSend?: () => void;
@@ -47,7 +94,6 @@ interface ListingWaiter {
 export interface ListingUnderlyingControls {
   cancel(): void;
   isInFlight(): boolean;
-  /** Equal or longer waiters can use the transport’s own streaming timeout. */
   sharesProgressTimeout?: boolean;
 }
 
@@ -64,7 +110,7 @@ interface ListingFlight {
   waiters: ListingWaiter[];
   scheduleAndExecute: (
     flightPriority: InvokePriority,
-    slotBudgetMs: number,
+    slotBudgetMs: () => number,
     execute: () => Promise<InvokeResultPayload>,
   ) => Promise<InvokeResultPayload>;
   runWire: (ctx: ListingCoalesceExecutionContext) => Promise<InvokeResultPayload>;
@@ -89,44 +135,69 @@ function cloneInvokeResult(result: InvokeResultPayload): InvokeResultPayload {
     try {
       return globalThis.structuredClone(result);
     } catch {
-      // Fall back to JSON round-trip below if a host value is not structured-cloneable.
     }
   }
   return JSON.parse(JSON.stringify(result)) as InvokeResultPayload;
 }
 
-/**
- * Clones per-waiter failure instances so caller-side tracking (e.g. WeakSet
- * breaker markers) remains isolated per invocation while preserving the exact
- * transport error class and `inFlight` state (`DeviceLinkUnsentInvokeError` iff
- * the underlying sender yielded before writing any wire fragment).
- */
-function cloneFlightFailureForWaiter(error: unknown): unknown {
+function cloneFlightFailureForWaiter(error: unknown, waiterTimeoutMs: number): unknown {
   if (error instanceof DeviceLinkUnsentInvokeError) {
     return new DeviceLinkUnsentInvokeError();
   }
   if (error instanceof DeviceLinkError) {
     return Object.assign(new DeviceLinkError(error.code, error.message), {
       ...(error.inFlight !== undefined ? { inFlight: error.inFlight } : {}),
+      ...(error.awaitingPeerAckMs !== undefined && error.awaitingPeerAckMs >= waiterTimeoutMs
+        ? { awaitingPeerAckMs: error.awaitingPeerAckMs, sharedFailure: error.sharedFailure ?? error } : {}),
     });
   }
   return error;
 }
 
-function ensureFreshSessionListPayload(payload: InvokePayload, requireFresh: boolean): InvokePayload {
-  if (!requireFresh || payload.channel !== 'local-db:sessions:list') return payload;
-  const rawArgs = payload.args ? [...payload.args] : [];
-  const opts = rawArgs[2];
-  if (opts && typeof opts === 'object' && !Array.isArray(opts)) {
-    if ((opts as { fresh?: unknown }).fresh === true) return payload;
-    rawArgs[2] = { ...(opts as Record<string, unknown>), fresh: true };
-  } else if (opts === undefined || opts === null) {
-    while (rawArgs.length < 2) rawArgs.push(null);
-    rawArgs[2] = { fresh: true };
-  } else {
-    return payload;
+function mergeFreshRead(flight: ListingFlight, incoming: InvokePayload): void {
+  flight.requireFresh = true;
+  const payload = flight.basePayload;
+  if (payload.channel !== 'maker:list-agent-skills' && payload.channel !== 'maker:list-agent-commands') return;
+  const options = payload.args[1] as Record<string, unknown> | undefined;
+  const next = incoming.args[1] as Record<string, unknown> | undefined;
+  if (!options?.paletteRefreshId || options.paletteRefreshId === next?.paletteRefreshId) return;
+  const merged = { ...options };
+  delete merged.paletteRefreshId;
+  flight.basePayload = { ...payload, args: [payload.args[0], merged] };
+}
+
+function ensureFreshListingPayload(payload: InvokePayload, requireFresh: boolean): InvokePayload {
+  if (!requireFresh) return payload;
+  if (payload.channel === 'local-db:sessions:list') {
+    const rawArgs = payload.args ? [...payload.args] : [];
+    const opts = rawArgs[2];
+    if (opts && typeof opts === 'object' && !Array.isArray(opts)) {
+      if ((opts as { fresh?: unknown }).fresh === true) return payload;
+      rawArgs[2] = { ...(opts as Record<string, unknown>), fresh: true };
+    } else if (opts === undefined || opts === null) {
+      while (rawArgs.length < 2) rawArgs.push(null);
+      rawArgs[2] = { fresh: true };
+    } else {
+      return payload;
+    }
+    return { ...payload, args: rawArgs };
   }
-  return { ...payload, args: rawArgs };
+  if (payload.channel === 'maker:list-agent-skills'
+    || payload.channel === 'maker:list-agent-commands') {
+    const rawArgs = payload.args ? [...payload.args] : [];
+    if (rawArgs.length < 1) return payload;
+    const opts = rawArgs[1];
+    if (opts && typeof opts === 'object' && !Array.isArray(opts)) {
+      if ((opts as { forceReload?: unknown }).forceReload === true) return payload;
+      rawArgs[1] = { ...(opts as Record<string, unknown>), forceReload: true };
+    } else if (opts === undefined || opts === null) {
+      rawArgs[1] = { forceReload: true };
+    } else {
+      return payload;
+    }
+    return { ...payload, args: rawArgs };
+  }
+  return payload;
 }
 
 export interface ListingCoalesceCallerOptions {
@@ -141,35 +212,16 @@ export interface ListingCoalesceExecutionContext {
   payload: InvokePayload;
   timeoutMs: number;
   canRerouteBeforeWrite?: () => boolean;
-  recheckBeforeRetry(): void;
+  recheckBeforeRetry(options?: { preSendOnly?: boolean }): void;
   setUnderlyingControls(controls: ListingUnderlyingControls): void;
 }
 
-/**
- * Controller-side single-flight coalescer for idempotent listing, capability
- * and catalog reads (`local-db:sessions:list`, `maker:get-capabilities`,
- * `maker:provider:list`, `maker:schedule:list-sidebar-index-runs`).
- *
- * - Isolation: keyed by `(scopeKey, dst, rerouteMode, catalogEpoch, normalizedArgsKey, priority)`.
- *   When a peer pushes any channel in `CATALOG_SOURCE_PUSH_CHANNELS` (`maker:provider:changed`,
- *   `maker:agents:changed`, `maker:model-catalog:changed`, `provider-group:changed`) while a
- *   catalog/capability flight is in progress, `onSourcePush` advances `catalogEpoch`
- *   so new post-change reads start a fresh flight instead of joining the pre-change read.
- * - Pre-send reroute & error isolation: only the underlying sender emits
- *   `DeviceLinkUnsentInvokeError` (`inFlight: false`) when zero wire fragments were written.
- *   Reroute-capable callers are partitioned from direct callers and each waiter receives a
- *   cloned error instance preserving `DeviceLinkUnsentInvokeError` vs plain `DeviceLinkError`
- *   and `inFlight`, so unsent flights switch cleanly to a live standby session while
- *   no-standby backpressure and already-sent (`inFlight: true`) failures never replay sent work.
- * - Per-caller exact budgets: every caller keeps its own `callDeadlineAt = enqueuedAt + timeoutMs`
- *   with no join-gap heuristics, no clock-equality checks, and no minimum floor that could
- *   extend a caller past its deadline. When an earlier shorter-budget flight times out, any
- *   co-waiting caller whose `activeDeadlineAt` exceeded that flight's wire deadline continues
- *   in `followUp` with its exact remaining budget (`callDeadlineAt - now`).
- */
 export class RemoteListingReadCoalescer {
   private readonly slots = new Map<string, ListingSlot>();
   private readonly peerCatalogEpochs = new Map<string, number>();
+  private readonly peerResourceEpochs = new Map<string, number>();
+  private readonly peerDraftEpochs = new Map<string, number>();
+  private readonly peerInteractionEpochs = new Map<string, number>();
 
   constructor(private readonly now: () => number = () => globalThis.performance?.now?.() ?? Date.now()) {}
 
@@ -180,14 +232,9 @@ export class RemoteListingReadCoalescer {
     priority: InvokePriority,
     effectiveTimeoutMs: number,
     options: ListingCoalesceCallerOptions | undefined,
-    scheduleAndExecute: (
-      flightPriority: InvokePriority,
-      slotBudgetMs: number,
-      execute: () => Promise<InvokeResultPayload>,
-    ) => Promise<InvokeResultPayload>,
+    scheduleAndExecute: ListingFlight['scheduleAndExecute'],
     runWire: (ctx: ListingCoalesceExecutionContext) => Promise<InvokeResultPayload>,
   ): Promise<InvokeResultPayload> | null {
-    // A caller with its own write receipt needs its own request (a joined read would not report its write).
     if (options?.noResultCache || options?.onRequestWritten || priority === 'interactive' || isScopedPeer(dst)) return null;
     const normalized = normalizeRemoteListingArgsKey(payload.channel, payload.args, {
       allowedChannels: CONTROLLER_COALESCIBLE_LISTING_CHANNELS,
@@ -198,23 +245,44 @@ export class RemoteListingReadCoalescer {
     const catalogEpoch = CATALOG_LISTING_CHANNELS.has(payload.channel)
       ? (this.peerCatalogEpochs.get(dst) ?? 0)
       : 0;
-    const baseKey = `${scopeKey}\u0000${dst}\u0000${rerouteMode}\u0000${catalogEpoch}\u0000${normalized.key}`;
+    const resourceEpoch = RESOURCE_LISTING_CHANNELS.has(payload.channel)
+      ? (this.peerResourceEpochs.get(dst) ?? 0)
+      : 0;
+    const draftEpoch = DRAFT_LISTING_CHANNELS.has(payload.channel)
+      ? (this.peerDraftEpochs.get(dst) ?? 0)
+      : 0;
+    const interactionEpoch = INTERACTION_LISTING_CHANNELS.has(payload.channel)
+      ? (this.peerInteractionEpochs.get(dst) ?? 0)
+      : 0;
+    const epochKey = draftEpoch
+      ? `d:${draftEpoch}`
+      : interactionEpoch
+        ? `i:${interactionEpoch}`
+        : resourceEpoch
+          ? `${catalogEpoch}:${resourceEpoch}`
+          : `${catalogEpoch}`;
+    const baseKey = `${scopeKey}\u0000${dst}\u0000${rerouteMode}\u0000${epochKey}\u0000${normalized.key}`;
     const fgKey = `${baseKey}\u0000foreground`;
     const bgKey = `${baseKey}\u0000background`;
 
+    const bgDispatchedSlot =
+      priority !== 'background' && !normalized.fresh
+        ? (() => {
+            const candidate = this.slots.get(bgKey);
+            return candidate && !candidate.active.settled && candidate.active.dispatched && !candidate.followUp
+              ? candidate
+              : undefined;
+          })()
+        : undefined;
     const existingSlot =
       priority === 'background'
         ? (this.slots.get(fgKey) ?? this.slots.get(bgKey))
-        : this.slots.get(fgKey);
+        : (this.slots.get(fgKey) ?? bgDispatchedSlot);
 
     if (existingSlot && !existingSlot.active.settled) {
       if (!existingSlot.active.dispatched) {
-        // The scheduler cannot extend a queued job's admission deadline.
-        // Give this caller its own queue entry if it can wait longer.
-        if (this.now() + admissionBudgetMs(effectiveTimeoutMs) > existingSlot.active.admissionDeadlineAt) {
-          return null;
-        }
-        if (normalized.fresh) existingSlot.active.requireFresh = true;
+        if (existingSlot.active.waiters.length >= MAX_QUEUED_WAITERS) return null;
+        if (normalized.fresh) mergeFreshRead(existingSlot.active, payload);
         return this.attachWaiter(existingSlot, existingSlot.active, effectiveTimeoutMs, options, false);
       }
       if (!normalized.fresh && !existingSlot.followUp) {
@@ -231,7 +299,7 @@ export class RemoteListingReadCoalescer {
           runWire,
         );
       } else if (normalized.fresh) {
-        existingSlot.followUp.requireFresh = true;
+        mergeFreshRead(existingSlot.followUp, payload);
       }
       return this.attachWaiter(existingSlot, existingSlot.followUp, effectiveTimeoutMs, options, true);
     }
@@ -257,27 +325,59 @@ export class RemoteListingReadCoalescer {
     return waiterPromise;
   }
 
+  onInvokeSettled(dst: string, channel: string, args?: readonly unknown[]): void {
+    if (channel === REMOTE_RESOURCE_INVOKE_CHANNEL) {
+      this.bumpPeerEpoch(dst, this.peerResourceEpochs, RESOURCE_LISTING_CHANNELS);
+    }
+    if (channel === COMPOSER_DRAFT_MUTATE_CHANNEL) {
+      this.bumpPeerEpoch(dst, this.peerDraftEpochs, DRAFT_LISTING_CHANNELS);
+    }
+    if (INTERACTION_INVALIDATION_INVOKE_CHANNELS.has(channel)) {
+      this.bumpPeerEpoch(dst, this.peerInteractionEpochs, INTERACTION_LISTING_CHANNELS);
+    }
+    if (channel === SUBSCRIPTION_ACCOUNTS_CHANNEL && !isSubscriptionAccountsRead(args)) {
+      this.bumpPeerEpoch(dst, this.peerCatalogEpochs, CATALOG_LISTING_CHANNELS);
+    }
+  }
+
   onSourcePush(dst: string, pushChannel: string): void {
-    if (!CATALOG_SOURCE_PUSH_CHANNELS.has(pushChannel)) return;
-    let hasActiveCatalogSlot = false;
+    if (CATALOG_INVALIDATION_PUSH_CHANNELS.has(pushChannel)) {
+      this.bumpPeerEpoch(dst, this.peerCatalogEpochs, CATALOG_LISTING_CHANNELS);
+    }
+    if (pushChannel === REMOTE_RESOURCE_CHANGED_CHANNEL) {
+      this.bumpPeerEpoch(dst, this.peerResourceEpochs, RESOURCE_LISTING_CHANNELS);
+    }
+    if (pushChannel === COMPOSER_DRAFT_CHANGED_CHANNEL) {
+      this.bumpPeerEpoch(dst, this.peerDraftEpochs, DRAFT_LISTING_CHANNELS);
+    }
+    if (INTERACTION_INVALIDATION_PUSH_CHANNELS.has(pushChannel)) {
+      this.bumpPeerEpoch(dst, this.peerInteractionEpochs, INTERACTION_LISTING_CHANNELS);
+    }
+  }
+
+  private bumpPeerEpoch(dst: string, epochs: Map<string, number>, channels: ReadonlySet<string>): void {
+    let hasActiveSlot = false;
     for (const slot of this.slots.values()) {
-      if (slot.dst === dst && CATALOG_LISTING_CHANNELS.has(slot.active.basePayload.channel)) {
-        hasActiveCatalogSlot = true;
+      if (slot.dst === dst && channels.has(slot.active.basePayload.channel)) {
+        hasActiveSlot = true;
         break;
       }
     }
-    if (!hasActiveCatalogSlot) return;
-    const nextEpoch = (this.peerCatalogEpochs.get(dst) ?? 0) + 1;
-    this.peerCatalogEpochs.delete(dst);
-    this.peerCatalogEpochs.set(dst, nextEpoch);
-    if (this.peerCatalogEpochs.size > MAX_FLIGHT_SLOTS) {
-      const oldest = this.peerCatalogEpochs.keys().next().value;
-      if (oldest !== undefined) this.peerCatalogEpochs.delete(oldest);
+    if (!hasActiveSlot) return;
+    const nextEpoch = (epochs.get(dst) ?? 0) + 1;
+    epochs.delete(dst);
+    epochs.set(dst, nextEpoch);
+    if (epochs.size > MAX_FLIGHT_SLOTS) {
+      const oldest = epochs.keys().next().value;
+      if (oldest !== undefined) epochs.delete(oldest);
     }
   }
 
   cancelPeer(dst: string, error: DeviceLinkError): void {
     let hasRemainingCatalogSlot = false;
+    let hasRemainingResourceSlot = false;
+    let hasRemainingDraftSlot = false;
+    let hasRemainingInteractionSlot = false;
     for (const [key, slot] of this.slots) {
       if (slot.dst !== dst) continue;
       if (slot.followUp) {
@@ -287,11 +387,18 @@ export class RemoteListingReadCoalescer {
       if (!slot.active.dispatched) {
         this.rejectFlightWaiters(slot.active, error);
         this.slots.delete(key);
-      } else if (CATALOG_LISTING_CHANNELS.has(slot.active.basePayload.channel)) {
-        hasRemainingCatalogSlot = true;
+      } else {
+        const channel = slot.active.basePayload.channel;
+        if (CATALOG_LISTING_CHANNELS.has(channel)) hasRemainingCatalogSlot = true;
+        if (RESOURCE_LISTING_CHANNELS.has(channel)) hasRemainingResourceSlot = true;
+        if (DRAFT_LISTING_CHANNELS.has(channel)) hasRemainingDraftSlot = true;
+        if (INTERACTION_LISTING_CHANNELS.has(channel)) hasRemainingInteractionSlot = true;
       }
     }
     if (!hasRemainingCatalogSlot) this.peerCatalogEpochs.delete(dst);
+    if (!hasRemainingResourceSlot) this.peerResourceEpochs.delete(dst);
+    if (!hasRemainingDraftSlot) this.peerDraftEpochs.delete(dst);
+    if (!hasRemainingInteractionSlot) this.peerInteractionEpochs.delete(dst);
   }
 
   clear(error: DeviceLinkError): void {
@@ -301,6 +408,9 @@ export class RemoteListingReadCoalescer {
     }
     this.slots.clear();
     this.peerCatalogEpochs.clear();
+    this.peerResourceEpochs.clear();
+    this.peerDraftEpochs.clear();
+    this.peerInteractionEpochs.clear();
   }
 
   private createFlight(
@@ -346,16 +456,15 @@ export class RemoteListingReadCoalescer {
     const admissionBudgets = live.map((w) => admissionBudgetMs(this.waiterRemainingBudgetMs(w, now)));
     const slotBudgetMs = Math.max(...admissionBudgets);
     flight.admissionDeadlineAt = now + slotBudgetMs;
-    if (live.length > 1) {
-      live.forEach((waiter, idx) => {
-        const budget = admissionBudgets[idx]!;
-        if (budget < slotBudgetMs) {
-          this.armWaiterTimer(slot, flight, waiter, budget, waiter.everDispatched);
-        }
-      });
-    }
+    live.forEach((waiter, idx) => {
+      const budget = admissionBudgets[idx]!;
+      waiter.admissionDeadlineAt = now + budget;
+      if (budget < slotBudgetMs) {
+        this.armWaiterTimer(slot, flight, waiter, budget, waiter.everDispatched);
+      }
+    });
 
-    void flight.scheduleAndExecute(flight.priority, slotBudgetMs, async () => {
+    void flight.scheduleAndExecute(flight.priority, () => flight.admissionDeadlineAt - now, async () => {
       const dispatchNow = this.now();
       flight.dispatched = true;
       const active = this.validateAndPrepareDispatchedWaiters(flight, dispatchNow);
@@ -371,11 +480,11 @@ export class RemoteListingReadCoalescer {
         ? () => flight.waiters.filter((w) => !w.settled).every((w) => w.canRerouteBeforeWrite?.() === true)
         : undefined;
       return flight.runWire({
-        payload: ensureFreshSessionListPayload(flight.basePayload, flight.requireFresh),
+        payload: ensureFreshListingPayload(flight.basePayload, flight.requireFresh),
         timeoutMs: initialWireTimeoutMs,
         canRerouteBeforeWrite: reroute,
-        recheckBeforeRetry: () => {
-          const surviving = this.recheckWaitersForRetry(flight);
+        recheckBeforeRetry: (options) => {
+          const surviving = this.recheckWaitersForRetry(flight, options?.preSendOnly !== true);
           if (surviving.length === 0) throw new ListingFlightAllCancelledError();
         },
         setUnderlyingControls: (controls) => {
@@ -408,8 +517,6 @@ export class RemoteListingReadCoalescer {
             if (waiter.settled) continue;
             this.clearWaiterTimer(waiter);
             const remainingMs = waiter.callDeadlineAt - settledAt;
-            // Admission failure is final for this flight. An immediate retry would
-            // keep the microtask queue busy while the transport is trying to drain.
             const outlivedFlightBudget = isTimeout
               && wireDeadlineAt !== null && waiter.activeDeadlineAt > wireDeadlineAt && remainingMs > 0;
             if (outlivedFlightBudget) {
@@ -431,7 +538,7 @@ export class RemoteListingReadCoalescer {
               continue;
             }
             waiter.settled = true;
-            waiter.reject(cloneFlightFailureForWaiter(error));
+            waiter.reject(cloneFlightFailureForWaiter(error, waiter.timeoutMs));
           }
         }
         this.advanceSlot(slot, flight);
@@ -456,16 +563,21 @@ export class RemoteListingReadCoalescer {
       return;
     }
     this.slots.delete(slot.key);
-    if (CATALOG_LISTING_CHANNELS.has(finished.basePayload.channel) && this.peerCatalogEpochs.has(slot.dst)) {
-      let hasRemaining = false;
-      for (const other of this.slots.values()) {
-        if (other.dst === slot.dst && CATALOG_LISTING_CHANNELS.has(other.active.basePayload.channel)) {
-          hasRemaining = true;
-          break;
-        }
-      }
-      if (!hasRemaining) this.peerCatalogEpochs.delete(slot.dst);
+    this.prunePeerEpoch(slot.dst, finished.basePayload.channel, this.peerCatalogEpochs, CATALOG_LISTING_CHANNELS);
+    this.prunePeerEpoch(slot.dst, finished.basePayload.channel, this.peerResourceEpochs, RESOURCE_LISTING_CHANNELS);
+  }
+
+  private prunePeerEpoch(
+    dst: string,
+    finishedChannel: string,
+    epochs: Map<string, number>,
+    channels: ReadonlySet<string>,
+  ): void {
+    if (!channels.has(finishedChannel) || !epochs.has(dst)) return;
+    for (const other of this.slots.values()) {
+      if (other.dst === dst && channels.has(other.active.basePayload.channel)) return;
     }
+    epochs.delete(dst);
   }
 
   private rejectFlightWaiters(flight: ListingFlight, error: DeviceLinkError): void {
@@ -508,7 +620,7 @@ export class RemoteListingReadCoalescer {
       const callDeadlineAt = enqueuedAt + timeoutMs;
       const waiter: ListingWaiter = {
         settled: false,
-        enqueuedAt,
+        admissionDeadlineAt: enqueuedAt + admissionBudgetMs(timeoutMs),
         timeoutMs,
         callDeadlineAt,
         activeDeadlineAt: callDeadlineAt,
@@ -527,13 +639,12 @@ export class RemoteListingReadCoalescer {
         this.syncDispatchedWaiterTimers(slot, flight, enqueuedAt);
       } else if (isFollowUp) {
         this.armWaiterTimer(slot, flight, waiter, Math.max(1, Math.round(timeoutMs)), false);
-      } else if (flight.waiters.filter((w) => !w.settled).length > 1) {
-        const live = flight.waiters.filter((w) => !w.settled);
-        const maxAdmission = Math.max(...live.map((w) => admissionBudgetMs(w.callDeadlineAt - enqueuedAt)));
-        for (const w of live) {
-          const remaining = admissionBudgetMs(w.callDeadlineAt - enqueuedAt);
-          if (remaining < maxAdmission && !w.timer) {
-            this.armWaiterTimer(slot, flight, w, remaining, w.everDispatched);
+      } else if (flight.waiters.length > 1) {
+        flight.admissionDeadlineAt = Math.max(flight.admissionDeadlineAt, waiter.admissionDeadlineAt);
+        for (const w of flight.waiters) {
+          if (w.settled || w.timer) continue;
+          if (w.admissionDeadlineAt < flight.admissionDeadlineAt) {
+            this.armWaiterTimer(slot, flight, w, w.admissionDeadlineAt - enqueuedAt, w.everDispatched);
           }
         }
       }
@@ -587,7 +698,7 @@ export class RemoteListingReadCoalescer {
     for (const waiter of flight.waiters) {
       if (waiter.settled) continue;
       const budgetMs = this.waiterRemainingBudgetMs(waiter, dispatchNow);
-      if (budgetMs <= 0) {
+      if (budgetMs <= 0 || dispatchNow >= waiter.admissionDeadlineAt) {
         this.clearWaiterTimer(waiter);
         waiter.settled = true;
         const err = waiter.everDispatched
@@ -613,13 +724,13 @@ export class RemoteListingReadCoalescer {
     return active;
   }
 
-  private recheckWaitersForRetry(flight: ListingFlight): ListingWaiter[] {
+  private recheckWaitersForRetry(flight: ListingFlight, checkBeforeDispatch: boolean): ListingWaiter[] {
     const active: ListingWaiter[] = [];
     for (const waiter of flight.waiters) {
       if (waiter.settled) continue;
       try {
         waiter.preSend?.();
-        waiter.beforeDispatch?.();
+        if (checkBeforeDispatch) waiter.beforeDispatch?.();
         active.push(waiter);
       } catch (err) {
         this.clearWaiterTimer(waiter);

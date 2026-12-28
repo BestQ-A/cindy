@@ -9,6 +9,9 @@ const native = vi.hoisted(() => ({
   resourceRequest: vi.fn(),
   network: new Set<(state: { isConnected: boolean }) => void>(),
   replaceRoute: vi.fn(),
+  pushRoute: vi.fn(),
+  segments: ['index'],
+  alert: vi.fn(),
   closeAccount: undefined as (() => void) | undefined,
   storage: new Map<string, string>(),
   chatFiles: new Map<string, string>(),
@@ -21,6 +24,7 @@ const native = vi.hoisted(() => ({
   clearAnalyticsConsent: vi.fn(async () => {}),
   clearSpeaker: vi.fn(),
   retrySpeaker: vi.fn(),
+  prepareBeta: vi.fn(),
   appStates: new Set<(state: string) => void>(),
   links: new Set<(event: { url: string }) => void>(),
   open: vi.fn(),
@@ -41,11 +45,20 @@ const native = vi.hoisted(() => ({
   state: 0,
 }));
 
-vi.mock('expo-router', () => ({ useRouter: () => ({ replace: native.replaceRoute }) }));
+vi.mock('expo-router', () => ({
+  useRouter: () => ({ replace: native.replaceRoute, push: native.pushRoute }),
+  useSegments: () => native.segments,
+}));
+vi.mock('react-i18next', async (importOriginal) => ({
+  ...await importOriginal<typeof import('react-i18next')>(),
+  useTranslation: () => ({ t: (key: string, values?: { name: string }) => values ? `${key}[${values.name}]` : key }),
+}));
+vi.mock('@/session/projectIconDiskCacheExpo', () => ({ clearProjectIconDiskCache: async () => {} }));
 vi.mock('../../../app/(auth)/login', () => ({
   LoginScreen: ({ onClose }: { onClose?: () => void }) => { native.closeAccount = onClose; return null; },
 }));
 vi.mock('react-native', () => ({
+  Alert: { alert: native.alert },
   Platform: { get OS() { return native.platform; } },
   AppState: {
     addEventListener: (_: string, listener: (state: string) => void) => {
@@ -71,7 +84,10 @@ vi.mock('expo-network', () => ({
 vi.mock('expo-web-browser', () => ({
   maybeCompleteAuthSession() {}, openAuthSessionAsync: native.open,
 }));
-vi.mock('expo-modules-core', () => ({ requireNativeModule: () => ({ addCustomField() {} }) }));
+vi.mock('expo-modules-core', () => ({
+  requireNativeModule: () => ({ addCustomField() {} }),
+  requireOptionalNativeModule: () => null,
+}));
 vi.mock('@/config/env', () => ({
   BUILD_AUTH_REGION: 'cn', MOBILE_REDIRECT_URL: 'cindycn://auth',
   WECHAT_APP_ID: '', WECHAT_UNIVERSAL_LINK: '',
@@ -125,7 +141,6 @@ vi.mock('@/auth/mobileAccountVault', async (original) => ({
 vi.mock('@/api/client', async (original) => ({
   ...(await original<typeof import('@/api/client')>()),
   apiFetchRaw: native.resourceRequest,
-  registerAccountUnavailableHandler: () => () => {},
 }));
 vi.mock('@/auth/nativeSocial', () => ({}));
 vi.mock('@/auth/ssoOrgHistory', () => ({ rememberSsoOrgIdentifier: async () => {} }));
@@ -145,7 +160,6 @@ vi.mock('@/session/historyDiskStoreExpo', () => ({ createHistoryDiskIO: () => ({
   remove: native.removeChatFile,
   files: async () => [...native.chatFiles.keys()],
 }) }));
-// Cache failure banners belong to the app shell, not AuthProvider's listener lifecycle.
 vi.mock('@/session/cacheWriteNotice', () => ({ notifyCacheWriteFailure: vi.fn() }));
 vi.mock('@/session/mobileSessionMessageCache', () => ({ clearCachedSessionMessages: async () => {} }));
 vi.mock('@/session/remoteHistoryDiskCache', () => ({ clearHistoryDisk: async () => {} }));
@@ -155,21 +169,29 @@ vi.mock('@/session/mobileSpeakerFilterStorage', () => ({
   retryPendingMobileSpeakerFilterCleanup: native.retrySpeaker,
 }));
 vi.mock('@/session/mobileVoiceDictionaryCache', () => ({ setMobileVoiceDictionaryAccountScope() {}, clearAllMobileVoiceDictionaryCaches: async () => {} }));
+vi.mock('@/session/mobileVoiceInteractionSoundStore', () => ({
+  setMobileVoiceInteractionSoundAccountScope() {},
+  hydrateMobileVoiceInteractionSounds: async () => {},
+  clearAllMobileVoiceInteractionSounds: async () => {},
+}));
 vi.mock('@/session/mobileVoiceHistoryStore', () => ({ clearAllMobileVoiceInputHistories: async () => {} }));
 vi.mock('@/debug/visualMock', () => ({}));
 vi.mock('@/update/canaryChannelStore', () => ({ clearCanaryChannel: async () => {} }));
-vi.mock('@/update/betaChannelStore', () => ({ prepareBetaChannelForDevice: async () => {} }));
+vi.mock('@/update/betaChannelStore', () => ({ prepareBetaChannelForDevice: native.prepareBeta }));
 vi.mock('@/update/fetchLatestRelease', () => ({}));
 
-import { AuthApiError, accountVaultKey } from '@cindy/auth-client';
+import { AuthApiError, accountVaultKey, encodeQrLoginUrl } from '@cindy/auth-client';
 import { ApiError } from '@/api/client';
 import { MOBILE_ACCOUNT_VAULT_KEY } from '../mobileAccountVault';
 import { AuthProvider, useAuth } from '../AuthContext';
+import * as authOwner from '../authOwnerGeneration';
 import {
   clearQrAddAccountSession,
+  clearQrLoginIntent,
   getQrAddAccountSessionId,
   startQrAddAccountSession,
 } from '../qrLoginIntent';
+import { useQrLoginLinkNavigation } from '../useQrLoginLinkNavigation';
 import AddAccountScreen from '../../../app/add-account';
 import { redirectSystemPath } from '../../../app/+native-intent';
 
@@ -233,6 +255,9 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     native.platform = 'android';
     clearQrAddAccountSession();
     native.replaceRoute.mockReset();
+    native.pushRoute.mockReset();
+    native.segments = ['index'];
+    native.alert.mockReset();
     native.closeAccount = undefined;
     native.crossRealm = false;
     native.refresh.mockReset();
@@ -252,6 +277,7 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     native.clearAnalyticsConsent.mockClear();
     native.clearSpeaker.mockReset().mockResolvedValue(undefined);
     native.retrySpeaker.mockReset().mockResolvedValue(undefined);
+    native.prepareBeta.mockReset().mockResolvedValue(undefined);
     native.deleteSecure.mockReset().mockImplementation(async (key: string) => { native.storage.delete(key); });
     native.readSecure.mockReset().mockImplementation(async (key: string) => native.storage.get(key) ?? null);
     native.state = 0;
@@ -278,8 +304,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     vi.restoreAllMocks();
   });
 
-  // Regression: a locked Keychain, an offline refresh and a resource 401 must
-  // leave the account recoverable. Exercise the provider with actual vault records.
   const profileKey = 'cindy.mobile.auth.userProfile';
   const sessionKey = 'cindy.mobile.auth.session.v1';
   const membership = {
@@ -391,6 +415,36 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     expect(native.unregisterPush).toHaveBeenCalled();
   });
 
+  it('starts legacy credential cleanup while device preparation is still pending', async () => {
+    let releasePreparation!: () => void;
+    native.prepareBeta.mockImplementation(async () => {
+      await new Promise<void>((resolve) => { releasePreparation = resolve; });
+    });
+    native.deleteSecure.mockClear();
+    await restartProvider();
+    expect(native.deleteSecure).toHaveBeenCalledWith('cindy.mobile.auth.accountRefreshToken');
+    expect(native.deleteSecure).toHaveBeenCalledWith('xdt.mobile.refreshToken');
+    expect(auth.initialized).toBe(false);
+    await act(async () => { releasePreparation(); });
+    expect(auth.initialized).toBe(true);
+  });
+
+  it('starts the persisted session read while the account vault read is still pending', async () => {
+    native.readSecure.mockClear();
+    let releaseVaultRead!: () => void;
+    native.readSecure.mockImplementation(async (key: string) => {
+      if (key === MOBILE_ACCOUNT_VAULT_KEY) {
+        await new Promise<void>((resolve) => { releaseVaultRead = resolve; });
+      }
+      return native.storage.get(key) ?? null;
+    });
+    await restartProvider();
+    expect(native.readSecure).toHaveBeenCalledWith(sessionKey);
+    expect(auth.initialized).toBe(false);
+    await act(async () => { releaseVaultRead(); });
+    expect(auth.initialized).toBe(true);
+  });
+
   it('retries voiceprint cleanup on startup and foreground while signed out', async () => {
     expect(auth.isAuthenticated).toBe(false);
     expect(native.retrySpeaker).toHaveBeenCalledTimes(1);
@@ -432,8 +486,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     expect(warn).toHaveBeenCalledWith('[auth] speaker filter cleanup pending; will retry');
   });
 
-  // PR #7242: logout-only coverage did not prove the next fresh login gates identity
-  // publication on retrying failed disk cleanup. Unit, real AuthProvider + chat store.
   it('retries failed logout chat cleanup before a fresh login can persist or activate its identity', async () => {
     native.chatFiles.set('fixture-room.json', 'private chat history');
     native.removeChatFile.mockRejectedValueOnce(new Error('file busy'));
@@ -466,7 +518,7 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
   it.each(['sso', 'social'] as const)('retains %s login on Android dismiss and accepts a delayed deep link', async (kind) => {
     await start(kind);
     expect(auth.loginState?.step).toBe('browser-redirect');
-    expect(auth.isBusy).toBe(false); // The existing Cancel button must be usable.
+    expect(auth.isBusy).toBe(false);
     expect(auth.authError).toBeNull();
     expect(native.storage.has(pendingKey)).toBe(true);
     expect(native.exchange).not.toHaveBeenCalled();
@@ -728,7 +780,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     await act(async () => { root.render(<AuthProvider><Probe /><AddAccountScreen /></AuthProvider>); });
     const url = callbackUrl();
     const target = redirectSystemPath({path: url, initial: false});
-    // Expo Router only navigates for a truthy redirectSystemPath result.
     if (target) await act(async () => { root.render(<AuthProvider><Probe /></AuthProvider>); });
     await emitLink(url);
     expect(target).toBeNull();
@@ -932,8 +983,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
   });
 
 
-  // A native browser promise may outlive the screen's explicit reset. Exercise
-  // the real provider epoch fence with success, rejection and dismissal replies.
   it.each(['success', 'reject', 'cancel'] as const)('can reset a hung browser and fences its late %s result from the next attempt', async result => {
     let settle!: (value: any) => void;
     let fail!: (error: Error) => void;
@@ -1006,7 +1055,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
   it.each([['ios', 'cancel'], ['ios', 'dismiss'], ['android', 'cancel']])('preserves cleanup for %s %s', async (platform, type) => {
     native.platform = platform;
     native.open.mockResolvedValue({ type });
-    // Existing non-dismiss cancellation rejects at the browser boundary.
     await act(async () => {
       await expect(auth.dispatchLoginAction({ type: 'discover-sso-org', org: 'example.invalid' }))
         .rejects.toMatchObject({ code: 'USER_CANCELLED' });
@@ -1255,8 +1303,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     await start();
     await emitLink(callbackUrl());
     expect(native.exchange).toHaveBeenCalledTimes(1);
-    // Exercise the cancellation boundary directly, including an already queued
-    // reset event; disabling the rendered button is not an invalidation fence.
     await act(async () => { await auth.dispatchLoginAction({ type: 'reset' }); });
     expect(auth.loginState?.step).toBe('identifier');
     await start();
@@ -1340,7 +1386,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
       await act(async () => { expect(await auth.dispatchLoginAction(fixture.action)).toBe(true); });
       expect(fixture.request).toHaveBeenCalledExactlyOnceWith(...fixture.args);
       expect(auth.authError).toBeNull();
-      // An explicit cancellation must still clear the retained continuation ticket.
       await act(async () => { await auth.dispatchLoginAction({ type: 'reset' }); });
       fixture.request.mockClear();
       await act(async () => { expect(await auth.dispatchLoginAction(fixture.action)).toBe(false); });
@@ -1366,22 +1411,85 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     expect(auth.loginState?.step).toBe('sso-verification');
   });
 
-  it('restores the browser wait after a cold launch without an initial URL', async () => {
-    await act(async () => { await auth.cancelAddAccount(); });
-    const pending = JSON.stringify({ state: 'fixture-cold-state', codeVerifier: 'fixture-verifier',
-      deviceId: 'fixture-device', realm: 'cn', label: 'Fixture SSO', createdAt: Date.now() });
-    native.storage.set(pendingKey, pending);
-    await act(async () => root.unmount());
-    root = createRoot(document.createElement('div'));
+  it.each(['sso', 'social'] as const)('offers login after an Android launcher cold start with unfinished %s', async kind => {
+    native.open.mockImplementationOnce(() => new Promise(() => {}));
+    await act(async () => {
+      void auth.dispatchLoginAction(kind === 'sso'
+        ? { type: 'discover-sso-org', org: 'example.invalid' }
+        : { type: 'start-social-browser', provider: 'wechat', label: 'WeChat' });
+    });
+    expect(auth.loginState?.step).toBe('browser-redirect');
+    const pending = native.storage.get(pendingKey);
+    await restartProvider();
+    native.providers.mockClear();
+    await mountLoginScreen('initial');
+    expect(auth.loginState?.step).toBe('identifier');
+    expect(auth.isBusy).toBe(false);
+    expect(auth.authError).toBeNull();
+    expect(native.open).toHaveBeenCalledTimes(1);
+    expect(native.exchange).not.toHaveBeenCalled();
+    expect(native.storage.get(pendingKey)).toBe(pending);
+    await mountLoginScreen('remounted');
+    expect(native.providers).toHaveBeenCalledTimes(1);
+    await emitLink(callbackUrl());
+    expect(native.exchange).toHaveBeenCalledExactlyOnceWith('fixture-code', 'fixture-verifier');
+    expect(auth.loginState?.step).toBe('sso-verification');
+  });
+
+  it('preserves the iOS cold browser wait and delayed callback', async () => {
+    native.platform = 'ios';
+    native.storage.set(pendingKey, JSON.stringify({
+      state: 'fixture-cold-state', codeVerifier: 'fixture-verifier', deviceId: 'fixture-device',
+      realm: 'cn', label: 'Fixture SSO', createdAt: Date.now(),
+    }));
+    await restartProvider();
     native.providers.mockClear();
     await mountLoginScreen('initial');
     expect(auth.loginState).toEqual({ step: 'browser-redirect', label: 'Fixture SSO' });
-    expect(auth.isBusy).toBe(false);
-    expect(native.storage.get(pendingKey)).toBe(pending);
-    await mountLoginScreen('remounted');
     expect(native.providers).not.toHaveBeenCalled();
     await emitLink(callbackUrl());
     expect(auth.loginState?.step).toBe('sso-verification');
+  });
+
+  it('rejects the interrupted Android callback once the user retries SSO discovery', async () => {
+    await start();
+    const oldUrl = callbackUrl();
+    await restartProvider();
+    await mountLoginScreen('cold-start');
+    let finishDiscovery!: () => void;
+    const discovery = await native.discoverOrganization.mock.results[0].value;
+    native.discoverOrganization.mockImplementationOnce(() => new Promise(resolve => {
+      finishDiscovery = () => resolve(discovery);
+    }));
+    let retry!: Promise<boolean>;
+    await act(async () => {
+      retry = auth.dispatchLoginAction({ type: 'discover-sso-org', org: 'example.invalid' });
+    });
+    expect(native.discoverOrganization).toHaveBeenCalledTimes(2);
+    await emitLink(oldUrl);
+    expect(native.exchange).not.toHaveBeenCalled();
+    await act(async () => { finishDiscovery(); expect(await retry).toBe(true); });
+    expect(auth.loginState?.step).toBe('browser-redirect');
+    expect(native.open).toHaveBeenCalledTimes(2);
+    await emitLink(oldUrl);
+    expect(native.exchange).not.toHaveBeenCalled();
+    await emitLink(callbackUrl());
+    expect(auth.loginState?.step).toBe('sso-verification');
+  });
+
+  it('allows the Android callback continuation after cold start even if OAuth cleanup fails', async () => {
+    await start();
+    const url = callbackUrl();
+    await restartProvider();
+    await mountLoginScreen('cold-start');
+    native.writeSecure.mockRejectedValue(new Error('fixture storage unavailable'));
+    native.deleteSecure.mockRejectedValue(new Error('fixture storage unavailable'));
+    await emitLink(url);
+    expect(auth.loginState?.step).toBe('sso-verification');
+    await act(async () => {
+      expect(await auth.dispatchLoginAction({ type: 'request-sso-verification-code' })).toBe(true);
+    });
+    expect(native.requestVerification).toHaveBeenCalledExactlyOnceWith('fixture-ticket');
   });
 
   it.each(['email', 'phone'] as const)('cancels a restored OAuth attempt before starting %s login', async kind => {
@@ -1390,7 +1498,7 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     await act(async () => root.unmount());
     root = createRoot(document.createElement('div'));
     await mountLoginScreen('cold-start');
-    expect(auth.loginState?.step).toBe('browser-redirect');
+    expect(auth.loginState?.step).toBe('identifier');
     let complete!: (value: typeof verifiedOutcome) => void;
     native.exchange.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
     await emitLink(url);
@@ -1483,15 +1591,14 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
   );
 
   it('keeps a cold getInitialURL callback alive when the login screen mounts during exchange', async () => {
-    await act(async () => root.unmount());
-    native.storage.set(pendingKey, JSON.stringify({ state: 'fixture-cold-state', codeVerifier: 'fixture-verifier',
-      deviceId: 'fixture-device', realm: 'cn', label: 'Fixture SSO', createdAt: Date.now() }));
+    await start();
     native.initialUrl.mockResolvedValue(callbackUrl());
+    await act(async () => root.unmount());
     let complete!: (value: typeof verifiedOutcome) => void;
     native.exchange.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
     root = createRoot(document.createElement('div'));
     await mountLoginScreen('cold-start');
-    expect(native.exchange).toHaveBeenCalledTimes(1);
+    expect(native.exchange).toHaveBeenCalledExactlyOnceWith('fixture-code', 'fixture-verifier');
     expect(native.storage.has(pendingKey)).toBe(true);
     await act(async () => { complete(verifiedOutcome); });
     expect(auth.loginState?.step).toBe('sso-verification');
@@ -1510,8 +1617,107 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     expect(auth.loginState?.step).toBe('identifier');
   });
 
-  // 依据:注册前确认(2026-11-26)。服务端只对声明了 signup_confirmation_v1 的请求返回
-  // signup_required,漏声明就会回到「验证即注册」;确认前不得调用 /signup。
+  it('remembers which account each access token belongs to across an account switch', async () => {
+    const signIn = async (id: string) => {
+      native.verifyCode.mockResolvedValueOnce({
+        status: 'ok', accessToken: `access-${id}`, refreshToken: `refresh-${id}`, expiresIn: 3600,
+        membership: { ...membership, id },
+      });
+      const login = { kind: 'email', identifier: `${id}@example.invalid` } as const;
+      await act(async () => { await auth.dispatchLoginAction({ type: 'request-code', ...login }); });
+      await act(async () => { await auth.dispatchLoginAction({ type: 'verify-code', ...login, code: '123456' }); });
+      expect(auth.user?.id).toBe(id);
+    };
+    await signIn('a');
+    expect(authOwner.isMobileAccessTokenAccountCurrent('access-a')).toBe(true);
+    await act(async () => { await auth.beginAddAccount(); });
+    await signIn('b');
+    expect(authOwner.isMobileAccessTokenAccountCurrent('access-a')).toBe(false);
+    expect(authOwner.isMobileAccessTokenAccountCurrent('access-b')).toBe(true);
+  });
+
+  it.each(['control', 'raw', 'wrapped'])('keeps the pending login when a request starts during the switch: %s', async mode => {
+    const signIn = async (id: string) => {
+      native.verifyCode.mockResolvedValueOnce({
+        status: 'ok', accessToken: 'access-' + id, refreshToken: 'refresh-' + id, expiresIn: 3600,
+        membership: { ...membership, id },
+      });
+      const login = { kind: 'email', identifier: id + '@example.invalid' } as const;
+      await auth.dispatchLoginAction({ type: 'request-code', ...login });
+      await auth.dispatchLoginAction({ type: 'verify-code', ...login, code: '123456' });
+    };
+    await act(async () => { await signIn('a'); });
+    expect(auth.user?.id).toBe('a');
+    await act(async () => { await auth.beginAddAccount(); });
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    native.unregisterPush.mockImplementationOnce(() => { entered.resolve(); return finish.promise; });
+    const { apiFetchRaw } = await vi.importActual<typeof import('@/api/client')>('@/api/client');
+    native.resourceRequest.mockImplementation(apiFetchRaw);
+    const network = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ error: { code: 'ACCOUNT_UNAVAILABLE' } }), { status: 401 }));
+    vi.stubGlobal('fetch', network);
+    let next!: Promise<unknown>;
+    let request: Promise<unknown> = Promise.resolve();
+    try {
+      await act(async () => {
+        next = signIn('b').catch(error => error);
+        await entered.promise;
+      });
+      expect(authOwner.getMobileAuthOwner().switching).toBe(true);
+      expect(authOwner.isMobileAccessTokenAccountCurrent('access-a')).toBe(false);
+      expect(auth.user?.id).toBe('a');
+      if (mode !== 'control') {
+        await act(async () => {
+          const opts = { baseUrl: 'https://resource.example.invalid' };
+          request = (mode === 'raw' ? apiFetchRaw('/x', { ...opts, token: 'access-a' }) : auth.apiFetch('/x', opts)).catch(error => error);
+          await vi.waitFor(() => expect(network).toHaveBeenCalledOnce());
+        });
+        expect(new Headers(network.mock.calls[0][1]?.headers).get('Authorization')).toBe('Bearer access-a');
+      }
+    } finally {
+      await act(async () => { finish.resolve(); await next; await request; });
+      vi.unstubAllGlobals();
+    }
+    if (mode !== 'control') expect(await request).toMatchObject({ code: 'ACCOUNT_UNAVAILABLE', status: 401 });
+    expect(auth.user?.id).toBe('b');
+  });
+
+  it('rejects an unavailable retry without signing out while the owner is still switching', async () => {
+    seedSession(membership.id);
+    native.refresh.mockResolvedValueOnce({ membership, accessToken: 'before-retry', refreshToken: 'rotated' });
+    await restartProvider();
+    expect(auth.user?.id).toBe(membership.id);
+    authOwner.invalidateMobileAuthOwnerForSwitch();
+    const switching = authOwner.getMobileAuthOwner();
+    expect(switching.switching).toBe(true);
+    const deferRefreshOwnerPublication = vi.spyOn(authOwner, 'setMobileAuthOwner').mockImplementationOnce(() => {});
+    native.refresh.mockResolvedValueOnce({ membership, accessToken: 'after-retry', refreshToken: 'rotated-again' });
+    const { apiFetchRaw } = await vi.importActual<typeof import('@/api/client')>('@/api/client');
+    native.resourceRequest.mockImplementation(apiFetchRaw);
+    const network = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { code: 'TOKEN_EXPIRED' } }), { status: 401 }))
+      .mockImplementationOnce(async () => {
+        expect(authOwner.getMobileAuthOwner()).toBe(switching);
+        return new Response(JSON.stringify({ error: { code: 'ACCOUNT_UNAVAILABLE' } }), { status: 401 });
+      });
+    vi.stubGlobal('fetch', network);
+    try {
+      await act(async () => {
+        await expect(auth.apiFetch('/x', { baseUrl: 'https://resource.example.invalid' }))
+          .rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE', status: 401 });
+      });
+      expect(network.mock.calls.map(([, opts]) => new Headers(opts?.headers).get('Authorization')))
+        .toEqual(['Bearer before-retry', 'Bearer after-retry']);
+      expect(auth.user?.id).toBe(membership.id);
+      expect(authOwner.getMobileAuthOwner()).toBe(switching);
+    } finally {
+      vi.unstubAllGlobals();
+      deferRefreshOwnerPublication.mockRestore();
+      authOwner.setMobileAuthOwner(membership.id, 'cn');
+    }
+  });
+
   it('asks before creating an account and signs up only after confirmation', async () => {
     native.verifyCode.mockResolvedValueOnce({
       status: 'signup_required', signupTicket: 'fixture-signup-ticket',
@@ -1534,7 +1740,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     expect(auth.loginState?.step).toBe('sso-verification');
   });
 
-  // 依据:电脑装的是另一个版本时先问再切(2026-11-26 决定)。同意前不得向对方区域发请求。
   it('asks before switching editions for a scanned computer code and claims only after consent', async () => {
     const payload = {
       kind: 'handoff', region: 'global', id: 'fixture-handoff-0001', scanToken: 'fixture-scan-token-0000000000000001',
@@ -1553,7 +1758,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     await act(async () => { await auth.dispatchLoginAction({ type: 'reset' }); });
   });
 
-  // 依据:server-channel-review —— 服务端给了 Retry-After 就等到那时再问;要等到码过期之后才行就结束等待。
   it('waits for the server retry time while waiting for the computer and stops when that is past expiry', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     try {
@@ -1588,7 +1792,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     }
   });
 
-  // 依据:扫码已选定电脑上的账号,领取结果后不能再按邮箱查企业登录、把用户带去另选身份。
   it('signs in with the computer account after approval without asking to switch to an organization', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     try {
@@ -1616,15 +1819,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     }
   });
 
-  // 测试价值
-  // - 生产入口与可观察结果：经 AuthContext.beginQrLogin 验证冷启动深链扫码失败时的首屏恢复，
-  //   以及已登录态下扫码拉起时的「保护当前会话 + 取消不掉线 + 电脑允许后平滑切号/刷新」行为。
-  // - Bug／规则依据：docs/dev-rules/protocol-compatibility/auth-signup-qr-login.md（系统相机扫码拉起）。
-  // - 现有覆盖缺口：此前仅有未登录态 dispatchLoginAction('qr-claim') 用例，未覆盖冷启动无
-  //   providers 时的过期回落与已登录态扫码保护。
-  // - 最小失败输入：未先 initialize 即调用 beginQrLogin 且码被拒绝时 loginState 滞留 null，
-  //   或已登录态调用 beginQrLogin 后取消丢失原账号会话。
-  // - tier：unit；进程内 AuthProvider + fake auth client。
   it('restores identifier providers after cold-start deep-link QR denial and preserves active session when already signed in', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     try {
@@ -1639,7 +1833,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
       expect(auth.authError).toBe('QR_LOGIN_DENIED');
       expect(auth.loginState?.step).toBe('identifier');
 
-      // 先登录账号 A，再在已登录态下用外部深链扫电脑二维码：取消不得影响账号 A。
       native.pollQrHandoff.mockResolvedValueOnce({
         status: 'approved',
         outcome: {
@@ -1665,7 +1858,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
       expect(auth.user?.id).toBe('account-a');
       expect(auth.loginState).toBeNull();
 
-      // 再次扫码并由电脑允许另一个账号 B：自动切到账号 B。
       native.pollQrHandoff.mockResolvedValueOnce({
         status: 'approved',
         outcome: {
@@ -1684,22 +1876,9 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     }
   });
 
-  // 测试价值
-  // - 生产入口与可观察结果：经 AuthContext.beginQrLogin 与 AddAccountScreen 验证三类竞态修复：
-  //   1) 中途从 select_account 改扫码登录时，旧账号的 accountRefreshToken / memberships /
-  //      accountDeletionRestored / PENDING_OAUTH_KEY 全部清零，不污染新账号 Vault；
-  //   2) qr-waiting 期间连续扫码（不经 cancelAddAccount）必定重启轮询；
-  //   3) AddAccountScreen 取消在途时收到新扫码不误关新流，且完成后 <Stack key> 重建不丢扫码去向。
-  // - Bug／规则依据：docs/dev-rules/protocol-compatibility/auth-signup-qr-login.md。
-  // - 现有覆盖缺口：此前无 select_account → beginQrLogin 串号、连续扫码重轮询与 AddAccountScreen 竞态用例。
-  // - 最小失败输入：select_account 后直接 beginQrLogin 把旧账号 passport 写入新账号 Vault；
-  //   或 qr-waiting 中连续 beginQrLogin 停滞轮询。
-  // - tier：unit；进程内 AuthProvider + AddAccountScreen + fake auth client。
   it('clears stale select_account credentials on beginQrLogin, restarts polling on back-to-back QR scans, and protects AddAccountScreen races', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     try {
-      // 1. 先经浏览器登录停在 select_account（写入旧账号 A 的 accountRefreshToken 与恢复提示），
-      //    同时在存储里保留 pendingOAuth，然后直接用外部深链扫账号 B 的码。
       native.exchange.mockResolvedValueOnce({
         status: 'select_account',
         loginTicket: 'fixture-select-ticket',
@@ -1720,7 +1899,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
         realm: 'cn', label: 'Stale SSO', createdAt: Date.now(),
       }));
 
-      // 2. 连续两次 beginQrLogin（不经 cancelAddAccount）：第二次必须重启轮询并认领第二次的 handoff。
       const firstQr = {
         kind: 'handoff', region: 'cn', id: 'fixture-handoff-0010', scanToken: 'fixture-scan-token-0000000000000010',
       } as const;
@@ -1757,7 +1935,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
       expect(JSON.stringify(vault)).not.toContain('stale-passport-refresh-a');
       expect(JSON.stringify(vault)).not.toContain('stale-account-a');
 
-      // 3. 已登录态 AddAccountScreen：取消在途时又扫新码，旧取消返回后不得误关新扫码页。
       startQrAddAccountSession();
       await act(async () => { await auth.beginQrLogin(firstQr); });
       await act(async () => { root.render(<AuthProvider><Probe /><AddAccountScreen /></AuthProvider>); });
@@ -1766,8 +1943,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
       let finishDelete!: () => void;
       native.deleteSecure.mockImplementationOnce(() => new Promise<void>(resolve => { finishDelete = resolve; }));
       await act(async () => { native.closeAccount!(); });
-      // 在旧 cancelAddAccount 尚未完成时，用户扫入新码（persistPendingOAuth 串行排队，
-      // 须等前一次 deleteSecure 结束后新流才继续，期间旧 onClose 不得关闭新扫码页）：
       let newSessionId = 0;
       let nextQrRun!: Promise<boolean>;
       await act(async () => {
@@ -1778,8 +1953,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
       expect(native.replaceRoute).not.toHaveBeenCalled();
       expect(getQrAddAccountSessionId()).toBe(newSessionId);
 
-      // 4. 新码在电脑端批准后模拟 <Stack key={accountGeneration}> 重建：
-      //    旧 AddAccountScreen 卸载时 cancelAddAccount 必须为 no-op，新实例读取到扫码标记并跳回 '/'。
       await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
       expect(auth.loginState?.step).toBe('completed');
       await act(async () => {
@@ -1790,6 +1963,119 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe('computer sign-in links opened while signed in', () => {
+    const payload = {
+      kind: 'handoff', region: 'cn', id: 'fixture-handoff-0020', scanToken: 'fixture-scan-token-0000000000000020', deviceName: 'Fixture Mac',
+    } as const;
+    const webLink = encodeQrLoginUrl('https://cindy.cn/app/login', payload);
+    const appLink = `cindy://qr-login${new URL(webLink).search}`;
+    const nextMembership = { ...membership, id: 'next', passportId: 'passport-next', displayName: 'Next' };
+
+    function LinkNavigation() {
+      useQrLoginLinkNavigation();
+      return null;
+    }
+
+    async function openLink(path: string, initial = false) {
+      if (initial) {
+        await act(async () => root.unmount());
+        root = createRoot(document.createElement('div'));
+        redirectSystemPath({ path, initial });
+        await act(async () => { root.render(<AuthProvider><Probe /><LinkNavigation /></AuthProvider>); });
+        return;
+      }
+      await act(async () => { redirectSystemPath({ path, initial }); });
+    }
+
+    const press = (index: number) => act(async () => { native.alert.mock.lastCall![2][index].onPress?.(); });
+
+    beforeEach(async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      seedSession(membership.id);
+      native.refresh.mockRejectedValue(new AuthApiError('NETWORK_ERROR', 0, 'offline'));
+      await act(async () => root.unmount());
+      root = createRoot(document.createElement('div'));
+      await act(async () => { root.render(<AuthProvider><Probe /><LinkNavigation /></AuthProvider>); });
+      expect(auth.user?.id).toBe(membership.id);
+      native.claimQrHandoff.mockClear();
+      native.pollQrHandoff.mockResolvedValue({
+        status: 'approved',
+        outcome: { status: 'ok', accessToken: 'access-next', refreshToken: 'refresh-next', expiresIn: 3600, membership: nextMembership },
+      });
+    });
+    afterEach(() => { clearQrLoginIntent(); vi.useRealTimers(); });
+
+    it.each([
+      ['web', 'running', webLink, false],
+      ['web', 'cold start', webLink, true],
+      ['app', 'running', appLink, false],
+      ['app', 'cold start', appLink, true],
+    ] as const)('asks before switching accounts from a %s link (%s)', async (_kind, _state, link, initial) => {
+      await openLink(link, initial);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(native.claimQrHandoff).not.toHaveBeenCalled();
+      expect(native.alert).toHaveBeenCalledOnce();
+      expect(native.alert.mock.lastCall![1]).toBe('settings.qrLogin.switchMessage\n\nsettings.qrLogin.switchDevice[Fixture Mac]');
+      expect(native.pushRoute).not.toHaveBeenCalled();
+
+      await press(0);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(native.claimQrHandoff).not.toHaveBeenCalled();
+      expect(getQrAddAccountSessionId()).toBe(0);
+      expect(auth.user?.id).toBe(membership.id);
+
+      await openLink(link);
+      await press(1);
+      expect(native.claimQrHandoff).toHaveBeenCalledOnce();
+      expect(native.pushRoute).toHaveBeenCalledExactlyOnceWith('/add-account');
+      expect(auth.user?.id).toBe(membership.id);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      expect(auth.user?.id).toBe(nextMembership.id);
+      expect(native.alert).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps the edition switch as the only question when editions differ', async () => {
+      await openLink(encodeQrLoginUrl('https://cindy.app/app/login', { ...payload, region: 'global' }));
+      expect(native.alert).not.toHaveBeenCalled();
+      expect(auth.loginState).toEqual({ step: 'qr-region-switch', targetRegion: 'global' });
+      expect(native.claimQrHandoff).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['add-account', 'sessions', 1],
+      ['index', 'add-account', 0],
+    ])('uses the page shown when confirming (%s to %s)', async (before, after, pushes) => {
+      const show = (segment: string) => act(async () => {
+        native.segments = [segment];
+        root.render(<AuthProvider><Probe /><LinkNavigation /></AuthProvider>);
+      });
+      await show(before);
+      await openLink(webLink);
+      await show(after);
+      await press(1);
+      expect(native.claimQrHandoff).toHaveBeenCalledOnce();
+      expect(native.pushRoute).toHaveBeenCalledTimes(pushes);
+    });
+
+    it('ignores a late confirmation after the account has signed out', async () => {
+      await openLink(webLink);
+      await act(async () => { await auth.logout(); });
+      await press(1);
+      expect(native.claimQrHandoff).not.toHaveBeenCalled();
+      expect(native.pushRoute).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['A\n\nB\u0000\u202eC\u2028D', '\n\nsettings.qrLogin.switchDevice[A B C D]'],
+      ['名'.repeat(64), `\n\nsettings.qrLogin.switchDevice[${'名'.repeat(32)}…]`],
+      ['\n\u200b ', ''],
+      [undefined, ''],
+    ])('shows the computer name from the link as one short line: %j', async (deviceName, line) => {
+      await openLink(encodeQrLoginUrl('https://cindy.cn/app/login', { ...payload, deviceName }));
+      expect(native.alert.mock.lastCall![1]).toBe(`settings.qrLogin.switchMessage${line}`);
+    });
   });
 
   it('keeps add-account initialization and cancellation as explicit lifecycle boundaries', async () => {
@@ -1843,7 +2129,6 @@ describe('browser auth session lifecycle (real AuthProvider, mocked native/netwo
     expect(auth.user).toBe(user);
     expect(auth.authError).toBeNull();
     expect(auth.isBusy).toBe(false);
-    // Failed deletion may leave storage behind, but it must not reopen the attempt.
     expect(native.storage.has(pendingKey)).toBe(deletion === 'failed');
     await act(async () => { await auth.beginAddAccount(); });
     await start();

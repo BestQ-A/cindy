@@ -56,7 +56,8 @@ describe('Claude Orca caller provenance', () => {
   });
 
   it.each([CINDY_MANAGE_QUESTIONS_TOOL_NAME, CLAUDE_ASK_USER_QUESTION_TOOL_NAME, CINDY_INPUT_HANDOFF_TOOL_NAME, CINDY_ASYNC_QUESTION_TOOL_NAME])('allows only the root to ask using %s', async (toolName) => {
-    const hook = buildClaudeAskUserQuestionCallerProvenanceHooks().PreToolUse?.find((entry) => entry.matcher === toolName)?.hooks[0];
+    let worker = false;
+    const hook = buildClaudeAskUserQuestionCallerProvenanceHooks(() => worker).PreToolUse?.find((entry) => entry.matcher === toolName)?.hooks[0];
     if (!hook) throw new Error('expected AskUserQuestion caller provenance hook');
     const input = {
       hook_event_name: 'PreToolUse' as const,
@@ -79,6 +80,16 @@ describe('Claude Orca caller provenance', () => {
         permissionDecisionReason: CLAUDE_SUBAGENT_ASK_USER_QUESTION_DENIAL_REASON,
       },
     });
+    worker = true;
+    const invoke = () => hook(input, 'tool-ask-user-question', { signal: new AbortController().signal });
+    if (toolName === CINDY_INPUT_HANDOFF_TOOL_NAME) {
+      await expect(invoke()).resolves.toEqual({ continue: true });
+    } else {
+      await expect(invoke()).resolves.toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny',
+        permissionDecisionReason: expect.stringContaining('ORCA_WORKER_USER_QUESTION_NOT_ALLOWED') } });
+    }
+    worker = false;
+    await expect(invoke()).resolves.toEqual({ continue: true });
   });
 
   it('serializes the native AskUserQuestion root-only guard for remote Claude', () => {
@@ -228,8 +239,6 @@ describe('Claude disabled built-in surfaces', () => {
     expect(buildClaudeDeniedMcpServers(undefined)).toEqual([]);
   });
 
-  // A user-mcp route names the user's own registration on purpose (cua-driver →
-  // cindy_computer); it is applied only as a denied server, never narrowed.
   it('applies a user-mcp route only as a disabled server', () => {
     const userRoute = (invocation: 'disabled' | 'explicit-only' | 'auto') => ({
       overrides: [{

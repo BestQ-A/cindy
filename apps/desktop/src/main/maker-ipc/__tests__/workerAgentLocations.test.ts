@@ -1,18 +1,10 @@
-/**
- * 测试价值
- * - 生产入口与可观察结果：插件模型缓存调用真实 readWorkerAgentLocations；失败时省略 locations，重试显示当前设备；同账号并发读取只发一次设备查询
- * - Bug／规则依据：makecindy/cindy#7452 SC1；makecindy/cindy#7472 Greptile 的失败位置缓存与并发重复请求；plugin-agent-models.md §4.0.3a
- * - 现有覆盖缺口：原用例只验证降级列表，没有覆盖插件缓存失败恢复或同账号并发合并
- * - 最小失败输入：同账号两个并发读取，handleListDevices 先拒绝、重试再返回一台远程电脑
- * - tier：unit
- * - 实测耗时：4.02 s（修复后单文件运行，macOS arm64）
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DeviceLinkDeviceView } from '../../../shared/deviceLinkIpc.js';
 
 const io = vi.hoisted(() => ({
   canUseDeviceLink: true,
   boundaryPending: false,
+  revokedByRemote: new Set<string>(),
   handleListDevices: vi.fn(),
   getReceivedShares: vi.fn(() => [] as Array<{
     shareId: string;
@@ -35,12 +27,19 @@ vi.mock('../../device-link/ipc.js', () => ({
   handleListDevices: io.handleListDevices,
   defaultDeps: vi.fn(() => ({})),
 }));
+vi.mock('../../device-link/index.js', () => ({
+  isAccessRevokedByPeer: (id: string) => io.revokedByRemote.has(id),
+}));
 vi.mock('../../device-link/providerShareGuest.js', () => ({
   getReceivedShares: io.getReceivedShares,
   providerShareAgentDeviceId: io.providerShareAgentDeviceId,
 }));
 
-import { listWorkerAgentLocations, readWorkerAgentLocations } from '../workerAgentLocations.js';
+import {
+  createCachedWorkerAgentLocationsReader,
+  listWorkerAgentLocations,
+  readWorkerAgentLocations,
+} from '../workerAgentLocations.js';
 import { createGhostAgentModelsCache } from '../../cindy-brain/ghostAgentModels.js';
 
 function device(overrides: Partial<DeviceLinkDeviceView>): DeviceLinkDeviceView {
@@ -63,6 +62,7 @@ describe('listWorkerAgentLocations', () => {
   beforeEach(() => {
     io.canUseDeviceLink = true;
     io.boundaryPending = false;
+    io.revokedByRemote.clear();
     io.handleListDevices.mockReset();
     io.getReceivedShares.mockReset();
     io.providerShareAgentDeviceId.mockClear();
@@ -70,8 +70,21 @@ describe('listWorkerAgentLocations', () => {
     io.getReceivedShares.mockReturnValue([]);
   });
 
-  // Cold-start / signed-out callers (e.g. model-groups startup catalog refresh)
-  // must not hit /api/device-link/devices before a cloud session commits.
+  it('uses the outbound grant when an online directory arrives after revocation', async () => {
+    const directory = { devices: [device({}), device({ deviceId: 'other', name: 'Other' })] };
+    let finish!: (value: typeof directory) => void;
+    io.handleListDevices.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    io.handleListDevices.mockResolvedValue(directory);
+    const pending = listWorkerAgentLocations();
+    io.revokedByRemote.add('mac-mini');
+    finish(directory);
+    const other = { agentDeviceId: 'other', name: 'Other' };
+    await expect(pending).resolves.toEqual([other]);
+    await expect(listWorkerAgentLocations()).resolves.toEqual([other]);
+    io.revokedByRemote.delete('mac-mini');
+    await expect(listWorkerAgentLocations()).resolves.toEqual([{ agentDeviceId: 'mac-mini', name: 'Mac mini' }, other]);
+  });
+
   it.each([
     { label: 'signed-out or local mode', boundaryPending: false, expectedStatus: 'complete' as const },
     { label: 'owner boundary switch', boundaryPending: true, expectedStatus: 'degraded' as const },
@@ -91,8 +104,12 @@ describe('listWorkerAgentLocations', () => {
     expect(io.getReceivedShares).not.toHaveBeenCalled();
   });
 
-  // #8028 / unit: only the same-account controlled picker requests favorite identity.
-  // Existing plugin/model-list callers must not receive extra membership metadata.
+  it.each(['stale', 'partial'] as const)('marks a $flag directory as degraded', async flag => {
+    io.handleListDevices.mockResolvedValue({ devices: [], [flag]: true });
+
+    await expect(readWorkerAgentLocations()).resolves.toEqual({ status: 'degraded', locations: [] });
+  });
+
   it('projects minimal favorite identity only when explicitly requested', async () => {
     io.getReceivedShares.mockReturnValue([{ shareId: 's1', memberId: 'm1', providerId: 'p1',
       status: 'active', providerLabel: 'Provider', owner: { displayName: 'Owner', region: 'global' } }]);
@@ -169,5 +186,97 @@ describe('listWorkerAgentLocations', () => {
       { agentDeviceId: 'mac-mini', name: 'Mac mini' },
     ]);
     expect(io.handleListDevices).toHaveBeenCalledTimes(2);
+  });
+
+  it('caches complete device directories with SWR, live revocation/share filtering, and owner/generation invalidation', async () => {
+    let now = 1_000;
+    let owner = 'owner-a';
+    let dirGen = 1;
+    let fetchCount = 0;
+    let currentDevices = [device({ deviceId: 'win-a', name: 'Win A' })];
+    const deferredRefreshes: Array<PromiseWithResolvers<{ devices: typeof currentDevices }>> = [];
+    const listDevices = vi.fn(() => {
+      fetchCount += 1;
+      if (fetchCount === 2) {
+        const pending = Promise.withResolvers<{ devices: typeof currentDevices }>();
+        deferredRefreshes.push(pending);
+        return pending.promise;
+      }
+      return Promise.resolve({ devices: currentDevices });
+    });
+    const reader = createCachedWorkerAgentLocationsReader({
+      captureOwner: () => owner,
+      directoryGeneration: () => dirGen,
+      now: () => now,
+      freshMs: 30_000,
+      swrMs: 120_000,
+      listDevices,
+    });
+
+    const cold = await reader.read({ favoriteSources: true });
+    expect(cold).toEqual({ status: 'complete', locations: [{ agentDeviceId: 'win-a', name: 'Win A' }] });
+    expect(listDevices).toHaveBeenCalledTimes(1);
+
+    now += 15_000;
+    io.revokedByRemote.add('win-a');
+    io.getReceivedShares.mockReturnValue([
+      { shareId: 's-live', memberId: 'm1', providerId: 'p1', status: 'active', providerLabel: 'Claude', owner: { displayName: 'Bob', region: 'cn' } },
+    ]);
+    const warm = await reader.read({ favoriteSources: true });
+    expect(warm.status).toBe('complete');
+    expect(warm.locations.map(l => l.agentDeviceId)).toEqual(['share:s-live']);
+    expect(listDevices).toHaveBeenCalledTimes(1);
+
+    io.revokedByRemote.delete('win-a');
+    io.getReceivedShares.mockReturnValue([]);
+    now += 20_000;
+    const swr1 = await reader.read();
+    const swr2 = await reader.read();
+    expect(swr1).toEqual({ status: 'complete', locations: [{ agentDeviceId: 'win-a', name: 'Win A' }] });
+    expect(swr2).toEqual({ status: 'complete', locations: [{ agentDeviceId: 'win-a', name: 'Win A' }] });
+    expect(listDevices).toHaveBeenCalledTimes(2);
+
+    currentDevices = [device({ deviceId: 'win-b', name: 'Win B' })];
+    deferredRefreshes[0]!.resolve({ devices: currentDevices });
+    await Promise.resolve();
+    await Promise.resolve();
+    const afterBg = await reader.read();
+    expect(afterBg).toEqual({ status: 'complete', locations: [{ agentDeviceId: 'win-b', name: 'Win B' }] });
+    expect(listDevices).toHaveBeenCalledTimes(2);
+
+    owner = 'owner-b';
+    currentDevices = [device({ deviceId: 'win-owner-b', name: 'Win Owner B' })];
+    const switched = await reader.read();
+    expect(switched).toEqual({ status: 'complete', locations: [{ agentDeviceId: 'win-owner-b', name: 'Win Owner B' }] });
+    expect(listDevices).toHaveBeenCalledTimes(3);
+
+    dirGen += 1;
+    await reader.read();
+    expect(listDevices).toHaveBeenCalledTimes(4);
+
+    reader.invalidate();
+    await reader.read();
+    expect(listDevices).toHaveBeenCalledTimes(5);
+  });
+
+  it.each(['stale', 'partial'] as const)('does not cache a $flag directory result and retries after recovery', async flag => {
+    let now = 1_000;
+    const listDevices = vi.fn()
+      .mockResolvedValueOnce({ devices: [], [flag]: true })
+      .mockResolvedValueOnce({ devices: [device({ deviceId: 'recovered', name: 'Recovered' })] });
+    const reader = createCachedWorkerAgentLocationsReader({
+      captureOwner: () => 'owner',
+      now: () => now,
+      freshMs: 30_000,
+      swrMs: 120_000,
+      listDevices,
+    });
+
+    await expect(reader.read()).resolves.toEqual({ status: 'degraded', locations: [] });
+    now += 1;
+    await expect(reader.read()).resolves.toEqual({
+      status: 'complete', locations: [{ agentDeviceId: 'recovered', name: 'Recovered' }],
+    });
+    expect(listDevices).toHaveBeenCalledTimes(2);
   });
 });

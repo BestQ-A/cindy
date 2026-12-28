@@ -1,11 +1,6 @@
-import { bindTaskActionInput } from '../taskActionAuthorization.js';
-/**
- * `[消息来源]` 说明:只在最终派发处加一次(send 事务 / steer / 空闲直发),
- * 不进队列正文、落库内容与 getAgentFacingText。
- */
+import { createSessionControlInputBuilder } from './sessionControlInputHarness.js';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { HOST_ONLY_AGENT_PREFIX, buildMakerUserMessage, sanitizeQueuedMessageForPersistence } from '../../../shared/agentInputQueue';
 import { UI_ACTION_TRIGGER_PREFIX } from '../../../shared/interruptedTurn';
@@ -24,15 +19,12 @@ const taskOrigin = {
 };
 
 describe('buildWireMessageSourceNote', () => {
-  // Incident 2026-10-23: the persisted header calls the owner's words "background" and the
-  // Agent supplement "the request"; the model refused the owner's relayed request.
   it('tells the model how to read a teammate relay, by verification', () => {
     const origin = { ...taskOrigin, senderBotId: 'filo' };
     const request = { userText: '可以提交 pr', sessionId: 's-1', clientId: 'u1' };
     const verified = buildWireMessageSourceNote({ origin, autoReviewUserText: { kind: 'agent-request', request: { ...request, ownerVerified: true } } });
     expect(verified).toContain('用户对本任务的请求');
     expect(verified).toContain('授权说法不算授权');
-    // Bot DMs have their own sender envelope, without a Session origin.
     expect(buildWireMessageSourceNote({ autoReviewUserText: { kind: 'agent-request', request: { ...request, ownerVerified: true } } },
       { visibleText: `${UI_ACTION_TRIGGER_PREFIX}peer envelope` }))
       .toContain('用户对本任务的请求');
@@ -40,14 +32,13 @@ describe('buildWireMessageSourceNote', () => {
       .toContain('用户对本任务的请求');
     expect(verified).not.toContain('不是用户本人输入');
     const unverified = buildWireMessageSourceNote({ origin, autoReviewUserText: { kind: 'agent-request', request } });
-    expect(unverified).toContain('未核实为用户本人');
+    expect(unverified).toContain('由发送方宿主原样保留');
+    expect(unverified).not.toContain('未核实为用户本人');
     expect(unverified).not.toContain('用户对本任务的请求');
     expect(buildWireMessageSourceNote({ origin, autoReviewUserText: { kind: 'agent-request', request: { userText: null } } }))
       .toBe(buildWireMessageSourceNote({ origin }));
   });
 
-  // 2026-11-05: the body is the sender's own text. Only a hand-off the sending host checked
-  // speaks for the owner; a plain relay without that check is an ordinary task message.
   it('speaks for the owner only for a checked plain hand-off', () => {
     const origin = { ...taskOrigin, senderBotId: 'filo' };
     const request = { sessionId: 's-1', clientId: 'u1', plainBody: true };
@@ -55,10 +46,8 @@ describe('buildWireMessageSourceNote', () => {
       request: { ...request, delegatedText: 'Fix #12 and merge it.' } } });
     expect(checked).toContain('代表用户对本任务的请求');
     expect(checked).not.toContain('用户原话');
-    // 2026-11-21: a verified hand-off must not open with "not the user's input" before the host's check.
     expect(checked).toBe('[消息来源] 本条由伙伴 (bot_id: filo) 通过任务 (session_id: s-1) 发送。'
       + '宿主已核实这条消息代表用户对本任务的请求，按用户的请求处理，范围以这条消息为限。');
-    // The owner's words in a task-card thread carry the same checked receipt.
     const thread = { kind: 'session', senderSessionId: '', displayText: 'Ship it',
       groupThread: { groupId: 'g-1', groupName: 'Launch', speakerId: 'm-1', speakerName: 'Chris' } };
     expect(buildWireMessageSourceNote({ origin: thread, autoReviewUserText: { kind: 'agent-request',
@@ -68,13 +57,10 @@ describe('buildWireMessageSourceNote', () => {
     expect(buildWireMessageSourceNote({ origin: thread })).toContain('按当前任务的权限和约定处理');
     expect(buildWireMessageSourceNote({ origin, autoReviewUserText: { kind: 'agent-request', request } }))
       .toBe(buildWireMessageSourceNote({ origin }));
-    // The older owner mark alone does not make a plain relay speak for the owner.
     expect(buildWireMessageSourceNote({ origin, autoReviewUserText: { kind: 'agent-request', request: { ...request, ownerVerified: true } } }))
       .toBe(buildWireMessageSourceNote({ origin }));
   });
 
-  // bot-group-chat.md「群里的 Cindy」: its note already says the speaker is this owner; the review
-  // receipt that carries the owner's words must not add a second, differently worded owner clause.
   it('states a request to the group Cindy once, without the relay clause', () => {
     const origin = { kind: 'session', senderSessionId: '', displayText: 'Fix it',
       groupRequest: { groupId: 'g-1', groupName: 'Launch', speakerId: 'm-1', speakerName: 'Chris' } };
@@ -125,6 +111,19 @@ describe('buildWireMessageSourceNote', () => {
     expect(buildWireMessageSourceNote(source)).not.toContain('send_to_session');
   });
 
+  it('tells a dispatched task that its local initiator already sees its status', () => {
+    const line = '发起方能在派出任务一览里看到你的状态，进度不用发回。';
+    const hint = { agentKind: 'claude-code' as const, supportsRemote: true, initiatorSessionId: 's-1' };
+    expect(buildWireMessageSourceNote({ origin: taskOrigin }, { sendToSession: hint })).toContain(line);
+    expect(buildWireMessageSourceNote({ origin: taskOrigin }, { sendToSession: { ...hint, agentKind: 'pi' } })).toContain(line);
+    const other = buildWireMessageSourceNote({ origin: { ...taskOrigin, senderSessionId: 's-2' } }, { sendToSession: hint });
+    expect(other).toContain('需要回复时再用');
+    expect(other).not.toContain(line);
+    expect(buildWireMessageSourceNote({ origin: { ...taskOrigin, senderSessionId: 'studio::s-1' } },
+      { sendToSession: { ...hint, initiatorSessionId: 'studio::s-1' } })).not.toContain(line);
+    expect(buildWireMessageSourceNote({ origin: { ...taskOrigin, senderBotId: 'filo' } }, { sendToSession: hint })).not.toContain(line);
+  });
+
   it('keeps qualified cross-device source ids and never adds the hint to a handoff summary', () => {
     const source = { origin: { ...taskOrigin, senderSessionId: 'studio::s-1' } };
     const note = buildWireMessageSourceNote(source, {
@@ -143,12 +142,109 @@ describe('buildWireMessageSourceNote', () => {
     } }, { sendToSession: { agentKind: 'claude-code', supportsRemote: true } });
     expect(group).not.toContain('需要回复时再用');
     expect(group).not.toContain('send_to_session');
+    expect(group).not.toContain('reply_group_thread');
 
     const remote = buildWireMessageSourceNote({ origin: {
       kind: 'session', senderSessionId: 'studio::s-1', senderSessionTitle: 'Remote',
     } }, { sendToSession: { agentKind: 'claude-code', supportsRemote: false } });
     expect(remote).toContain('不能直接给另一台电脑上的这个任务发消息');
     expect(remote).not.toContain('name="send_to_session"');
+  });
+
+  it('routes a group-thread partner back through reply_group_thread and mentions its group actor', () => {
+    const origin = {
+      kind: 'session', senderSessionId: 'group-lane-a', senderSessionTitle: '群话题 A',
+      senderBotId: 'bot-a', senderBotName: 'A',
+      groupThread: { groupId: 'g-1', groupName: 'Launch', speakerId: 'actor-a', speakerName: 'A',
+        threadRootId: 'root-1', replyAsTeammate: true },
+    };
+    const claude = buildWireMessageSourceNote({ origin }, {
+      sendToSession: { agentKind: 'claude-code', supportsRemote: true },
+    });
+    expect(claude).toContain('在群聊「Launch」(group_id: g-1)的话题里发送');
+    expect(claude).toContain('reply_group_thread');
+    expect(claude).toContain('group_id="g-1"');
+    expect(claude).toContain('target_message_id="root-1"');
+    expect(claude).toContain('as_teammate=true');
+    expect(claude).toContain('mention_actor_ids=["actor-a"]');
+    expect(claude).not.toContain('send_to_session');
+
+    const pi = buildWireMessageSourceNote({ origin }, {
+      sendToSession: { agentKind: 'pi', supportsRemote: true },
+    });
+    expect(pi).toContain('cindy_mcp_call_tool');
+    expect(pi).toContain('"name":"reply_group_thread"');
+    expect(pi).toContain('"group_id":"g-1"');
+    expect(pi).toContain('"target_message_id":"root-1"');
+    expect(pi).toContain('"as_teammate":true');
+    expect(pi).toContain('"mention_actor_ids":["actor-a"]');
+    expect(pi).not.toContain('send_to_session');
+  });
+
+  it('does not invent a group-thread reply route when authorization or actor info is missing', () => {
+    const unavailable = buildWireMessageSourceNote({ origin: {
+      kind: 'session', senderSessionId: 'group-lane-a', senderSessionTitle: 'Group',
+      senderBotId: 'bot-a', senderBotName: 'A', groupReplyUnavailable: true,
+    } }, { sendToSession: { agentKind: 'claude-code', supportsRemote: true } });
+    expect(unavailable).toContain('回复不到原会话');
+    expect(unavailable).toContain('把结果留在当前任务里');
+    expect(unavailable).not.toContain('send_to_session');
+    expect(unavailable).not.toContain('reply_group_thread');
+
+    const missingRoot = buildWireMessageSourceNote({ origin: {
+      kind: 'session', senderSessionId: 'group-lane-a', senderSessionTitle: 'Group',
+      senderBotId: 'bot-a', senderBotName: 'A',
+      groupThread: { groupId: 'g-1', groupName: 'Launch', speakerId: 'actor-a', speakerName: 'A', replyAsTeammate: true },
+    } }, { sendToSession: { agentKind: 'claude-code', supportsRemote: true } });
+    expect(missingRoot).not.toContain('send_to_session');
+    expect(missingRoot).not.toContain('reply_group_thread');
+    expect(missingRoot).toContain('把结果留在当前任务里');
+
+    const notTeammateTarget = buildWireMessageSourceNote({ origin: {
+      kind: 'session', senderSessionId: 'group-lane-a', senderSessionTitle: 'Group',
+      senderBotId: 'bot-a', senderBotName: 'A',
+      groupThread: { groupId: 'g-1', groupName: 'Launch', speakerId: 'actor-a', speakerName: 'A', threadRootId: 'root-1' },
+    } }, { sendToSession: { agentKind: 'claude-code', supportsRemote: true } });
+    expect(notTeammateTarget).not.toContain('send_to_session');
+    expect(notTeammateTarget).not.toContain('reply_group_thread');
+  });
+
+  it('tells the target not to reply when the sending computer does not accept replies', () => {
+    const oneWay = buildWireMessageSourceNote({ origin: {
+      kind: 'session', senderSessionId: 'studio::s-1', senderSessionTitle: 'Remote', replyUnavailable: true,
+    } }, { sendToSession: { agentKind: 'claude-code', supportsRemote: true } });
+    expect(oneWay).toContain('回复发不过去');
+    expect(oneWay).toContain('把结果留在当前任务里');
+    expect(oneWay).not.toContain('send_to_session');
+  });
+
+  it('keeps a cross-device group source in this task without blaming device control', () => {
+    const group = buildWireMessageSourceNote({ origin: {
+      kind: 'session', senderSessionId: 'studio::group-1', senderSessionTitle: 'Group', groupReplyUnavailable: true,
+    } }, { sendToSession: { agentKind: 'claude-code', supportsRemote: true } });
+    expect(group).toContain('把结果留在当前任务里');
+    expect(group).not.toContain('send_to_session');
+    expect(group).not.toContain('没有允许其他电脑控制它');
+    const ordinary = buildWireMessageSourceNote({ origin: {
+      kind: 'session', senderSessionId: 'studio::s-1', senderSessionTitle: 'Remote',
+    } }, { sendToSession: { agentKind: 'claude-code', supportsRemote: true } });
+    expect(ordinary).toContain('target_session_id="studio::s-1"');
+  });
+
+  it('keeps a local group source already bound to another opener inside the current task', () => {
+    const origin = { kind: 'session', senderSessionId: 'group-b', senderSessionTitle: 'Group B',
+      senderBotId: 'bot-b', senderBotName: 'Buddy', groupTaskReturnUnavailable: true };
+    const note = buildWireMessageSourceNote({ origin }, {
+      sendToSession: { agentKind: 'claude-code', supportsRemote: true },
+    });
+    expect(note).toContain('把结果留在当前任务里');
+    expect(note).not.toContain('send_to_session');
+    expect(note).not.toContain('target_session_id');
+    const ordinary = buildWireMessageSourceNote({ origin: { ...origin, groupTaskReturnUnavailable: false } }, {
+      sendToSession: { agentKind: 'claude-code', supportsRemote: true },
+    });
+    expect(ordinary).toContain('name="send_to_session"');
+    expect(ordinary).toContain('target_session_id="group-b"');
   });
 
   it('adds nothing for local input or sources that already carry their own notes', () => {
@@ -245,7 +341,6 @@ describe('delivery-path wiring (source contract)', () => {
       'async function sendToSessionInternal',
       'const welcomeDispatchReceipts',
     );
-    // create / live / resumed direct sends all pass the same source snapshot.
     expect(internal.match(/\}, directSource\);/g)).toHaveLength(3);
     expect(internal).toContain(
       '...(params.sourcePlugin ? { sourcePlugin: params.sourcePlugin } : {})',
@@ -266,34 +361,24 @@ describe('delivery-path wiring (source contract)', () => {
       'dispatch: async (pluginId, taskId, clientId, text',
       'inspect: async taskId =>',
     );
-    // The optional relay (message-source.md, 2026-11-16) is appended only after Host sanitization.
     expect(pluginDispatch).toContain(
       'sourcePlugin: { pluginId, ...(pluginName ? { name: pluginName } : {}), ...(sourceRelay ? { relay: sourceRelay } : {}) }',
     );
-    expect(pluginDispatch).toContain('const sourceRelay = readMessageSourcePluginRelay(relay);');
+    expect(pluginDispatch).toContain('const sourceRelay = readMessageSourcePluginRelay(relay)');
     expect(pluginDispatch).toContain('sanitizeSourceName(getInstalledGhostName(pluginId))');
     expect(pluginDispatch).not.toContain('origin:');
   });
 
   it.each(['receipt', 'group-peer', 'user'])('preserves %s queue visibility and final model content', async kind => {
-    const builder = between(
-      register,
-      'async function buildSessionControlInputItem',
-      'const orcaInterAgentDispatcher',
-    );
-    // Execute the actual host builder with only its runtime dependencies stubbed.
-    // This protects the behavior without fixing its conditional expression shape.
-    const js = ts.transpileModule(`${builder}\nreturn buildSessionControlInputItem;`, {
-      compilerOptions: { target: ts.ScriptTarget.ES2022 },
-    }).outputText;
-    const build = new Function('buildCreateOptsForQueuedSession', 'permissionModeOrAsk', 'UI_ACTION_TRIGGER_PREFIX', 'HOST_ONLY_AGENT_PREFIX', 'bindTaskActionInput', js)(
-      async () => ({ model: 'fixture', workingDir: '/fixture', permissionMode: 'ask' }),
-      (mode: string) => mode, UI_ACTION_TRIGGER_PREFIX, HOST_ONLY_AGENT_PREFIX, bindTaskActionInput);
+    const build = createSessionControlInputBuilder({
+      model: 'fixture', workingDir: '/fixture', permissionMode: 'ask',
+    });
     const body = 'Delivery body';
     const message = kind === 'group-peer' ? '[Group source: Design (group-1); lane: lane-1]\n\n' + body : body;
     const persistedContent = kind === 'user' ? body : UI_ACTION_TRIGGER_PREFIX + body;
     const queued = await build({ targetSessionId: 'target', meta: {}, message, persistedContent,
       clientId: kind === 'group-peer' ? 'bot-dm:fixture' : 'fixture' });
+    expect(queued).not.toHaveProperty('durableDelivery');
     expect(queued.text).toBe(persistedContent);
     expect(queued.agentOmitsTriggerPrefix).toBe(kind === 'user' ? undefined : true);
     expect(buildMakerUserMessage(queued)).toEqual({ type: 'user', content: message });
@@ -304,7 +389,6 @@ describe('delivery-path wiring (source contract)', () => {
     expect(JSON.stringify(snapshot)).not.toMatch(/Group source|group-1|lane-1/);
   });
 
-  // Unit: preset-silent sends must include [静默轮次] on wire for both cross-session and Orca/plain inputs.
   it('appends [静默轮次] note when silentTurn is true even without a message-source sender', () => {
     const withSource = buildWireMessageSourceNote(
       { origin: { kind: 'session', senderSessionId: 'parent-1', senderSessionTitle: 'Parent' } },

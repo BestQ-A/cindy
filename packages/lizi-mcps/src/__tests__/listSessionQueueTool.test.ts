@@ -150,13 +150,6 @@ describe("list_session_queue", () => {
     });
   });
 
-  // 测试价值
-  // - 生产入口与可观察结果：list_session_queue 支持 local:: 归一与 deviceId::sessionId 跨电脑查询，
-  //   透传 callerSessionId、拒绝畸形前缀并原样保留 REMOTE_UNSUPPORTED / REMOTE_DEVICE_OFFLINE（不再吞成 INTERNAL）。
-  // - Bug／规则依据：docs/product-rules/agent-user-parity.md（跨电脑输入队列查询与旧端报错边界）。
-  // - 现有覆盖缺口：此前 list_session_queue 仅覆盖本机且把非 NOT_FOUND/HOST_NOT_READY 错误全吞为 INTERNAL。
-  // - 最小失败输入：studio::r-1 返回 REMOTE_UNSUPPORTED、local::s-1 归一、a::b::c 拒参。
-  // - tier：unit（内存 mock，无网络与数据库）。
   it("supports cross-computer session ids and preserves remote error codes", async () => {
     const listSessionQueue = vi
       .fn<SessionQueueDeps["listSessionQueue"]>()
@@ -191,5 +184,187 @@ describe("list_session_queue", () => {
     expect(
       parse(await registry.call("list_session_queue", { session_id: "a::b::c" })),
     ).toMatchObject({ ok: false, errorCode: "INVALID_ARGS" });
+  });
+
+  it("includes live target runtime snapshot when getSessionRuntime is available and degrades gracefully on failure", async () => {
+    const getSessionRuntime = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true as const,
+        runtime: {
+          sessionId: "s-live",
+          phase: "running",
+          startedAtMs: 1000,
+          lastActivityAtMs: 2000,
+          currentActionSummary: "  正在运行工具  ",
+          attention: false,
+          workflow: null,
+          turnGeneration: 2,
+          gracefulStopState: "waiting-for-safe-point",
+          source: "live",
+          queueBlock: { code: "NOT_FOUND", queuedMessageId: "q-1", nextAction: "list_session_queue" },
+        },
+      })
+      .mockRejectedValueOnce(new Error("runtime offline"));
+    const registry = new XdtHelperToolRegistry();
+    registerListSessionQueueTool(
+      registry,
+      {
+        listSessionQueue: vi.fn(async () => ({
+          ok: true as const,
+          messages: [
+            {
+              queuedMessageId: "q-1",
+              position: 0,
+              source: "session" as const,
+              sourceLabel: "Lead",
+              enqueuedAtMs: null,
+              content: "follow up",
+              consuming: false,
+            },
+          ],
+        })),
+        listSessionQueuedCounts: vi.fn(),
+        getSessionRuntime,
+      },
+      () => ({ sessionId: "caller-1", agentKind: "codex", workingDir: "/repo" }),
+    );
+
+    const live = parse(
+      await registry.call("list_session_queue", { session_id: "studio::s-live" }),
+    );
+    expect(live).toMatchObject({
+      ok: true,
+      session_id: "studio::s-live",
+      phase: "running",
+      active: true,
+      current_action_summary: "正在运行工具",
+      graceful_stop_state: "waiting-for-safe-point",
+      queue_block: { code: "NOT_FOUND", queuedMessageId: "q-1", nextAction: "list_session_queue" },
+      queued_count: 1,
+    });
+    expect(getSessionRuntime).toHaveBeenNthCalledWith(1, {
+      callerSessionId: "caller-1",
+      targetSessionId: "studio::s-live",
+    });
+
+    const degraded = parse(
+      await registry.call("list_session_queue", { session_id: "s-local" }),
+    );
+    expect(degraded).toMatchObject({
+      ok: true,
+      session_id: "s-local",
+      queued_count: 1,
+    });
+    expect(degraded).not.toHaveProperty("phase");
+    expect(degraded).not.toHaveProperty("active");
+    expect(getSessionRuntime).toHaveBeenNthCalledWith(2, {
+      targetSessionId: "s-local",
+    });
+  });
+
+  it("reports queue_stall behind held or orca rows and ignores held or stale stalls", async () => {
+    const idleRuntime = vi.fn(async () => ({
+      ok: true as const,
+      runtime: {
+        sessionId: "s-1",
+        phase: "completed" as const,
+        startedAtMs: 1000,
+        lastActivityAtMs: 2000,
+        currentActionSummary: null,
+        attention: false,
+        workflow: null,
+        turnGeneration: 1,
+        gracefulStopState: "none" as const,
+        source: "live" as const,
+      },
+    }));
+    const listWith = async (
+      messages: SessionQueueDeps["listSessionQueue"] extends (...args: never[]) => Promise<infer R>
+        ? R extends { ok: true; messages: infer M } ? M : never
+        : never,
+      queueStall: { queuedMessageId: string; reason: "dispatch_blocked" | "delivery_unknown" | "retry_required" },
+      queuedMessageId?: string,
+    ) => {
+      const registry = new XdtHelperToolRegistry();
+      registerListSessionQueueTool(
+        registry,
+        {
+          listSessionQueue: vi.fn(async () => ({ ok: true as const, messages, queueStall })),
+          listSessionQueuedCounts: vi.fn(),
+          readExpiredSessionInput: vi.fn(async () => null),
+          getSessionRuntime: idleRuntime,
+        },
+        () => ({ sessionId: "caller-1", agentKind: "codex", workingDir: "/repo" }),
+      );
+      return parse(await registry.call("list_session_queue", {
+        session_id: "s-1",
+        ...(queuedMessageId ? { queued_message_id: queuedMessageId } : {}),
+      }));
+    };
+    const entry = (
+      queuedMessageId: string,
+      position: number,
+      extra?: Partial<{ source: "user" | "orca"; held: boolean; consuming: boolean }>,
+    ) => ({
+      queuedMessageId,
+      position,
+      source: extra?.source ?? "user",
+      sourceLabel: null,
+      enqueuedAtMs: null,
+      content: queuedMessageId,
+      consuming: extra?.consuming ?? false,
+      ...(extra?.held !== undefined ? { held: extra.held } : {}),
+    });
+
+    const behindHeld = await listWith(
+      [entry("keep", 0, { held: true }), entry("probe", 1, { held: false }), entry("second", 2, { held: false })],
+      { queuedMessageId: "probe", reason: "dispatch_blocked" },
+    );
+    expect(behindHeld.queue_stall).toEqual({
+      queued_message_id: "probe",
+      reason: "dispatch_blocked",
+      next_action: "resume",
+    });
+
+    const filteredKeep = await listWith(
+      [entry("keep", 0, { held: true }), entry("probe", 1, { held: false })],
+      { queuedMessageId: "probe", reason: "dispatch_blocked" },
+      "keep",
+    );
+    expect(filteredKeep).not.toHaveProperty("queue_stall");
+
+    const filteredProbe = await listWith(
+      [entry("keep", 0, { held: true }), entry("probe", 1, { held: false })],
+      { queuedMessageId: "probe", reason: "dispatch_blocked" },
+      "probe",
+    );
+    expect(filteredProbe.queue_stall).toEqual({
+      queued_message_id: "probe",
+      reason: "dispatch_blocked",
+      next_action: "resume",
+    });
+
+    const behindOrca = await listWith(
+      [entry("bridge", 0, { source: "orca", held: false }), entry("probe", 1, { held: false })],
+      { queuedMessageId: "probe", reason: "dispatch_blocked" },
+    );
+    expect(behindOrca.queue_stall).toEqual({
+      queued_message_id: "probe",
+      reason: "dispatch_blocked",
+      next_action: "resume",
+    });
+
+    const heldStall = await listWith(
+      [entry("keep", 0, { held: true }), entry("probe", 1, { held: false })],
+      { queuedMessageId: "keep", reason: "dispatch_blocked" },
+    );
+    expect(heldStall).not.toHaveProperty("queue_stall");
+
+    const staleStall = await listWith(
+      [entry("first", 0, { held: false }), entry("probe", 1, { held: false })],
+      { queuedMessageId: "probe", reason: "dispatch_blocked" },
+    );
+    expect(staleStall).not.toHaveProperty("queue_stall");
   });
 });

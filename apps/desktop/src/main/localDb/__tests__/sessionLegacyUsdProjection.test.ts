@@ -1,10 +1,3 @@
-/**
- * sessionToCamel 的 legacy totalCostUsd 兼容投影:
- * 与 totalMoney 同一 combine 语义 —— 结构化累计仍是 USD 时并入标量投影,
- * 否则(CNY 无法表达进 USD 字段)保持冻结历史值。守住 device-link v1 /
- * 手机端等只消费 totalCostUsd 的读方在全量 reseed 后不丢新增 USD 花费。
- */
-
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { sessionToCamel, setSessionRuntimeProjector, type SessionRowWithCount } from '../mapper';
@@ -28,7 +21,6 @@ describe('host interruption evidence on serialized session rows', () => {
     const project = (interruption: typeof session) =>
       projectSessionActivity({ sessionId: session.id, interruption, attention: false });
     expect(project(session)).toMatchObject({ phase: 'error', attention: true });
-    // Viewing sends a read receipt, not a turn-ended patch.
     expect(project({ ...session })).toMatchObject({ phase: 'error', attention: true });
     expect(project({ ...session, lastTurnEndedAt: 1000 })).toMatchObject({
       phase: 'idle',
@@ -44,10 +36,6 @@ describe('host interruption evidence on serialized session rows', () => {
     });
   });
 
-  // Production entry: the session serialization every desktop window, phone and remote controller
-  // reads. Rule: 2026-12-05 owner request — a task being continued after restart must not look
-  // failed. Minimal failing input: a pre-boot interruption in the startup batch was serialized
-  // with `interruptedTurnStartedAt`, forcing the shared projection to a red error.
   it('serves an interruption that is being continued automatically as waiting, and as red once released', () => {
     setSessionInterruptionBootAtForTests(2000);
     const pending = new Set(['s-1']);
@@ -58,7 +46,6 @@ describe('host interruption evidence on serialized session rows', () => {
     expect(waiting).toMatchObject({ interruptedTurnStartedAt: null, autoContinuePending: true });
     expect(projectSessionActivity({ sessionId: 's-1', interruption: waiting, attention: false }))
       .toMatchObject({ phase: 'idle', attention: false });
-    // The registry only affects real pre-boot interruptions.
     expect(sessionToCamel(sessionRow({ source: 'desktop', activeTurnStartedAt: 1000, lastTurnEndedAt: 1000 })).autoContinuePending)
       .toBeUndefined();
 
@@ -265,8 +252,6 @@ describe('sessionToCamel runtime projection', () => {
     expect(session.runtimeEffective?.effort).toBeNull();
   });
 
-  // Regression (2026-11-18): every full read ran the built-in projection on DSH tasks, which
-  // mapped agent_kind 'acp' to Claude Code, so the open task showed the built-in picker as disconnected.
   it('keeps a plugin-engine task as stored while built-in tasks still get the runtime route', () => {
     const { projectScheduledPreferences } = createSessionRuntimeProjection({ broadcastSessionPatched: vi.fn() });
     setSessionRuntimeProjector(createSessionRuntimeProjector({
@@ -292,6 +277,52 @@ describe('sessionToCamel runtime projection', () => {
       model: 'claude-sonnet-5',
       runtimeEffective: { agentKind: 'claude-code', model: 'claude-sonnet-5', providerId: 'xd' },
     });
+  });
+
+  it.each([
+    { name: 'legacy-missing-map', agentKind: 'acp' as const, sdkSessionId: 'legacy-native', nativeMap: new Map<string, string>(), taskPin: 'manual-b', autoSwitch: true, expected: 'default' },
+    { name: 'explicit-native-map', agentKind: 'acp' as const, sdkSessionId: 'mapped-native', nativeMap: new Map([['mapped-native', 'acct-a']]), taskPin: 'manual-b', autoSwitch: true, expected: 'acct-a' },
+    { name: 'unstarted', agentKind: 'acp' as const, sdkSessionId: null, nativeMap: new Map<string, string>(), taskPin: 'manual-b', autoSwitch: true, expected: 'manual-b' },
+    { name: 'paused-source', agentKind: 'acp' as const, sdkSessionId: 'legacy-native', nativeMap: new Map<string, string>(), taskPin: 'manual-b', autoSwitch: false, expected: 'default' },
+    { name: 'non-acp-native-differs', agentKind: 'cc' as const, sdkSessionId: 'cc-native', nativeMap: new Map([['cc-native', 'acct-a']]), taskPin: 'manual-b', autoSwitch: true, expected: 'acct-a' },
+  ])('forwards sdkSessionId to modelGroupBinding projection for $name', ({ agentKind, sdkSessionId, nativeMap, taskPin, autoSwitch, expected }) => {
+    const { projectScheduledPreferences } = createSessionRuntimeProjection({ broadcastSessionPatched: vi.fn() });
+    const resolveAccount = (nativeId: string | null | undefined) => {
+      if (nativeId) {
+        const mapped = nativeMap.get(nativeId);
+        if (mapped) return mapped;
+        if (agentKind === 'acp') return 'default';
+      }
+      return taskPin;
+    };
+    setSessionRuntimeProjector(createSessionRuntimeProjector({
+      projectScheduledPreferences,
+      runtimePluginsSelected: () => false,
+      projectModelGroupBinding: (_id, target) => ({
+        modelGroupBinding: {
+          selection: { type: 'route', id: 'synthetic-source' },
+          routeName: 'Synthetic source',
+          autoSwitch,
+          currentAccountId: resolveAccount('sdkSessionId' in target ? target.sdkSessionId : undefined),
+        },
+        modelGroupCurrentBinding: null,
+      }),
+    }));
+    const session = sessionToCamel(sessionRow({
+      sdkSessionId,
+      agentKind,
+      providerId: agentKind === 'acp' ? 'acp-plugin:test:engine' : 'openai',
+    }));
+    expect(session.modelGroupBinding?.currentAccountId).toBe(expected);
+    if (agentKind === 'acp' && sdkSessionId === 'mapped-native') {
+      nativeMap.set('mapped-native', 'acct-b');
+      const switched = sessionToCamel(sessionRow({
+        sdkSessionId,
+        agentKind,
+        providerId: 'acp-plugin:test:engine',
+      }));
+      expect(switched.modelGroupBinding?.currentAccountId).toBe('acct-b');
+    }
   });
 
   it('removes the injected runtime projection when the composition root is reset', () => {

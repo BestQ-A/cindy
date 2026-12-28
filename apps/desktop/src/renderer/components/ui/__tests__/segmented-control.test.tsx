@@ -97,7 +97,6 @@ function resolveColor(theme: Theme, id: string): string {
   return alias ? resolveColor(theme, alias[1]) : value;
 }
 
-// The approved alpha is scoped to the track; theme aliases still resolve for older themes.
 describe.each([
   ['cindy-light', 'rgba(0, 0, 0, 0.06)', '#FDFDF8', '#F0F0EB'],
   ['cindy-dark', 'rgba(0, 0, 0, 0.25)', '#353535', '#3B3B3B'],
@@ -132,7 +131,7 @@ describe('Segmented edge cases', () => {
     fireEvent.keyDown(tabs[0], { key: 'ArrowLeft' });
     expect(document.activeElement).toBe(tabs[2]);
     expect(change).toHaveBeenLastCalledWith('c');
-    expect(tabs[0].getAttribute('aria-selected')).toBe('true'); // controlled: caller has not accepted yet
+    expect(tabs[0].getAttribute('aria-selected')).toBe('true');
     fireEvent.click(tabs[1]);
     expect(change).toHaveBeenCalledTimes(1);
   });
@@ -185,10 +184,49 @@ describe('Segmented edge cases', () => {
     expect(document.activeElement).toBe(composer);
     expect(change).toHaveBeenCalledWith('a');
   });
+
+  it('notifies callers when keyboard navigation returns to the previous controlled value', () => {
+    const change = vi.fn();
+    render(
+      <SegmentedControl
+        aria-label="Appearance"
+        value="black"
+        onValueChange={change}
+        options={[
+          { value: 'default', label: 'Default' },
+          { value: 'black', label: 'Black' },
+          { value: 'custom', label: 'Custom' },
+        ]}
+      />,
+    );
+    const black = screen.getByRole('radio', { name: 'Black' });
+    const custom = screen.getByRole('radio', { name: 'Custom' });
+    black.focus();
+    fireEvent.keyDown(black, { key: 'End' });
+    expect(document.activeElement).toBe(custom);
+    fireEvent.keyDown(custom, { key: 'ArrowLeft' });
+    expect(document.activeElement).toBe(black);
+    expect(change.mock.calls).toEqual([['custom'], ['black']]);
+  });
+
+  it('does not notify when keyboard navigation stays on the single selected option', () => {
+    const change = vi.fn();
+    render(
+      <SegmentedControl
+        aria-label="Only"
+        value="a"
+        onValueChange={change}
+        options={[{ value: 'a', label: 'A' }]}
+      />,
+    );
+    const only = screen.getByRole('radio', { name: 'A' });
+    only.focus();
+    fireEvent.keyDown(only, { key: 'ArrowRight' });
+    fireEvent.keyDown(only, { key: 'Home' });
+    expect(change).not.toHaveBeenCalled();
+  });
 });
 
-// Owner decision #8 (2026-11-23): four density presets drive the track and option heights;
-// a caller's explicit height still wins for the scenes not yet assigned to a preset.
 describe('Segmented density', () => {
   it.each([
     [{}, '32px', '28px'],

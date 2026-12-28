@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { normalizeDbAgentKind, dbToMakerAgentKind } from '../../shared/agentKindConversion.js';
+import { permissionModeOrAsk } from '@cindy/maker-shared/permission-mode';
 import { and, desc, eq, gt, isNull, like, or } from 'drizzle-orm';
 import { app } from 'electron';
 import { syncPersonalRemoteBeforeTask } from './personalRemoteRuntime.js';
@@ -57,12 +58,10 @@ let sendTask: SendTask | undefined;
 let readClearBoundary: ((sessionId: string) => number | null) | undefined;
 let isEditingBlocked: (sessionId: string) => boolean = () => false;
 
-/** Every sender, including a phone with stale UI, must respect the same workspace lease. */
 export function configureCindyMakeEditingGuard(probe: typeof isEditingBlocked): void {
   isEditingBlocked = probe;
 }
 
-/** Dispatch a Main-created task without opting it into the personal-build lifecycle. */
 export async function dispatchCindyMakeTask(
   sessionId: string,
   message: string,
@@ -244,6 +243,29 @@ export function validateCindyMakeTaskStart(raw: unknown): CindyMakeTaskStart {
   };
 }
 
+function savedTaskOptions(
+  row: Pick<
+    typeof sessions.$inferSelect,
+    | 'agentKind'
+    | 'model'
+    | 'effort'
+    | 'providerId'
+    | 'fastMode'
+    | 'planModeEnabled'
+    | 'permissionMode'
+  >,
+): CindyMakeTaskOptions {
+  return {
+    agentKind: normalizeDbAgentKind(row.agentKind),
+    model: row.model,
+    effort: row.effort,
+    providerId: row.providerId,
+    fastMode: row.fastMode,
+    planModeEnabled: row.planModeEnabled,
+    permissionMode: permissionModeOrAsk(row.permissionMode),
+  };
+}
+
 export async function startCindyMakeTask(raw: unknown, sender: number): Promise<string> {
   const input = validateCindyMakeTaskStart(raw);
   if (!sendTask) throwIpcError('PRECONDITION_FAILED', 'Task runner is not ready');
@@ -268,7 +290,7 @@ export async function startCindyMakeTask(raw: unknown, sender: number): Promise<
     ? getSessionRuntimeControlSnapshot(origin.id).effectiveOverride
     : undefined;
   const preferences = origin ?? input.createOptions ?? {};
-  const taskOptions: CindyMakeTaskOptions = {
+  let taskOptions: CindyMakeTaskOptions = {
     agentKind: normalizeDbAgentKind(effective?.agentKind ?? preferences.agentKind),
     model: effective?.model ?? preferences.model ?? undefined,
     effort: effective ? (effective.effort ?? '') : preferences.effort,
@@ -364,6 +386,13 @@ export async function startCindyMakeTask(raw: unknown, sender: number): Promise<
           status: sessions.status,
           createdAt: messages.createdAt,
           clearedAt: sessions.clearedAt,
+          agentKind: sessions.agentKind,
+          model: sessions.model,
+          effort: sessions.effort,
+          providerId: sessions.providerId,
+          fastMode: sessions.fastMode,
+          planModeEnabled: sessions.planModeEnabled,
+          permissionMode: sessions.permissionMode,
         })
         .from(messages)
         .innerJoin(sessions, eq(sessions.id, messages.sessionId))
@@ -385,6 +414,7 @@ export async function startCindyMakeTask(raw: unknown, sender: number): Promise<
         input.originSessionId = data.report.task?.originSessionId;
         sessionId = previous.sessionId;
         expectedClearBoundaryMs = previous.clearedAt;
+        taskOptions = savedTaskOptions(previous);
         checkPreparationCurrent();
         report = data.report as MakeDoctorReport;
         const alreadyStarted = report.status === 'completed';
@@ -413,6 +443,7 @@ export async function startCindyMakeTask(raw: unknown, sender: number): Promise<
         if (row.clearedAt !== null && row.createdAt <= row.clearedAt)
           throwIpcError('PRECONDITION_FAILED', 'Task preparation was cleared');
         expectedClearBoundaryMs = row.clearedAt;
+        taskOptions = savedTaskOptions(row);
         checkPreparationCurrent();
         report = {
           ...previousReport,
@@ -420,8 +451,6 @@ export async function startCindyMakeTask(raw: unknown, sender: number): Promise<
           task: { ...previousReport.task, phase: 'waiting', dependencies: undefined },
         };
       } else {
-        // Existing preparations own their session and preferences. Only a new
-        // task needs a live local origin from which to inherit its configuration.
         if (input.originSessionId && (!origin || origin.status !== 'active'))
           throwIpcError('NOT_FOUND', 'Origin task is unavailable');
         if (origin?.remoteHostId)
@@ -542,24 +571,17 @@ export async function startCindyMakeTask(raw: unknown, sender: number): Promise<
       signal.throwIfAborted();
       report = { ...report, source };
       cindyMakeManager.setSourceStatus(source);
-      // The task worktree must branch from the latest verified personal source.
-      // Keep the visible task shell while this runs so conflicts and Stop remain recoverable.
       phase('updatingSource', publish);
       for (let attempt = 0; ; attempt += 1) {
-        // A Sync in progress finishes first; the task then starts from its result.
         await cindyMakeManager.whenManualSourceSyncIdle(signal);
         checkPreparationCurrent();
-        // A conflict still waiting in its task leaves the personal version as it is: the new
-        // task starts from it instead of waiting for (or failing on) that conflict.
         if (hasRetainedSourceOperation()) break;
         try {
-          // Changes saved from another computer come first, so the official update replays them too.
           await untilAborted(syncPersonalRemoteBeforeTask(), signal);
           checkPreparationCurrent();
           await syncSourceBeforeCindyMakeTask(signal, taskOptions);
           break;
         } catch (error) {
-          // A Sync that started meanwhile owns the source: wait for it, then decide again.
           if (
             attempt < 2 &&
             !signal.aborted &&
@@ -592,10 +614,6 @@ export async function startCindyMakeTask(raw: unknown, sender: number): Promise<
             signal.throwIfAborted();
             report = { ...report, source: { status: 'ready', ...workspace } };
             phase('dependencies', publish);
-            // Content taken over from the user's fork before this computer generated
-            // a personal version from it never has its lifecycle scripts run here:
-            // task creation must not execute code a collaborator pushed. Anything
-            // unclear counts as unverified (see `remoteContentScriptsUnverified`).
             const ignoreScripts = await remoteContentScriptsUnverified(
               workspace.baseCommit,
               installScriptsTrust(userData, processEnvironment, signal),
@@ -649,7 +667,7 @@ export async function startCindyMakeTask(raw: unknown, sender: number): Promise<
           effort: row.effort,
           providerId: row.providerId,
           fastMode: row.fastMode,
-          permissionMode: row.permissionMode,
+          permissionMode: permissionModeOrAsk(row.permissionMode),
           planMode: row.planModeEnabled,
         },
         {

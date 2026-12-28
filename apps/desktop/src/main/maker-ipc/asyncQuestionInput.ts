@@ -1,30 +1,36 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import type { Maker, Session, SendOrigin, AskUserQuestionImageAttachment } from '@cindy/maker-core';
 import { ASYNC_QUESTION_ANSWERED_CLIENT_ID_PREFIX } from '@cindy/maker-shared/interaction';
 import type { AgentInputQueuedMessage } from '../../shared/agentInputQueue.js';
-import { getDeviceLinkInvokeContext } from '../device-link/invoke-context.js';
-import { throwIpcError } from '../utils/ipcValidate.js';
+import { getDeviceLinkInvokeContext, isDeviceLinkInvoke, isMobileControllerInvoke, readDeviceLinkInvokeSourceDevice } from '../device-link/invoke-context.js';
+import { stampSharedTaskInput } from './sharedTaskInput.js';
+import { stampMobileClientOrigin } from './mobileClientPromptNote.js';
+import { stampTrustedDesktopQueuedOrigin, stampTrustedDeviceLinkQueuedOrigin } from './queuedInputOrigin.js';
 import type { AgentInputCoordinator } from './agent-input-coordinator.js';
 import { hasChannelQuestionRoute, questionSourceTurn, stampTelegramQuestionAnswer } from './telegramQuestionReply.js';
 
-type SharedTask = NonNullable<ReturnType<typeof getDeviceLinkInvokeContext>>['sharedTask'];
 type Input = { targetSessionId: string; message: string; persistedContent: string; clientId: string;
   meta: NonNullable<Awaited<ReturnType<Maker['getSessionMeta']>>>; inheritTargetPlanMode: true;
   files?: AgentInputQueuedMessage['files'] };
 
-export function createAsyncQuestionInputDispatcher({ maker, inputCoordinator, buildSessionControlInputItem, stampOrigin, noteAsyncQuestionReplyClientId }: {
+const rendererAnswer = new AsyncLocalStorage<{ session: Session; requestId: string } | null>();
+
+export function submitIpcQuestionAnswer(session: Session, requestId: string, decision: Parameters<Session['submitAsyncQuestionAnswer']>[1], trustedRenderer: boolean) {
+  return rendererAnswer.run(trustedRenderer ? { session, requestId } : null, () => session.submitAsyncQuestionAnswer(requestId, decision));
+}
+
+export function createAsyncQuestionInputDispatcher({ maker, inputCoordinator, buildSessionControlInputItem, noteAsyncQuestionReplyClientId }: {
   maker: Pick<Maker, 'getSession' | 'getSessionMeta'>;
   inputCoordinator: Pick<AgentInputCoordinator, 'getProjection' | 'getGeneration' | 'getInputAbortSignal' | 'ensureQueueRestored' |
     'isExecutionPaused' | 'steerControlInput' | 'enqueue' | 'isPausedForUncertainDelivery' | 'resume'>;
   buildSessionControlInputItem(input: Input): Promise<AgentInputQueuedMessage>;
-  stampOrigin(item: AgentInputQueuedMessage, sharedTask: SharedTask): AgentInputQueuedMessage;
   noteAsyncQuestionReplyClientId(requestId: string, clientId: string): void;
 }) {
   return async (session: Session, text: string, signal: AbortSignal, requestId: string, displayText: string, origin: SendOrigin | null, attachments?: AskUserQuestionImageAttachment[]) => {
     const sharedTask = getDeviceLinkInvokeContext()?.sharedTask;
     const pausedBeforeAnswer = inputCoordinator.getProjection(session.id).queuePaused;
     const inputGeneration = inputCoordinator.getGeneration(session.id);
-    // Stop aborts this boundary without bumping the generation, so capture it before any await.
     const inputSignal = inputCoordinator.getInputAbortSignal(session.id, inputGeneration);
     await inputCoordinator.ensureQueueRestored(session.id);
     const assertCurrent = () => {
@@ -49,20 +55,24 @@ export function createAsyncQuestionInputDispatcher({ maker, inputCoordinator, bu
       ])));
     }
     const digest = hash.digest('hex');
-    // The question card already shows this answer: history keeps the readable copy for
-    // search, previews and older clients, and this identity keeps it out of the conversation.
     let item = await buildSessionControlInputItem({ targetSessionId: session.id, message: text,
       persistedContent: displayText, clientId: `${ASYNC_QUESTION_ANSWERED_CLIENT_ID_PREFIX}${requestId}:${digest}`, meta, inheritTargetPlanMode: true,
       ...(attachments?.length ? { files: attachments } : {}) });
-    item = stampOrigin(item, sharedTask);
+    const answer = rendererAnswer.getStore();
+    const rendererInput = answer?.session === session && answer.requestId === requestId;
+    const remote = isDeviceLinkInvoke();
+    item = stampSharedTaskInput(item, sharedTask, item.createOpts);
+    item = stampTrustedDeviceLinkQueuedOrigin(
+      stampTrustedDesktopQueuedOrigin(stampMobileClientOrigin(item, isMobileControllerInvoke()), remote, { rendererInput }),
+      remote, readDeviceLinkInvokeSourceDevice(),
+    );
     assertCurrent();
     const channelAnswer = !sharedTask && hasChannelQuestionRoute(origin);
     if (channelAnswer) stampTelegramQuestionAnswer(item, origin);
     if (!pausedBeforeAnswer && (!channelAnswer || session.getCurrentTurnOrigin() === questionSourceTurn(origin))) {
-      const outcome = await inputCoordinator.steerControlInput(session.id, { item }, {
+      const outcome = await inputCoordinator.steerControlInput(session.id, { item, touchUserSend: true }, {
         session, turnGeneration: session.getTurnGeneration(), beforeMutation: async () => assertCurrent(),
       });
-      // An uncertain ACK is already held in the coordinator's paused queue. Never resume or replay it.
       if (outcome === 'steered' || outcome === 'queued') {
         noteAsyncQuestionReplyClientId(requestId, item.clientId);
         return;
@@ -72,8 +82,6 @@ export function createAsyncQuestionInputDispatcher({ maker, inputCoordinator, bu
     assertCurrent();
     inputCoordinator.enqueue(session.id, item);
     noteAsyncQuestionReplyClientId(requestId, item.clientId);
-    // An answer submitted after Stop explicitly resumes; a newer Stop still wins the race.
-    // An ACK-uncertain steer keeps its protective pause: only an explicit user decision may re-dispatch it.
     if (pausedBeforeAnswer && inputCoordinator.getProjection(session.id).queuePaused &&
       !inputCoordinator.isPausedForUncertainDelivery(session.id)) inputCoordinator.resume(session.id);
   };

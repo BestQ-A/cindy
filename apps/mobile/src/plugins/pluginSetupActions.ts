@@ -19,9 +19,9 @@ const record = (v: unknown): Record<string, unknown> =>
   v && typeof v === "object" && !Array.isArray(v)
     ? (v as Record<string, unknown>)
     : {};
-/** Only projected eligible pending Host steps. The encrypted offer must match what the native form shows. */
 export function mobilePluginSetupActions(
   raw: unknown,
+  phases: readonly string[] = ["pending", "failed"],
 ): MobilePluginSetupAction[] {
   const r = record(raw),
     ghost = record(r.ghost);
@@ -43,7 +43,7 @@ export function mobilePluginSetupActions(
     });
     if (
       !action ||
-      !["pending", "failed"].includes(s.phase as string) ||
+      !phases.includes(s.phase as string) ||
       typeof s.title !== "string" ||
       typeof s.description !== "string"
     )
@@ -90,7 +90,6 @@ export function mobilePluginSetupActions(
         return [{ ...base, kind: "connection" as const, connection }];
       }
     } catch {
-      /* Invalid/unsupported steps retain the existing computer entry. */
     }
     return [];
   });

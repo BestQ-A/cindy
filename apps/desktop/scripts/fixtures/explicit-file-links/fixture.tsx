@@ -3,8 +3,6 @@ import { MarkdownRenderer } from '../../../src/renderer/components/chat/Markdown
 import { ChatSessionFileProvider } from '../../../src/renderer/components/chat/ChatSessionFileContext';
 import { ToastContainer } from '../../../src/renderer/components/ui/toast/ToastContainer';
 
-// Exercise the real Markdown/render/click chain; only filesystem responses are
-// simulated. Restoring a file must work even with a cached negative result.
 let restored = false;
 const content = '[查看报告](/fixture/report.html)\n\n[下载 PDF](/fixture/report.pdf)\n\n自动识别：/fixture/missing.txt\n\n行内代码：`/fixture/missing.txt`';
 const htmlShortcutContent = '[demo.html](documents/demo.html)';
@@ -25,6 +23,7 @@ mountPage({
       document.documentElement.dataset.openedInBrowser = path;
       return { success: true };
     },
+    canRevealChatFile: async (filePath: string) => filePath === '/fixture/report.pdf',
     openPath: async (path: string) => {
       document.documentElement.dataset.openedFile = path;
       return { success: true };

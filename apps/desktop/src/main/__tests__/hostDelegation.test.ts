@@ -1,3 +1,4 @@
+import { channel } from 'node:diagnostics_channel';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -5,6 +6,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { IpcMainInvokeEvent } from 'electron';
+import { createHostWallpaperProgressFrame, hostWallpaperProgressHeaders, type HostWallpaperStream } from '@cindy/maker-shared/host-event-stream';
 import { DEVICE_LINK_RECONCILIATION_PROBE_MARKER } from '@cindy/maker-shared/device-link-contract';
 
 import {
@@ -24,7 +26,11 @@ import {
   resolveHostDelegation,
   startHostEventBridge,
 } from '../host-delegation';
+import { matchesHostIpcOwnerStamp } from '@cindy/maker-shared/host-ipc-registry';
+import { isDataOwnerPushStamp } from '../../shared/dataOwnerPush';
+import { deliverHostPreferencePush } from '../hostPluginPushDelivery';
 import { createIpcChannelUsage } from '../ipcChannelUsage';
+import { GhostInstallConsentWindowBridge } from '../cindy-brain/ghostInstallConsentWindowBridge.js';
 import { __testing as invokeRegistry, dispatchLocalInvoke } from '../device-link/invoke-registry';
 
 vi.mock('electron', () => ({ ipcMain: {} }));
@@ -165,7 +171,6 @@ describe('host proxies', () => {
       body: { agentKind: 'codex', sessionId: 'task-1' },
     });
 
-    // The legacy send path maps onto the queue and reports acceptance.
     const accepted = await handlers.get('maker:send')!({} as IpcMainInvokeEvent, 'task-1', 'hello', {
       model: 'm1',
       workingDir: '/tmp',
@@ -179,6 +184,37 @@ describe('host proxies', () => {
 });
 
 describe('host proxy round trip', () => {
+  it('keeps the Host response window open for repository imports only and refuses redirects', async () => {
+    const timeouts: Array<number | undefined> = [];
+    const trace = channel('undici:request:create');
+    const observe = (event: unknown) => {
+      const { request } = event as { request: { path: string; headersTimeout?: number } };
+      if (request.path === '/api/project-info/desktop-set') timeouts.push(request.headersTimeout);
+    };
+    const server = http.createServer((req, res) => {
+      req.resume();
+      if (req.url === '/api/project-info/desktop-set') res.writeHead(307, { location: '/unexpected' });
+      res.end('{}');
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    trace.subscribe(observe);
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing Host port');
+      const client = createHostClient({ baseUrl: `http://127.0.0.1:${address.port}`, token: 'fixture' });
+      for (const input of [{ create: true }, { create: true, repositoryUrl: 'https://example.com/repo.git' }]) {
+        await expect(client.request('/api/project-info/desktop-set', { requestId: 'test', input })).rejects.toThrow();
+      }
+      expect(timeouts).toHaveLength(2);
+      expect(timeouts[0] ?? 300_000).toBe(300_000);
+      expect(timeouts[1]).toBe(61 * 60_000);
+    } finally {
+      trace.unsubscribe(observe);
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
   it('reaches a real loopback server with the bearer and maps the reply', async () => {
     const seen: Array<{ url?: string; auth?: string; body?: string }> = [];
     const server = http.createServer((request, response) => {
@@ -246,6 +282,72 @@ describe('createHostClient', () => {
       .resolves.toEqual({ handled: true });
     expect(client.request).toHaveBeenCalledExactlyOnceWith('/api/ghosts/confirm/resolve', { requestId: 'r1', confirmed: true });
   });
+  it('routes install decisions to the Desktop or Host that owns the pending prompt', async () => {
+    const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>();
+    const client = { request: vi.fn(async () => ({ handled: true })) };
+    const ownerWindow = { sender: { id: 7 } } as IpcMainInvokeEvent;
+    const otherWindow = { sender: { id: 8 } } as IpcMainInvokeEvent;
+    const bridge = new GhostInstallConsentWindowBridge();
+    const assertTrusted = vi.fn((event: IpcMainInvokeEvent) => {
+      if (event !== ownerWindow && event !== otherWindow) throw Object.assign(new Error('untrusted frame'), { code: 'PERMISSION_DENIED' });
+    });
+    registerHostDelegatedIpc({
+      client,
+      ipcMain: { removeHandler() {}, handle: (channel, handler) => { handlers.set(channel, handler); } },
+      assertTrusted,
+      authorizePluginApproval: (event, _, args) => event === ownerWindow
+        && (args[0] as { requestId: string }).requestId === 'host-install',
+      resolveLocalPluginInstallConsent: (senderId, raw) => {
+        const { requestId, confirmed } = raw as { requestId: string; confirmed: boolean };
+        return bridge.resolve(senderId, requestId, confirmed);
+      },
+    });
+    const resolve = handlers.get('ghosts:install-consent:resolve')!;
+    try {
+      for (const confirmed of [true, false]) {
+        let requestId = '';
+        const pending = bridge.request({
+          id: ownerWindow.sender.id,
+          send: request => { requestId = request.requestId; return true; },
+          dismiss() {},
+        }, {
+          initiator: 'user', origin: 'local-file',
+          facts: { kind: 'install', ghostId: 'example-plugin', name: 'Example', version: '1.0.0', permissions: [] },
+        });
+        const reply = { requestId, confirmed };
+        await expect(resolve(otherWindow, reply)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+        await expect(resolve({ sender: ownerWindow.sender } as IpcMainInvokeEvent, reply)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+        await expect(resolve(ownerWindow, reply)).resolves.toEqual({ handled: true });
+        await expect(pending).resolves.toBe(confirmed);
+        await expect(resolve(ownerWindow, reply)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      }
+      expect(client.request).not.toHaveBeenCalled();
+      const hostReply = { requestId: 'host-install', confirmed: true };
+      await expect(resolve(otherWindow, hostReply)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      await expect(resolve(ownerWindow, hostReply)).resolves.toEqual({ handled: true });
+      expect(client.request).toHaveBeenCalledExactlyOnceWith('/api/ghosts/install-consent/resolve', hostReply);
+
+      const deferReply = { requestId: 'host-install', confirmed: true, deferAfterEngineTurns: true };
+      await expect(resolve(ownerWindow, deferReply)).resolves.toEqual({ handled: true });
+      expect(client.request).toHaveBeenLastCalledWith('/api/ghosts/install-consent/resolve', deferReply);
+
+      const confirmResolve = handlers.get('ghosts:confirm:resolve')!;
+      for (const bad of [
+        { requestId: 'host-install', confirmed: false, deferAfterEngineTurns: true },
+        { requestId: 'host-install', confirmed: true, deferAfterEngineTurns: 'yes' },
+        { requestId: 'host-install', confirmed: true, deferAfterEngineTurns: true, alwaysAllowForge: true },
+        { requestId: 'host-install', confirmed: true, grantForgeAlwaysAllow: true },
+        { requestId: 'host-install', confirmed: true, permissionUpdates: [] },
+        { requestId: 'host-install', cancel: true },
+      ]) {
+        await expect(resolve(ownerWindow, bad)).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+      }
+      await expect(confirmResolve(ownerWindow, { requestId: 'host-install', confirmed: true, deferAfterEngineTurns: true }))
+        .rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+    } finally {
+      bridge.cancelAll();
+    }
+  });
   it('pins requests to the original Host instance and refuses redirects', async () => {
     const fetchMock = vi.fn(async () => new Response('{}'));
     vi.stubGlobal('fetch', fetchMock);
@@ -254,11 +356,6 @@ describe('createHostClient', () => {
     expect(options.headers).toMatchObject({ 'x-cindy-host-instance': 'original' });
     expect(options.redirect).toBe('error');
   });
-  // Unit regression through the registered IPC boundary: the old contract
-  // returned a bare boolean for approval and an object for steer, opposite to
-  // what preload consumers expect. Also keep a successful refresh signed out.
-  // Existing proxy tests only covered request bodies; minimal false verdicts
-  // detect accidental success without an Electron process or real credentials.
   it('returns preload-compatible approval, steer and auth verdicts', async () => {
     const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>();
     registerHostDelegatedIpc({
@@ -321,7 +418,6 @@ describe('delegated failure exits', () => {
     const read = createHostGhostComposerRead({ client: { request: async () => { throw boom; } }, readOwner: () => owner });
     await expect(read('/proj')).rejects.toBe(boom);
 
-    // The reply lands after the account switched: the switch wins over the old owner's error.
     const switching = {
       request: async () => {
         owner = { dataOwnerId: 'owner-b', ownerGeneration: 2 };
@@ -378,7 +474,6 @@ describe('Host capability negotiation', () => {
   }
 
   it('leaves the local composer handler and mirrors alone when the Host does not advertise them', async () => {
-    // Base-point Host: attachment answers, neither optional route exists.
     const host = await hostReply((pathname) => pathname === '/control/attachment'
       ? { status: 200, body: { protocol: 1, instanceId: 'base-point-host', ready: true } }
       : { status: 404, body: { error: 'not_found' } });
@@ -394,7 +489,6 @@ describe('Host capability negotiation', () => {
     const deps = { client, ipcMain, deferChannels: ['ghosts:composer-list'] as const };
     registerHostDelegatedIpc(deps);
     claimProxiedChannels(ipcMain, () => {}, [], deps.deferChannels);
-    // The desktop registers its own handler later (registerGhostIpc); it must survive.
     const desktopOwned = async () => [{ manifest: { id: 'desktop-owned', name: 'Owned' } }];
     ipcMain.handle('ghosts:composer-list', desktopOwned);
     expect(handlers.get('ghosts:composer-list')).toBe(desktopOwned);
@@ -484,7 +578,6 @@ describe('claimProxiedChannels and unsupported fallbacks', () => {
     });
   });
 
-  /** Electron 42 order: invoke asks has() then get(); handle() asks has() before it registers. */
   function electronLikeIpcMain() {
     const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>();
     const ipcMain = {
@@ -531,7 +624,6 @@ describe('claimProxiedChannels and unsupported fallbacks', () => {
     expect(() => ipcMain.handleOnce('maker:once', () => 'once')).not.toThrow();
     await expect(invoke('maker:open-session-in-new-window')).resolves.toBe('opened');
     await expect(invoke('maker:once')).resolves.toBe('once');
-    // A real duplicate registration still fails loudly.
     expect(() => ipcMain.handle('maker:open-session-in-new-window', () => 'again')).toThrow(/second handler/);
     expect(usage.report().channels).toEqual({});
   });
@@ -581,6 +673,7 @@ describe('claimProxiedChannels and unsupported fallbacks', () => {
     const historyChanges: unknown[] = [];
     const sidebarChanges: unknown[] = [];
     let projectAliasesNotified = false;
+    const taskTagsChanges: Array<{ payload: unknown; ownerStamp: unknown }> = [];
     const errors: unknown[] = [];
     const pluginPushes: unknown[] = [];
     const scheduleEvents: Array<{ event: unknown; ownerStamp: unknown }> = [];
@@ -608,6 +701,9 @@ describe('claimProxiedChannels and unsupported fallbacks', () => {
           res.write('data: {"seq":12,"type":"plugin_push","channel":"ghosts:changed","payload":{"ghosts":[]}}\n\n');
           res.write('data: {"seq":13,"type":"schedule_event","event":{"type":"fired","scheduleId":"s1","runId":"r1"},"ownerStamp":{"dataOwnerId":"o1","ownerGeneration":3}}\n\n');
           res.write('data: {"seq":14,"type":"group_resource_changed","groupId":"group-fixture","ownerStamp":{"dataOwnerId":"list-owner","ownerGeneration":7}}\n\n');
+          res.write('data: {"seq":15,"type":"plugin_push","channel":"companion-wallpapers:changed","payload":{"buddy":{"wallpaperId":"cindy-studio"}},"ownerStamp":{"dataOwnerId":"o1","ownerGeneration":3}}\n\n');
+          res.write('data: {"seq":16,"type":"plugin_push","channel":"session-import:progress","payload":{"requestId":"job","status":"done","startedAt":1,"finishedAt":2,"items":[]},"ownerStamp":{"dataOwnerId":"o1","ownerGeneration":3}}\n\n');
+          res.write('data: {"seq":17,"type":"task_tags_changed","payload":{"tags":[{"id":"tag-1","name":"Review","color":"blue"}]},"ownerStamp":{"dataOwnerId":"o1","ownerGeneration":3}}\n\n');
         } else {
           res.writeHead(404);
           res.end();
@@ -640,15 +736,15 @@ describe('claimProxiedChannels and unsupported fallbacks', () => {
       onProjectAliasesChanged: event => {
         projectAliasesNotified = event.catalogChanged === true;
       },
+      onTaskTagsChanged: (payload, ownerStamp) => taskTagsChanges.push({ payload, ownerStamp }),
       onError: (err) => {
         console.error('SSE bridge error:', err);
         errors.push(err);
       },
     });
 
-    // Wait for the stream events to process
     for (let i = 0; i < 20; i++) {
-      if (historyChanges.length >= 3 && sidebarChanges.length && pluginPushes.length >= 2 && scheduleEvents.length) break;
+      if (historyChanges.length >= 3 && sidebarChanges.length && pluginPushes.length >= 4 && scheduleEvents.length && taskTagsChanges.length) break;
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
 
@@ -666,6 +762,16 @@ describe('claimProxiedChannels and unsupported fallbacks', () => {
         payload: { groupId: 'group-fixture', change: 'updated' },
         ownerStamp: { dataOwnerId: 'list-owner', ownerGeneration: 7 },
       },
+      {
+        channel: 'companion-wallpapers:changed',
+        payload: { buddy: { wallpaperId: 'cindy-studio' } },
+        ownerStamp: { dataOwnerId: 'o1', ownerGeneration: 3 },
+      },
+      {
+        channel: 'session-import:progress',
+        payload: { requestId: 'job', status: 'done', startedAt: 1, finishedAt: 2, items: [] },
+        ownerStamp: { dataOwnerId: 'o1', ownerGeneration: 3 },
+      },
     ]);
     expect(scheduleEvents).toEqual([{
       event: { type: 'fired', scheduleId: 's1', runId: 'r1' },
@@ -681,6 +787,69 @@ describe('claimProxiedChannels and unsupported fallbacks', () => {
     ]);
     expect(sidebarChanges).toEqual([{ sessionId: 's1' }]);
     expect(projectAliasesNotified).toBe(true);
+    expect(taskTagsChanges).toEqual([{
+      payload: { tags: [{ id: 'tag-1', name: 'Review', color: 'blue' }] },
+      ownerStamp: { dataOwnerId: 'o1', ownerGeneration: 3 },
+    }]);
+  });
+
+  it('forwards only validly stamped task_tags_changed SSE events and drops missing or malformed stamps', async () => {
+    const activeOwner = { dataOwnerId: 'o1', ownerGeneration: 3 };
+    const sent: unknown[][] = [];
+    const broadcasts: unknown[] = [];
+    const receivedStamps: unknown[] = [];
+
+    const server = http.createServer((req, res) => {
+      if (req.url?.startsWith('/events')) {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        });
+        res.flushHeaders();
+        res.write('data: {"seq":1,"type":"task_tags_changed","payload":{"tags":[{"id":"tag-1","name":"Review","color":"blue"}]},"ownerStamp":{"dataOwnerId":"o1","ownerGeneration":3}}\n\n');
+        res.write('data: {"seq":2,"type":"task_tags_changed","payload":{"tags":[{"id":"tag-2","name":"Unstamped","color":"red"}]}}\n\n');
+        res.write('data: {"seq":3,"type":"task_tags_changed","payload":{"tags":[{"id":"tag-3","name":"EmptyOwner","color":"green"}]},"ownerStamp":{"dataOwnerId":"","ownerGeneration":3}}\n\n');
+        res.write('data: {"seq":4,"type":"task_tags_changed","payload":{"tags":[{"id":"tag-4","name":"Malformed","color":"yellow"}]},"ownerStamp":{"dataOwnerId":"o1"}}\n\n');
+        res.write('data: {"seq":5,"type":"task_tags_changed","payload":{"tags":[{"id":"tag-5","name":"WrongOwner","color":"purple"}]},"ownerStamp":{"dataOwnerId":"o2","ownerGeneration":3}}\n\n');
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as { port: number }).port;
+    const stop = startHostEventBridge({
+      baseUrl: `http://127.0.0.1:${port}`,
+      token: 'test-token',
+      broadcast: (payload) => broadcasts.push(payload),
+      onTaskTagsChanged: (payload, ownerStamp) => {
+        receivedStamps.push(ownerStamp);
+        if (isDataOwnerPushStamp(ownerStamp) && ownerStamp.dataOwnerId && matchesHostIpcOwnerStamp(ownerStamp, activeOwner)) {
+          sent.push(['local-db:task-tags:changed', payload, ownerStamp]);
+        }
+      },
+    });
+
+    try {
+      await vi.waitFor(() => {
+        expect(receivedStamps).toHaveLength(5);
+      }, { timeout: 2000 });
+    } finally {
+      stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    expect(broadcasts).toEqual([]);
+    expect(receivedStamps).toHaveLength(5);
+    expect(sent).toEqual([
+      [
+        'local-db:task-tags:changed',
+        { tags: [{ id: 'tag-1', name: 'Review', color: 'blue' }] },
+        activeOwner,
+      ],
+    ]);
   });
 });
 
@@ -703,7 +872,6 @@ describe('forwardScheduleEvent', () => {
       send: out.send,
     })).toBe(true);
     expect(out.sent).toEqual([event]);
-    // The old local-generation comparison would have dropped this valid event.
     expect(pushBelongsToOwner({ dataOwnerId: 'owner-a', ownerGeneration: 7 }, localGeneration)).toBe(false);
   });
 
@@ -754,8 +922,6 @@ describe('pushBelongsToOwner', () => {
   });
 });
 
-// Preserve the desktop settings sender gate even when the authoritative browser
-// runtime lives in Host. A later local registration must not shadow the proxy.
 it('delegates browser settings only from the trusted renderer and keeps Host authoritative', async () => {
   const handlers = new Map<string, (...args: any[]) => unknown>();
   const ipcMain = { removeHandler: (key: string) => handlers.delete(key), handle: (key: string, fn: (...args: any[]) => unknown) => { handlers.set(key, fn); } };
@@ -772,7 +938,6 @@ it('delegates browser settings only from the trusted renderer and keeps Host aut
   expect(local).not.toHaveBeenCalled();
 });
 
-// Unit: the project channel must never forward Renderer input to the generic owner write route.
 it('routes a delegated project mutation through its window-bound authorization adapter', async () => {
   const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>();
   const ipcMain = { removeHandler() {}, handle(channel: string, fn: (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown) { handlers.set(channel, fn); } };
@@ -822,6 +987,92 @@ it('enforces trusted renderer admission for local-db:messages:work-details in Ho
   await expect(noGuardHandlers.get('local-db:messages:work-details')!(event, 's1', {}, {})).rejects.toThrow(/Trusted renderer admission is required/);
 });
 
+it('forwards new_maker_worktree_branch_changed SSE events through onPluginPush with strict ownerStamp gating', async () => {
+  const activeOwner = { dataOwnerId: 'owner-a', ownerGeneration: 3 };
+  const staleOwner = { dataOwnerId: 'owner-a', ownerGeneration: 2 };
+  const sent: unknown[][] = [];
+  const broadcasts: unknown[] = [];
+  const pluginPushes: Array<{ channel: string; payload: unknown; ownerStamp?: unknown }> = [];
+  let resolveDone!: () => void;
+  const done = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
+
+  const server = http.createServer((req, res) => {
+    if (req.url?.startsWith('/events')) {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+      });
+      res.flushHeaders();
+      res.write('data: {"seq":1,"type":"new_maker_worktree_branch_changed","snapshot":{"baseRepo":"/repo","sourceBranch":"release/v2","revision":2},"ownerStamp":{"dataOwnerId":"owner-a","ownerGeneration":3}}\n\n');
+      res.write('data: {"seq":2,"type":"new_maker_worktree_branch_changed","snapshot":{"baseRepo":"/repo","sourceBranch":"missing-stamp","revision":3}}\n\n');
+      res.write('data: {"seq":3,"type":"new_maker_worktree_branch_changed","snapshot":{"baseRepo":"/repo","sourceBranch":"stale-stamp","revision":4},"ownerStamp":{"dataOwnerId":"owner-a","ownerGeneration":2}}\n\n');
+      res.write('data: {"seq":4,"type":"text","sessionId":"s1"}\n\n');
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as { port: number }).port;
+  const win = {
+    isDestroyed: () => false,
+    webContents: {
+      send: (...args: unknown[]) => {
+        sent.push(args);
+      },
+    },
+  };
+  const stop = startHostEventBridge({
+    baseUrl: `http://127.0.0.1:${port}`,
+    token: 'test-token',
+    broadcast: (payload) => {
+      broadcasts.push(payload);
+      if ((payload as { seq?: number } | null)?.seq === 4) resolveDone();
+    },
+    onPluginPush: (channel, payload, ownerStamp) => {
+      pluginPushes.push({ channel, payload, ownerStamp });
+      deliverHostPreferencePush(channel, payload, ownerStamp, [win], () => true, () => activeOwner);
+    },
+  });
+
+  try {
+    await done;
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  expect(broadcasts).toEqual([{ seq: 4, type: 'text', sessionId: 's1' }]);
+  expect(pluginPushes).toEqual([
+    {
+      channel: 'maker:new-maker-worktree-branch:changed',
+      payload: { baseRepo: '/repo', sourceBranch: 'release/v2', revision: 2 },
+      ownerStamp: activeOwner,
+    },
+    {
+      channel: 'maker:new-maker-worktree-branch:changed',
+      payload: { baseRepo: '/repo', sourceBranch: 'missing-stamp', revision: 3 },
+      ownerStamp: undefined,
+    },
+    {
+      channel: 'maker:new-maker-worktree-branch:changed',
+      payload: { baseRepo: '/repo', sourceBranch: 'stale-stamp', revision: 4 },
+      ownerStamp: staleOwner,
+    },
+  ]);
+  expect(sent).toEqual([
+    [
+      'maker:new-maker-worktree-branch:changed',
+      { baseRepo: '/repo', sourceBranch: 'release/v2', revision: 2 },
+      activeOwner,
+    ],
+  ]);
+});
+
 it('proxies all 8 single-writer auth account & login channels with trusted-renderer admission and sanitized error decoding', async () => {
   const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>();
   const ipcMain = {
@@ -865,7 +1116,6 @@ it('proxies all 8 single-writer auth account & login channels with trusted-rende
   const switchCall = calls.find((c) => c.path === '/api/auth/accounts/switch');
   expect(switchCall?.body).toEqual({ accountKey: '["global","b"]', interruptConfirmed: true });
 
-  // Verify auth:accounts:switch whitelists only interruptConfirmed === true and cannot override accountKey
   await handlers.get('auth:accounts:switch')!(trusted, '["global","target"]', {
     accountKey: '["global","hijack"]',
     interruptConfirmed: 'yes',
@@ -873,7 +1123,6 @@ it('proxies all 8 single-writer auth account & login channels with trusted-rende
   });
   expect(calls.at(-1)?.body).toEqual({ accountKey: '["global","target"]' });
 
-  // Verify createHostClient decodes sanitized /api/auth/accounts/* error codes cleanly
   const fetchSpy = vi.spyOn(globalThis, 'fetch');
   try {
     const client = createHostClient({ baseUrl: 'http://127.0.0.1:1', token: 'tok', instanceId: 'inst-1' });
@@ -918,7 +1167,6 @@ it('clears and refreshes registerHostDelegatedSync caches on account switch and 
     ipcMain,
   });
 
-  // Listener is installed synchronously before initial fetch settles and returns fallback immediately
   expect(listeners.has('ghosts:list')).toBe(true);
   const preReadyEvt: { returnValue: unknown } = { returnValue: undefined };
   listeners.get('ghosts:list')!(preReadyEvt);
@@ -933,18 +1181,15 @@ it('clears and refreshes registerHostDelegatedSync caches on account switch and 
   };
   expect(readSync()).toEqual({ ghosts: [{ id: 'ghost-a' }] });
 
-  // Start an in-flight refresh under A, then clear for A -> B switch before A settles
   const staleRefresh = handle.refresh();
   handle.clear();
   expect(readSync()).toEqual({ ghosts: [] });
 
-  // Now refresh for B and resolve A's stale response afterwards: B's value must win
   await handle.refresh();
   resolveA([{ id: 'stale-ghost-a' }]);
   await staleRefresh;
   expect(readSync()).toEqual({ ghosts: [{ id: 'ghost-b' }] });
 
-  // Signed-out / initial-fetch failure still installs listener and serves fallback without unhandled rejection
   const failedListeners = new Map<string, (event: { returnValue: unknown }) => void>();
   const failedHandle = registerHostDelegatedSync({
     channel: 'ghosts:list-signed-out',
@@ -997,24 +1242,20 @@ it('proxies update-relaunch:blocking-activity and blocking-summary with trusted 
   expect(blocking).toBeTypeOf('function');
   expect(summary).toBeTypeOf('function');
 
-  // 1. Untrusted sender is rejected before touching local state or Host
   await expect(blocking(untrusted)).rejects.toThrow('PERMISSION_DENIED');
   await expect(summary(untrusted)).rejects.toThrow('PERMISSION_DENIED');
   expect(calls).toHaveLength(0);
 
-  // 2. Host idle -> false; silent flag sanitized strictly to boolean true
   await expect(blocking(trusted, { silent: true, extra: 'drop' })).resolves.toBe(false);
   expect(calls.at(-1)).toEqual({ path: '/api/relaunch/blocking-activity', body: { silent: true } });
   await expect(blocking(trusted, { silent: 'yes' })).resolves.toBe(false);
   expect(calls.at(-1)).toEqual({ path: '/api/relaunch/blocking-activity', body: {} });
 
-  // 3. Host busy summary forwards categories and companionNames; malformed response fails closed with empty arrays
   nextResponse = { busy: true, categories: ['companion'], companionNames: ['Alice'] };
   await expect(summary(trusted)).resolves.toEqual({ busy: true, categories: ['companion'], companionNames: ['Alice'] });
   nextResponse = { busy: 'not-a-bool', categories: ['companion'], companionNames: ['Alice'] };
   await expect(summary(trusted)).resolves.toEqual({ busy: true, categories: [], companionNames: [] });
 
-  // 4. Local driver maintenance short-circuits both blocking-activity and blocking-summary (generic warning, no partial categories)
   localBusy = true;
   nextResponse = { busy: true, categories: ['companion'], companionNames: ['Alice'] };
   const callsBeforeLocal = calls.length;
@@ -1023,7 +1264,6 @@ it('proxies update-relaunch:blocking-activity and blocking-summary with trusted 
   expect(calls.length).toBe(callsBeforeLocal);
   localBusy = false;
 
-  // 5. Local driver maintenance starting mid-flight during await flips idle Host responses to busy (generic warning)
   nextResponse = { busy: false, categories: [], companionNames: [] };
   flipLocalBusyDuringRequest = true;
   await expect(blocking(trusted)).resolves.toBe(true);
@@ -1033,7 +1273,6 @@ it('proxies update-relaunch:blocking-activity and blocking-summary with trusted 
   flipLocalBusyDuringRequest = false;
   localBusy = false;
 
-  // 6. All Host errors (network, start error, bare 409 owner_runtime_unavailable) fail closed unconditionally
   nextError = new Error('connect ECONNREFUSED');
   await expect(blocking(trusted)).resolves.toBe(true);
   await expect(summary(trusted)).resolves.toEqual({ busy: true, categories: [], companionNames: [] });
@@ -1041,7 +1280,6 @@ it('proxies update-relaunch:blocking-activity and blocking-summary with trusted 
   await expect(blocking(trusted)).resolves.toBe(true);
   await expect(summary(trusted)).resolves.toEqual({ busy: true, categories: [], companionNames: [] });
 
-  // 7. Main-process delegate covers readBlockingActivity / readActivityStatus / readBackgroundActivity + mid-flight localBusy
   const delegate = createHostRelaunchActivityClientDelegate(client, {
     isLocalBusy: () => localBusy,
   });
@@ -1059,7 +1297,6 @@ it('proxies update-relaunch:blocking-activity and blocking-summary with trusted 
   });
   await expect(delegate.readBackgroundActivity()).resolves.toEqual({ busy: false, reasons: [] });
 
-  // Mid-flight localBusy during delegate calls
   flipLocalBusyDuringRequest = true;
   await expect(delegate.readBlockingActivity()).resolves.toEqual({ busy: true, reasons: ['computer-driver-maintenance'] });
   localBusy = false;
@@ -1085,4 +1322,225 @@ it('proxies update-relaunch:blocking-activity and blocking-summary with trusted 
     activeTaskCount: 2,
     hasNonResumableBackgroundWork: true,
   });
+});
+
+it('uses long-running node:http transport instead of undici fetch for synchronous repository clones', async () => {
+  const received: Array<{ path: string; body: unknown }> = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      received.push({ path: req.url ?? '', body: parsed });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, createdProjectKey: 'local:/Projects/Demo' }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  const fetchSpy = vi.spyOn(globalThis, 'fetch');
+  try {
+    const client = createHostClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'tok', instanceId: 'inst-clone' });
+    const desktopSyncReply = await client.request('/api/project-info/desktop-set', {
+      input: {
+        create: true,
+        repositoryUrl: 'https://github.com/makecindy/cindy',
+        projectKey: 'local:',
+        field: 'profile',
+        value: { name: 'Cindy' },
+      },
+    });
+    expect(desktopSyncReply).toEqual({ ok: true, createdProjectKey: 'local:/Projects/Demo' });
+    const directSyncReply = await client.request('/api/project-info/set', {
+      create: true,
+      repositoryUrl: 'https://github.com/makecindy/cindy',
+      projectKey: 'local:',
+      field: 'profile',
+      value: { name: 'Cindy' },
+    });
+    expect(directSyncReply).toEqual({ ok: true, createdProjectKey: 'local:/Projects/Demo' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, importJob: { id: 'imp-1' } }), { status: 200 }),
+    );
+    const asyncReply = await client.request('/api/project-info/desktop-set', {
+      input: {
+        create: true,
+        asyncImport: true,
+        repositoryUrl: 'https://github.com/makecindy/cindy',
+        projectKey: 'local:',
+        field: 'profile',
+        value: { name: 'Cindy' },
+      },
+    });
+    expect(asyncReply).toEqual({ ok: true, importJob: { id: 'imp-1' } });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(received).toHaveLength(2);
+  } finally {
+    fetchSpy.mockRestore();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+it('rejects cleanly without unhandled errors when a long-running sync clone request signal is already aborted or aborts in flight', async () => {
+  let requestsSeen = 0;
+  const openResponses: http.ServerResponse[] = [];
+  const server = http.createServer((_req, res) => {
+    requestsSeen += 1;
+    openResponses.push(res);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  const client = createHostClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'tok', instanceId: 'inst-abort' });
+  const body = {
+    input: {
+      create: true,
+      repositoryUrl: 'https://github.com/makecindy/cindy',
+      projectKey: 'local:',
+      field: 'profile',
+      value: { name: 'Cindy' },
+    },
+  };
+  try {
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('already cancelled'));
+    await expect(client.request('/api/project-info/desktop-set', body, preAborted.signal)).rejects.toThrow('already cancelled');
+    expect(requestsSeen).toBe(0);
+
+    const preAbortedDefault = new AbortController();
+    preAbortedDefault.abort();
+    await expect(client.request('/api/project-info/desktop-set', body, preAbortedDefault.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(requestsSeen).toBe(0);
+
+    const midFlight = new AbortController();
+    const pending = client.request('/api/project-info/desktop-set', body, midFlight.signal);
+    await vi.waitFor(() => expect(requestsSeen).toBe(1));
+    midFlight.abort(new Error('aborted mid flight'));
+    await expect(pending).rejects.toThrow('aborted mid flight');
+  } finally {
+    for (const res of openResponses) {
+      if (!res.writableEnded) res.destroy();
+    }
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+it('routes negotiated wallpaper progress only to the original stream, document, owner and download', async () => {
+  const owner = { dataOwnerId: 'account', ownerGeneration: 2 };
+  const ownerStamp = { ...owner };
+  const a = '019c1234-5678-7abc-8def-000000000001';
+  const b = '019c1234-5678-7abc-8def-000000000002';
+  const first = new AbortController(), second = new AbortController();
+  const left = vi.fn(), right = vi.fn(), broadcast = vi.fn(), onPluginPush = vi.fn();
+  const ready = Promise.withResolvers<HostWallpaperStream>();
+  let output!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start(controller) { output = controller; } });
+  let streamId = '';
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    streamId = new Headers(init.headers).get('x-cindy-model-connection')!;
+    return new Response(body, { headers: {
+      'x-cindy-event-protocol': '2', ...hostWallpaperProgressHeaders(new URL(url).searchParams, true),
+    } });
+  });
+  const encode = new TextEncoder();
+  const send = (...frames: object[]) => output.enqueue(encode.encode(frames.map(f => 'data: ' + JSON.stringify(f) + '\n\n').join('')));
+  const control = { type: 'host_stream', runtime: 'host', seq: 0, reason: 'initial' };
+  const stop = startHostEventBridge({
+    baseUrl: 'http://127.0.0.1', instanceId: 'host', token: 'fixture', owner: () => owner,
+    broadcast, onPluginPush, onModelConnection: vi.fn(), onWallpaperProgressReady: ready.resolve, onError: ready.reject,
+  });
+  try {
+    send({ ...control, phase: 'start' }, { ...control, phase: 'ready' });
+    const stream = await ready.promise;
+    expect(stream.streamId).toBe(streamId);
+    const remove = stream.subscribe(a, 'job', first.signal, left);
+    stream.subscribe(b, 'job', second.signal, right);
+    expect(() => stream.subscribe(a, 'job', second.signal, right)).toThrow();
+    const progress = { wallpaperId: 'cindy-neon', kind: 'image' as const, loaded: 0, total: 100 };
+    const frame = createHostWallpaperProgressFrame({ documentId: a, streamId, downloadId: 'job', ownerStamp, progress });
+    const barrier = async (seq: number, ...frames: object[]) => {
+      const sent = Promise.withResolvers<void>();
+      broadcast.mockImplementationOnce(() => sent.resolve());
+      send(...frames, { type: 'sentinel', seq });
+      await sent.promise;
+      expect(broadcast.mock.calls).toEqual([[{ type: 'sentinel', seq }]]);
+      broadcast.mockClear();
+    };
+    await barrier(1, { ...frame, streamId: 'ffffffff-bbbb-4ccc-8ddd-eeeeeeeeeeee' },
+      { ...frame, downloadId: 'other' }, { ...frame, ownerStamp: { ...ownerStamp, ownerGeneration: 3 } }, frame);
+    expect(left.mock.calls).toEqual([[progress]]);
+    expect(right).not.toHaveBeenCalled();
+    first.abort();
+    const unsubscribe = stream.subscribe(b, 'other', second.signal, left);
+    unsubscribe();
+    await barrier(2, frame, { ...frame, documentId: b, downloadId: 'other' }, { ...frame, documentId: b });
+    remove();
+    expect(left).toHaveBeenCalledOnce();
+    expect(right).toHaveBeenCalledOnce();
+    owner.ownerGeneration++;
+    await barrier(3, { ...frame, documentId: b });
+    owner.dataOwnerId = 'other';
+    owner.ownerGeneration--;
+    await barrier(4, { ...frame, documentId: b });
+    expect(right).toHaveBeenCalledOnce();
+    expect(onPluginPush).not.toHaveBeenCalled();
+    stop();
+    expect(stream.signal.aborted).toBe(true);
+    expect(() => stream.subscribe(b, 'another', second.signal, right)).toThrow();
+  } finally { stop(); }
+});
+
+it('forwards string withdrawalReason on interaction_dismissed SSE events without forwarding decision', async () => {
+  const dismissed: unknown[] = [];
+  const broadcasts: unknown[] = [];
+  let resolveDone!: () => void;
+  const done = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
+
+  const server = http.createServer((req, res) => {
+    if (req.url?.startsWith('/events')) {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+      });
+      res.flushHeaders();
+      res.write('data: {"seq":1,"type":"interaction_dismissed","sessionId":"s1","requestId":"ask-1","reason":"question_withdrawn","withdrawalReason":"已从日志确认","decision":{"kind":"ask_user_question","answers":{"q1":"private-draft"}}}\n\n');
+      res.write('data: {"seq":2,"type":"interaction_dismissed","sessionId":"s1","requestId":"ask-empty","reason":"question_withdrawn","withdrawalReason":""}\n\n');
+      res.write('data: {"seq":3,"type":"interaction_dismissed","sessionId":"s1","requestId":"ask-nonstring","reason":"question_withdrawn","withdrawalReason":123}\n\n');
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as { port: number }).port;
+  const stop = startHostEventBridge({
+    baseUrl: `http://127.0.0.1:${port}`,
+    token: 'test-token',
+    broadcast: (payload) => broadcasts.push(payload),
+    onInteractionDismissed: (payload) => {
+      dismissed.push(payload);
+      if (dismissed.length >= 3) resolveDone();
+    },
+  });
+
+  try {
+    await done;
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  expect(broadcasts).toEqual([]);
+  expect(dismissed).toEqual([
+    { sessionId: 's1', requestId: 'ask-1', reason: 'question_withdrawn', withdrawalReason: '已从日志确认' },
+    { sessionId: 's1', requestId: 'ask-empty', reason: 'question_withdrawn', withdrawalReason: '' },
+    { sessionId: 's1', requestId: 'ask-nonstring', reason: 'question_withdrawn' },
+  ]);
 });

@@ -108,7 +108,7 @@ function settlement() {
     setHighlightMessageClientId: vi.fn(), allRenderItemsRef: { current: [] },
     queryFocusElement: () => target, syncMessageViewport: vi.fn(),
     refreshViewportAnchor: vi.fn(() => ({ viewportTopKey: 'msg-target', offset: 0 })),
-    finishProgrammaticScroll: vi.fn(() => false),
+    finishProgrammaticScroll: vi.fn(() => false), followingRef: { current: null },
   };
   return { ...bindings, root, jump, settle: new Function(...Object.keys(bindings), body)(...Object.values(bindings)) as () => void,
     frame: () => frames.splice(0).forEach(callback => callback(0)) };
@@ -119,7 +119,7 @@ it('corrects a late native offset before releasing search ownership', () => {
   f.settle();f.frame();
   expect(f.root.scrollTop).toBe(1000);
   expect(f.finishProgrammaticScroll).not.toHaveBeenCalled();
-  f.root.scrollTop = 1800; // Native correction arrives after the first alignment.
+  f.root.scrollTop = 1800;
   f.frame();
   expect(f.root.scrollTop).toBe(1000);
   f.frame();f.frame();

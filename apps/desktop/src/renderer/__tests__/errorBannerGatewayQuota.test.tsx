@@ -1,14 +1,5 @@
 // @vitest-environment jsdom
 
-/**
- * ErrorBanner — Cindy AI 网关余额耗尽的导流不变量：
- *   1. 来源确定是 xd 且计费面可见（父组件传了 onViewBalance）→ 文案换成「余额不足，
- *      请充值后继续」并给出右端内联「查看余额」。
- *   2. 来源是其它供应商 → 使用供应商余额提示，不加 Cindy 余额按钮。
- *   3. 来源是 xd 但计费面不可见（org / local，父组件不传回调）→ 同样提示额度不足、不加余额按钮。
- *   4. 非余额类错误不被这条分支吃掉。
- */
-
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
@@ -19,6 +10,7 @@ const { useCodexRuntimeRouteMock, translateMock } = vi.hoisted(() => ({
 }));
 
 vi.mock('react-i18next', () => ({
+  initReactI18next: { type: '3rdParty', init: () => undefined },
   useTranslation: () => ({ t: translateMock, i18n: { exists: () => false, language: 'en' } }),
 }));
 
@@ -36,6 +28,7 @@ vi.mock('@/hooks/useCodexSessionExpiredPrompt', () => ({
 }));
 
 import { ErrorBanner } from '@/components/chat/ErrorBanner';
+import { ErrorMessageCard } from '@/components/chat/ErrorMessageCard';
 
 const QUOTA_ERROR = 'litellm.BadRequestError: insufficient_quota for this key';
 
@@ -49,6 +42,65 @@ afterEach(() => {
 });
 
 describe('ErrorBanner — Cindy AI 余额不足导流', () => {
+  const rateLimited = 'OpenAI API error (429): {"error":{"code":"rate_limit_exceeded","message":"budget_exceeded"}}';
+
+  it.each([
+    ['custom', undefined],
+    ['custom', 'share:provider'],
+    ['xd', undefined],
+  ])('shows a final rate limit without a billing action for source %s on %s', (source, agentDeviceId) => {
+    const props = { error: rateLimited, providerId: 'xd', errorSourceProviderId: source,
+      agentDeviceId, onRetry: vi.fn(), onViewBalance: vi.fn() };
+    const { rerender } = render(createElement(ErrorBanner, props));
+    expect(screen.getByText('providerError.RATE_LIMITED')).toBeTruthy();
+    expect(screen.queryByTitle('chat.errorBanner.viewBalanceTitle')).toBeNull();
+    expect(screen.queryByText('budget_exceeded')).toBeNull();
+    const resetAtMs = Date.UTC(2030, 5, 1, 10, 30);
+    const resetAt = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' }).format(resetAtMs);
+    rerender(createElement(ErrorBanner, { ...props, usageLimitRecovery: { resetAtMs } }));
+    expect(screen.getByText('settings.auxiliaryModels.http.429 · chat.subscriptionAccountError.poolRetryUntil')).toBeTruthy();
+    expect(translateMock).toHaveBeenCalledWith('chat.subscriptionAccountError.poolRetryUntil', { resetAt });
+    expect(screen.queryByTitle('chat.errorBanner.viewBalanceTitle')).toBeNull();
+    expect(screen.queryByText('budget_exceeded')).toBeNull();
+    fireEvent.click(screen.getByText('chat.errorBanner.networkShowRaw'));
+    expect(screen.getByText(rateLimited)).toBeTruthy();
+  });
+
+  it('keeps a saved limit out of both billing and active retry guidance on reload', async () => {
+    const { ErrorTailErrorBanner } = await import('@/components/chat/InterruptedTurnBanner');
+    const error = `${rateLimited} (rate-limit-retry 1/2)`;
+    const { unmount } = render(createElement(ErrorTailErrorBanner, {
+      errorText: error, errorReason: 'terminal-rate-limit-retry', agentKind: 'cc',
+      providerId: 'custom', errorSourceProviderId: 'custom', onContinue: vi.fn(), onDismiss: vi.fn(),
+    }));
+    expect(screen.getByText('providerError.RATE_LIMITED')).toBeTruthy();
+    expect(screen.queryByRole('status')).toBeNull();
+    unmount();
+    render(createElement(ErrorMessageCard, { message: error, reason: 'turn-failed', providerId: 'custom', providerName: 'Test API' }));
+    expect(screen.getByText('providerError.RATE_LIMITED')).toBeTruthy();
+    expect(screen.queryByText('budget_exceeded')).toBeNull();
+    expect(screen.queryByText('chat.errorBanner.providerQuotaExhaustedWithProvider')).toBeNull();
+  });
+
+  it('keeps explicit safety guidance ahead of conflicting provider fields', () => {
+    render(createElement(ErrorBanner, { error: rateLimited, errorReason: 'provider-safety-refusal', onRetry: vi.fn() }));
+    expect(screen.getByText('chat.errorBanner.providerSafetyRefusal')).toBeTruthy();
+    expect(screen.queryByText('providerError.RATE_LIMITED')).toBeNull();
+  });
+
+  it('shows that the request exceeds the available budget without offering an immediate retry', () => {
+    render(createElement(ErrorBanner, {
+      error: 'This request exceeds the available budget.',
+      errorReason: 'request_budget_exceeded',
+      agentKind: 'codex',
+      providerId: 'custom-litellm',
+      onRetry: vi.fn(),
+      retryText: 'original input',
+    }));
+    expect(screen.getByText('chat.errorBanner.requestBudgetExceeded')).toBeTruthy();
+    expect(screen.queryByTitle('chat.errorBanner.retryTitle')).toBeNull();
+  });
+
   it.each(['cc', 'codex', 'pi'] as const)('explains the reported LiteLLM balance error for %s without a Cindy billing action', agentKind => {
     const error = '402: {"message":"litellm.BadRequestError: OpenAIException - Insufficient Balance", "type":"insufficient_balance_error","code":"402"}';
     const onRetry = vi.fn();
@@ -87,6 +139,44 @@ describe('ErrorBanner — Cindy AI 余额不足导流', () => {
     render(createElement(ErrorBanner, { error: '{"type":"insufficient_balance_error"}',
       providerId: 'custom', errorSourceProviderId: 'custom', onRetry: vi.fn() }));
     expect(screen.getByText('providerError.QUOTA_EXCEEDED')).toBeTruthy();
+  });
+
+  it.each([
+    '[REMOTE_AGENT_OWNER_TOKEN_LIMIT_PAUSED] This provider account has reached its 30-day token usage limit.',
+    '[REMOTE_AGENT_MEMBER_TOKEN_LIMIT_PAUSED] This shared provider has reached the 30-day token usage limit set by the owner.',
+    '[REMOTE_AGENT_GROUP_USAGE_LIMIT] usage_limit_reached: the available accounts for this model have reached their usage limit',
+  ])('共享的远端用量上限不挂 Cindy AI 余额入口: %s', error => {
+    render(
+      createElement(ErrorBanner, {
+        error,
+        onRetry: vi.fn(),
+        retryText: 'original input',
+        agentKind: 'cc',
+        providerId: 'xd',
+        errorSourceProviderId: 'xd',
+        onViewBalance: vi.fn(),
+      }),
+    );
+
+    expect(screen.queryByText('chat.errorBanner.gatewayQuotaExhausted')).toBeNull();
+    expect(screen.queryByTitle('chat.errorBanner.viewBalanceTitle')).toBeNull();
+  });
+
+  it('供应电脑的 30 天用量上限不给「查看余额」，也不给重试', () => {
+    render(
+      createElement(ErrorBanner, {
+        error: '[REMOTE_AGENT_OWNER_TOKEN_LIMIT_PAUSED] This provider account has reached its 30-day token usage limit.',
+        onRetry: vi.fn(),
+        retryText: 'original input',
+        agentKind: 'cc',
+        providerId: 'xd',
+        errorSourceProviderId: 'xd',
+        onViewBalance: vi.fn(),
+      }),
+    );
+
+    expect(screen.queryByTitle('chat.errorBanner.viewBalanceTitle')).toBeNull();
+    expect(screen.queryByTitle('chat.errorBanner.retryTitle')).toBeNull();
   });
 
   it('余额不足不隐藏 Retry —— 充值后原样重试就该成功', () => {
@@ -134,7 +224,6 @@ describe('ErrorBanner — Cindy AI 余额不足导流', () => {
         error: QUOTA_ERROR,
         onRetry: vi.fn(),
         agentKind: 'cc',
-        // 会话当前 provider 是 xd,但这条错误的来源快照缺失(老数据):fail-closed。
         providerId: 'xd',
         onViewBalance: vi.fn(),
       }),
@@ -228,7 +317,6 @@ describe('ErrorBanner — Cindy AI 余额不足导流', () => {
         error: QUOTA_ERROR,
         onRetry: vi.fn(),
         agentKind: 'cc',
-        // 会话当前 provider 已经切走,但错误发生在 xd 上 —— 分类跟来源走。
         providerId: 'openai',
         errorSourceProviderId: 'xd',
         onViewBalance,
@@ -260,8 +348,6 @@ describe('ErrorBanner — Cindy AI 余额不足导流', () => {
     expect(screen.queryByTitle('chat.errorBanner.viewBalanceTitle')).toBeNull();
   });
 
-  // Plugin-engine periodic quota errors must show usage-limit guidance (not balance QUOTA_EXCEEDED or replyFailed)
-  // in both live ErrorBanner and persisted ErrorTailErrorBanner, with the raw upstream message expandable.
   it('shows periodic usage-limit copy instead of balance quota exhaustion for plugin-engine quota errors', async () => {
     const raw =
       'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h13m2s.';
@@ -309,8 +395,6 @@ describe('ErrorBanner — Cindy AI 余额不足导流', () => {
     expect(screen.getByText(raw)).toBeTruthy();
   });
 
-  // Explicit HTTP 402 / billing errors must remain on providerError.QUOTA_EXCEEDED even when the message also says "Usage limit reached",
-  // and persisted ErrorTailErrorBanner relative countdowns must anchor to errorCreatedAt instead of drifting with Date.now().
   it('keeps HTTP 402 payment errors on QUOTA_EXCEEDED and anchors persisted relative reset times to errorCreatedAt', async () => {
     render(
       createElement(ErrorBanner, {

@@ -1,16 +1,12 @@
 export interface MobileHistoryAnchor {
   key: string;
-  /** Stable child identity used when a prepend changes an aggregate row's outer key. */
   identityKey?: string;
-  /** Item top relative to the viewport top before older rows are prepended. */
   viewportOffset: number;
-  /** Nearby rows captured at the same time, used if a live render group replaces the primary key. */
   fallbacks?: readonly MobileHistoryAnchorCandidate[];
 }
 
 export interface MobileHistoryAnchorCandidate {
   key: string;
-  /** Stable child identity used when a prepend changes an aggregate row's outer key. */
   identityKey?: string;
   viewportOffset: number;
 }
@@ -20,28 +16,62 @@ export interface MobileHistoryAnchorCaptureState<ItemT> {
   positionAtIndex(index: number): number | undefined;
   scroll: number;
   start: number;
-  /** Header, content padding, and align-at-end spacer before the data coordinate space. */
   topOffsetAdjustment?: number;
 }
 
 export interface MobileHistoryAnchorResolveState {
   positionByKey(key: string): number | undefined;
-  /** Resolve a captured child identity to its current top-level row key. */
   keyByIdentity?(identityKey: string): string | undefined;
-  /** LegendList can briefly omit a key from its position cache while committing a prepend. */
   data?: readonly { key: string }[];
   positionAtIndex?(index: number): number | undefined;
-  /** Header, content padding, and align-at-end spacer before the data coordinate space. */
   topOffsetAdjustment?: number;
 }
 
 export interface MobileHistoryAnchorPendingCorrection {
-  /** Native scroll-event sequence observed immediately before issuing the correction. */
   requestedAfterNativeScrollSequence: number;
   targetOffset: number;
 }
 
 export type MobileHistoryAnchorCorrectionStatus = 'acknowledged' | 'missed' | 'waiting';
+
+export interface AndroidHistoryPrependStage {
+  generation: number;
+  phase: 'disabling-mvcp' | 'committing';
+  forcedAfterCap?: boolean;
+}
+
+export interface AndroidHistoryPrependStageInput {
+  usesAppOwnedAnchor: boolean;
+  hasActiveTransaction: boolean;
+  transactionGeneration: number;
+  pageCommitted: boolean;
+  startProgressKey: string | null;
+  incomingProgressKey: string | null;
+  stage: AndroidHistoryPrependStage | null;
+  hasCommittedSnapshot: boolean;
+  snapshotMatchesViewport: boolean;
+  committedItemCount: number;
+  incomingItemCount: number;
+  initialAnchorDone: boolean;
+  hasFocusedItem: boolean;
+  userInitiated: boolean;
+  nearBottom: boolean;
+  hasUnfollowedFreshLocalSend: boolean;
+}
+
+export interface AndroidHistoryPrependMvcpDisableInput {
+  usesAppOwnedAnchor: boolean;
+  hasActiveTransaction: boolean;
+  transactionGeneration: number;
+  stage: AndroidHistoryPrependStage | null;
+  holdingPrepend: boolean;
+  incomingItemCount: number;
+  initialAnchorDone: boolean;
+  hasFocusedItem: boolean;
+  userInitiated: boolean;
+  nearBottom: boolean;
+  hasUnfollowedFreshLocalSend: boolean;
+}
 
 export interface MobileHistoryTopOffsetState {
   contentLength: number;
@@ -55,20 +85,55 @@ const MAX_MOBILE_HISTORY_ANCHOR_CANDIDATES = 8;
 const MAX_MOBILE_HISTORY_ANCHOR_POSITION_PROBES = 24;
 const MOBILE_HISTORY_SHORT_LIST_TOLERANCE = 2;
 
-/**
- * Android needs the app-owned prepend transaction because its native MVCP can commit the new cell
- * coordinates before the ScrollView offset. iOS keeps the native path, which applies the data and
- * offset change atomically and must not be followed by imperative app scrolls.
- */
 export function mobileHistoryPrependUsesAppOwnedAnchor(platformOS: string): boolean {
   return platformOS === 'android';
 }
 
-/**
- * Distinguish LegendList's optimistic internal scroll bookkeeping from a native ScrollView ack.
- * `LegendList.getState().scroll` moves to the requested offset before the native command lands, so
- * only a later `onScroll` sequence can prove that the physical viewport caught up.
- */
+export function shouldStageAndroidHistoryPrepend(
+  input: AndroidHistoryPrependStageInput,
+): boolean {
+  if (
+    !input.usesAppOwnedAnchor
+    || !input.hasActiveTransaction
+    || input.pageCommitted
+    || input.incomingProgressKey === input.startProgressKey
+    || !input.hasCommittedSnapshot
+    || !input.snapshotMatchesViewport
+    || input.committedItemCount <= 0
+    || input.incomingItemCount <= 0
+    || !input.initialAnchorDone
+    || input.hasFocusedItem
+    || (input.userInitiated && input.nearBottom)
+    || input.hasUnfollowedFreshLocalSend
+  ) {
+    return false;
+  }
+  return input.stage === null
+    || (input.stage.generation === input.transactionGeneration
+      && input.stage.phase === 'disabling-mvcp');
+}
+
+export function shouldDisableAndroidHistoryPrependNativeMvcp(
+  input: AndroidHistoryPrependMvcpDisableInput,
+): boolean {
+  if (
+    !input.usesAppOwnedAnchor
+    || !input.hasActiveTransaction
+    || !input.stage
+    || input.stage.generation !== input.transactionGeneration
+  ) {
+    return false;
+  }
+  if (input.stage.phase === 'disabling-mvcp') {
+    return input.holdingPrepend;
+  }
+  return input.incomingItemCount > 0
+    && input.initialAnchorDone
+    && !input.hasFocusedItem
+    && !(input.userInitiated && input.nearBottom)
+    && !input.hasUnfollowedFreshLocalSend;
+}
+
 export function mobileHistoryAnchorCorrectionStatus(
   correction: MobileHistoryAnchorPendingCorrection,
   state: {
@@ -87,14 +152,6 @@ export function mobileHistoryAnchorCorrectionStatus(
     : 'missed';
 }
 
-/**
- * Translate LegendList's data-relative item positions into its raw ScrollView coordinates.
- *
- * LegendList does not expose its align-at-end spacer through `getState()`. For an under-one-screen
- * list every row is measured, so the leading space can be recovered from the content length and
- * the measured end of the final row. Overflowing lists have no align spacer and use the explicit
- * header + content-padding baseline instead.
- */
 export function mobileHistoryTopOffsetAdjustment(
   state: MobileHistoryTopOffsetState,
   input: {
@@ -141,8 +198,6 @@ function findClosestMobileHistoryAnchorIndex<ItemT>(
     return state.start;
   }
 
-  // Item positions are monotonic. When LegendList has not published `start` yet, locate the
-  // viewport with O(log n) position reads instead of scanning the whole retained history.
   let lower = 0;
   let upper = state.data.length - 1;
   let containingIndex: number | null = null;
@@ -152,8 +207,6 @@ function findClosestMobileHistoryAnchorIndex<ItemT>(
     const index = Math.floor((lower + upper) / 2);
     const position = state.positionAtIndex(index);
     if (!Number.isFinite(position)) break;
-    // Anchor the row containing the viewport top, not the next row whose top
-    // happens to be closer. That next row can be offscreen and still estimated.
     if ((position as number) <= dataScroll) {
       containingIndex = index;
       lower = index + 1;
@@ -165,13 +218,6 @@ function findClosestMobileHistoryAnchorIndex<ItemT>(
   return containingIndex ?? firstFollowingIndex;
 }
 
-/**
- * Capture the first visible row in LegendList's own coordinate space.
- *
- * Native `contentOffset` is deliberately not used here: during a prepend,
- * Android may report the old physical offset while LegendList has already
- * moved its item positions to the new data coordinates.
- */
 export function captureMobileHistoryAnchor<ItemT>(
   state: MobileHistoryAnchorCaptureState<ItemT>,
   keyOf: (item: ItemT) => string,
@@ -235,7 +281,6 @@ export function captureMobileHistoryAnchor<ItemT>(
   };
 }
 
-/** Resolve the non-animated scroll offset that keeps the captured row in place. */
 export function resolveMobileHistoryAnchorOffset(
   anchor: MobileHistoryAnchor,
   state: MobileHistoryAnchorResolveState,
@@ -252,8 +297,6 @@ export function resolveMobileHistoryAnchorOffset(
       const index = state.data.findIndex((item) => item.key === currentKey);
       if (index >= 0) position = state.positionAtIndex(index);
     }
-    // Most prepends preserve the outer row key. Only scan aggregate children after both of
-    // LegendList's direct-key paths miss, keeping the per-frame settle verifier O(1) normally.
     if (!Number.isFinite(position) && candidate.identityKey && state.keyByIdentity) {
       const replacementKey = state.keyByIdentity(candidate.identityKey);
       if (replacementKey) {
@@ -293,4 +336,62 @@ export function isMobileHistoryAnchorSettled(
     && previousTargetOffset !== null
     && Math.abs(currentOffset - targetOffset) <= tolerance
     && Math.abs(previousTargetOffset - targetOffset) <= tolerance;
+}
+
+export interface MobileReadingRows {
+  detached: boolean;
+  firstKey: string | null;
+  viewportKey: string;
+  focusKey: number | string | null | undefined;
+  followKey: number | string | null | undefined;
+}
+
+export function shouldHoldMobileReadingRow(
+  previous: MobileReadingRows,
+  next: MobileReadingRows,
+  usesAppOwnedAnchor: boolean,
+): boolean {
+  const retargeted = next.focusKey != null && previous.focusKey !== next.focusKey;
+  if (!previous.detached || previous.viewportKey !== next.viewportKey
+    || retargeted || previous.followKey !== next.followKey) return false;
+  return !next.detached || (!usesAppOwnedAnchor && previous.firstKey !== next.firstKey);
+}
+
+export const MOBILE_FOCUS_SETTLE_MAX_MS = 10_000;
+const MOBILE_FOCUS_SETTLE_STABLE_FRAMES = 30;
+const MOBILE_FOCUS_SETTLE_FALLBACK_FRAMES = 60;
+const MOBILE_FOCUS_SETTLE_RETRY_FRAMES = 8;
+
+export interface MobileFocusSettleSample {
+  target: number;
+  offset: number;
+  stableFrames: number;
+}
+
+export function stepMobileFocusSettle(
+  previous: MobileFocusSettleSample | undefined,
+  input: {
+    anchorOffset: number;
+    nativeOffset: number;
+    contentHeight: number;
+    viewportHeight: number;
+    targetMeasured: boolean;
+    tolerance: number;
+  },
+): { sample: MobileFocusSettleSample; scroll: boolean; settled: boolean } {
+  const target = input.contentHeight > 0 && input.viewportHeight > 0
+    ? Math.min(input.anchorOffset, Math.max(0, input.contentHeight - input.viewportHeight))
+    : input.anchorOffset;
+  const stable = previous !== undefined
+    && Math.abs(previous.target - target) <= input.tolerance
+    && Math.abs(previous.offset - input.nativeOffset) <= input.tolerance;
+  const stableFrames = stable ? previous.stableFrames + 1 : 0;
+  const aligned = Math.abs(input.nativeOffset - target) <= input.tolerance;
+  return {
+    sample: { target, offset: input.nativeOffset, stableFrames },
+    scroll: !aligned && stableFrames % MOBILE_FOCUS_SETTLE_RETRY_FRAMES === 0,
+    settled: stableFrames >= (aligned && input.targetMeasured
+      ? MOBILE_FOCUS_SETTLE_STABLE_FRAMES
+      : MOBILE_FOCUS_SETTLE_FALLBACK_FRAMES),
+  };
 }

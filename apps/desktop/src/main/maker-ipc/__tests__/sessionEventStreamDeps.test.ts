@@ -3,10 +3,6 @@ import type { Session } from '@cindy/maker-core';
 import type { PersistSessionStreamEventDeps } from '../sessionEventStream.js';
 import type { PreparedSessionEvent } from '../sessionEventPreparation.js';
 
-// #12110: the desktop session entry builds its event dependencies with
-// Object.create(...) and defines a few hooks as own properties. Everything else
-// (log, orcaTeamServiceForEvents) stays on the prototype, so the persistence
-// boundary must pass those two through explicitly instead of spreading deps.
 const mocks = vi.hoisted(() => ({
   persistSubagentTaskUpdate: vi.fn(),
   broadcastSubagentRunsChanged: vi.fn(),
@@ -16,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   promotePluginProgress: vi.fn(),
   onAgentTaskUpdateEvent: vi.fn(),
   enqueueDurableWrite: vi.fn(),
+  markPiToolResultsUnconfirmed: vi.fn(),
 }));
 
 vi.mock('../../localDb/subagentRuns.js', () => ({ persistSubagentTaskUpdate: mocks.persistSubagentTaskUpdate }));
@@ -38,6 +35,7 @@ vi.mock('../../messagePersistBroadcaster.desktop.js', () => ({
   onToolResultFullEvent: vi.fn(),
   persistToolProcessMedia: vi.fn(),
   onToolUseEvent: vi.fn(),
+  markPiToolResultsUnconfirmed: mocks.markPiToolResultsUnconfirmed,
 }));
 
 const { persistSessionStreamEvent } = await import('../sessionEventStream.js');
@@ -72,8 +70,6 @@ describe('session event persistence dependencies', () => {
       { sessionId: 'session-1', error: 'DB_TRANSPORT_OUTCOME_UNKNOWN' });
   });
 
-  // Unit: plugin forwarding must distinguish finished foreground progress from a draft,
-  // a subagent's text and a final answer even when all have identical content.
   it('marks only finished progress belonging to the current plugin input', () => {
     const deps = { log: { warn: vi.fn() }, orcaTeamServiceForEvents: null };
     const event = { type: 'text', source: 'codex',
@@ -97,6 +93,36 @@ describe('session event persistence dependencies', () => {
     }
   });
 
+  it('marks unfinished tools only when the current Pi turn ends with a terminal error', () => {
+    const deps = { log: { warn: vi.fn() }, orcaTeamServiceForEvents: null };
+    const piSession = { id: 'session-pi', remoteHostId: null, agentKind: 'pi' } as unknown as Session;
+    const event = { type: 'error', source: 'pi',
+      data: { isTerminal: true, message: 'pi process exited', unconfirmedToolUseIds: ['call-1', '', 7, 'call-2'] } };
+    const persist = (sourceEvent: unknown) => persistSessionStreamEvent(deps, piSession,
+      { event: sourceEvent, eventAgentMeta: null } as unknown as PreparedSessionEvent);
+
+    persist({ ...event, source: 'codex' });
+    persist({ ...event, turnScope: 'background' });
+    persist({ ...event, data: { ...event.data, isTerminal: false } });
+    persist({ ...event, data: { isTerminal: true, message: 'pi process exited' } });
+    expect(mocks.markPiToolResultsUnconfirmed).not.toHaveBeenCalled();
+
+    persist(event);
+    expect(mocks.markPiToolResultsUnconfirmed).toHaveBeenCalledExactlyOnceWith('session-pi', ['call-1', 'call-2']);
+
+    mocks.markPiToolResultsUnconfirmed.mockClear();
+    const remotePiSession = { id: 'session-pi-remote', remoteHostId: 'remote-1', agentKind: 'pi' } as unknown as Session;
+    persistSessionStreamEvent(deps, remotePiSession, {
+      event: { type: 'error', source: 'pi', data: {
+        isTerminal: true, reason: 'pi-rpc-disconnected',
+        message: 'pi RPC disconnected (EOF); tool outcome is unknown',
+        unconfirmedToolUseIds: ['call-3'],
+      } },
+      eventAgentMeta: null,
+    } as unknown as PreparedSessionEvent);
+    expect(mocks.markPiToolResultsUnconfirmed).toHaveBeenCalledExactlyOnceWith('session-pi-remote', ['call-3']);
+  });
+
   it('captures worker text through the dependency inherited from the session entry', () => {
     const captureWorkerText = vi.fn();
     const deps = Object.create({ log: { warn: vi.fn() }, orcaTeamServiceForEvents: { captureWorkerText } }) as PersistSessionStreamEventDeps;
@@ -109,15 +135,11 @@ describe('session event persistence dependencies', () => {
     expect(captureWorkerText).toHaveBeenCalledWith('session-1', 'worker report', { isFinal: true });
   });
 
-  // Unit: verify sessionEventStream wires deferred plugin progress candidate tracking and
-  // boundary promotion for live Claude Code (no stopReason) and ACP sessions without leaking
-  // background, subagent, or non-plugin events.
   it('wires deferred plugin progress tracking and promotion for Claude Code and ACP', () => {
     const deps = { log: { warn: vi.fn() }, orcaTeamServiceForEvents: null };
     const input = 'plugin-task:run';
     mocks.onAssistantTextEvent.mockReturnValue('persist-1');
 
-    // Claude Code live stream (no stopReason): registers candidate on text, promotes on tool_use
     const ccSession = { id: 'session-cc', remoteHostId: null, agentKind: 'claude-code' } as unknown as Session;
     persistSessionStreamEvent(deps, ccSession, {
       event: { type: 'text', source: 'claude-code', data: { text: 'working', isFinal: true } },
@@ -134,7 +156,6 @@ describe('session event persistence dependencies', () => {
     } as unknown as PreparedSessionEvent);
     expect(mocks.promotePluginProgress).toHaveBeenCalledWith('session-cc', input);
 
-    // ACP session: promotes on thinking, ignores acpInputPatch and background tool_use
     vi.clearAllMocks();
     mocks.onAssistantTextEvent.mockReturnValue('persist-2');
     const acpSession = { id: 'session-acp', remoteHostId: null, agentKind: 'acp' } as unknown as Session;

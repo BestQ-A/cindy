@@ -1,9 +1,18 @@
 import {
   persistAskUserQuestionAttachments,
   sanitizeAskUserDecisionForBroadcast,
+  validateAskUserQuestionAttachments,
 } from '../askUserQuestionAttachments';
-import { channelQuestionAnswerOrigin, hasChannelQuestionRoute, hasTelegramQuestionRoute, telegramQuestionOrigin, telegramQuestionAnswerOrigin } from '../telegramQuestionReply';
-import { stampTrustedDesktopQueuedOrigin } from '../queuedInputOrigin';
+import {
+  channelQuestionAnswerOrigin,
+  guestImQuestionOrigin,
+  hasChannelQuestionRoute,
+  hasTelegramQuestionRoute,
+  inheritTelegramQuestionRetry,
+  telegramQuestionAnswerOrigin,
+  telegramQuestionOrigin,
+} from '../telegramQuestionReply';
+import { queuedDeviceInputOrigin, stampTrustedDesktopQueuedOrigin } from '../queuedInputOrigin';
 import type { AgentInputQueuedMessage } from '../../../shared/agentInputQueue';
 import type { SendOrigin } from '@cindy/maker-core';
 import { createAsyncQuestionInputDispatcher } from '../asyncQuestionInput';
@@ -32,12 +41,12 @@ function harness() {
     steerControlInput: vi.fn(async () => 'not-attempted'),
     enqueue: vi.fn(), resume: vi.fn(),
   };
-  const build = vi.fn(async (params: unknown) => params);
+  const build = vi.fn(async (params: { message: string }) => ({ ...params, text: params.message }));
   const noteAsyncQuestionReplyClientId = vi.fn();
   const run = createAsyncQuestionInputDispatcher({
     maker: { getSessionMeta: async () => ({}), getSession: () => session } as never,
     inputCoordinator: coordinator as never, buildSessionControlInputItem: build as never,
-    stampOrigin: item => item, noteAsyncQuestionReplyClientId,
+    noteAsyncQuestionReplyClientId,
   });
   return { coordinator, build, noteAsyncQuestionReplyClientId, run: (text = 'Answer', origin?: SendOrigin, attachments?: unknown[]) => run(session as never, text, new AbortController().signal, 'q1', '> Q?\n\nAnswer', origin ?? null, attachments as never),
     pause: () => { paused = true; }, stop: () => { inputBoundary.abort(); paused = true; }, hold: () => { held = true; }, uncertainPause: () => { paused = true; uncertain = true; } };
@@ -47,6 +56,9 @@ it.each(['steered', 'queued'])('does not replay or unpause a %s answer', async (
   const h = harness();
   h.coordinator.steerControlInput.mockImplementation(async () => { h.pause(); return outcome; });
   await h.run();
+  expect(h.coordinator.steerControlInput).toHaveBeenCalledWith(
+    'task', expect.objectContaining({ touchUserSend: true }), expect.anything(),
+  );
   expect(h.coordinator.enqueue).not.toHaveBeenCalled();
   expect(h.coordinator.resume).not.toHaveBeenCalled();
   expect(h.noteAsyncQuestionReplyClientId).toHaveBeenCalledWith(
@@ -58,8 +70,6 @@ it.each(['steered', 'queued'])('does not replay or unpause a %s answer', async (
 it('enqueues an idle answer with stable identity and the task execution settings', async () => {
   const h = harness();
   await h.run(); await h.run();
-  // The model receives its own copy; history keeps the readable one under the identity
-  // that keeps an answer already shown on its question card out of the conversation.
   expect(h.build.mock.calls[0][0]).toMatchObject({ targetSessionId: 'task', inheritTargetPlanMode: true,
     message: 'Answer', persistedContent: '> Q?\n\nAnswer' });
   expect(isAnsweredAsyncQuestionClientId(h.coordinator.enqueue.mock.calls[0][1].clientId)).toBe(true);
@@ -85,7 +95,7 @@ it('keeps the protective pause of an ACK-uncertain steer when another answer is 
 
 it.each(['restore', 'build'])('does not override a newer Stop during %s', async (stage) => {
   const h = harness(); h.pause();
-  if (stage === 'build') h.build.mockImplementation(async (params) => { h.stop(); return params; });
+  if (stage === 'build') h.build.mockImplementation(async (params) => { h.stop(); return { ...params, text: params.message }; });
   else h.coordinator.ensureQueueRestored.mockImplementation(async () => { h.stop(); });
   await expect(h.run()).rejects.toThrow('Question session changed');
   expect(h.coordinator.enqueue).not.toHaveBeenCalled();
@@ -111,23 +121,38 @@ it.each(['rejected', 'error', 'held'])('leaves %s admission unconsumed', async (
   expect(h.noteAsyncQuestionReplyClientId).not.toHaveBeenCalled();
 });
 
-// Unit regression: an answer after the originating Telegram turn ended starts its own
-// queued turn, even when another input now occupies the session.
 it.each(['telegram', 'feishu'])('queues late %s answers with host-only provenance and rejects edited copies', async channel => {
   const h = harness();
   const origin = channel === 'telegram' ? telegramQuestionOrigin(() => {}) : channelQuestionAnswerOrigin({ kind: 'user' }, () => {});
   await h.run('Answer', origin);
   expect(h.coordinator.steerControlInput).not.toHaveBeenCalled();
   const item = h.coordinator.enqueue.mock.calls[0][1];
+  expect(queuedDeviceInputOrigin(item)).toBe('unknown');
   const queuedOrigin = telegramQuestionAnswerOrigin(item);
   expect(hasChannelQuestionRoute(queuedOrigin)).toBe(true);
   expect(hasTelegramQuestionRoute(queuedOrigin)).toBe(channel === 'telegram');
+  expect(item.channelGuestInput).toBeUndefined();
   expect(telegramQuestionAnswerOrigin({ ...item, text: 'unrelated' })).toBeUndefined();
   expect(telegramQuestionAnswerOrigin(JSON.parse(JSON.stringify(item)))).toBeUndefined();
 });
 
-// Issue #13109: async question image attachments flow through buildSessionControlInputItem
-// under the answered-question clientId so no duplicate user bubble appears. Entry: real dispatcher; tier: unit.
+it.each(['telegram-guest', 'other-im-guest'] as const)('marks %s async question answers as non-account-scoped, blocks steering unrelated turns, and preserves taint across retry', async kind => {
+  const h = harness();
+  const origin = kind === 'telegram-guest'
+    ? telegramQuestionOrigin(() => {}, undefined, { guest: true })
+    : guestImQuestionOrigin();
+  await h.run('Guest answer', origin);
+  expect(h.coordinator.steerControlInput).not.toHaveBeenCalled();
+  const item = h.coordinator.enqueue.mock.calls[0][1] as AgentInputQueuedMessage;
+  expect(item.channelGuestInput).toBe(true);
+  const queuedOrigin = telegramQuestionAnswerOrigin(item);
+  expect(hasChannelQuestionRoute(queuedOrigin)).toBe(true);
+  expect(hasTelegramQuestionRoute(queuedOrigin)).toBe(kind === 'telegram-guest');
+  const retry = { ...item, clientId: 'retry-1', channelGuestInput: undefined } as unknown as AgentInputQueuedMessage;
+  inheritTelegramQuestionRetry(item, retry);
+  expect(retry.channelGuestInput).toBe(true);
+});
+
 it('forwards question image attachments as files with attachment-aware clientId digest', async () => {
   const h = harness();
   const imgA = { id: 'a', name: 'a.png', path: 'clipboard://a', ext: '.png', size: 10, category: 'image', mimeType: 'image/png', url: `cindy-media://blobs/${'a'.repeat(64)}.png` };
@@ -140,15 +165,38 @@ it('forwards question image attachments as files with attachment-aware clientId 
   expect(h.coordinator.enqueue.mock.calls[0][1].clientId).not.toBe(h.coordinator.enqueue.mock.calls[1][1].clientId);
 });
 
-// Issue #13109 review: verify broadcast sanitizer strips caller-supplied images and fallback
-// persistence promotes base64 attachments to permanent cindy-media:// URLs or aborts cleanly.
-// Entry: real production askUserQuestionAttachments helpers; tier: unit.
+it('keeps shapes and the crop on question images, in the fields each client version can read', () => {
+  const image = {
+    id: 'marked', name: 'marked.png', path: 'clipboard://1', ext: '.png', size: 4, category: 'image',
+    mimeType: 'image/png', url: `cindy-media://blobs/${'a'.repeat(64)}.png`, annotated: true,
+    annotationSourceUrl: `cindy-media://blobs/${'b'.repeat(64)}.png`,
+  };
+  const pen = { points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] };
+  const arrow = { kind: 'arrow', points: pen.points };
+  const annotationCrop = { x0: 0.1, y0: 0.1, x1: 0.6, y1: 0.6 };
+  const [shapes, strokes, broken] = validateAskUserQuestionAttachments([
+    { ...image, annotationMarks: [pen, arrow], annotationCrop },
+    { ...image, annotationStrokes: [pen] },
+    { ...image, annotationMarks: [{ kind: 'sticker', points: pen.points }], annotationCrop: 'all' },
+  ]);
+  expect(shapes).toMatchObject({ annotationMarks: [pen, arrow], annotationCrop });
+  expect(shapes).not.toHaveProperty('annotationStrokes');
+  expect(strokes).toMatchObject({ annotationStrokes: [pen] });
+  expect(broken).not.toHaveProperty('annotationMarks');
+  expect(broken).not.toHaveProperty('annotationCrop');
+
+  const { images } = sanitizeAskUserDecisionForBroadcast({
+    kind: 'ask_user_question', answers: {}, attachments: [shapes, broken],
+  }) as { images: Array<Record<string, unknown>> };
+  expect(images[0]).toMatchObject({ annotationMarks: [pen, arrow] });
+  expect(images[1]).not.toHaveProperty('annotationSourceUrl');
+});
+
 it('strips caller images in broadcast sanitizer and promotes base64 fallback to durable URL before acceptance', async () => {
   const permanentUrl = `cindy-media://blobs/${'d'.repeat(64)}.png`;
   const ingestChatImageBuffer = vi.fn(async () => ({ url: permanentUrl }));
   const ingestChatImageFromPath = vi.fn(async () => ({ url: permanentUrl }));
 
-  // Spoofed decision.images without attachments must be stripped from broadcast.
   const broadcast = sanitizeAskUserDecisionForBroadcast({
     kind: 'ask_user_question',
     answers: { Q: 'A' },
@@ -156,7 +204,6 @@ it('strips caller images in broadcast sanitizer and promotes base64 fallback to 
   });
   expect(broadcast).toEqual({ kind: 'ask_user_question', answers: { Q: 'A' } });
 
-  // Base64 fallback attachment is persisted into cindy-media:// and stripped of inline base64.
   const promoted = await persistAskUserQuestionAttachments(
     [
       {
@@ -178,7 +225,6 @@ it('strips caller images in broadcast sanitizer and promotes base64 fallback to 
   ]);
   expect(promoted[0]).not.toHaveProperty('base64');
 
-  // If persistence fails, throw before the interaction can be accepted so the draft stays intact.
   ingestChatImageBuffer.mockRejectedValueOnce(new Error('ENOSPC'));
   await expect(
     persistAskUserQuestionAttachments(
@@ -199,9 +245,6 @@ it('strips caller images in broadcast sanitizer and promotes base64 fallback to 
   ).rejects.toThrow('[INTERNAL] failed to persist question image attachment');
 });
 
-// Regression: wrapped async question replies (`<send_user_message_question_reply>` / `<cindy_question_context>`)
-// previously diverged from their persisted display copy (`> Q\n\nA`), causing stampTrustedDesktopQueuedOrigin
-// to stamp autoReviewUserText = '' and wipe prior Auto-review authorization.
 it.each([false, true])('preserves verified display text as autoReviewUserText for wrapped async question replies (deviceLink=%s)', (deviceLink) => {
   const nativeQuestion = { id: '["request_user_input_async","call_1",0]', question: '要查哪张表？' };
   const plainQuestion = { question: '要查哪张表？' };
@@ -214,7 +257,6 @@ it.each([false, true])('preserves verified display text as autoReviewUserText fo
     formatAsyncQuestionSupplement([nativeQuestion], answers, { late: true }),
     formatAsyncQuestionSupplement([plainQuestion], answers, { late: true }),
   ]) {
-    // Host-side answered question reply (plain string persistedContent).
     const hostStamped = stampTrustedDesktopQueuedOrigin({
       clientId: `${ASYNC_QUESTION_ANSWERED_CLIENT_ID_PREFIX}req-1:abc`,
       text,
@@ -223,7 +265,6 @@ it.each([false, true])('preserves verified display text as autoReviewUserText fo
     } as unknown as AgentInputQueuedMessage, deviceLink);
     expect(hostStamped.autoReviewUserText).toBe(displayText);
 
-    // Client-side expired follow-up / protected supplement (JSON envelope persistedContent).
     const clientStamped = stampTrustedDesktopQueuedOrigin({
       clientId: 'question-reply:followup:req-1:abc',
       text,
@@ -232,7 +273,6 @@ it.each([false, true])('preserves verified display text as autoReviewUserText fo
     } as unknown as AgentInputQueuedMessage, deviceLink);
     expect(clientStamped.autoReviewUserText).toBe(displayText);
 
-    // Text answer paired with an image attachment preserves verified current text.
     const withImage = stampTrustedDesktopQueuedOrigin({
       clientId: `${ASYNC_QUESTION_ANSWERED_CLIENT_ID_PREFIX}req-1:img`,
       text,
@@ -245,7 +285,6 @@ it.each([false, true])('preserves verified display text as autoReviewUserText fo
     } as unknown as AgentInputQueuedMessage, deviceLink);
     expect(withImage.autoReviewUserText).toBe(displayText);
 
-    // Tampered persistedContent diverging from the wrapped model text must fail closed.
     const tampered = stampTrustedDesktopQueuedOrigin({
       clientId: `${ASYNC_QUESTION_ANSWERED_CLIENT_ID_PREFIX}req-1:tampered`,
       text,
@@ -255,7 +294,6 @@ it.each([false, true])('preserves verified display text as autoReviewUserText fo
     expect(tampered.autoReviewUserText).toBe('');
   }
 
-  // Pure-image answers carry only the agent's question and must never become user authorization.
   const pureImagePersisted = JSON.stringify({
     text: '> 要查哪张表？',
     images: [{ url: `cindy-media://blobs/${'b'.repeat(64)}.png`, mimeType: 'image/png', originalName: 'b.png' }],
@@ -276,7 +314,6 @@ it.each([false, true])('preserves verified display text as autoReviewUserText fo
     expect(stamped.autoReviewUserText).toBe('');
   }
 
-  // Non-question-reply inputs must still reject any persisted/wire mismatch.
   const ordinaryMismatch = stampTrustedDesktopQueuedOrigin({
     clientId: 'ordinary-msg',
     text: formatAsyncQuestionSupplement([nativeQuestion], answers, { late: true }),

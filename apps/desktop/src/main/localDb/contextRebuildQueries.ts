@@ -1,16 +1,14 @@
 import { and, desc, eq, gt, isNull, sql } from 'drizzle-orm';
 import { isSyntheticTriggerText } from '../../shared/interruptedTurn.js';
+import { extractPlainText } from '../maker-ipc/agentHandoff.js';
 import { getDbClient } from './client/current.js';
 import { messages, sessions } from './schema.js';
-
-/**
- * The reads context recovery makes before it rebuilds a task, moved unchanged from
- * ipc/messages.ts (which keeps exporting them) so the Node Host can load them without Electron.
- */
 
 const messageRowid = sql<number>`rowid`;
 
 export async function findLatestContextRebuildMeta(sessionId: string): Promise<{
+  createdAt: number;
+  rowid: number;
   reason?: string;
   sourceUserClientId?: string | null;
   sourceAgentKind?: 'cc' | 'codex' | 'pi' | 'acp';
@@ -19,7 +17,7 @@ export async function findLatestContextRebuildMeta(sessionId: string): Promise<{
 } | null> {
   const db = getDbClient().drizzle;
   const [row] = await db
-    .select({ content: messages.content })
+    .select({ content: messages.content, createdAt: messages.createdAt, rowid: messageRowid })
     .from(messages)
     .where(and(eq(messages.sessionId, sessionId), eq(messages.role, 'context_rebuild')))
     .orderBy(desc(messages.createdAt), desc(messageRowid))
@@ -34,6 +32,8 @@ export async function findLatestContextRebuildMeta(sessionId: string): Promise<{
       sourceProviderId?: unknown;
     };
     return {
+      createdAt: row.createdAt,
+      rowid: row.rowid,
       reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
       sourceUserClientId:
         typeof parsed.sourceUserClientId === 'string' ? parsed.sourceUserClientId : null,
@@ -53,8 +53,8 @@ export async function findLatestContextRebuildMeta(sessionId: string): Promise<{
   }
 }
 
-/** 换窗身份用：不受 handoff 400 行窗口限制，找最近一条非 rewind 的 user。 */
 export async function findLatestUserMessageForRebuild(sessionId: string): Promise<{
+  rowid: number;
   clientId: string;
   role: string;
   content: unknown;
@@ -72,6 +72,7 @@ export async function findLatestUserMessageForRebuild(sessionId: string): Promis
   const afterClear = clearedAt === null ? undefined : gt(messages.createdAt, clearedAt);
   const rows = await db
     .select({
+      rowid: messageRowid,
       clientId: messages.clientId,
       role: messages.role,
       content: messages.content,
@@ -99,7 +100,6 @@ export async function findLatestUserMessageForRebuild(sessionId: string): Promis
           agentMeta = parsed as Record<string, unknown>;
         }
       } catch {
-        // 非法 JSON 视为无 meta
       }
     }
     let content: unknown = r.content;
@@ -110,19 +110,11 @@ export async function findLatestUserMessageForRebuild(sessionId: string): Promis
       try {
         content = JSON.parse(r.content);
       } catch {
-        // 与 messageToCamel 同口径
       }
     }
-    const text =
-      typeof content === 'string'
-        ? content
-        : content && typeof content === 'object' && !Array.isArray(content)
-          ? typeof (content as { text?: unknown }).text === 'string'
-            ? (content as { text: string }).text
-            : ''
-          : '';
-    if (isSyntheticTriggerText(text)) continue;
+    if (isSyntheticTriggerText(extractPlainText(content))) continue;
     return {
+      rowid: r.rowid,
       clientId: r.clientId,
       role: r.role,
       content,

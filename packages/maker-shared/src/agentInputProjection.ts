@@ -2,7 +2,6 @@ import { isAccountUsageLimitReachedText, readProviderBillingCode } from './error
 import { stripChatQuoteMarkerLines } from './chatQuotes.js';
 import { allDeepLinkSchemes, buildTaskDeepLink } from './brandIdentity.js';
 
-/** The recovery action the host has scheduled. Older hosts omit this display hint. */
 export type ModelRecoveryAction = 'retry' | 'retry-source' | 'switch-source';
 
 export function readModelRecoveryAction(value: unknown): ModelRecoveryAction | undefined {
@@ -27,7 +26,6 @@ export function formatModelRecoveryAction(
   return modelRetryCounts(attempt, maxAttempts) ? `${label} · ${attempt}/${maxAttempts}` : label;
 }
 
-/** A route may switch accounts while retaining the same public model name. */
 export function formatModelSourceSwitch(
   swap: { from: string; to: string; cause: string },
   t: (key: string, names: { from: string; to: string }) => string,
@@ -37,80 +35,121 @@ export function formatModelSourceSwitch(
     { from: swap.from, to: swap.to });
 }
 
-/** A retry can be confirmed even when the engine does not supply a valid counter. */
 export function modelRetryCounts(attempt: unknown, maxAttempts: unknown): { attempt: number; maxAttempts: number } | null {
   return typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt > 0
     && typeof maxAttempts === 'number' && Number.isSafeInteger(maxAttempts) && maxAttempts >= attempt
     ? { attempt, maxAttempts } : null;
 }
 
-/** Only an explicit retry event represents scheduled work. Diagnostic and terminal errors can carry old counters. */
-export function readModelRequestRetry(data: unknown): { attempt?: number; maxAttempts?: number } | null {
+export const OPEN_CODE_GO_REGION_GUIDANCE = "This Go model requires Global regions. Select Global in your workspace's Privacy settings to use it.";
+
+export function readModelRequestRetry(data: unknown, source?: unknown): {
+  attempt?: number; maxAttempts?: number; providerGuidance?: string;
+} | null {
   if (!data || typeof data !== 'object') return null;
   const event = data as Record<string, unknown>;
   if (event.isTerminal === true || event.willRetry !== true) return null;
   const value = event.errorStatus ?? event.status;
   const status = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : undefined;
   const message = [event.message, event.sdkError].filter(value => typeof value === 'string').join(' ');
-  // Preserve actionable account errors even when a daemon keeps retrying the rejected request.
   if (status === 401 || status === 402 || event.reason === 'acp-auth-required' || event.codexErrorInfo === 'usageLimitExceeded'
     || isAccountUsageLimitReachedText(message) || readProviderBillingCode(status, message)
     || /\b401\b|\bunauthori[sz]ed\b|Missing bearer|authentication_(?:error|failed)|invalid[\s_-]*api[\s_-]*key|api key not valid/i.test(message)) return null;
   const counts = modelRetryCounts(event.retryAttempt, event.maxRetries);
+  if (source === 'pi' && event.isTerminal === false && event.errorStatus === 400
+    && event.message === JSON.stringify({ message: OPEN_CODE_GO_REGION_GUIDANCE })) {
+    return { ...counts, providerGuidance: OPEN_CODE_GO_REGION_GUIDANCE };
+  }
   if (counts) return counts;
   const legacy = typeof event.message === 'string' && /\bReconnecting(?:\.{3}|…)\s*(\d+)\s*\/\s*(\d+)\b/i.exec(event.message);
   return legacy ? modelRetryCounts(Number(legacy[1]), Number(legacy[2])) ?? {} : {};
 }
 
-/** Stable cross-client marker for a retryable local Codex resume preflight. */
 export const CODEX_RESUME_NOT_READY_MARKER = '[CODEX_RESUME_NOT_READY]';
 
-/** Readable fallback for older clients that do not yet localize the marker. */
 export const CODEX_RESUME_NOT_READY_WIRE_MESSAGE =
   `${CODEX_RESUME_NOT_READY_MARKER} Codex can't resume this task right now. Try again shortly.`;
 
-/** Keep host diagnostics out of projections while letting each client localize the error. */
 export function isCodexResumeNotReadyProjectionError(error: string): boolean {
   return error.includes(CODEX_RESUME_NOT_READY_MARKER);
 }
 
-/** Maximum copied target-message text kept in one Composer reference. */
+const TARGET_MODEL_WINDOW_UNVERIFIED_RE =
+  /^(?:\[PRECONDITION_FAILED\]\s*|PRECONDITION_FAILED:\s*)?target context window could not be verified(?: \([^()]*\))?; runtime selection was not changed(?!\w)/;
+const DIAGNOSTIC_MODEL = String.raw`(?:\[redacted\]|[A-Za-z0-9][\w.-]*(?:/[A-Za-z0-9][\w.-]*)*(?::[A-Za-z0-9][\w.-]*)?)`;
+const REMOTE_MODEL_WINDOW_REFUSAL_RE = new RegExp(
+  String.raw`^(?:\[PRECONDITION_FAILED\]\s*|PRECONDITION_FAILED:\s*)?Cannot switch (?:from (${DIAGNOSTIC_MODEL}) )?to (${DIAGNOSTIC_MODEL})\. `
+    + String.raw`(?:(The remote model catalog is stale)\. Select the previous model or retry after the catalog refreshes\.`
+    + String.raw`|(?:The target context window could not be verified in the remote catalog|(The remote catalog could not be checked))\. `
+    + String.raw`Select the previous model or one with a known context window\.)$`,
+);
+
+export function readRemoteModelWindowRefusal(error: string) {
+  const text = error.trim();
+  if (TARGET_MODEL_WINDOW_UNVERIFIED_RE.test(text)) {
+    return { reason: 'targetModelWindowUnverified', from: null, to: null } as const;
+  }
+  const match = REMOTE_MODEL_WINDOW_REFUSAL_RE.exec(text);
+  if (!match) return null;
+  const [, from, to, stale, unchecked] = match;
+  return {
+    reason: stale ? 'remoteModelCatalogStale'
+      : unchecked ? 'remoteModelCatalogUnchecked' : 'targetModelWindowUnverified',
+    from: from === '[redacted]' ? null : from,
+    to: to === '[redacted]' ? null : to,
+  } as const;
+}
+
+export function remoteModelWindowPair(
+  refusal: ReturnType<typeof readRemoteModelWindowRefusal> | undefined,
+  current?: string | null,
+  pending?: string | null,
+): string {
+  return current && pending && refusal?.from === current && refusal.to === pending
+    ? `${current} → ${pending}\n` : '';
+}
+
+export function isWorkdirMissingProjectionError(error: string | null | undefined): boolean {
+  return typeof error === 'string' && error.startsWith('WORKDIR_MISSING: ');
+}
+
+export function worktreeRestoreRecheckKey(error: string | null | undefined, recovery: unknown): string | null {
+  if (!isWorkdirMissingProjectionError(error)) return null;
+  if (recovery && typeof recovery === 'object' && 'kind' in recovery && recovery.kind === 'queue-head'
+    && 'workdirFailureId' in recovery && typeof recovery.workdirFailureId === 'string' && recovery.workdirFailureId) {
+    return recovery.workdirFailureId;
+  }
+  return error ?? null;
+}
+
 export const AGENT_MESSAGE_REFERENCE_MAX_CHARS = 12_000;
 
-/** Common source range for a structured Composer reference. */
 interface AgentInputReferenceBase {
-  /** Offsets in the persisted/wire `text`, before quote-marker projection. */
   start: number;
   end: number;
-  /** Cindy deep link retained only as stable location metadata. */
   href: string;
 }
 
-/** One message-anchor chip and the readable target message it represents. */
 export interface AgentInputMessageReference extends AgentInputReferenceBase {
   kind: 'message';
   sessionId: string;
   messageClientId: string;
-  /** Readable target body. Main may hydrate this before queue acceptance. */
   text?: string;
   truncated?: boolean;
 }
 
-/** One whole-session chip. It identifies a conversation; it does not imply transcript import. */
 export interface AgentInputSessionReference extends AgentInputReferenceBase {
   kind: 'session';
   sessionId: string;
   title?: string;
 }
 
-/** One project chip with the decoded filesystem location. */
 export interface AgentInputProjectReference extends AgentInputReferenceBase {
   kind: 'project';
   name: string;
   workingDir: string;
 }
 
-/** One live tab in Cindy's built-in browser for the current task. */
 export interface AgentInputBrowserTabReference extends AgentInputReferenceBase {
   kind: 'browser-tab';
   tabId: string;
@@ -118,7 +157,6 @@ export interface AgentInputBrowserTabReference extends AgentInputReferenceBase {
   url: string;
 }
 
-/** One currently open operating-system application window. */
 export interface AgentInputDesktopWindowReference extends AgentInputReferenceBase {
   kind: 'desktop-window';
   windowId: number;
@@ -127,7 +165,6 @@ export interface AgentInputDesktopWindowReference extends AgentInputReferenceBas
   title?: string;
 }
 
-/** One opaque business object selected from an explicitly scoped Plugin search. */
 export interface AgentInputPluginResourceReference extends AgentInputReferenceBase {
   kind: 'plugin-resource';
   ghostId: string;
@@ -138,16 +175,13 @@ export interface AgentInputPluginResourceReference extends AgentInputReferenceBa
   description?: string;
 }
 
-/** One persistent Cindy Bot selected as the intended collaboration target. */
 export interface AgentInputBotReference extends AgentInputReferenceBase {
   kind: 'bot';
   botId: string;
   name: string;
-  /** Ephemeral state added by Main when the queued input is accepted. */
   hostSnapshot?: AgentInputBotHostSnapshot;
 }
 
-/** One of the teammate's own Todo items, quoted by its owner from the teammate's 近况 panel. */
 export interface AgentInputTodoReference extends AgentInputReferenceBase {
   kind: 'todo';
   botId: string;
@@ -158,15 +192,11 @@ export interface AgentInputTodoReference extends AgentInputReferenceBase {
 export interface AgentInputBotHostSnapshot {
   availability: 'ready' | 'degraded' | 'failed' | 'unverified' | 'unavailable';
   activity: 'working' | 'idle' | 'unknown';
-  /** Always 0 since V1 teammate background tasks were retired; kept for older readers. */
   activeDelegations: number;
-  /** The teammate's main chat on this computer; messages to it go through send_to_session. */
   mainSessionId?: string;
-  /** Bounded host diagnosis; never raw capability or transcript data. */
   reason?: string;
 }
 
-/** Structured Composer references preserved beside the human-facing wire text. */
 export type AgentInputReference =
   | AgentInputMessageReference
   | AgentInputSessionReference
@@ -177,57 +207,41 @@ export type AgentInputReference =
   | AgentInputBotReference
   | AgentInputTodoReference;
 
-/** Immutable inputs required to derive the text sent to semantic consumers. */
 export interface AgentFacingTextSource {
   text: string;
   quotesEncoded?: boolean;
   agentReferences?: readonly AgentInputReference[];
-  /**
-   * Optional `sessionId -> source deviceId` map for referenced conversations whose
-   * raw link in `text` omitted `?device=` (e.g., sticky remote tasks or controller-local
-   * tasks forwarded to another computer).
-   */
   sessionRefDevices?: Readonly<Record<string, string>>;
-  /** Host-verified route for replying to a referenced conversation. */
   sendToSession?: AgentSendToSessionHint;
-  /**
-   * Host-verified route for reading referenced conversations on demand via `cindy_helper`.
-   * When omitted while `sendToSession` is supplied, read capability defaults to the same
-   * engine and remote scope so existing callers stay compatible.
-   */
   sessionRead?: AgentSessionReadHint;
 }
 
 export interface AgentSendToSessionHint {
-  agentKind: 'claude-code' | 'codex' | 'pi';
+  agentKind: 'claude-code' | 'codex' | 'pi' | 'acp';
   supportsRemote: boolean;
+  initiatorSessionId?: string;
 }
 
-/** Host-verified route for reading a referenced conversation on demand via `cindy_helper`. */
 export interface AgentSessionReadHint {
   agentKind: 'claude-code' | 'codex' | 'pi' | 'acp';
-  /** Whether cross-device `deviceId::sessionId` reads are supported on this host. */
   supportsRemote: boolean;
-  /** Whether `get_task_digest` is registered on `cindy_helper` (true on Desktop; false on Host). */
   supportsTaskDigest?: boolean;
-  /** Local device ID of this host; links pointing at `selfDeviceId` are treated as local. */
   selfDeviceId?: string;
 }
 
-/**
- * Derive the send_to_session capability from the same session-start facts used
- * to mount the helper. Review sessions, SSH Claude/Codex sessions, and plugin
- * engines without the Cindy bridge must not be told to call a missing tool.
- */
 export function resolveAgentSendToSessionHint(options: {
   agentKind?: string;
   remoteHostId?: string | null;
   reviewMode?: boolean;
   supportsRemote?: boolean;
+  hasHelperMcp?: boolean;
+  hasSendToSession?: boolean;
 }): AgentSendToSessionHint | undefined {
   if (options.reviewMode === true) return undefined;
   const agentKind = options.agentKind === 'cc' ? 'claude-code' : options.agentKind;
-  if (agentKind !== 'claude-code' && agentKind !== 'codex' && agentKind !== 'pi') {
+  if (agentKind === 'acp') {
+    if (options.hasHelperMcp !== true || options.hasSendToSession !== true) return undefined;
+  } else if (agentKind !== 'claude-code' && agentKind !== 'codex' && agentKind !== 'pi') {
     return undefined;
   }
   if (options.remoteHostId && agentKind !== 'pi') return undefined;
@@ -237,13 +251,6 @@ export function resolveAgentSendToSessionHint(options: {
   };
 }
 
-/**
- * Derive on-demand session-reading capability from the session's mounted `cindy_helper` MCP.
- * Covers built-in local engines, SSH Pi, SSH Bot sessions with `botHelperEnabled`, Cindy Host
- * sessions (local `get_chat_history` only), and ACP sessions that accepted `cindy_helper`.
- * Review sessions, ordinary SSH Claude/Codex sessions, local-application sessions, and ACP
- * endpoints without `cindy_helper` return `undefined`.
- */
 export function resolveAgentSessionReadHint(options: {
   agentKind?: string;
   remoteHostId?: string | null;
@@ -273,43 +280,37 @@ export function resolveAgentSessionReadHint(options: {
   };
 }
 
-/** Bounded readable message text plus an explicit truncation bit. */
 export interface BoundedAgentReferenceText {
   text: string;
   truncated: boolean;
 }
 
-/** Keep message-reference payloads bounded without using the compact UI label. */
+function replaceLoneSurrogates(text: string): string {
+  return text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\ufffd');
+}
+
 export function boundAgentReferenceText(
   value: string,
   cap = AGENT_MESSAGE_REFERENCE_MAX_CHARS,
 ): BoundedAgentReferenceText {
   const text = value.trim();
-  if (text.length <= cap) return { text, truncated: false };
-  return { text: text.slice(0, cap), truncated: true };
+  if (text.length <= cap) return { text: replaceLoneSurrogates(text), truncated: false };
+  let end = cap;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return { text: replaceLoneSurrogates(text.slice(0, end)), truncated: true };
 }
 
-/** Stable identity of one quoted message across the composer and the session-reference resolver. */
 export function agentInputMessageReferenceKey(sessionId: string, messageClientId: string): string {
   return `${sessionId}\u0000${messageClientId}`;
 }
 
-/**
- * Messages whose body already reaches the model verbatim inside the user
- * message. The quoted-history payload must not deliver those bodies a second
- * time: a duplicate copy spends the shared quote budget and can arrive
- * trimmed, so the model would see the same message twice — once complete,
- * once mutilated.
- */
 export function collectInlineMessageReferenceKeys(
   references: readonly AgentInputReference[] | undefined,
 ): Set<string> {
   const keys = new Set<string>();
   for (const reference of references ?? []) {
     if (reference.kind !== 'message') continue;
-    // Only skip when no inline body was captured; a body bounded at the 12k
-    // inline cap already carries its content + `[Content truncated]` marker
-    // and must not be duplicated a second time via side-channel hydration.
     if (!reference.text?.trim()) continue;
     keys.add(agentInputMessageReferenceKey(reference.sessionId, reference.messageClientId));
   }
@@ -446,7 +447,6 @@ export function parseDesktopWindowReferenceHref(
   return { pid, windowId, appName };
 }
 
-/** Remove a trailing slash run in one linear pass over untrusted deep-link input. */
 function stripTrailingSlashes(value: string): string {
   let end = value.length;
   while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
@@ -548,9 +548,6 @@ function readReference(
   const start = candidate.start as number;
   const end = candidate.end as number;
   if (start < 0 || end <= start || end > sourceText.length) return null;
-  // The metadata must still point at the exact persisted deep-link span. This
-  // rejects stale offsets after arbitrary queue edits instead of replacing
-  // unrelated user text with a semantic block.
   if (!referenceSpanMatchesHref(sourceText.slice(start, end), candidate.href)) return null;
 
   if (candidate.kind === 'message') {
@@ -711,7 +708,6 @@ function readBotHostSnapshot(value: unknown): AgentInputBotHostSnapshot | null {
   };
 }
 
-/** Validate untrusted persisted/remote reference metadata against its wire text. */
 export function readAgentInputReferences(
   value: unknown,
   sourceText: string,
@@ -733,6 +729,29 @@ export function readAgentInputReferences(
 
 function oneLine(value: string): string {
   return value.replace(/\s+/g, ' ').trim();
+}
+
+const MESSAGE_REFERENCE_LABEL_MAX = 240;
+
+export function visibleAgentReferenceLabel(reference: AgentInputReference, messageFallback: string, sessionFallback: string): string {
+  if (reference.kind === 'message') {
+    const text =
+      oneLine(reference.text ?? '') || messageFallback;
+    return text.length <= MESSAGE_REFERENCE_LABEL_MAX
+      ? text
+      : `${text.slice(0, MESSAGE_REFERENCE_LABEL_MAX - 1)}…`;
+  }
+  if (reference.kind === 'session') {
+    return oneLine(reference.title ?? '') || sessionFallback;
+  }
+  if (reference.kind === 'project') return oneLine(reference.name) || reference.workingDir;
+  if (reference.kind === 'browser-tab') return oneLine(reference.title ?? '') || reference.url;
+  if (reference.kind === 'desktop-window') {
+    return oneLine(reference.title ?? '') || oneLine(reference.appName);
+  }
+  if (reference.kind === 'bot') return oneLine(reference.name) || reference.botId;
+  if (reference.kind === 'todo') return oneLine(reference.title) || reference.todoId;
+  return oneLine(reference.label) || reference.resourceId;
 }
 
 function quotedMetadata(value: string): string {
@@ -760,6 +779,15 @@ function createPlainSessionDeepLinkRegex(): RegExp {
   );
 }
 
+function isLinkEncodable(value: string): boolean {
+  try {
+    encodeURIComponent(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function parsePlainSessionQuery(rawQuery: string): {
   cleanQuery: string;
   trailingPunctuation: string;
@@ -784,7 +812,6 @@ function parsePlainSessionQuery(rawQuery: string): {
       if (key === 'message') messageClientId = decoded;
       else deviceId = decoded;
     } catch {
-      // Ignore malformed parameter values.
     }
   }
   return { cleanQuery, trailingPunctuation, messageClientId, deviceId };
@@ -849,13 +876,50 @@ function formatSessionReferenceAction(
   return null;
 }
 
-/** Build one O(1) guidance line for plain-text session links or cold-start conversation blocks. */
+interface ProjectedSessionLinkTarget {
+  sessionId: string;
+  deviceId?: string | null;
+  explicitDeviceId?: string | null;
+}
+
+function appendUniqueSessionLink(
+  links: ProjectedSessionLinkTarget[],
+  seen: Set<string>,
+  link: ProjectedSessionLinkTarget,
+): void {
+  const key = JSON.stringify([link.sessionId, link.deviceId ?? null, link.explicitDeviceId ?? null]);
+  if (seen.has(key)) return;
+  seen.add(key);
+  links.push(link);
+}
+
+function formatMixedSessionLinksClassification(
+  links: readonly ProjectedSessionLinkTarget[],
+  readHint: AgentSessionReadHint,
+): string {
+  const lines = links.map((link) => {
+    const label = quotedMetadata(buildTaskDeepLink(link.sessionId, link.explicitDeviceId ?? link.deviceId ?? null));
+    if (!link.deviceId) {
+      return `- ${label} -> local task (use session_id ${quotedMetadata(link.sessionId)})`;
+    }
+    const target = quotedMetadata(`${link.deviceId}::${link.sessionId}`);
+    return readHint.supportsRemote
+      ? `- ${label} -> another computer (device ${quotedMetadata(link.deviceId)}, use ${target})`
+      : `- ${label} -> another computer (device ${quotedMetadata(link.deviceId)}, unavailable to read in this task)`;
+  });
+  const header = readHint.supportsRemote
+    ? 'Use the following targets in link order.'
+    : 'Read only the local targets below and do not strip ?device= from another computer to query it locally.';
+  return `${header}\n${lines.join('\n')}`;
+}
+
 export function formatPlainSessionLinksReadNote(
   readHint: AgentSessionReadHint,
   options: {
     hasLocalLink?: boolean;
     hasRemoteLink?: boolean;
     hasReferencedConversationBlocks?: boolean;
+    links?: readonly ProjectedSessionLinkTarget[];
   } = {},
 ): string {
   const hasRemote = options.hasRemoteLink === true;
@@ -867,24 +931,43 @@ export function formatPlainSessionLinksReadNote(
     return `${PROJECTED_SESSION_LINKS_NOTE_MARKER} ${subject} point to another computer. History messages are not pre-injected, and cross-computer reading is unavailable in this task.`;
   }
   const readCall = formatBoundedReadCall('<id>', readHint);
-  const remoteSuffix = hasRemote
-    ? (readHint.supportsRemote
-        ? ' For links with ?device=<deviceId>, pass "<deviceId>::<id>".'
-        : ' Links with ?device=<deviceId> belong to another computer and cannot be read directly from this task.')
-    : '';
+  const links = options.links ?? [];
+  const hasMixedClassification = hasLocal && hasRemote && links.length > 0;
+  let remoteSuffix = '';
+  if (hasMixedClassification) {
+    const routing = readHint.supportsRemote ? ' For links to another computer only, pass "<deviceId>::<id>".' : '';
+    remoteSuffix = routing + '\n' + formatMixedSessionLinksClassification(links, readHint);
+  } else if (hasRemote && readHint.supportsRemote) {
+    remoteSuffix = ' For links with ?device=<deviceId>, pass "<deviceId>::<id>".';
+  } else if (hasRemote) {
+    remoteSuffix = readHint.selfDeviceId
+      ? ' Only a matching ?device= identifies this computer. Do not strip a different device ID to query another computer locally.'
+      : ' Links with ?device=<deviceId> belong to another computer and cannot be read directly from this task.';
+  }
   return `${PROJECTED_SESSION_LINKS_NOTE_MARKER} ${subject} do not include pre-injected history. When needed, ${readCall}.${remoteSuffix}`;
+}
+
+function knownSessionDevice(
+  sessionRefDevices: Readonly<Record<string, string>> | undefined,
+  sessionId: string,
+): string | null {
+  if (!sessionRefDevices || !Object.hasOwn(sessionRefDevices, sessionId)) return null;
+  const deviceId: unknown = sessionRefDevices[sessionId];
+  return typeof deviceId === 'string' ? deviceId : null;
 }
 
 function projectPlainSessionLinksInLiteral(
   literal: string,
   sessionRefDevices: Readonly<Record<string, string>> | undefined,
   selfDeviceId: string | undefined,
-): { text: string; hasLocalLink: boolean; hasRemoteLink: boolean } {
+): { text: string; hasLocalLink: boolean; hasRemoteLink: boolean; links: ProjectedSessionLinkTarget[] } {
   if (!literal.includes('://session/')) {
-    return { text: literal, hasLocalLink: false, hasRemoteLink: false };
+    return { text: literal, hasLocalLink: false, hasRemoteLink: false, links: [] };
   }
   let hasLocalLink = false;
   let hasRemoteLink = false;
+  const links: ProjectedSessionLinkTarget[] = [];
+  const seen = new Set<string>();
   const regex = createPlainSessionDeepLinkRegex();
   const text = literal.replace(regex, (fullMatch, rawSessionId: string, rawQuery: string | undefined) => {
     let sessionId: string;
@@ -895,18 +978,20 @@ function projectPlainSessionLinksInLiteral(
     }
     if (!sessionId) return fullMatch;
     const parsedQuery = parsePlainSessionQuery(rawQuery ?? '');
-    // Raw `?message=` links are anchored messages, not plain conversation links.
     if (parsedQuery.messageClientId) return fullMatch;
-    const rawDeviceId = parsedQuery.deviceId ?? sessionRefDevices?.[sessionId] ?? null;
+    const rawDeviceId = parsedQuery.deviceId ?? knownSessionDevice(sessionRefDevices, sessionId);
     const sharedTask = isScopedSharedTaskDeviceId(rawDeviceId);
     const effectiveDeviceId = sharedTask || rawDeviceId !== selfDeviceId ? rawDeviceId : null;
     if (!sharedTask) {
       if (effectiveDeviceId) hasRemoteLink = true;
       else hasLocalLink = true;
+      appendUniqueSessionLink(links, seen, {
+        sessionId,
+        deviceId: effectiveDeviceId,
+        explicitDeviceId: parsedQuery.deviceId ?? effectiveDeviceId,
+      });
     }
 
-    // Preserve the resolved source device in model-facing text when the raw
-    // link omitted `?device=`, without mutating persisted user text or offsets.
     if (!parsedQuery.deviceId && effectiveDeviceId) {
       const encodedDevice = `device=${encodeURIComponent(effectiveDeviceId)}`;
       if (rawQuery === undefined) {
@@ -918,7 +1003,7 @@ function projectPlainSessionLinksInLiteral(
     }
     return fullMatch;
   });
-  return { text, hasLocalLink, hasRemoteLink };
+  return { text, hasLocalLink, hasRemoteLink, links };
 }
 
 function sessionReferenceLinkDevice(href: string): string | null {
@@ -926,10 +1011,6 @@ function sessionReferenceLinkDevice(href: string): string | null {
   return query ? new URLSearchParams(query).get('device') : null;
 }
 
-/**
- * Fallback read-guidance note for turns projected before the live session existed
- * (e.g., first turn of a brand-new task or right after an engine switch).
- */
 export function buildLateSessionReferenceReadNote(
   wireText: string,
   readHint: AgentSessionReadHint | undefined,
@@ -940,16 +1021,27 @@ export function buildLateSessionReferenceReadNote(
   let hasUnactionedBlock = false;
   let hasLocalLink = false;
   let hasRemoteLink = false;
-  const markAccountReference = (deviceId: string | null | undefined, isBlock = false) => {
+  const links: ProjectedSessionLinkTarget[] = [];
+  const seenLinks = new Set<string>();
+  const markAccountReference = (deviceId: string | null | undefined, isBlock = false, sessionId?: string) => {
     if (isScopedSharedTaskDeviceId(deviceId)) return;
     if (isBlock) hasUnactionedBlock = true;
-    if (deviceId && deviceId !== readHint.selfDeviceId) hasRemoteLink = true;
+    const effectiveDeviceId = deviceId && deviceId !== readHint.selfDeviceId ? deviceId : null;
+    if (effectiveDeviceId) hasRemoteLink = true;
     else hasLocalLink = true;
+    if (sessionId) {
+      appendUniqueSessionLink(links, seenLinks, {
+        sessionId,
+        deviceId: effectiveDeviceId,
+        explicitDeviceId: deviceId ?? null,
+      });
+    }
   };
   const scanLiteral = (literal: string) => {
-    const links = projectPlainSessionLinksInLiteral(literal, undefined, readHint.selfDeviceId);
-    hasLocalLink ||= links.hasLocalLink;
-    hasRemoteLink ||= links.hasRemoteLink;
+    const projected = projectPlainSessionLinksInLiteral(literal, undefined, readHint.selfDeviceId);
+    hasLocalLink ||= projected.hasLocalLink;
+    hasRemoteLink ||= projected.hasRemoteLink;
+    for (const link of projected.links) appendUniqueSessionLink(links, seenLinks, link);
   };
   const markers = [...wireText.matchAll(/(END_)?(SESSION_REFERENCE_DATA_V1)|\[(\/)?(Referenced (?:conversation|message))\]/g)];
   const lastOpen = new Map<string, number>();
@@ -973,14 +1065,25 @@ export function buildLateSessionReferenceReadNote(
     if (marker[4] !== 'Referenced conversation') continue;
     const block = wireText.slice(marker.index + marker[0].length, close.index);
     if (block.includes('\nAction: ')) continue;
-    const link = block.split('\n').find((line) => line.startsWith('Task link: '));
+    const blockLines = block.split('\n');
+    const sessionLine = blockLines.find((line) => line.startsWith('Session ID: '));
+    let sessionId: string | undefined;
+    if (sessionLine) {
+      try {
+        const parsed: unknown = JSON.parse(sessionLine.slice('Session ID: '.length));
+        if (typeof parsed === 'string' && parsed) sessionId = parsed;
+      } catch {
+      }
+    }
+    if (sessionId && !isLinkEncodable(sessionId)) continue;
+    const link = blockLines.find((line) => line.startsWith('Task link: '));
     if (!link) {
-      markAccountReference(null, true);
+      markAccountReference(null, true, sessionId);
       continue;
     }
     try {
       const href: unknown = JSON.parse(link.slice('Task link: '.length));
-      if (typeof href === 'string') markAccountReference(sessionReferenceLinkDevice(href), true);
+      if (typeof href === 'string') markAccountReference(sessionReferenceLinkDevice(href), true, sessionId);
     } catch {
       continue;
     }
@@ -991,6 +1094,7 @@ export function buildLateSessionReferenceReadNote(
     hasLocalLink,
     hasRemoteLink,
     hasReferencedConversationBlocks: hasUnactionedBlock,
+    links,
   });
 }
 
@@ -1014,9 +1118,8 @@ function formatReference(
     ].join('\n');
   }
   if (reference.kind === 'session') {
-    // The session ID alone cannot locate a task on another device or under a guest grant.
     const queryDeviceId = sessionReferenceLinkDevice(reference.href);
-    const rawDeviceId = queryDeviceId || sessionRefDevices?.[reference.sessionId] || null;
+    const rawDeviceId = queryDeviceId || knownSessionDevice(sessionRefDevices, reference.sessionId);
     const sharedTask = isScopedSharedTaskDeviceId(rawDeviceId);
     const effectiveDeviceId = rawDeviceId && rawDeviceId !== readHint?.selfDeviceId
       ? rawDeviceId
@@ -1074,6 +1177,13 @@ function formatReference(
   }
   if (reference.kind === 'bot') {
     const snapshot = reference.hostSnapshot;
+    const contactAction = !sendToSession
+      ? 'This task cannot send messages to this buddy. If the user asks for contact, explain that delivery is unavailable in this task.'
+      : !snapshot?.mainSessionId || snapshot.availability === 'unavailable'
+        ? 'This buddy cannot be contacted from the current Host status. If the user asks for contact, explain the unavailable or unresolved main chat; do not invent a recipient or claim delivery.'
+        : snapshot.mainSessionId.includes('::') && !sendToSession.supportsRemote
+          ? 'This task cannot send messages to this buddy on another computer. If the user asks for contact, explain that cross-computer delivery is unavailable.'
+          : `If the user asks to contact this buddy, ${formatSendToSessionCall(snapshot.mainSessionId, sendToSession)} once for its main chat, with a message composed for the user's request.`;
     return [
       '[Referenced Cindy Bot]',
       `Name: ${quotedMetadata(oneLine(reference.name))}`,
@@ -1088,7 +1198,7 @@ function formatReference(
         : [
             "Host status: not refreshed. Do not invent availability or activity.",
           ]),
-      `Action: infer intent from the surrounding request. Answer status questions from Host status without sending a new message. To contact this buddy, call send_to_session once with ${snapshot?.mainSessionId ? `target_session_id ${quotedMetadata(snapshot.mainSessionId)} (its main chat)` : 'the session_id that list_agents returns for this Bot ID'}.`,
+      `Action: infer intent from the surrounding request. Answer status questions from Host status without sending a new message. ${contactAction}`,
       "Boundary: Do not blindly forward the surrounding user text. A buddy message only confirms delivery, not that any work is done.",
       '[/Referenced Cindy Bot]',
     ].join('\n');
@@ -1103,8 +1213,6 @@ function formatReference(
       '[/Referenced todo]',
     ].join('\n');
   }
-  // Remote project links store the sidebar identity. Its prefix identifies the
-  // host and is not part of the native working directory.
   const scoped = /^(device|remote):([^:]+):([\s\S]+)$/.exec(reference.workingDir);
   return [
     '[Referenced project]',
@@ -1119,13 +1227,6 @@ function projectLiteralText(text: string, quotesEncoded: boolean): string {
   return quotesEncoded ? stripChatQuoteMarkerLines(text) : text;
 }
 
-/**
- * Derive immutable agent-facing text from Composer wire data.
- *
- * The persisted text remains untouched. Quote markers are removed only when
- * their persisted flag is true, while structured reference spans are replaced
- * in source order with readable semantic blocks.
- */
 export function projectAgentFacingText(source: AgentFacingTextSource): string {
   const references = readAgentInputReferences(source.agentReferences, source.text);
   const stripMarkers = source.quotesEncoded === true;
@@ -1139,6 +1240,8 @@ export function projectAgentFacingText(source: AgentFacingTextSource): string {
 
   let hasPlainLocalLink = false;
   let hasPlainRemoteLink = false;
+  const plainLinks: ProjectedSessionLinkTarget[] = [];
+  const seenPlainLinks = new Set<string>();
   const projectLiteralSegment = (segment: string): string => {
     const base = projectLiteralText(segment, stripMarkers);
     const projected = projectPlainSessionLinksInLiteral(
@@ -1148,6 +1251,7 @@ export function projectAgentFacingText(source: AgentFacingTextSource): string {
     );
     if (projected.hasLocalLink) hasPlainLocalLink = true;
     if (projected.hasRemoteLink) hasPlainRemoteLink = true;
+    for (const link of projected.links) appendUniqueSessionLink(plainLinks, seenPlainLinks, link);
     return projected.text;
   };
 
@@ -1177,26 +1281,17 @@ export function projectAgentFacingText(source: AgentFacingTextSource): string {
     const note = formatPlainSessionLinksReadNote(effectiveReadHint, {
       hasLocalLink: hasPlainLocalLink,
       hasRemoteLink: hasPlainRemoteLink,
+      links: plainLinks,
     });
     return body.length > 0 ? `${body}\n\n${note}` : note;
   }
   return body;
 }
 
-/**
- * 只取用户自己写下的正文:引用 span 被整段剔除(而不是像
- * {@link projectAgentFacingText} 那样替换成 `[Referenced ...]` 语义块),引用块
- * marker 行按 quotesEncoded 剥离。
- *
- * 用途是判定「这条消息里有没有真正可用于起名的文字」。会话/项目引用展开后的
- * 语义块是给模型看的机器格式,既不该出现在标题里,也不该被当成"用户打了字"
- * 的证据 —— 拿它去起名会得到 `[Referenced conversation] Title: ...` 这种标题,
- * 或让标题模型对着一坨元数据硬编。
- *
- * 注意:选中文字引用(blockquote)的正文**会**保留 —— 那是真实文字内容,可以
- * 起出有意义的标题。
- */
-export function projectLiteralUserText(source: AgentFacingTextSource): string {
+export function projectLiteralUserText(
+  source: AgentFacingTextSource,
+  labelReference?: (reference: AgentInputReference) => string | null,
+): string {
   const references = readAgentInputReferences(source.agentReferences, source.text);
   const stripMarkers = source.quotesEncoded === true;
   if (references.length === 0) return projectLiteralText(source.text, stripMarkers).trim();
@@ -1205,13 +1300,13 @@ export function projectLiteralUserText(source: AgentFacingTextSource): string {
   let cursor = 0;
   for (const reference of references) {
     parts.push(projectLiteralText(source.text.slice(cursor, reference.start), stripMarkers));
+    parts.push(labelReference?.(reference) ?? '');
     cursor = reference.end;
   }
   parts.push(projectLiteralText(source.text.slice(cursor), stripMarkers));
   return parts.join('').trim();
 }
 
-/** 被引用对象的可读名字(会话标题 / 项目名 / 被引用消息正文)。取不到 → null。 */
 export function describeAgentInputReference(reference: AgentInputReference): string | null {
   if (reference.kind === 'session') return oneLine(reference.title ?? '') || null;
   if (reference.kind === 'project') return oneLine(reference.name) || null;
@@ -1225,11 +1320,6 @@ export function describeAgentInputReference(reference: AgentInputReference): str
   return oneLine(reference.text ?? '') || null;
 }
 
-/**
- * Project the persisted `{text, quotesEncoded, agentReferences}` envelope.
- * Returns null for non-user/unknown shapes so callers can keep their existing
- * assistant/tool extraction logic.
- */
 export function projectPersistedAgentFacingUserText(content: unknown): string | null {
   let value = content;
   if (typeof value === 'string') {
@@ -1249,9 +1339,6 @@ export function projectPersistedAgentFacingUserText(content: unknown): string | 
     agentReferences: readAgentInputReferences(record.agentReferences, record.text),
   });
 }
-/** Retained inputs stay before newer user turns without becoming turn
- * boundaries themselves. Append them after the last turn when no anchor
- * is loaded, ahead of the still-runnable queue. */
 export function insertUnsentInputs<T>(
   history: readonly T[],
   unsent: readonly T[],
@@ -1267,4 +1354,38 @@ export function insertUnsentInputs<T>(
     else result.splice(nextTurn, 0, row);
   }
   return result;
+}
+
+export type AgentInputTailRecoveryAction = 'retry' | 'continue' | 'dismiss';
+
+export interface AgentInputTailRecovery {
+  id: string;
+  action: AgentInputTailRecoveryAction;
+  targetClientId?: string;
+}
+
+const TAIL_RECOVERY_ID_MAX_CHARS = 128;
+
+function readTailRecoveryId(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 && value.length <= TAIL_RECOVERY_ID_MAX_CHARS && value.trim() === value
+    ? value : undefined;
+}
+
+export function readAgentInputTailRecovery(value: unknown): AgentInputTailRecovery | null {
+  if (!value || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  const id = readTailRecoveryId(record.id);
+  const action = record.action;
+  if (!id || (action !== 'retry' && action !== 'continue' && action !== 'dismiss')) return null;
+  const targetClientId = typeof record.targetClientId === 'string' && record.targetClientId.length > 0
+    ? record.targetClientId : undefined;
+  if (action === 'retry' && !targetClientId) return null;
+  return { id, action, ...(action === 'retry' ? { targetClientId } : {}) };
+}
+
+export function readExpectedTailRecoveryId(opts: unknown): string | null | undefined {
+  if (!opts || typeof opts !== 'object' || !Object.hasOwn(opts, 'expectedTailRecoveryId')) return undefined;
+  const value = (opts as { expectedTailRecoveryId?: unknown }).expectedTailRecoveryId;
+  if (value === undefined) return undefined;
+  return readTailRecoveryId(value) ?? null;
 }

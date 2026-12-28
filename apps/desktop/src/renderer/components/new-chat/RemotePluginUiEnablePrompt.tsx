@@ -42,6 +42,7 @@ function OwnerPrompt({ deviceId }: { deviceId: string }) {
   const operationKind = useRef<'approve-ui' | 'defer-ui'>('approve-ui');
   const answered = useRef(new Set<string>());
   const operationRef = useRef<string | undefined>(undefined);
+  const begunOperation = useRef<string | undefined>(undefined);
   const current = () => live.current.active && isDataOwnerGenerationCurrent(owner.current);
   const invoke = (action: string, input: Record<string, unknown> = {}, instance?: string) => {
     if (!current() || !live.current.online) throw new Error('PRECONDITION_FAILED');
@@ -64,8 +65,6 @@ function OwnerPrompt({ deviceId }: { deviceId: string }) {
     wasOnline.current = directory.online;
     if (!directory.online) {
       abort.current?.abort();
-      // Each directory Hook starts offline while getState is pending. A new
-      // composer must not invalidate another composer's live shared entry.
       if (disconnected) invalidateRemotePluginUiConsent(deviceId);
       return;
     }
@@ -73,13 +72,28 @@ function OwnerPrompt({ deviceId }: { deviceId: string }) {
       if (current()) setSnapshot(value);
     });
   }, [deviceId, directory.online]);
+  const queryOperation = async (id: string) => {
+    const begun = begunOperation.current === id;
+    try {
+      return await invoke('operation', { operationId: id });
+    } catch (error) {
+      if (!begun || extractIpcError(error)?.code !== 'NOT_FOUND') throw error;
+      if (!current() || !live.current.online || operationRef.current !== id) return undefined;
+      operationRef.current = undefined;
+      begunOperation.current = undefined;
+      setOperation(undefined);
+      setUnknown(false);
+      setReady(false);
+      toast.warning(t('settings.ghosts.remote.receiptLost'));
+      await refresh();
+      return undefined;
+    }
+  };
   const reconcile = async (id: string) => {
     try {
-      const receipt = parsePluginManagementReceipt(
-        await invoke('operation', { operationId: id }),
-        id,
-      );
+      const response = await queryOperation(id);
       if (!current() || operationRef.current !== id) return;
+      const receipt = parsePluginManagementReceipt(response, id);
       setUnknown(false);
       if (
         receipt.phase === 'confirmation' &&
@@ -117,7 +131,6 @@ function OwnerPrompt({ deviceId }: { deviceId: string }) {
             operationRef.current !== id
           )
             return;
-          // Mark before send. A missing receipt is queried; an approval is never replayed.
           answered.current.add(consent.requestId);
           await invoke('answer', {
             operationId: id,
@@ -131,6 +144,7 @@ function OwnerPrompt({ deviceId }: { deviceId: string }) {
         if (receipt.phase === 'failed') toast.error(t(`settings.ghosts.remote.${receipt.errorCode === 'NOT_FOUND' ? 'changed' : 'actionFailed'}`));
         setReady(receipt.phase === 'succeeded' && operationKind.current !== 'defer-ui');
         operationRef.current = undefined;
+        begunOperation.current = undefined;
         setOperation(undefined);
         await refresh();
       }
@@ -169,13 +183,13 @@ function OwnerPrompt({ deviceId }: { deviceId: string }) {
         },
         item.instanceKey,
       );
+      begunOperation.current = id;
     } catch (error) {
       if (!current() || operationRef.current !== id) return;
       const code = extractIpcError(error)?.code;
       if (['INVALID_PARAMS', 'NOT_FOUND', 'PRECONDITION_FAILED', 'UNSUPPORTED_CAPABILITY', 'PERMISSION_DENIED'].includes(code ?? '')) {
-        // The Host rejected begin before creating an operation. Only an explicit
-        // user action may retry against the refreshed install/approval snapshot.
         operationRef.current = undefined;
+        begunOperation.current = undefined;
         setOperation(undefined);
         setUnknown(false);
         toast.error(t(`settings.ghosts.remote.${code === 'NOT_FOUND' ? 'changed' : 'actionFailed'}`));
@@ -184,7 +198,6 @@ function OwnerPrompt({ deviceId }: { deviceId: string }) {
       }
       setUnknown(true);
     }
-    // Even uncertain begin is only reconciled, never resubmitted.
     if (current()) setOperation(id);
   };
   if (!current() || (!item && !ready && !unknown)) return null;

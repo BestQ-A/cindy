@@ -1,13 +1,14 @@
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { validateProjectDirectories } from './projectDirectoryValidation.js';
 import { sessionTaskProjectDirectory } from '@cindy/maker-shared/worktree-paths';
 import { eq } from 'drizzle-orm';
-import type { Session } from '@cindy/maker-core';
+import { LIBRARY_READ_ROOT, LOCAL_AGENT_CLIENT, type CreateSessionOptions, type Session } from '@cindy/maker-core';
 import { resolveProjectDirectories } from '@cindy/maker-shared/project-alias-sync';
 import { getDbClient } from './localDb/client/current.js';
 import { sessions } from './localDb/schema.js';
 import { readProjectDirectories } from './projectDirectoryStore.js';
-import { getActiveDataOwnerPushStamp, isAppSessionBoundaryPending } from './appSessionState.js';
+import { getActiveDataOwnerPushStamp, getDataOwnerLifetime, isAppSessionBoundaryPending } from './appSessionState.js';
 import {
   libraryRootForRuntime,
   directoryGrantsForRuntime,
@@ -16,9 +17,9 @@ import {
 import { throwIpcError } from './utils/ipcValidate.js';
 
 type LocalTurnWrites = { activeDirs: string[]; projectDirs: Set<string> };
+const inheritedStartOwners = new WeakMap<Readonly<CreateSessionOptions>, number>();
 const inheritedSessions = new WeakMap<Session, LocalTurnWrites | null>();
 
-/** One task edit, including its rollback. Only the turn hook may add to an inherited profile. */
 export function createTaskWritableDirsUpdater(session: Session) {
   let turn: LocalTurnWrites | null | undefined;
   let beforeEdit: string[] = [];
@@ -47,11 +48,18 @@ const parseLegacy = (raw: string | null) => {
   }
 };
 
-/** Take one project snapshot at the next turn boundary; never mutate task overrides or running turns. */
-export async function applyProjectDirectoriesForTurn(session: Session): Promise<void> {
+const resumeRole = (start: Readonly<CreateSessionOptions>) => {
+  const role = start.vendorOptions?.orcaRole;
+  return role === 'worker' || role === 'lead' ? role : null;
+};
+
+async function resolveSessionDirectories(sessionId: string, inherited: boolean, start?: CreateSessionOptions) {
   const owner = getActiveDataOwnerPushStamp();
   const [row] = await getDbClient()
     .drizzle.select({
+      orcaRole: sessions.orcaRole,
+      sdkSessionId: sessions.sdkSessionId,
+      agentDeviceId: sessions.agentDeviceId,
       projectDir: sessions.projectDir,
       workingDir: sessions.workingDir,
       remoteHostId: sessions.remoteHostId,
@@ -61,12 +69,14 @@ export async function applyProjectDirectoriesForTurn(session: Session): Promise<
       writableDirs: sessions.writableDirs,
     })
     .from(sessions)
-    .where(eq(sessions.id, session.id))
+    .where(eq(sessions.id, sessionId))
     .limit(1);
   if (!row || row.source === 'review') return;
-  if (row.workspaceKind !== 'project' && !inheritedSessions.has(session)) return;
+  if (start && (row.remoteHostId || row.agentDeviceId || (row.orcaRole ?? null) !== resumeRole(start)
+    || row.sdkSessionId !== start.resumeSessionId || row.workingDir !== start.workingDir)) return;
+  if (row.workspaceKind !== 'project' && !inherited) return;
   const directory = sessionTaskProjectDirectory(row);
-  if (!directory && !inheritedSessions.has(session)) return;
+  if (!directory && !inherited) return;
   const key = row.remoteHostId
     ? `remote:${encodeURIComponent(row.remoteHostId)}:${directory}`
     : `local:${directory}`;
@@ -76,11 +86,13 @@ export async function applyProjectDirectoriesForTurn(session: Session): Promise<
         key,
       )
     : undefined;
-  if (!defaults && !inheritedSessions.has(session)) return;
-  // Never pass a stored path that now resolves elsewhere to an agent. A failed check stops this turn.
+  if (!defaults && !inherited) return;
   const projectDefaults = await validateProjectDirectories(key, row.workspaceKind === 'project' ? (defaults ?? []) : []);
   const legacyRead = parseLegacy(row.extraDirs);
   const legacyWrite = parseLegacy(row.writableDirs);
+  if (start && (!isDeepStrictEqual(directoryGrantsForRuntime(legacyRead).extraDirs, start.extraDirs ?? [])
+    || libraryRootForRuntime(legacyRead) !== (start[LIBRARY_READ_ROOT] ?? null)
+    || !isDeepStrictEqual(legacyWrite, start.writableDirs ?? []))) return;
   const read = [
     ...new Set([
       ...legacyRead,
@@ -88,7 +100,6 @@ export async function applyProjectDirectoriesForTurn(session: Session): Promise<
     ]),
   ];
   const projectWrites = new Set(projectDefaults.filter(item => item.access === 'write').map(item => item.path));
-  // A pre-existing read-only task override is never silently promoted by project inheritance.
   const write = row.remoteHostId
     ? [...new Set([...legacyWrite, ...projectWrites])].filter(
         (item) =>
@@ -115,9 +126,38 @@ export async function applyProjectDirectoriesForTurn(session: Session): Promise<
     )
       throwIpcError('PRECONDITION_FAILED', 'Project account changed');
   };
+  return { row, read, write, projectDefaults, projectWrites, assertCurrent };
+}
+
+export async function prepareClaudeWorkerProjectDirectories(sessionId: string, start: CreateSessionOptions) {
+  const role = start.vendorOptions?.orcaRole;
+  if (start.agentKind !== 'claude-code' || !start.resumeSessionId
+    || (role != null && role !== 'worker' && role !== 'lead')
+    || start.remoteHostId || start.agentDeviceId || start.deviceHosted || start.reviewMode || start.readOnlyTools
+    || start.imProjectQuery || start.botRuntimeProfile || start[LOCAL_AGENT_CLIENT]
+    || start.vendorOptions?.forkSession || start.vendorOptions?.resumeSessionAt) return;
+  const grants = await resolveSessionDirectories(sessionId, false, start);
+  if (!grants?.projectDefaults.length) return;
+  grants.assertCurrent();
+  Object.assign(start, directoryGrantsForRuntime(grants.read), { writableDirs: grants.write });
+  inheritedStartOwners.set(start, getDataOwnerLifetime());
+}
+
+export async function applyProjectDirectoriesForTurn(session: Session, start?: Readonly<CreateSessionOptions>): Promise<void> {
+  if (session.imProjectQuery && !session.imProjectQuery.snapshot?.activated) return;
+  const startOwner = start && inheritedStartOwners.get(start);
+  if (startOwner !== undefined && (startOwner !== getDataOwnerLifetime() || isAppSessionBoundaryPending()))
+    throwIpcError('PRECONDITION_FAILED', 'Project account changed');
+  const grants = await resolveSessionDirectories(session.id, startOwner !== undefined || inheritedSessions.has(session));
+  const startRole = start ? resumeRole(start) : null;
+  if (startOwner !== undefined && (!grants || grants.row.remoteHostId || grants.row.agentDeviceId
+    || (grants.row.orcaRole === 'worker') !== (startRole === 'worker')
+    || grants.row.workingDir !== session.workDir))
+    throwIpcError('PRECONDITION_FAILED', 'Project session changed');
+  if (!grants) return;
+  const { row, read, write, projectDefaults, projectWrites, assertCurrent } = grants;
   assertCurrent();
   const runtime = directoryGrantsForRuntime(read);
-  // Install the new write scope first: removed writable roots cannot survive a write → read change.
   if (session.capabilities.writableDirs?.supported)
     await session.setWritableDirs(write, row.remoteHostId ? {
       hostId: row.remoteHostId,

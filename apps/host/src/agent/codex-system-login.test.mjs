@@ -1,43 +1,28 @@
-/*
- * 测试价值
- * - 生产入口与可观察结果：resolveHostSystemCodexAuthPath 在三种运行方式下给出的系统登录路径。
- * - 规则依据：只有安装版 Host 与系统 Codex 登录对账（与已打包桌面相同，读 ~/.codex/auth.json）；
- *   源码运行（开发、测试、沙箱）一律不对账，测试只能给一个指向隔离 HOME 的绝对路径，
- *   安装版忽略这个覆盖。与桌面的对照见 desktop hostCodexSystemLoginParity.test.ts。
- * - 最小失败输入：源码运行默认读 ~/.codex；安装版接受测试覆盖；相对路径被接受。
- * - tier：unit（纯函数，不读写文件）。
- */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import os from 'node:os';
 import path from 'node:path';
 import { HOST_TEST_SYSTEM_CODEX_AUTH_ENV, resolveHostSystemCodexAuthPath } from './codex-system-login.ts';
 
-// node:test has no default timeout. These tests start subprocesses or use real temporary
-// files; an explicit bound turns a stuck child or lock into a failure, not a stalled gate.
 const TEST_TIMEOUT_MS = 120_000;
 
 test('only an installed Host reconciles with the system Codex login', { timeout: TEST_TIMEOUT_MS }, () => {
   const fake = path.join(os.tmpdir(), 'isolated-home', '.codex', 'auth.json');
-  // Installed: the desktop's packaged path; a test override is ignored.
   assert.equal(resolveHostSystemCodexAuthPath({ packaged: true }, {}), path.join(os.homedir(), '.codex', 'auth.json'));
   assert.equal(resolveHostSystemCodexAuthPath({ packaged: true }, { [HOST_TEST_SYSTEM_CODEX_AUTH_ENV]: fake }), path.join(os.homedir(), '.codex', 'auth.json'));
-  // Source runs: off by default; only an absolute test path turns it on.
   assert.equal(resolveHostSystemCodexAuthPath({ packaged: false }, {}), null);
   assert.equal(resolveHostSystemCodexAuthPath({ packaged: false }, { [HOST_TEST_SYSTEM_CODEX_AUTH_ENV]: '  ' }), null);
   assert.equal(resolveHostSystemCodexAuthPath({ packaged: false }, { [HOST_TEST_SYSTEM_CODEX_AUTH_ENV]: 'relative/auth.json' }), null);
   assert.equal(resolveHostSystemCodexAuthPath({ packaged: false }, { [HOST_TEST_SYSTEM_CODEX_AUTH_ENV]: fake }), fake);
-  // Anything not marked as installed is a source run.
   assert.equal(resolveHostSystemCodexAuthPath({}, {}), null);
-  // This checkout is a source run.
   assert.equal(resolveHostSystemCodexAuthPath(undefined, {}), null);
 });
 
-// ---- With real profile files (HOME is never read: the system login is a path in a temp dir) ----
 import fs from 'node:fs';
 import { configureHostOwner } from './claude-auth.mjs';
 import { createCodexLocalCliAuth } from './runtime.ts';
 import { createHostCodexSystemLogin } from './codex-system-login.ts';
+import { hostCoordinatorDeps } from './coordinator-deps.ts';
 import { commitHostCodexDisconnectBoundary, invalidateHostCodexLogin } from './codex-invalidation.ts';
 import {
   CODEX_USER_DISCONNECT_REASON,
@@ -72,9 +57,6 @@ function sharedProfile(t, ownerId) {
     fs.symlinkSync(systemAuth, path.join(codexHome, 'auth.json'), 'file');
   } catch (error) {
     if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(error.code)) throw error;
-    // The same shared-directory topology covered by codex-invalidation.test.mjs.
-    // A real junction follows atomic target replacement, unlike a hard link or
-    // copied auth.json. The just-created codexHome is empty; never remove data.
     fs.rmdirSync(codexHome);
     fs.symlinkSync(path.dirname(systemAuth), codexHome, 'junction');
     t.diagnostic('native file symlink unavailable; checking shared login through a real directory junction');
@@ -87,8 +69,6 @@ function sharedProfile(t, ownerId) {
   return { profileDir, codexHome, systemAuth, auth, accounts, relogin };
 }
 
-// Release table row 26: the desktop clears "recovery required" after an account request (2e);
-// before that the Host keeps the mark. The renewed login must still be usable for tasks.
 test('after a system re-login the recovered login is usable on the Host, only marked', {
   timeout: TEST_TIMEOUT_MS,
 }, async t => {
@@ -103,8 +83,6 @@ test('after a system re-login the recovered login is usable on the Host, only ma
     credentialGeneration: JSON.stringify(currentCodexCredentialGeneration(localAuth)) });
   assert.deepEqual(await p.auth.getState({ credentialMode: 'oauth-bearer' }),
     { authenticated: false, errorReason: 'token_revoked', credentialScope: 'system-shared' });
-  // #10577 CI: invalidation unlinks the local file symlink, but must preserve a
-  // directory alias of the system's own entry. Only reconciliation restores it.
   assert.equal(fs.existsSync(localAuth), !fileSymlink,
     'invalidation removes only the local file link, not the shared directory entry');
   p.relogin('system-token-2');
@@ -115,7 +93,6 @@ test('after a system re-login the recovered login is usable on the Host, only ma
   assert.equal(state.authSource, 'oauth');
   assert.equal(state.recoveryRequiredReason, 'token_revoked');
   assert.equal(state.credentialScope, 'system-shared');
-  // What a task spawn and the subscription bridge read.
   assert.deepEqual(await p.auth.getAuthEnv({ credentialMode: 'oauth-bearer' }), { CODEX_HOME: p.codexHome });
   assert.equal(createHostCodexCredentials(p.profileDir, p.accounts).readAccessToken('openai'), 'system-token-2');
 });
@@ -123,8 +100,6 @@ test('after a system re-login the recovered login is usable on the Host, only ma
 test('a successful Cindy login reconciles before its auth boundary; a failed one does not', { timeout: TEST_TIMEOUT_MS }, async t => {
   t = lifoCleanup(t);
   for (const ok of [true, false]) {
-    // This unit verifies injected login callbacks, not shared-file topology. Like
-    // codex-auth-boundary.test.mjs, it only needs an isolated owner/profile.
     const p = isolatedProfile(t, `login-owner-${ok}`);
     const calls = [];
     const systemLogin = { systemAuthPath: null, reconcile: async () => { calls.push('reconcile'); }, reconcileAfterLogin: async () => { calls.push('after-login'); } };
@@ -146,28 +121,16 @@ test('the subscription bridge reconciles before it reads the native token', { ti
   assert.deepEqual(calls.splice(0), ['check', 'reconcile', 'check', 'read:openai']);
   await read('openai');
   assert.deepEqual(calls.splice(0), ['check', 'reconcile', 'check', 'read:openai']);
-  // An independent account has its own home; the native login is not reconciled for it.
   await read('codex-account-2');
   assert.deepEqual(calls.splice(0), ['check', 'check', 'read:codex-account-2']);
 });
 
-/*
- * 测试价值
- * - 生产入口：createCodexLocalCliAuth 的 getState（/api/agents/auth-state 与 /api/agents/status 都不带参数调用它，
- *   maker.ts getAgentAuthState / getAgentStatus），对账用真实的 createHostCodexSystemLogin 和真实的 profile 文件。
- * - 规则：并存方案 A（审核方 2026-11-17 定）。闸门关着时读 Codex 登录状态不对账：对账会改写 codex-home/auth.json
- *   并把登录绑到账号，这两样都和占用 profile 的桌面共用；只按现有的 auth.json 和作废标记作答。
- * - 现有覆盖缺口：之前读状态一律对账，闸门不管读取路径。
- * - 最小失败输入：系统 Codex 已登录、profile 里还没有链接也没有绑定，闸门关着时读一次状态。
- * - tier：unit（临时目录里的真实文件；系统登录是临时目录下的路径，不读 HOME）。
- */
 test('while a desktop uses the profile, reading the Codex state does not reconcile, write or bind', { timeout: TEST_TIMEOUT_MS }, async t => {
   t = lifoCleanup(t);
   const { root, profileDir, codexHome } = isolatedProfile(t, 'held-owner');
   const systemAuth = path.join(root, 'fake-home', '.codex', 'auth.json');
   fs.mkdirSync(path.dirname(systemAuth), { recursive: true });
   fs.writeFileSync(systemAuth, authJson('system-token-held'), { mode: 0o600 });
-  // Probe in the isolated fixture, independently of reconciliation's own verdict.
   let canLink = true;
   if (process.platform === 'win32') {
     const probe = path.join(codexHome, 'link-probe');
@@ -185,7 +148,6 @@ test('while a desktop uses the profile, reading the Codex state does not reconci
   let held = true;
   const auth = createCodexLocalCliAuth(null, undefined, codexHome, { isCodexAccountLoginActive: () => false, isCodexAccountProvider: () => false },
     undefined, { systemLogin, isProfileHeld: () => held });
-  // Every entry under the profile: kind, link target and bytes.
   const snapshot = () => {
     const out = {};
     const walk = dir => { for (const name of fs.readdirSync(dir).sort()) {
@@ -199,7 +161,6 @@ test('while a desktop uses the profile, reading the Codex state does not reconci
   };
   const before = snapshot();
   const sharedLoginBefore = fs.readFileSync(systemAuth);
-  // auth-state, then status: both read the state without options.
   await auth.getState();
   assert.deepEqual(fs.readFileSync(systemAuth), sharedLoginBefore);
   await auth.getState();
@@ -207,10 +168,9 @@ test('while a desktop uses the profile, reading the Codex state does not reconci
   assert.equal(reconciles, 0, 'no reconciliation while held');
   assert.deepEqual(snapshot(), before, 'nothing under the profile changed');
   assert.equal(isNativeProviderAuthBound('openai'), false, 'the login was not bound to the account');
-  // Released, the same read reconciles: it links the system login and binds it, the writes skipped above.
   held = false;
   const state = await auth.getState();
-  assert.ok(reconciles > 0);
+  assert.equal(reconciles, 1);
   if (!canLink) {
     assert.equal(real.sharedAuthLinkUnavailable(), true);
     assert.equal(state.authenticated, false);
@@ -223,21 +183,6 @@ test('while a desktop uses the profile, reading the Codex state does not reconci
   assert.equal(state.authenticated, true);
 });
 
-/*
- * 测试价值
- * - 生产入口：订阅桥（共用的 anthropicResponsesBridgeHostCore.ts）用 Host 给它的登录端口
- *   （codex-runtime.ts 的 createHostBridgeLoginPorts，createHostCodexRuntime 原样装上）取 ChatGPT 令牌、读
- *   codex-home/auth.json 或单独添加的 Codex 账号目录、必要时续期（getChatgptBridgeAuth，请求发出前就走这一步），
- *   上游拒绝令牌时经 invalidateChatgptBridgeAuth 作废。对账用真实的 createHostCodexSystemLogin，凭据是临时
- *   profile 里的真实文件。
- * - 规则：并存方案 A（审核方 2026-11-17 定）。闸门关着时：桥读令牌不对账（对账会改写桌面也在用的 auth.json）；
- *   快过期的令牌不续期（两边各自续期会把对方的 refresh token 挤掉），请求带原因失败；上游拒绝时不作废（不删登录
- *   文件、不解绑、不写作废标记），只在本进程记住，之后的请求不再发上游、带同一原因失败；闸门放开后第一次读取照常
- *   对账，确实作废的登录走正常路径。单独添加的 Codex 账号的目录也在共用 profile 里，同样处理。
- * - 现有覆盖缺口：上面的“reconciles before it reads the native token”只测了放开时的顺序。
- * - 最小失败输入：闸门关着时取一次令牌（有效、已过期、快过期），上游拒绝一次再取一次。
- * - tier：unit（临时目录里的真实文件；续期请求是记录调用的桩，不联网）。
- */
 function bridgeFixture(t, ownerId) {
   const { root, profileDir, codexHome } = isolatedProfile(t, ownerId);
   const systemAuth = path.join(root, 'fake-home', '.codex', 'auth.json');
@@ -248,7 +193,6 @@ function bridgeFixture(t, ownerId) {
   const writeLogin = (home, token) => {
     const body = JSON.stringify({ tokens: { access_token: token, refresh_token: 'refresh-fixture', account_id: 'workspace-a' } });
     fs.writeFileSync(path.join(home, 'auth.json'), body, { mode: 0o600 });
-    // A different system login: a reconciliation would act on it.
     fs.writeFileSync(systemAuth, authJson('system-token-other'), { mode: 0o600 });
   };
   bindNativeProviderAuth('openai', { instanceIsolated: true });
@@ -265,30 +209,25 @@ function bridgeFixture(t, ownerId) {
   };
   let held = true;
   const counts = { reconcile: 0, renew: 0, invalidateNative: [], invalidateAccount: [] };
-  // The account service as the bridge and the credential reader see it: one added account, signed in.
   const accounts = { isCodexAccountLoginActive: () => false, isCodexAccountProvider: id => id === 'acct',
     codexAccountHome: id => (id === 'acct' ? accountHome : null), codexAccountState: () => ({ authenticated: true }),
     invalidateCodexAccount: async (...args) => { counts.invalidateAccount.push(args); } };
   const credentials = createHostCodexCredentials(profileDir, accounts);
   const real = createHostCodexSystemLogin({ codexHome, systemAuthPath: systemAuth, loginActive: () => false });
   const systemLogin = { ...real, reconcile: (...args) => { counts.reconcile++; return real.reconcile(...args); } };
-  // The runtime's invalidateNative, recorded and real (codex-runtime.ts gives it the same input).
   const invalidateNative = async (reason, context) => {
     counts.invalidateNative.push(reason);
     await invalidateHostCodexLogin({ codexHome, systemAuthPath: systemAuth, reason, ...context, isCodexAccountProvider: id => id === 'acct',
       hostBound: context !== undefined, loginInProgress: () => false, isCurrent: () => true });
   };
-  // One memory for the bridge and the engine, as createHostCodexRuntime builds them.
   const refusals = createHeldLoginRefusals(() => held);
   const ports = createHostBridgeLoginPorts({ check() {}, systemLogin, native: credentials, accounts, invalidateNative,
     isProfileHeld: () => held, refusals });
   const engine = createHostEngineLoginPorts({ native: credentials, accounts, invalidateNative, isProfileHeld: () => held, refusals });
-  // The Codex engine's auth adapter, with the ports runtime.ts createHostAgentGraph passes it.
   const codexAuth = createCodexLocalCliAuth(null, undefined, codexHome, accounts, undefined,
     { systemLogin, isProfileHeld: () => held, invalidate: engine.invalidate, assertNativeLoginUsable: engine.assertNativeLoginUsable });
   const bridge = createAnthropicResponsesBridgeHost({
     subscriptionRequestAllowsFast: () => false, isXaiSubscriptionProviderId: () => false, app: { getPath: () => profileDir },
-    // The renewal request: answered with a failure, so a test run never writes a renewed login.
     outboundFetch: async () => { counts.renew++; return new Response('{}', { status: 500 }); },
     getGrokAccessToken: async () => null, peekGrokAccessToken: () => null, invalidateXaiBridgeAuth: async () => false,
     chatgptAccountIdFromTokens: tokens => tokens?.account_id ?? null,
@@ -296,10 +235,8 @@ function bridgeFixture(t, ownerId) {
     isOpenAiSubscriptionProviderId: id => id === 'openai' || id === 'acct', recordXaiRateLimitSnapshot: () => {},
   });
   const now = () => Math.floor(Date.now() / 1000);
-  // A new login on disk is read by the next request, as after a login change (the bridge keeps a token up to 30 s).
   const login = (dir, token) => { writeLogin(dir, token); bridge.clearChatgptBridgeCredentialCache(); };
   return { codexHome, accountHome, jwt, writeLogin: login, snapshot, bridge, codexAuth, counts, now, setHeld: value => { held = value; },
-    // What the bridge does with an upstream 401 that names a revoked token.
     reject: (providerId, token) => bridge.invalidateChatgptBridgeAuth({ status: 401,
       body: '{"error":{"code":"token_revoked","message":"Your authentication token has been revoked."}}', failedAccessToken: token }, providerId) };
 }
@@ -308,15 +245,12 @@ for (const [label, providerId, home] of [['the ChatGPT login', 'openai', 'codexH
   test(`while a desktop uses the profile, the subscription bridge neither reconciles nor renews ${label}`, { timeout: TEST_TIMEOUT_MS }, async t => {
     t = lifoCleanup(t);
     const f = bridgeFixture(t, `bridge-held-${providerId}`);
-    // Held, a valid token: used as it is.
     const valid = f.jwt(f.now() + 3600);
     f.writeLogin(f[home], valid);
     let before = f.snapshot();
     assert.equal((await f.bridge.getChatgptBridgeAuth(providerId)).accessToken, valid);
     assert.deepEqual([f.counts.reconcile, f.counts.renew], [0, 0]);
     assert.deepEqual(f.snapshot(), before, 'no file under the profile or the system login changed');
-    // Held, an expired token, and one the bridge would renew early (within its 120 seconds): the
-    // request fails, saying why; nothing is renewed or written.
     for (const exp of [f.now() - 60, f.now() + 60]) {
       f.writeLogin(f[home], f.jwt(exp));
       before = f.snapshot();
@@ -325,7 +259,6 @@ for (const [label, providerId, home] of [['the ChatGPT login', 'openai', 'codexH
       assert.deepEqual([f.counts.reconcile, f.counts.renew], [0, 0]);
       assert.deepEqual(f.snapshot(), before);
     }
-    // Released, the same read tries to renew the expiring token (and reconciles the default login).
     f.setHeld(false);
     await f.bridge.getChatgptBridgeAuth(providerId).catch(() => {});
     assert.equal(f.counts.renew, 1);
@@ -339,23 +272,18 @@ for (const [label, providerId, home] of [['the ChatGPT login', 'openai', 'codexH
     f.writeLogin(f[home], token);
     assert.equal((await f.bridge.getChatgptBridgeAuth(providerId)).accessToken, token);
     const before = f.snapshot();
-    // Held: the rejection marks, unbinds and removes nothing.
     await f.reject(providerId, token);
     assert.deepEqual([f.counts.invalidateNative, f.counts.invalidateAccount], [[], []]);
     assert.deepEqual(f.snapshot(), before);
-    // Later requests with that token fail before the upstream, with the same reason.
     for (let i = 0; i < 2; i++) {
       await assert.rejects(f.bridge.getChatgptBridgeAuth(providerId),
         /^Error: HOST_PROFILE_IN_USE_BY_DESKTOP: OpenAI rejected this ChatGPT sign-in \(token_revoked\)/);
     }
     assert.deepEqual([f.counts.reconcile, f.counts.renew], [0, 0]);
     assert.deepEqual(f.snapshot(), before);
-    // Released: the first read reconciles (the default login) and uses the login again; a
-    // rejection now takes the normal invalidation.
     f.setHeld(false);
     assert.equal((await f.bridge.getChatgptBridgeAuth(providerId)).accessToken, token);
     assert.equal(f.counts.reconcile > 0, providerId === 'openai');
-    // That read forgot the rejection: a later hold does not refuse the same login for it.
     f.setHeld(true);
     assert.equal((await f.bridge.getChatgptBridgeAuth(providerId)).accessToken, token);
     f.setHeld(false);
@@ -365,37 +293,21 @@ for (const [label, providerId, home] of [['the ChatGPT login', 'openai', 'codexH
   });
 }
 
-/*
- * 测试价值
- * - 生产入口：Codex 引擎的认证适配器（runtime.ts createCodexLocalCliAuth，带 createHostAgentGraph 传的
- *   invalidate 与 assertNativeLoginUsable，来自 codex-runtime.ts createHostEngineLoginPorts）：引擎在回合中途报
- *   “服务端拒绝了登录”时调 auth.invalidate（maker-core codex/index.ts onAuthInvalidated，带 credentialAttribution
- *   'unproven'），起本机 Codex 前调 getAuthEnv。作废是真实的 invalidateHostCodexLogin，凭据是临时 profile 里的真实文件。
- * - 规则：并存方案 A（审核方 2026-11-17 定）。闸门关着时引擎报拒绝：写标记、解绑、删登录文件都不做，只记进程内的拒绝，
- *   和订阅桥共用同一份记忆——引擎报过，桥的请求带同一原因失败；桥报过，起本机 Codex 也带同一原因失败；
- *   闸门关着时起本机 Codex 也不对账。放开后同样的拒绝走正常作废。
- * - 现有覆盖缺口：桥那两条只测了桥自己报的拒绝。
- * - 最小失败输入：闸门关着时引擎报一次拒绝，再经桥取令牌；反过来桥报一次，再起本机 Codex。
- * - tier：unit（临时目录里的真实文件；续期请求是桩，不联网）。
- */
 test('while a desktop uses the profile, an engine-reported rejection writes nothing and the bridge and the engine share it', { timeout: TEST_TIMEOUT_MS }, async t => {
   t = lifoCleanup(t);
   const f = bridgeFixture(t, 'engine-reject');
   const token = f.jwt(f.now() + 3600);
   f.writeLogin(f.codexHome, token);
   const before = f.snapshot();
-  // Held, the engine reports a rejection mid-turn: no marker, no unbinding, auth.json kept as it was.
   await f.codexAuth.invalidate('token_revoked', { credentialAttribution: 'unproven' });
   assert.deepEqual(f.counts.invalidateNative, []);
   assert.deepEqual(f.snapshot(), before);
   assert.equal(isNativeProviderAuthBound('openai'), true);
-  // The bridge's next request fails before the upstream with that reason, and so does a native spawn.
   const refusal = /^Error: HOST_PROFILE_IN_USE_BY_DESKTOP: OpenAI rejected this ChatGPT sign-in \(token_revoked\)/;
   await assert.rejects(f.bridge.getChatgptBridgeAuth('openai'), refusal);
   await assert.rejects(f.codexAuth.getAuthEnv({ credentialMode: 'oauth-bearer' }), refusal);
   assert.deepEqual([f.counts.reconcile, f.counts.renew], [0, 0]);
   assert.deepEqual(f.snapshot(), before);
-  // Released: the same report takes the real invalidation, which writes its marker.
   f.setHeld(false);
   await f.codexAuth.invalidate('token_revoked', { credentialAttribution: 'unproven' });
   assert.deepEqual(f.counts.invalidateNative, ['token_revoked']);
@@ -407,7 +319,6 @@ test('while a desktop uses the profile, a bridge-reported rejection also stops a
   const f = bridgeFixture(t, 'bridge-then-engine');
   const token = f.jwt(f.now() + 3600);
   f.writeLogin(f.codexHome, token);
-  // Held, a spawn on the login is allowed and does not reconcile.
   assert.deepEqual(await f.codexAuth.getAuthEnv({ credentialMode: 'oauth-bearer' }), { CODEX_HOME: f.codexHome });
   assert.equal(f.counts.reconcile, 0);
   await f.bridge.getChatgptBridgeAuth('openai');
@@ -417,17 +328,13 @@ test('while a desktop uses the profile, a bridge-reported rejection also stops a
     /^Error: HOST_PROFILE_IN_USE_BY_DESKTOP: OpenAI rejected this ChatGPT sign-in \(token_revoked\)/);
   assert.deepEqual([f.counts.reconcile, f.counts.invalidateNative], [0, []]);
   assert.deepEqual(f.snapshot(), before);
-  // Released: the spawn reconciles again and the remembered rejection is gone.
   f.setHeld(false);
   assert.deepEqual(await f.codexAuth.getAuthEnv({ credentialMode: 'oauth-bearer' }), { CODEX_HOME: f.codexHome });
   assert.ok(f.counts.reconcile > 0);
 });
 
-// ---- With a production Codex runtime (createHostCodexRuntime) and its provider configuration ----
 import fsp from 'node:fs/promises';
 
-// §3.2 unit with isolated login files: getState already skips reconciliation when
-// held at entry. The file read in a running reconciliation must also fence writes.
 test('Codex reconciliation that loses profile access during the account read leaves the link and binding alone', async t => {
   const { root, codexHome } = isolatedProfile(t, 'reconcile-race-owner');
   const systemAuth = path.join(root, 'system-auth.json');
@@ -466,15 +373,14 @@ import { createHostMcpRuntime } from './mcp-runtime.ts';
 import { createCredentialStore } from '../credentials/store.mjs';
 import { hostOutbound } from '../outbound.mjs';
 import { configureAppDataDir } from '../../../desktop/src/main/userDataPath.ts';
-import { createAvailabilityPolicy } from '../../../desktop/src/main/device-link/providerShareAvailabilityPolicyCore.ts';
+import { createHostGroupStorage } from '../assembly/provider-group-storage.ts';
 import { createXaiAuthInvalidationHost } from '../../../desktop/src/main/maker-host/xaiAuthInvalidationCore.ts';
 import { hostRuntimeLayout } from '../runtime-layout.mjs';
 import { openOwnerDatabase } from '../../../desktop/src/main/localDb/startupCore.ts';
 import { createDbClientForHandle } from '../../../desktop/src/main/localDb/client/createDbClientForHandle.ts';
 import { setCurrentDbClient, clearCurrentDbClient } from '../../../desktop/src/main/localDb/client/current.ts';
 
-/** A production Codex runtime on a temporary profile and database, as codex-thread-routes.test.mjs builds it. */
-async function productionRuntime(t, ownerId) {
+async function productionRuntime(t, ownerId, sharedLogin = false) {
   const root = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), 'cindy-host-held-runtime-')));
   t.after(() => fsp.rm(root, { recursive: true, force: true }));
   const savedEnv = { ...process.env };
@@ -484,7 +390,8 @@ async function productionRuntime(t, ownerId) {
   t.mock.method(os, 'homedir', () => fixtureHome);
   await fsp.mkdir(fixtureHome);
   for (const key of ['XDT_OFFICIAL_SHARED_PROFILE', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_HOME', 'XDT_CODEX_API_KEY', 'ANTHROPIC_API_KEY', HOST_TEST_SYSTEM_CODEX_AUTH_ENV]) delete process.env[key];
-  // Every outbound request (token renewals included) is recorded and answered with a failure.
+  const systemAuth = path.join(fixtureHome, '.codex', 'auth.json');
+  if (sharedLogin) process.env[HOST_TEST_SYSTEM_CODEX_AUTH_ENV] = systemAuth;
   const outbound = [];
   t.mock.method(hostOutbound, 'outboundFetch', async url => { outbound.push(String(url)); return new Response('{}', { status: 500 }); });
   const profile = path.join(root, 'profile');
@@ -512,7 +419,7 @@ async function productionRuntime(t, ownerId) {
   const mcp = createHostMcpRuntime({ appServerIds: () => [], getRemoteMcpBridgeToken: config.remoteBridgeToken });
   t.after(() => mcp.close());
   const runtime = createHostCodexRuntime({ profileDir: profile, binaryPath: path.join(root, 'no-codex-binary'), config, modelAccess, mcp,
-    availabilityPolicy: createAvailabilityPolicy(async () => { throw new Error('Unexpected share mutation'); }), publish: () => {},
+    groupStorage: createHostGroupStorage(() => null), publish: () => {},
     isProfileHeld: () => held });
   t.after(() => runtime.close());
   const snapshot = () => {
@@ -521,26 +428,15 @@ async function productionRuntime(t, ownerId) {
       const file = path.join(dir, name); const stat = fs.lstatSync(file); const key = path.relative(profile, file);
       if (stat.isSymbolicLink()) out[key] = `link:${fs.readlinkSync(file)}`;
       else if (stat.isDirectory()) { out[key] = 'dir'; walk(file); }
-      // The database and its journal change on their own; the logins do not live there.
       else if (!/\.(db|sqlite)(-wal|-shm|-journal)?$/.test(name)) out[key] = fs.readFileSync(file).toString('base64');
     } };
     walk(profile);
     return out;
   };
   const jwt = expSec => `h.${Buffer.from(JSON.stringify({ exp: expSec })).toString('base64url')}.s`;
-  return { profile, config, runtime, snapshot, jwt, outbound, setHeld: value => { held = value; } };
+  return { profile, systemAuth, config, runtime, snapshot, jwt, outbound, setHeld: value => { held = value; } };
 }
 
-/*
- * 测试价值
- * - 生产入口：生产的 createHostCodexRuntime 实例：引擎的作废端口（它返回的 invalidateNative，createHostAgentGraph 交给
- *   Codex 引擎）、起本机 Codex 前的检查（assertNativeLoginUsable）、订阅桥（runtime.subscriptions.bridge）。
- * - 规则：并存方案 A（审核方 2026-11-17 定）。桥和引擎共用同一实例里的同一份“闸门关着时被拒过”的记忆：引擎报过，
- *   桥的请求带同一原因失败；桥报过，起本机 Codex 带同一原因失败。这一条由生产的装配保证，fixture 里的手工装配钉不住。
- * - 现有覆盖缺口：上面几条用的是手工装配的端口。
- * - 最小失败输入：闸门关着时，引擎报一次拒绝再经桥取令牌；桥报一次再起本机 Codex。
- * - tier：unit（真实的临时库与 profile；所有对外请求是记录调用的桩）。
- */
 test('one production Codex runtime: the engine and the bridge see each other\'s rejection while held', { timeout: TEST_TIMEOUT_MS }, async t => {
   t = lifoCleanup(t);
   const f = await productionRuntime(t, 'held-runtime-owner');
@@ -553,14 +449,12 @@ test('one production Codex runtime: the engine and the bridge see each other\'s 
   const refusal = /^Error: HOST_PROFILE_IN_USE_BY_DESKTOP: OpenAI rejected this ChatGPT sign-in \(token_revoked\)/;
   assert.equal((await bridge.getChatgptBridgeAuth('openai')).accessToken, token);
   const before = f.snapshot();
-  // The engine reports; the same runtime's bridge refuses the token.
   await f.runtime.invalidateNative('token_revoked', { credentialAttribution: 'unproven' });
   bridge.clearChatgptBridgeCredentialCache();
   await assert.rejects(bridge.getChatgptBridgeAuth('openai'), refusal);
   assert.throws(() => f.runtime.assertNativeLoginUsable(), refusal);
   assert.deepEqual(f.snapshot(), before);
   assert.equal(isNativeProviderAuthBound('openai'), true);
-  // Released, the memory is gone; held again with a new login, the bridge reports and the engine refuses.
   f.setHeld(false);
   f.runtime.assertNativeLoginUsable();
   f.setHeld(true);
@@ -575,16 +469,6 @@ test('one production Codex runtime: the engine and the bridge see each other\'s 
   assert.deepEqual(f.outbound, [], 'nothing left this test');
 });
 
-/*
- * 测试价值
- * - 生产入口：生产的 createHostProviderConfig 里的 xAI 服务（config.grok，订阅桥、Codex 代理的 xAI 观察者、
- *   供应商 OAuth 令牌读取与自动审查都经它），上游拒绝经 createXaiAuthInvalidationHost(config.grok)，与 codex-runtime.ts 同一装配。
- * - 规则：并存方案 A（审核方 2026-11-17 定）。xAI 登录在共用 profile 的 safe-storage 里，桌面也读写；闸门关着时：
- *   快过期的令牌不续期、带原因失败；上游拒绝时不续期、不登出、不解绑，只记进程内，之后同一令牌带原因失败；放开后照常。
- * - 现有覆盖缺口：之前闸门不管 xAI 的续期与登出。
- * - 最小失败输入：闸门关着时取一次快过期的令牌；上游拒绝一次再取一次。
- * - tier：unit（真实的临时库与 profile；续期请求是记录调用的桩，不联网）。
- */
 test('while a desktop uses the profile, the xAI login is neither renewed nor signed out', { timeout: TEST_TIMEOUT_MS }, async t => {
   t = lifoCleanup(t);
   const f = await productionRuntime(t, 'held-xai-owner');
@@ -594,18 +478,15 @@ test('while a desktop uses the profile, the xAI login is neither renewed nor sig
     grok.resetGrokOAuthMemoryCache();
   };
   bindNativeProviderAuth('xai', { instanceIsolated: true });
-  // Held, a valid token: used as it is.
   writeLogin('xai-token-valid', Date.now() + 3_600_000);
   let before = f.snapshot();
   assert.equal(await grok.getGrokAccessToken(), 'xai-token-valid');
-  // Held, a token about to expire (within the 120 seconds the service renews ahead): refused, not renewed.
   writeLogin('xai-token-expiring', Date.now() + 60_000);
   before = f.snapshot();
   await assert.rejects(grok.getGrokAccessToken(),
     /^Error: HOST_PROFILE_IN_USE_BY_DESKTOP: the SuperGrok sign-in has expired, and it is not renewed while a Cindy desktop app/);
   assert.deepEqual(f.outbound, []);
   assert.deepEqual(f.snapshot(), before);
-  // Held, the upstream rejects a valid token: nothing renewed, signed out or unbound; the token is refused afterwards.
   writeLogin('xai-token-rejected', Date.now() + 3_600_000);
   before = f.snapshot();
   const xai = createXaiAuthInvalidationHost(grok);
@@ -614,67 +495,41 @@ test('while a desktop uses the profile, the xAI login is neither renewed nor sig
   assert.deepEqual(f.snapshot(), before);
   assert.equal(isNativeProviderAuthBound('xai'), true);
   await assert.rejects(grok.getGrokAccessToken(), /^Error: HOST_PROFILE_IN_USE_BY_DESKTOP: xAI rejected this SuperGrok sign-in/);
-  // Released: the token is used again, and a rejection takes the service's forced renewal (one request).
   f.setHeld(false);
   assert.equal(await grok.getGrokAccessToken(), 'xai-token-rejected');
   await xai.invalidateXaiBridgeAuth({ status: 403, body: 'unauthenticated: bad-credentials', failedAccessToken: 'xai-token-rejected' });
   assert.equal(f.outbound.length, 1);
 });
 
-/*
- * 测试价值
- * - 生产入口：生产的 createHostProviderConfig 里的自定义供应商 OAuth（config.oauth.readGenericOAuthAccessToken：
- *   setOAuthTokenReader 注册给各代理的路由读取与自动审查都经它），续期请求经 provider-config 传给它的 fetch。
- * - 规则：并存方案 A（审核方 2026-11-17 定）。登录存在共用 profile 的 safe-storage 里；闸门关着时不续期（续期请求不发出，
- *   不消耗 refresh token、不写回），还没过期的令牌照用，已过期的按现有路径报 provider_oauth_refresh_failed；放开后照常续期。
- * - 现有覆盖缺口：之前闸门不管自定义供应商 OAuth 的续期。
- * - 最小失败输入：闸门关着时读一次快过期的令牌、一次已过期的令牌。
- * - tier：unit（真实的临时库与 profile；对外请求是记录调用的桩）。
- */
 test('while a desktop uses the profile, a custom provider OAuth sign-in is not renewed', { timeout: TEST_TIMEOUT_MS }, async t => {
   t = lifoCleanup(t);
   const f = await productionRuntime(t, 'held-oauth-owner');
   const descriptor = { tokenUrl: 'https://oauth.example.test/token', clientId: 'fixture-client' };
   const writeLogin = (id, expiresAt) => assert.equal(f.config.recipeSecretIo.write(id,
     JSON.stringify({ access_token: `${id}-access`, refresh_token: `${id}-refresh`, expires_at: expiresAt })), true);
-  // Held, about to expire (within the 120 seconds it renews ahead): the current token is used, nothing renewed.
   writeLogin('cprov-expiring', Date.now() + 60_000);
   let before = f.snapshot();
   assert.equal(await f.config.oauth.readGenericOAuthAccessToken('cprov-expiring', descriptor), 'cprov-expiring-access');
   assert.deepEqual(f.outbound, []);
   assert.deepEqual(f.snapshot(), before);
-  // Held, expired: the existing refusal, still nothing sent or written.
   writeLogin('cprov-expired', Date.now() - 1_000);
   before = f.snapshot();
   await assert.rejects(f.config.oauth.readGenericOAuthAccessToken('cprov-expired', descriptor), /provider_oauth_refresh_failed/);
   assert.deepEqual(f.outbound, []);
   assert.deepEqual(f.snapshot(), before);
-  // Released: the renewal goes out (answered with a failure here, so nothing is written).
   f.setHeld(false);
   writeLogin('cprov-released', Date.now() + 60_000);
   await f.config.oauth.readGenericOAuthAccessToken('cprov-released', descriptor);
   assert.deepEqual(f.outbound, ['https://oauth.example.test/token']);
 });
 
-/*
- * 测试价值
- * - 生产入口：生产的 createHostProviderConfig 的 recipeSecretIo（main.ts 交给浏览器运行时，browser.ts 的 recipeSecrets
- *   以 browserRecipeSecretId 的 id 读写它），配方本身是 opencli-vendor 里真实的小宇宙与 Spotify 代码，在 withRecipeHost 里运行。
- * - 规则：并存方案 A（审核方 2026-11-17 定）。续期会轮换 refresh token 的配方（名单只在 held-credentials.ts 一处：小宇宙），
- *   闸门关着时读密钥直接带原因失败，挡在它自己发续期请求之前；Spotify 不轮换，照常；放开后两个都照常。
- * - 现有覆盖缺口：之前闸门不管浏览器配方的密钥。
- * - 最小失败输入：闸门关着时，小宇宙的令牌已到续期时间，发一次请求。
- * - tier：unit（真实的临时库与 profile；配方的 fetch 是记录调用的桩，不联网）。
- */
 test('while a desktop uses the profile, the Xiaoyuzhou recipe reads no secret and sends nothing; Spotify is unaffected', { timeout: TEST_TIMEOUT_MS }, async t => {
   t = lifoCleanup(t);
   const f = await productionRuntime(t, 'held-recipe-owner');
   const { withRecipeHost, readSecretJSON } = await import('../../../../packages/opencli-vendor/cindy/host.ts');
   const { requestXiaoyuzhouJson } = await import('../../../../packages/opencli-vendor/clis/xiaoyuzhou/auth.js');
   const io = f.config.recipeSecretIo;
-  // As browser.ts recipeSecrets: the recipe key under its store id.
   const secrets = { read: key => io.readStrict(`browser-recipe-${key}`), write: (key, value) => io.write(`browser-recipe-${key}`, value) };
-  // A token due for renewal, so the recipe's first request would be its renewal.
   assert.equal(io.write('browser-recipe-xiaoyuzhou', JSON.stringify({ access_token: 'xyz-access', refresh_token: 'xyz-refresh', expires_at: Date.now() - 1_000 })), true);
   assert.equal(io.write('browser-recipe-spotify', JSON.stringify({ access_token: 'sp-access', refresh_token: 'sp-refresh', expires_at: Date.now() + 3_600_000 })), true);
   const sent = [];
@@ -685,7 +540,6 @@ test('while a desktop uses the profile, the Xiaoyuzhou recipe reads no secret an
   assert.deepEqual(sent, [], 'no renewal and no request left');
   assert.deepEqual(f.snapshot(), before);
   assert.equal((await withRecipeHost(secrets, async () => readSecretJSON('spotify'))).access_token, 'sp-access');
-  // Released: the Xiaoyuzhou recipe reads its secret and starts with its renewal; Spotify as before.
   f.setHeld(false);
   await assert.rejects(withRecipeHost(secrets, () => requestXiaoyuzhouJson('/v1/profile', {}, fetchImpl)));
   assert.equal(sent.length, 1);
@@ -693,16 +547,6 @@ test('while a desktop uses the profile, the Xiaoyuzhou recipe reads no secret an
   assert.equal((await withRecipeHost(secrets, async () => readSecretJSON('spotify'))).access_token, 'sp-access');
 });
 
-/*
- * 测试价值
- * - 生产入口：createCodexLocalCliAuth 的 getState / logout 与 createHostCodexSystemLogin.reconcile。
- * - 规则依据：docs/dev-rules/credentials-and-local-storage.md 与并存方案 A：当 profile 不被桌面占用时，
- *   对账被 durable disconnect 或已归因服务端作废标记抑制期间仍须拆掉当前 profile 遗留的存量硬链（nlink=2 -> 1），
- *   避免原生 Codex CLI/App 因硬链无法保存新登录；占用期间（isProfileHeld）与 unproven 标记期间一律不写不删。
- * - 最小失败输入：codex-home/auth.json 硬链到系统登录且存在 user_disconnected / token_revoked 标记时调用 getState，
- *   或未迁移硬链直接调用 logout。
- * - tier：unit（临时目录真实文件链接，不读 HOME，无子进程与网络）。
- */
 test('suppressed reconcile and explicit logout detach a legacy hardlink only when unheld and attributed', { timeout: TEST_TIMEOUT_MS }, async t => {
   t = lifoCleanup(t);
   const { root } = isolatedProfile(t, 'legacy-hardlink-owner');
@@ -738,7 +582,6 @@ test('suppressed reconcile and explicit logout detach a legacy hardlink only whe
     return { codexHome, localAuth, auth };
   };
 
-  // 1. user_disconnected marker: held keeps hardlink untouched; unheld detaches it and stays disconnected.
   const heldDisconnect = { held: true };
   const disc = makeCase('disconnected', heldDisconnect);
   commitHostCodexDisconnectBoundary(disc.codexHome, systemAuth);
@@ -754,7 +597,6 @@ test('suppressed reconcile and explicit logout detach a legacy hardlink only whe
   assert.equal(fs.existsSync(disc.localAuth), false);
   assert.equal(fs.statSync(systemAuth, { bigint: true }).nlink, 1n);
 
-  // 2. attributed server invalidation marker: held keeps hardlink; unheld getState detaches it.
   const heldInvalidated = { held: true };
   const inv = makeCase('invalidated', heldInvalidated);
   assert.equal(
@@ -772,7 +614,6 @@ test('suppressed reconcile and explicit logout detach a legacy hardlink only whe
   assert.equal(fs.existsSync(inv.localAuth), false);
   assert.equal(fs.statSync(systemAuth, { bigint: true }).nlink, 1n);
 
-  // 3. unproven suppression marker: stays non-destructive even when unheld.
   const unheld = { held: false };
   const unproven = makeCase('unproven', unheld);
   assert.equal(
@@ -784,7 +625,6 @@ test('suppressed reconcile and explicit logout detach a legacy hardlink only whe
   fs.unlinkSync(unproven.localAuth);
   assert.equal(fs.statSync(systemAuth, { bigint: true }).nlink, 1n);
 
-  // 4. explicit logout before reconcile: unlinks legacy hardlink while leaving systemAuth intact.
   const logoutCase = makeCase('logout', unheld);
   assert.equal(fs.statSync(systemAuth, { bigint: true }).nlink, 2n);
   await logoutCase.auth.logout();
@@ -794,4 +634,466 @@ test('suppressed reconcile and explicit logout detach a legacy hardlink only whe
   assert.equal(systemAfter.ino, systemBefore.ino);
   assert.equal(systemAfter.mtimeNs, systemBefore.mtimeNs);
   assert.equal(fs.readFileSync(systemAuth, 'utf8'), bytes);
+});
+
+test('Windows symlink EPERM backoff suppresses background getState while retrySharedLink bypasses once', { timeout: TEST_TIMEOUT_MS }, async t => {
+  t = lifoCleanup(t);
+  const { root, profileDir } = isolatedProfile(t, 'win-backoff-retry-owner');
+  const systemAuth = path.join(root, 'fake-home', '.codex', 'auth.json');
+  fs.mkdirSync(path.dirname(systemAuth), { recursive: true });
+  const bytes = authJson('system-token-win-retry');
+  fs.writeFileSync(systemAuth, bytes, { mode: 0o600 });
+  const codexHome = path.join(profileDir, 'codex-home');
+  fs.mkdirSync(codexHome, { recursive: true });
+
+  const origPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const origSymlink = fs.promises.symlink;
+  let symlinkAttempts = 0;
+  let denySymlink = true;
+  Object.defineProperty(process, 'platform', { ...origPlatform, value: 'win32' });
+  fs.promises.symlink = async (target, linkPath, type) => {
+    if (denySymlink || String(linkPath).includes('.linktmp')) {
+      symlinkAttempts += 1;
+    }
+    if (denySymlink) {
+      throw Object.assign(new Error('EPERM: symlink denied'), { code: 'EPERM', syscall: 'symlink' });
+    }
+    try {
+      await origSymlink(target, linkPath, type);
+    } catch (error) {
+      if (error?.code !== 'EPERM') throw error;
+      fs.linkSync(systemAuth, String(linkPath));
+    }
+  };
+  t.after(() => {
+    fs.promises.symlink = origSymlink;
+    Object.defineProperty(process, 'platform', origPlatform);
+  });
+
+  const systemLogin = createHostCodexSystemLogin({
+    codexHome,
+    systemAuthPath: systemAuth,
+    loginActive: () => false,
+  });
+  const auth = createCodexLocalCliAuth(null, undefined, codexHome, undefined, undefined, { systemLogin });
+
+  assert.deepEqual(await auth.getState({ credentialMode: 'oauth-bearer' }), {
+    authenticated: false,
+    errorReason: 'codex_shared_auth_link_unavailable',
+  });
+  assert.equal(symlinkAttempts, 1);
+
+  assert.deepEqual(await auth.getState({ credentialMode: 'oauth-bearer' }), {
+    authenticated: false,
+    errorReason: 'codex_shared_auth_link_unavailable',
+  });
+  assert.equal(symlinkAttempts, 1);
+
+  assert.deepEqual(await auth.getState({ credentialMode: 'oauth-bearer', retrySharedLink: true }), {
+    authenticated: false,
+    errorReason: 'codex_shared_auth_link_unavailable',
+  });
+  assert.equal(symlinkAttempts, 2);
+
+  assert.deepEqual(await auth.getState({ credentialMode: 'oauth-bearer' }), {
+    authenticated: false,
+    errorReason: 'codex_shared_auth_link_unavailable',
+  });
+  assert.equal(symlinkAttempts, 2);
+
+  denySymlink = false;
+  const recovered = await auth.getState({ credentialMode: 'oauth-bearer', retrySharedLink: true });
+  assert.equal(symlinkAttempts, 3);
+  assert.equal(recovered.authenticated, true);
+  assert.equal(recovered.authSource, 'oauth');
+  assert.equal(recovered.credentialScope, 'system-shared');
+  assert.equal(fs.readFileSync(systemAuth, 'utf8'), bytes);
+});
+
+test('hostCoordinatorDeps wires retryCodexSharedAuthLink and publishes OAuth recovery state', { timeout: TEST_TIMEOUT_MS }, async () => {
+  const calls = [];
+  const published = [];
+  const deps = hostCoordinatorDeps({
+    deps: {
+      getMaker: () => ({
+        getSession: () => undefined,
+        async getAgentAuthState(agentKind, options) {
+          calls.push([agentKind, options]);
+          return { authenticated: true, authSource: 'oauth', credentialScope: 'system-shared' };
+        },
+      }),
+      readSession: async () => ({}),
+    },
+    executor: {
+      send: async () => ({ kind: 'session-dispatch', source: 'test', dispatched: true }),
+      steer: async () => {},
+      abort: async () => {},
+      closeRuntime: async () => {},
+      isRunning: () => false,
+      isSettling: () => false,
+      reconcileIdle: () => false,
+      beforeDispatchUserTurn: async () => {},
+      onUndispatchedUserTurn: () => {},
+      persistTerminalSendError: () => {},
+      autoResumeHistory: () => ({ getLastAssistantTranscriptUuid: () => undefined }),
+      onPersistedSendRejected: () => {},
+    },
+    coordinator: () => ({}),
+    scheduleBridge: () => ({
+      onPersistedSendRejected: () => {},
+      recoverySourceClientId: () => undefined,
+      modelFallbackAllowed: () => false,
+      rejectStartup: () => {},
+    }),
+    assertCurrent: () => {},
+    mayStartQueuedDispatch: () => true,
+    noteAborting: () => {},
+    publish: () => {},
+    publishAuthStateChanged: payload => published.push(payload),
+    persist: async () => {},
+    flushed: async () => {},
+    loadQueueSnapshot: async () => [],
+    restoreQueueAttachments: async () => {},
+    sealDiscardedInput: () => {},
+    afterSnapshot: () => {},
+    attachmentOwnership: {},
+    acceptedCallbacks: { run: async () => {}, settle: async () => {}, rollback: async () => {} },
+    schedulePreparations: new Map(),
+    scheduleDiscardWatchers: new Map(),
+    autoResume: {
+      createUserMessage: async () => ({}),
+      resetForExplicitStop: () => {},
+      settleUndispatchedInterruptedAutoResume: () => {},
+      autoResumeBookkeeping: {
+        markReplacementDispatching: () => {},
+        rollbackReplacementPreview: () => {},
+        stashSuppressedError: () => {},
+        surfaceSuppressedErrorForRetry: () => {},
+        flushSuppressedErrorForRetry: () => {},
+      },
+    },
+    rollover: () => null,
+    noteQuietArchiveUserAction: () => {},
+    takeQuietHandoff: () => undefined,
+  });
+
+  await deps.retryCodexSharedAuthLink?.();
+  assert.deepEqual(calls, [['codex', { retrySharedLink: true }]]);
+  assert.deepEqual(published, [{
+    agentKind: 'codex',
+    authenticated: true,
+    authSource: 'oauth',
+    credentialScope: 'system-shared',
+  }]);
+});
+
+import { execFileSync } from 'node:child_process';
+import { resolveWindowsAclPrincipal } from '../../../desktop/src/main/maker-host/codex-auth-link.ts';
+import { initLogger, flushMainLogSync, getCurrentMainLogPath } from '../../../desktop/src/main/logger.ts';
+import { createCustomProvider } from '../../../desktop/src/main/maker-host/custom-provider-store.ts';
+import { parseCodexAccountIdentity } from '../../../desktop/src/main/maker-host/codex-account-auth.ts';
+
+const RENEWED_LOGINS = {
+  default: 'the default account', shared: 'the default account linked to the system login', added: 'an added account',
+};
+const STAGED_LOGIN = /^\.cindy-.*\.tmp$/;
+const WINDOWS = process.platform === 'win32';
+
+async function renewableLogin(t, kind) {
+  const f = await productionRuntime(t, `renewal-${kind}-owner`, kind === 'shared');
+  const providerId = kind === 'added' ? 'second-chatgpt' : 'openai';
+  if (kind === 'added') {
+    await createCustomProvider({ id: providerId, name: 'Fixture', auth: { method: 'oauth', native: 'codex' },
+      runtimes: { codex: { baseUrl: 'https://fixture.invalid', models: [{ id: 'fixture-model', name: 'Fixture' }] } } });
+    await f.config.list();
+  }
+  const home = kind === 'added' ? f.config.codexAccounts.codexAccountHome(providerId) : path.join(f.profile, 'codex-home');
+  const authPath = path.join(home, 'auth.json');
+  const file = kind === 'shared' ? f.systemAuth : authPath;
+  const claims = Buffer.from(JSON.stringify({ sub: 'subject', email: 'fixture@example.test' })).toString('base64url');
+  const accessToken = (name, seconds) => `${f.jwt(Math.floor(Date.now() / 1000) + seconds)}-${name}`;
+  const login = (name, seconds = 3600) => JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: accessToken(name, seconds),
+    refresh_token: `rt-${name}`, id_token: `h.${claims}.s`, account_id: 'workspace-a' } });
+  const writeFile = fs.writeFileSync;
+  const signInAt = (at, name, seconds) => writeFile(at, login(name, seconds), { mode: 0o600 });
+  const signIn = (name, seconds) => signInAt(file, name, seconds);
+  for (const dir of [home, path.dirname(file)]) fs.mkdirSync(dir, { recursive: true });
+  signIn('old', -60);
+  if (kind === 'shared') fs.symlinkSync(file, authPath, 'file');
+  if (kind === 'added') fs.writeFileSync(path.join(home, 'account.json'), JSON.stringify(parseCodexAccountIdentity(login('old'))));
+  else bindNativeProviderAuth('openai', kind === 'shared' ? { sharedSystem: true } : { instanceIsolated: true });
+  f.setHeld(false);
+  const renewals = [];
+  const onReply = { run() {} };
+  hostOutbound.outboundFetch.mock.mockImplementation(async (_url, init) => {
+    renewals.push(new URLSearchParams(init.body).get('refresh_token'));
+    onReply.run();
+    return Response.json({ access_token: accessToken('new', 3600), refresh_token: 'rt-new' });
+  });
+  const nameOf = raw => { try { return JSON.parse(raw).tokens.refresh_token; } catch { return `incomplete (${raw.length} bytes)`; } };
+  return { ...f, home, authPath, file, signIn, signInAt, renewals, onReply, nameOf,
+    saved: (at = file) => (fs.existsSync(at) ? nameOf(fs.readFileSync(at, 'utf8')) : 'no file'),
+    staged: () => fs.readdirSync(path.dirname(file)).filter(name => STAGED_LOGIN.test(name)),
+    async renew() {
+      const { accessToken: used } = await f.runtime.subscriptions.bridge.getChatgptBridgeAuth(providerId);
+      return used.split('-').at(-1);
+    },
+    beforeWrite(action) {
+      let pending = true;
+      const once = () => { if (pending) { pending = false; action(); } };
+      onReply.run = () => {
+        const { fsyncSync } = fs;
+        const { writeFile: writeAsync } = fsp;
+        t.mock.method(fs, 'fsyncSync', fd => { fsyncSync(fd); once(); });
+        t.mock.method(fsp, 'writeFile', (...args) => { if (args[0] === authPath) once(); return writeAsync(...args); });
+        if (WINDOWS) this.whenOpenedInPlace(once);
+      };
+    },
+    whenOpenedInPlace(before, after = () => {}) {
+      const { openSync } = fs;
+      t.mock.method(fs, 'openSync', (target, flags, ...rest) => {
+        const inPlace = target === authPath && flags === 'r+';
+        if (inPlace) before();
+        const fd = openSync(target, flags, ...rest);
+        if (inPlace) after();
+        return fd;
+      });
+    },
+  };
+}
+
+const renewalLogDir = fs.mkdtempSync(path.join(os.tmpdir(), 'renewed-login-log-'));
+test.after(() => fs.rmSync(renewalLogDir, { recursive: true, force: true }));
+
+function logLines() {
+  initLogger({ logDir: renewalLogDir, level: 'info', isPackaged: true, version: 'renewed-login-fixture' });
+  const read = () => { flushMainLogSync(); return fs.readFileSync(getCurrentMainLogPath(), 'utf8').split('\n').filter(line => line.includes('codex-renewed-login')); };
+  const before = read().length;
+  return () => read().slice(before);
+}
+
+const fail = code => { throw Object.assign(new Error(`${code}: fixture`), { code }); };
+
+function refuseRename(t, f) {
+  const { renameSync } = fs;
+  t.mock.method(fs, 'renameSync', (from, to) => (to === f.file ? fail('EPERM') : renameSync(from, to)));
+}
+
+const icacls = (file, ...args) => execFileSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'icacls.exe'), [file, ...args],
+  { encoding: 'utf8', windowsHide: true });
+const readers = file => (WINDOWS ? icacls(file).replace(file, '').replace(/\s+/g, ' ') : (fs.statSync(file).mode & 0o777).toString(8));
+
+function fullDisk(t, f, fits) {
+  const { writeFileSync, writeSync } = fs;
+  const { writeFile } = fsp;
+  const { ino, size } = fs.statSync(f.file, { bigint: true });
+  const allocated = fits ? Infinity : Number(size);
+  return [
+    t.mock.method(fs, 'writeFileSync', (target, ...rest) => (typeof target === 'number' ? fail('ENOSPC') : writeFileSync(target, ...rest))),
+    t.mock.method(fs, 'writeSync', (fd, buffer, offset, length, position) => {
+      if (fs.fstatSync(fd, { bigint: true }).ino !== ino) return writeSync(fd, buffer, offset, length, position);
+      if (position >= allocated) return fail('ENOSPC');
+      return writeSync(fd, buffer, offset, Math.min(length, allocated - position), position);
+    }),
+    t.mock.method(fsp, 'writeFile', (target, ...rest) => {
+      if (target !== f.authPath || fits) return writeFile(target, ...rest);
+      fs.closeSync(fs.openSync(target, 'w'));
+      return fail('ENOSPC');
+    }),
+  ];
+}
+
+for (const [kind, name] of Object.entries(RENEWED_LOGINS)) {
+  test(`a login renewed by the Host is saved whole, even while a desktop has it open: ${name}`, { timeout: TEST_TIMEOUT_MS }, async t => {
+    t = lifoCleanup(t);
+    const closed = await renewableLogin(t, kind);
+    const identity = () => fs.statSync(closed.file, { bigint: true }).ino;
+    const replaced = identity();
+    assert.equal(await closed.renew(), 'new');
+    assert.deepEqual([closed.saved(), closed.staged()], ['rt-new', []]);
+    assert.equal(identity() === replaced, WINDOWS, 'the file is replaced, except on Windows where that would cost its permissions');
+    for (const flags of ['r', 'r+']) {
+      const f = await renewableLogin(t, kind);
+      f.onReply.run = () => f.setHeld(true);
+      const desktop = fs.openSync(f.file, flags);
+      let seen;
+      try {
+        assert.equal(await f.renew(), 'new');
+        assert.equal(f.saved(), 'rt-new', 'a desktop that opened during the renewal finds the renewed login');
+        seen = f.nameOf(fs.readFileSync(desktop, 'utf8'));
+      } finally { fs.closeSync(desktop); }
+      assert.equal(seen, WINDOWS ? 'rt-new' : 'rt-old', 'what the desktop had open is complete');
+      assert.equal(fs.lstatSync(f.authPath).isSymbolicLink(), kind === 'shared');
+      assert.deepEqual([f.renewals, f.staged()], [['rt-old'], []]);
+    }
+  });
+
+  test(`a sign-in saved just before the Host writes a renewed login is kept: ${name}`, { timeout: TEST_TIMEOUT_MS }, async t => {
+    t = lifoCleanup(t);
+    const f = await renewableLogin(t, kind);
+    f.beforeWrite(() => f.signIn('desktop'));
+    assert.equal(await f.renew(), 'desktop');
+    assert.deepEqual([f.saved(), f.staged()], ['rt-desktop', []]);
+  });
+
+  test(`a login file removed just before the Host writes a renewed login is not brought back: ${name}`, { timeout: TEST_TIMEOUT_MS }, async t => {
+    t = lifoCleanup(t);
+    const f = await renewableLogin(t, kind);
+    f.beforeWrite(() => fs.unlinkSync(f.authPath));
+    const [used] = await Promise.allSettled([f.renew()]);
+    assert.equal(used.value, undefined, 'the removed account is not used either');
+    assert.deepEqual([f.saved(f.authPath), f.saved(), f.staged()], ['no file', kind === 'shared' ? 'rt-old' : 'no file', []]);
+  });
+
+  test(`a sign-in or sign-out while the Host falls back to writing in place wins: ${name}`, { timeout: TEST_TIMEOUT_MS }, async t => {
+    t = lifoCleanup(t);
+    for (const moment of ['before', 'after']) {
+      for (const [action, saved, used] of [['sign-in', 'rt-desktop', 'desktop'], ['sign-out', 'no file', undefined]]) {
+        const f = await renewableLogin(t, kind);
+        const desktop = () => {
+          if (moment === 'after' || action === 'sign-out') fs.unlinkSync(f.authPath);
+          if (action === 'sign-in') (moment === 'after' ? f.signInAt(f.authPath, 'desktop') : f.signIn('desktop'));
+        };
+        f.onReply.run = () => {
+          refuseRename(t, f);
+          f.whenOpenedInPlace(...(moment === 'before' ? [desktop] : [() => {}, desktop]));
+        };
+        const [result] = await Promise.allSettled([f.renew()]);
+        assert.deepEqual([f.saved(f.authPath), result.value, f.staged()], [saved, used, []], `${action} ${moment} the file is opened`);
+        for (const method of ['renameSync', 'openSync']) fs[method].mock.restore();
+      }
+    }
+  });
+
+  test(`a renewed login is never readable by more people than the one it renews: ${name}`, { timeout: TEST_TIMEOUT_MS }, async t => {
+    t = lifoCleanup(t);
+    for (const inPlace of [false, true]) {
+      const f = await renewableLogin(t, kind);
+      const directory = path.dirname(f.file);
+      if (WINDOWS) {
+        icacls(directory, '/grant', '*S-1-1-0:(OI)(CI)R');
+        icacls(f.file, '/grant:r', `${resolveWindowsAclPrincipal()}:F`);
+        icacls(f.file, '/inheritance:r');
+      }
+      const before = readers(f.file);
+      const seen = new Set();
+      f.onReply.run = () => {
+        if (inPlace) refuseRename(t, f);
+        const { openSync } = fs;
+        t.mock.method(fs, 'openSync', (target, ...rest) => {
+          const fd = openSync(target, ...rest);
+          if (path.dirname(fs.realpathSync(target)) === directory) seen.add(readers(fs.realpathSync(target)));
+          return fd;
+        });
+      };
+      assert.equal(await f.renew(), 'new');
+      if (inPlace) fs.renameSync.mock.restore();
+      fs.openSync.mock.restore();
+      assert.equal(f.saved(), 'rt-new');
+      assert.deepEqual([...seen, readers(f.file)], [before, before]);
+      if (WINDOWS) {
+        const other = path.join(directory, 'other.json');
+        fs.writeFileSync(other, 'fixture');
+        assert.notEqual(readers(other), before, 'a new file in this folder is readable by more people');
+        t.diagnostic('the private permissions of the Windows login file are unchanged');
+      }
+    }
+  });
+
+  test(`a full disk never costs the login: ${name}`, { timeout: TEST_TIMEOUT_MS }, async t => {
+    t = lifoCleanup(t);
+    const lines = logLines();
+    for (const fits of [true, false]) {
+      const f = await renewableLogin(t, kind);
+      const before = fs.readFileSync(f.file, 'utf8');
+      const restore = [];
+      f.onReply.run = () => restore.push(...fullDisk(t, f, fits));
+      assert.equal(await f.renew(), 'new', 'this request uses the renewed login');
+      assert.equal(f.saved(), fits ? 'rt-new' : 'rt-old');
+      if (!fits) assert.equal(fs.readFileSync(f.file, 'utf8'), before);
+      assert.deepEqual(f.staged(), []);
+      for (const mocked of restore) mocked.mock.restore();
+    }
+    const logged = lines();
+    const expected = [...(WINDOWS ? [] : [/WARN.*written in place.*ENOSPC/]), /WARN.*was not saved.*ENOSPC/];
+    assert.equal(logged.length, expected.length);
+    for (const [index, line] of logged.entries()) {
+      assert.match(line, expected[index]);
+      assert.doesNotMatch(line, /rt-|h\.|fixture@/);
+    }
+  });
+}
+
+test('a login file that cannot be replaced is written in place after the same check', { timeout: TEST_TIMEOUT_MS }, async t => {
+  t = lifoCleanup(t);
+  const lines = logLines();
+  const f = await renewableLogin(t, 'shared');
+  const old = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  old.tokens.access_token += 'x'.repeat(4096);
+  fs.writeFileSync(f.file, JSON.stringify(old));
+  const longer = fs.statSync(f.file).size;
+  const seen = [];
+  f.onReply.run = () => {
+    refuseRename(t, f);
+    const { ftruncateSync } = fs;
+    t.mock.method(fs, 'ftruncateSync', (fd, length) => { seen.push(f.saved()); return ftruncateSync(fd, length); });
+  };
+  assert.equal(await f.renew(), 'new');
+  assert.deepEqual([f.saved(), fs.lstatSync(f.authPath).isSymbolicLink(), f.staged()], ['rt-new', true, []]);
+  assert.deepEqual(seen, ['rt-new'], 'a desktop reading at any moment finds a complete login');
+  assert.ok(fs.statSync(f.file).size < longer - 2048, 'nothing of the longer old login is left');
+  if (WINDOWS) assert.deepEqual(lines(), [], 'writing in place is how Windows always saves it');
+  else assert.match(lines().join('\n'), /WARN.*written in place.*EPERM/);
+  fs.renameSync.mock.restore();
+  fs.ftruncateSync.mock.restore();
+
+  const unresolved = await renewableLogin(t, 'default');
+  const { realpathSync } = fs;
+  unresolved.onReply.run = () => t.mock.method(fs, 'realpathSync', (file, ...rest) => (file === unresolved.authPath ? fail('EPERM') : realpathSync(file, ...rest)));
+  assert.equal(await unresolved.renew(), 'new');
+  assert.deepEqual([unresolved.saved(), unresolved.staged()], ['rt-new', []]);
+  fs.realpathSync.mock.restore();
+
+  const refused = await renewableLogin(t, 'default');
+  const { openSync } = fs;
+  refused.onReply.run = () => {
+    refuseRename(t, refused);
+    t.mock.method(fs, 'openSync', (target, ...rest) => (target === refused.authPath ? fail('EACCES') : openSync(target, ...rest)));
+  };
+  assert.equal(await refused.renew(), 'new');
+  assert.deepEqual([refused.saved(), refused.staged()], ['rt-old', []]);
+  assert.match(lines().at(-1), /WARN.*was not saved.*EACCES/);
+});
+
+test('a renewed login follows the login path as it is when it is written', { timeout: TEST_TIMEOUT_MS }, async t => {
+  t = lifoCleanup(t);
+  const moved = await renewableLogin(t, 'shared');
+  moved.beforeWrite(() => {
+    const bytes = fs.readFileSync(moved.file);
+    fs.unlinkSync(moved.authPath);
+    fs.writeFileSync(moved.authPath, bytes, { mode: 0o600 });
+  });
+  assert.equal(await moved.renew(), 'new');
+  assert.deepEqual([moved.saved(moved.authPath), moved.saved(), moved.staged()], ['rt-new', 'rt-old', []]);
+
+  const linked = await renewableLogin(t, 'default');
+  const other = path.join(linked.profile, 'legacy-link.json');
+  fs.linkSync(linked.file, other);
+  fs.chmodSync(other, 0o644);
+  assert.equal(await linked.renew(), 'new');
+  const { nlink, mode } = fs.statSync(other);
+  assert.deepEqual([linked.saved(), linked.saved(other), nlink, linked.staged()], ['rt-new', 'rt-new', 2, []]);
+  if (!WINDOWS) assert.equal(mode & 0o777, 0o600);
+});
+
+test('the next renewal removes a staged login left by a killed Host, and nothing else', { timeout: TEST_TIMEOUT_MS }, async t => {
+  t = lifoCleanup(t);
+  const f = await renewableLogin(t, 'default');
+  const id = '00000000-0000-4000-8000-00000000000';
+  const files = [`.cindy-${id}1.codex-login.tmp`, `.cindy-${id}2.codex-login.tmp`, `.cindy-${id}3.tmp`];
+  for (const file of files) fs.writeFileSync(path.join(f.home, file), 'fixture');
+  const old = new Date(Date.now() - 2 * 3_600_000);
+  for (const file of [files[0], files[2]]) fs.utimesSync(path.join(f.home, file), old, old);
+  assert.equal(await f.renew(), 'new');
+  assert.deepEqual(f.staged().sort(), WINDOWS ? files : files.slice(1), 'Windows never stages one');
 });

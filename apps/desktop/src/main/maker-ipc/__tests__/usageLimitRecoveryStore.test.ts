@@ -1,4 +1,3 @@
-// Standard tier: real atomic files, restart and competing consumers. No user profile is touched.
 import fs, { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,9 +25,19 @@ function fixture() {
 }
 
 describe('durable quota waiting', () => {
-  // #9346 cold INPUT_STOP must not confirm absence from tolerant read defaults.
-  // Unit: malformed or inaccessible existing ledgers remain intact and reject
-  // strict cancellation discovery; ordinary startup retains its empty fallback.
+  it.each(['quota-exceeded', 'model-unavailable', null, 'invalid'] as const)(
+    'normalizes the saved child task failure kind %s without dropping the wait',
+    (kind) => {
+      const h = fixture();
+      writeFileSync(h.filePath(), JSON.stringify({ waits: {
+        [h.record.sessionId]: { ...h.record, childTaskFailureKind: kind },
+      } }));
+      const [record] = h.create().readAllStrict();
+      expect(record?.id).toBe(h.record.id);
+      expect(record?.childTaskFailureKind).toBe(kind === 'invalid' ? undefined : kind);
+    },
+  );
+
   it('distinguishes missing and unreadable quota ledgers without overwriting them', async () => {
     const h = fixture(), store = h.create();
     expect(store.readAllStrict()).toEqual([]);
@@ -69,11 +78,19 @@ describe('durable quota waiting', () => {
     expect(h.create().readAll()).toEqual([]);
   });
 
+  it('preserves the account-switch marker across restart and leaves older waits unchanged', async () => {
+    const h = fixture(), store = h.create();
+    await store.save({ ...h.record, accountSwitch: true });
+    expect(h.create().readAllStrict()).toEqual([{ ...h.record, accountSwitch: true }]);
+    expect(await store.take(h.record.sessionId, h.record.id)).toBe(true);
+    await store.save(h.record);
+    expect(h.create().readAllStrict()).toEqual([h.record]);
+  });
+
   it('persists cancellation without deleting a newer wait or crossing accounts', async () => {
     const h = fixture(); const store = h.create();
     await store.save(h.record);
     await store.save({ ...h.record, id: 'wait-2' });
-    // A stale save that waited for the file lock cannot overwrite the current generation.
     expect(await store.save(h.record, () => false)).toBe(false);
     expect(await store.take('session-1', 'wait-1')).toBe(false);
     h.setOwner('b');

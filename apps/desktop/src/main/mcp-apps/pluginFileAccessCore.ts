@@ -2,16 +2,15 @@ import fs, { type FileHandle } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { ghostCanRead } from '../cindy-media/ledger.js';
 import { buildRangedFileResponse } from '../cindy-media/rangeResponse.js';
+import { restrictSvg } from '../cindy-media/svgDocument.js';
 import type { PluginFileAccess } from './pluginFiles.js';
 
-/** Reuse the panel's Library resolver and media ownership ledger, never page paths. */
 export function createPluginFileAccessCore(media: {
   resolveSafe(uri: string): { hash: string };
   openBlobFile(uri: string): Promise<{ file: FileHandle; totalSize: number; mimeType: string }>;
 }, deps: {
   libraryPath(instance: string, relativePath: string): Promise<string | null>;
   libraryMime(relativePath: string): string;
-  /** Live, link-checked handoff copy of this instance; null when expired or deleted. */
   openHandoff?(instance: string, ref: string): Promise<{ file: FileHandle; size: number; mimeType: string } | null>;
 }): PluginFileAccess {
   const open = async (instance: string, uri: string) => {
@@ -73,7 +72,7 @@ export function createPluginFileAccessCore(media: {
             headers: { 'Content-Type': info.mimeType, 'Content-Length': String(info.size) },
           });
         }
-        return await buildRangedFileResponse({
+        const response = await buildRangedFileResponse({
           file: info.file,
           totalSize: info.size,
           mimeType: info.mimeType,
@@ -81,6 +80,7 @@ export function createPluginFileAccessCore(media: {
           cacheControl: 'no-store',
           signal: request.signal,
         });
+        return uri.startsWith('cindy-media:') ? restrictSvg(response) : response;
       } catch {
         return new Response(null, { status: 404 });
       }

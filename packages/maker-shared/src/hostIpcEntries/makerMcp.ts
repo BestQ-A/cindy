@@ -1,15 +1,3 @@
-/**
- * Registry entries for owner-scoped custom MCP & duplicate-preference channels:
- * - `maker:mcp:custom:create`
- * - `maker:mcp:custom:delete`
- * - `maker:mcp:custom:list`
- * - `maker:mcp:custom:refresh`
- * - `maker:mcp:custom:update`
- * - `maker:mcp:duplicates:choose`
- * - `maker:mcp:duplicates:list`
- * Sorted by channel name.
- */
-
 import type { HostIpcEntry, HostIpcSchema } from '../hostIpcRegistry.js';
 
 const MCP_TRANSPORT: HostIpcSchema = { type: 'string', enum: ['http', 'sse'] };
@@ -39,6 +27,14 @@ const CUSTOM_MCP_CONFIG_INPUT: HostIpcSchema = {
   },
 };
 
+const CUSTOM_MCP_INITIALIZE_ISSUE: HostIpcSchema = {
+  type: 'object',
+  properties: {
+    category: { type: 'string', enum: ['oauth', 'unauthorized', 'server', 'network'] },
+    httpStatus: { type: 'number', integer: true, optional: true },
+  },
+};
+
 const CUSTOM_MCP_LIST_ENTRY: HostIpcSchema = {
   type: 'object',
   properties: {
@@ -48,6 +44,7 @@ const CUSTOM_MCP_LIST_ENTRY: HostIpcSchema = {
     url: { type: 'string' },
     headers: { type: 'record', values: { type: 'string' } },
     available: { type: 'boolean', optional: true },
+    initializeIssue: { ...CUSTOM_MCP_INITIALIZE_ISSUE, optional: true },
   },
 };
 

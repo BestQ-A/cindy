@@ -80,6 +80,9 @@ vi.mock('../anthropic-compat-proxy-host.js', () => ({
   ensureAnthropicCompatProxyReady: ensureProxyReady,
 }));
 
+import { PiAgent } from '@cindy/maker-core';
+import { parseAgentErrorCode } from '@cindy/maker-shared/error-redaction';
+import { desktopMakerLogger } from '../logger-adapter.js';
 import { desktopPiAuthAdapter, resolvePiNativeProviders } from '../pi-host.js';
 
 describe('Pi pure BYOM auth without a Cindy account', () => {
@@ -101,6 +104,26 @@ describe('Pi pure BYOM auth without a Cindy account', () => {
     expect(ensureLocalReady).not.toHaveBeenCalled();
   });
 
+  it('reports Google AI Ultra as unsupported over SSH when the desktop omits local sign-in', async () => {
+    const getRemotePiTransport = vi.fn();
+    const agent = new PiAgent({
+      logger: desktopMakerLogger,
+      binaryPath: '/fixture/pi',
+      runtimeConfig: { endpoint: 'http://127.0.0.1:0' },
+      auth: desktopPiAuthAdapter,
+      resolvePiNativeProviders,
+      getRemotePiTransport,
+    });
+    const start = agent.startSession({
+      sessionId: 'ssh-ultra', workingDir: '/remote/project', remoteHostId: 'ssh-host-1',
+      providerId: 'google-ai-ultra', model: 'gemini-4-neon', effort: 'xhigh',
+    });
+    await expect(start).rejects.toThrow('[REMOTE_PROVIDER_UNSUPPORTED]');
+    const message = await start.then(() => '', (error: Error) => error.message);
+    expect(parseAgentErrorCode(`LAZY_CREATE_FAILED: ${message}`)?.code).toBe('REMOTE_PROVIDER_UNSUPPORTED');
+    expect(getRemotePiTransport).not.toHaveBeenCalled();
+  });
+
   it('fails closed when an official SuperGrok route has no local compat proxy', async () => {
     state.proxyReady = false;
     await expect(resolvePiNativeProviders({
@@ -110,8 +133,6 @@ describe('Pi pure BYOM auth without a Cindy account', () => {
     })).rejects.toThrow('local compatibility proxy is not ready');
   });
 
-  // #10523, unit: actual desktop Pi resolver must wait for warmup, reject a
-  // gateway without the proxy, and preserve independently usable BYOM routes.
   it('waits for proxy warmup and recovers a gateway route on a later attempt', async () => {
     state.proxyReady = false;
     const ctx = { workingDir: process.cwd(), providerId: 'xd', model: 'fixture-model' };

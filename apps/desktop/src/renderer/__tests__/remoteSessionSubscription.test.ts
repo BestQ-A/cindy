@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
+import { revokedDevicesStore } from '@/features/device-link/revokedDevicesStore';
 import {
   createRemoteSessionSubscription,
   ensureActiveRemoteSessionSubscription,
@@ -8,17 +9,17 @@ import {
 
 const statusListeners = new Set<(p: { status: 'stopped' | 'connecting' | 'online' }) => void>();
 const controlListeners = new Set<(p: { deviceId: string; enabled: boolean }) => void>();
+const revokedListeners = new Set<(p: { deviceId: string }) => void>();
 const subscribe = vi.fn(async (_deviceId: string, _topics: string[]) => ({ ok: true as const }));
 const unsubscribe = vi.fn(async () => ({ ok: true }));
 Object.assign(window, { electronAPI: { deviceLink: { subscribe, unsubscribe,
   onStatusChanged: (cb: (p: { status: 'stopped' | 'connecting' | 'online' }) => void) => { statusListeners.add(cb); return () => { statusListeners.delete(cb); }; },
   onControlTargetChanged: (cb: (p: { deviceId: string; enabled: boolean }) => void) => { controlListeners.add(cb); return () => { controlListeners.delete(cb); }; },
+  onAccessRevoked: (cb: (p: { deviceId: string }) => void) => { revokedListeners.add(cb); return () => { revokedListeners.delete(cb); }; },
 } } });
-afterEach(() => { subscribe.mockReset().mockResolvedValue({ ok: true }); unsubscribe.mockClear(); });
+afterEach(() => { revokedDevicesStore.clearAll(); subscribe.mockReset().mockResolvedValue({ ok: true }); unsubscribe.mockClear(); });
 const settle = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
 
-// Unit: an optimistic first send can reuse the visible task's topic while held.
-// Losing the connection invalidates the ACK even when the same task stays open.
 it('reuses the creation-time subscription for first send until the link is stopped', async () => {
   const lease = createRemoteSessionSubscription('mac', 'creating');
   try {
@@ -75,7 +76,6 @@ it('waits for older pending acquisitions before cleaning up the final replacemen
   old.release();
   const replacement = createRemoteSessionSubscription('mac', 'slow-ack');
   const replacementAck = replacement.subscribe();
-  // Recovery may finish before the older shared acquisition settles.
   await replacement.subscribe();
   replacement.release(); await settle();
   expect(unsubscribe).not.toHaveBeenCalled();
@@ -83,10 +83,6 @@ it('waits for older pending acquisitions before cleaning up the final replacemen
   expect(unsubscribe).toHaveBeenCalledExactlyOnceWith('mac', ['session:slow-ack']);
 });
 
-// PR #8979 / unit: the production entry must share a slow first ACK across
-// history owners. Existing tests covered release ownership, not request fan-out.
-// Two owners already duplicate control traffic; 100 represents a history page
-// exceeding the transport's 64-message capacity. No network or real timers.
 it('shares the first ACK and settled subscription across a page of history owners', async () => {
   let finish!: (value: { ok: true }) => void;
   subscribe.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
@@ -110,8 +106,6 @@ it('shares the first ACK and settled subscription across a page of history owner
   expect(unsubscribe).toHaveBeenCalledExactlyOnceWith('mac', ['session:history-page']);
 });
 
-// PR #8979 / unit: a failed shared ACK must not poison later history retries.
-// Existing recovery tests only repeat the same owner; this mounts a new owner.
 it('lets a new owner retry after the shared subscription fails', async () => {
   const unavailable = new Error('device offline');
   subscribe.mockRejectedValueOnce(unavailable);
@@ -124,8 +118,6 @@ it('lets a new owner retry after the shared subscription fails', async () => {
   } finally { first.release(); retry.release(); }
 });
 
-// PR #8979 / unit: an older rejected ACK cannot evict a newer recovery ACK.
-// Unlike the failed-first case, two subscription generations overlap here.
 it('keeps the newer recovery ACK when an older acquisition fails late', async () => {
   let fail!: (error: Error) => void;
   let finish!: (value: { ok: true }) => void;
@@ -152,8 +144,6 @@ it('keeps the newer recovery ACK when an older acquisition fails late', async ()
   expect(unsubscribe).toHaveBeenCalledExactlyOnceWith('mac', ['session:recovery-race']);
 });
 
-// PR #8979: Main drops its window topic references on relay teardown, but a
-// readable collapsed history remains mounted. Its old ACK cannot survive that.
 it.each(['relay', 'device'])('reacquires one shared ACK after Main resets the %s subscription', async reset => {
   const refs = await import('../../main/device-link/subscriptionRefcount');
   refs.resetAll();
@@ -189,15 +179,12 @@ it.each(['relay', 'device'])('reacquires one shared ACK after Main resets the %s
   expect(controlListeners.size).toBe(0);
 });
 
-// 回归覆盖：新建远程首条离开后不得制造无主 session 订阅；退订遇超时/背压自动有界重试并在重新订阅时取消。
-// tier: unit
 it('does not subscribe an orphaned session when no mounted view owns it, and cleans up if view leaves mid-ack', async () => {
   expect(await ensureActiveRemoteSessionSubscription('mac', 'already-left')).toBe(false);
   expect(subscribe).not.toHaveBeenCalled();
 
   const view = createRemoteSessionSubscription('mac', 'leaving-mid-ack');
   await view.subscribe();
-  // 模拟断线失效后，preflight 重取 ACK 期间视图卸载
   for (const listener of statusListeners) listener({ status: 'stopped' });
   let finish!: (value: { ok: true }) => void;
   subscribe.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
@@ -224,7 +211,6 @@ it('retries transient unsubscribe failures with bounded backoff and cancels retr
     await vi.advanceTimersByTimeAsync(1500);
     expect(unsubscribe).toHaveBeenCalledTimes(2);
 
-    // 若重试排期期间重新订阅，旧退订重试必须取消。
     unsubscribe.mockRejectedValueOnce(new Error('[DEVICE_LINK_BUSY] busy'));
     const second = createRemoteSessionSubscription('mac', 'cancel-retry');
     await second.subscribe();
@@ -239,5 +225,31 @@ it('retries transient unsubscribe failures with bounded backoff and cancels retr
     third.release();
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it('fails fast without wire subscribe when peer is revoked and clears ack on revocation', async () => {
+  revokedDevicesStore.markRevoked('revoked-mac');
+  const blocked = createRemoteSessionSubscription('revoked-mac', 'sess');
+  await expect(blocked.subscribe()).rejects.toThrow('DEVICE_LINK_ACCESS_REVOKED');
+  expect(subscribe).not.toHaveBeenCalled();
+  blocked.release();
+
+  revokedDevicesStore.clearRevoked('revoked-mac');
+  const active = createRemoteSessionSubscription('revoked-mac', 'sess');
+  try {
+    await active.subscribe();
+    expect(subscribe).toHaveBeenCalledTimes(1);
+    expect(await hasAcknowledgedRemoteSessionSubscription('revoked-mac', 'sess')).toBe(true);
+    revokedListeners.forEach(cb => cb({ deviceId: 'revoked-mac' }));
+    expect(await hasAcknowledgedRemoteSessionSubscription('revoked-mac', 'sess')).toBe(false);
+    revokedDevicesStore.markRevoked('revoked-mac');
+    await expect(active.subscribe()).rejects.toThrow('DEVICE_LINK_ACCESS_REVOKED');
+    expect(subscribe).toHaveBeenCalledTimes(1);
+    revokedDevicesStore.clearRevoked('revoked-mac');
+    await active.subscribe();
+    expect(subscribe).toHaveBeenCalledTimes(2);
+  } finally {
+    active.release();
   }
 });

@@ -1,27 +1,102 @@
-//! Waiting for a datagram on the engine's UDP socket, up to a deadline (engine.rs `Waiter`, lib.rs `cindy_agent_net_wait`).
-//!
-//! Windows: `WSAPoll`'s timeout follows the system timer, 15.6 ms unless some process raised its resolution. On 2026-11-23
-//! (Windows 11) a 1 ms wait took 15.5 ms, and two engines pacing a transfer on such waits moved 16 MiB over a 12.5 MB/s,
-//! 32 ms line at 9.4 MB/s against the WASM driver's 11.6 (6.25 MB/s, 200 ms: 4.3 against 5.1). Here the socket sets an
-//! event when a datagram arrives (`WSAEventSelect`) and a high-resolution waitable timer ends the wait on time; both are
-//! waited on at once, so the thread sleeps until one of them fires and no process-wide timer setting changes.
+#[cfg(any(unix, test))]
+const UNIX_POLLIN: i16 = 0x0001;
+
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnixPollOutcome {
+    Ready,
+    Timeout,
+    Retry,
+    SleepRemaining,
+}
+
+#[cfg(any(unix, test))]
+fn classify_unix_poll(rc: i32, interrupted: bool, timeout_ms: u32, fds: &mut [(i32, i16)]) -> UnixPollOutcome {
+    if rc == 0 { return UnixPollOutcome::Timeout; }
+    if rc < 0 {
+        return if interrupted && timeout_ms > 0 { UnixPollOutcome::Retry } else { UnixPollOutcome::SleepRemaining };
+    }
+    if fds.iter().any(|&(fd, revents)| fd >= 0 && revents & UNIX_POLLIN != 0) {
+        return UnixPollOutcome::Ready;
+    }
+    let mut retired = false;
+    for slot in fds.iter_mut() {
+        if slot.0 >= 0 && slot.1 != 0 {
+            slot.0 = -1;
+            retired = true;
+        }
+    }
+    if retired && timeout_ms > 0 && fds.iter().any(|&(fd, _)| fd >= 0) {
+        UnixPollOutcome::Retry
+    } else {
+        UnixPollOutcome::SleepRemaining
+    }
+}
+
 #[cfg(unix)]
-pub(crate) fn readable(sockets: &[&std::net::UdpSocket], timeout_ms: u32) -> bool {
-    use std::os::fd::AsRawFd;
+fn sleep_until(deadline: std::time::Instant) {
+    if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+        && !remaining.is_zero()
+    {
+        std::thread::sleep(remaining);
+    }
+}
+
+#[cfg(unix)]
+fn readable_fds(raw_fds: &[i32], timeout_ms: u32) -> bool {
     #[repr(C)] #[derive(Clone, Copy)] struct PollFd { fd: i32, events: i16, revents: i16 }
     #[cfg(target_vendor = "apple")] type Count = std::ffi::c_uint;
     #[cfg(not(target_vendor = "apple"))] type Count = std::ffi::c_ulong;
-    const POLLIN: i16 = 0x0001;
     unsafe extern "C" { fn poll(fds: *mut PollFd, count: Count, timeout: i32) -> i32; }
-    if sockets.is_empty() { return false; }
-    let mut fds = [PollFd { fd: -1, events: POLLIN, revents: 0 }; 2];
-    let count = sockets.len().min(fds.len());
-    for (slot, socket) in fds.iter_mut().zip(sockets.iter().take(count)) {
-        slot.fd = socket.as_raw_fd();
+    let count = raw_fds.len().min(2);
+    if count == 0 {
+        if timeout_ms > 0 { std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64)); }
+        return false;
     }
-    // SAFETY: `count` initialized pollfds that outlive the call; each descriptor belongs to its socket.
-    let rc = unsafe { poll(fds.as_mut_ptr(), count as Count, timeout_ms.min(i32::MAX as u32) as i32) };
-    rc > 0 && fds[..count].iter().any(|fd| fd.revents & POLLIN != 0)
+    let mut fds = [PollFd { fd: -1, events: UNIX_POLLIN, revents: 0 }; 2];
+    for (slot, &fd) in fds.iter_mut().zip(raw_fds.iter().take(count)) {
+        slot.fd = fd;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+    loop {
+        if !fds[..count].iter().any(|slot| slot.fd >= 0) {
+            sleep_until(deadline);
+            return false;
+        }
+        let wait_ms = if timeout_ms == 0 {
+            0
+        } else {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else { return false; };
+            if remaining.is_zero() { return false; }
+            remaining.as_millis().min(i32::MAX as u128).max(1) as i32
+        };
+        for slot in &mut fds[..count] { slot.revents = 0; }
+        let rc = unsafe { poll(fds.as_mut_ptr(), count as Count, wait_ms) };
+        let interrupted = rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
+        let mut pairs = [(fds[0].fd, fds[0].revents), (fds[1].fd, fds[1].revents)];
+        let outcome = classify_unix_poll(rc, interrupted, timeout_ms, &mut pairs[..count]);
+        for i in 0..count { fds[i].fd = pairs[i].0; }
+        match outcome {
+            UnixPollOutcome::Ready => return true,
+            UnixPollOutcome::Timeout => return false,
+            UnixPollOutcome::Retry => continue,
+            UnixPollOutcome::SleepRemaining => {
+                if timeout_ms > 0 { sleep_until(deadline); }
+                return false;
+            },
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn readable(sockets: &[&std::net::UdpSocket], timeout_ms: u32) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut raw = [-1i32; 2];
+    let count = sockets.len().min(raw.len());
+    for (slot, socket) in raw.iter_mut().zip(sockets.iter().take(count)) {
+        *slot = socket.as_raw_fd();
+    }
+    readable_fds(&raw[..count], timeout_ms)
 }
 
 #[cfg(windows)]
@@ -36,7 +111,6 @@ mod windows {
     const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x02;
     const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
     const WAIT_OBJECT_0: u32 = 0;
-    /// The plain timeout of the combined wait is only a backstop for a timer that failed to fire; two system ticks.
     const BACKSTOP_MS: u32 = 32;
     #[repr(C)] #[derive(Clone, Copy)] struct PollFd { fd: usize, events: i16, revents: i16 }
     #[link(name = "ws2_32")] unsafe extern "system" {
@@ -61,18 +135,14 @@ mod windows {
         for (slot, socket) in fds.iter_mut().zip(sockets.iter().take(count)) {
             slot.fd = socket.as_raw_socket() as usize;
         }
-        // SAFETY: `count` initialized WSAPOLLFDs that outlive the call; sockets remain open for the whole call.
         let rc = unsafe { WSAPoll(fds.as_mut_ptr(), count as u32, timeout_ms.min(i32::MAX as u32) as i32) };
         rc > 0 && fds[..count].iter().any(|fd| fd.revents & POLLRDNORM != 0)
     }
     fn poll(socket: usize, timeout_ms: u32) -> bool {
         let mut fd = PollFd { fd: socket, events: POLLRDNORM, revents: 0 };
-        // SAFETY: one initialized WSAPOLLFD that outlives the call; the socket is open for the caller's whole call.
         unsafe { WSAPoll(&mut fd, 1, timeout_ms.min(i32::MAX as u32) as i32) > 0 && fd.revents & POLLRDNORM != 0 }
     }
 
-    /// One high-resolution timer per waiting thread, so threads waiting at once never re-arm each other's deadline.
-    /// None before Windows 10 1803, which lacks the flag: those waits keep `WSAPoll`'s coarse timeout.
     struct Timer(Handle);
     impl Drop for Timer {
         fn drop(&mut self) { if !self.0.is_null() { unsafe { CloseHandle(self.0); } } }
@@ -81,26 +151,20 @@ mod windows {
         static TIMER: Timer = Timer(unsafe { CreateWaitableTimerExW(null(), null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS) });
     }
 
-    /// The engine socket's arrival event, shared by its waiters. A socket has one event selection at a time, so there is one
-    /// per socket; it lives as long as the engine or the last waiter, and releases the selection before closing the event.
     pub(crate) struct SocketSignal { socket: UdpSocket, event: Handle }
-    // SAFETY: the event handle is a kernel object usable from any thread; it is closed once, in drop.
     unsafe impl Send for SocketSignal {}
     unsafe impl Sync for SocketSignal {}
     impl SocketSignal {
-        /// None when Windows refuses the event: the waiters fall back to `WSAPoll`.
         pub(crate) fn new(socket: &UdpSocket) -> Option<Self> {
             let socket = socket.try_clone().ok()?;
             let event = unsafe { WSACreateEvent() };
             if event.is_null() { return None; }
-            // The socket is already non-blocking (engine.rs), which event selection also requires.
             if unsafe { WSAEventSelect(socket.as_raw_socket() as usize, event, FD_READ) } != 0 {
                 unsafe { WSACloseEvent(event); }
                 return None;
             }
             Some(Self { socket, event })
         }
-        /// True as soon as a datagram is waiting on any signal, false after `timeout_ms` without one.
         pub(crate) fn wait_many(signals: &[Arc<SocketSignal>], timeout_ms: u32) -> bool {
             if signals.is_empty() { return false; }
             let count = signals.len().min(2);
@@ -136,5 +200,76 @@ mod windows {
                 WSACloseEvent(self.event);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UNIX_POLLIN, UnixPollOutcome, classify_unix_poll};
+
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+    const POLLNVAL: i16 = 0x0020;
+
+    #[test]
+    fn classify_unix_poll_handles_errors_without_spinning() {
+        let mut single_err = [(7, POLLERR)];
+        assert_eq!(classify_unix_poll(1, false, 100, &mut single_err), UnixPollOutcome::SleepRemaining);
+        assert_eq!(single_err[0].0, -1);
+
+        let mut single_nval = [(9, POLLNVAL)];
+        assert_eq!(classify_unix_poll(1, false, 100, &mut single_nval), UnixPollOutcome::SleepRemaining);
+        assert_eq!(single_nval[0].0, -1);
+
+        let mut mixed = [(7, 0), (8, POLLHUP)];
+        assert_eq!(classify_unix_poll(1, false, 100, &mut mixed), UnixPollOutcome::Retry);
+        assert_eq!(mixed[0].0, 7);
+        assert_eq!(mixed[1].0, -1);
+
+        let mut both_err = [(7, POLLERR), (8, POLLNVAL)];
+        assert_eq!(classify_unix_poll(2, false, 100, &mut both_err), UnixPollOutcome::SleepRemaining);
+        assert_eq!(both_err, [(-1, POLLERR), (-1, POLLNVAL)]);
+
+        let mut ready_with_err = [(7, UNIX_POLLIN | POLLERR)];
+        assert_eq!(classify_unix_poll(1, false, 100, &mut ready_with_err), UnixPollOutcome::Ready);
+
+        let mut spurious = [(7, 0)];
+        assert_eq!(classify_unix_poll(1, false, 100, &mut spurious), UnixPollOutcome::SleepRemaining);
+
+        let mut eintr = [(7, 0)];
+        assert_eq!(classify_unix_poll(-1, true, 100, &mut eintr), UnixPollOutcome::Retry);
+        assert_eq!(classify_unix_poll(-1, false, 100, &mut eintr), UnixPollOutcome::SleepRemaining);
+        assert_eq!(classify_unix_poll(-1, true, 0, &mut eintr), UnixPollOutcome::SleepRemaining);
+        assert_eq!(classify_unix_poll(0, false, 100, &mut eintr), UnixPollOutcome::Timeout);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readable_fds_sleeps_on_invalid_fd_and_still_wakes_for_healthy_sibling() {
+        use std::{net::UdpSocket, os::fd::AsRawFd, time::{Duration, Instant}};
+        use super::readable_fds;
+
+        const INVALID_FD: i32 = i32::MAX;
+
+        let start = Instant::now();
+        assert!(!readable_fds(&[INVALID_FD], 40));
+        assert!(start.elapsed() >= Duration::from_millis(25));
+
+        let zero_start = Instant::now();
+        assert!(!readable_fds(&[INVALID_FD], 0));
+        assert!(zero_start.elapsed() < Duration::from_millis(25));
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_ne!(INVALID_FD, receiver.as_raw_fd());
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = receiver.local_addr().unwrap();
+        let wake_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = sender.send_to(b"ping", addr);
+        });
+        let wake_start = Instant::now();
+        assert!(readable_fds(&[INVALID_FD, receiver.as_raw_fd()], 500));
+        assert!(wake_start.elapsed() < Duration::from_millis(250));
+        wake_thread.join().unwrap();
     }
 }

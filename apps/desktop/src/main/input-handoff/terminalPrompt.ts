@@ -12,37 +12,38 @@ import {
 import { classifyOrigin } from './originPolicy.js';
 import type { HandoffEndReason, HandoffResult } from './session.js';
 
-/**
- * 代输入 for a password prompt from a terminal program (sudo, ssh, git over
- * HTTPS). The program asked through Cindy's askpass helper; the owner's answer
- * goes straight back to that program and never to the agent, whose command is
- * still running and simply continues.
- */
-
 export type TerminalProgram = 'sudo' | 'ssh' | 'ssh-add' | 'git';
 
 export interface TerminalPromptStep {
   purpose: string;
   source: InputHandoffSource;
-  /** One field; whatever the owner types goes back to the program as the answer. */
   controls: [Extract<InputHandoffControl, { kind: 'text' }>];
 }
 
 const FIELD_ID = 'answer';
 
-const PROMPT_MAX = 300;
+const PROMPT_MAX = 1000;
 const URL_IN_PROMPT = /\bhttps?:\/\/[^\s'"]+/i;
+const OMITTED = '…';
+
+function promptForDisplay(prompt: string): string {
+  if (prompt.length <= PROMPT_MAX) return prompt;
+  const headLength = Math.floor((PROMPT_MAX - 1) / 2);
+  const head = prompt.slice(0, headLength).replace(/[\uD800-\uDBFF]$/, '');
+  const tail = prompt.slice(prompt.length - (PROMPT_MAX - 1 - headLength)).replace(/^[\uDC00-\uDFFF]/, '');
+  return `${head}${OMITTED}${tail}`;
+}
 
 function contentTypeFor(prompt: string, program: TerminalProgram): InputHandoffContentType {
-  if (/verification code|one[- ]time|\botp\b|authenticator|token code|验证码/i.test(prompt)) return 'one-time-code';
-  if (/^\s*username\b|\buser ?name for\b|^\s*login:/i.test(prompt)) return 'username';
-  if (/pass(word|phrase)|\bpin\b|密码|口令/i.test(prompt) || program === 'sudo') return 'password';
-  // Anything else a terminal program asks through askpass is treated as secret.
+  const fieldPrompt = program === 'git' ? prompt.replace(/'https?:\/\/.*'|\bhttps?:\/\/\S+/gi, '') : prompt;
+  if (/verification code|one[- ]time|\botp\b|authenticator|token code|验证码/i.test(fieldPrompt)) return 'one-time-code';
+  if (/^\s*username\b|\buser ?name for\b|^\s*login:/i.test(fieldPrompt)) return 'username';
   return 'password';
 }
 
 export function buildTerminalPromptStep(rawPrompt: string, program: TerminalProgram): TerminalPromptStep {
-  const prompt = rawPrompt.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim().slice(0, PROMPT_MAX)
+  // eslint-disable-next-line no-control-regex -- 控制字符是显式清洗目标
+  const prompt = rawPrompt.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim()
     || (program === 'sudo' ? 'Password:' : 'Input:');
   const url = prompt.match(URL_IN_PROMPT)?.[0];
   const { origin, warning } = url ? classifyOrigin(url, true) : {};
@@ -51,10 +52,9 @@ export function buildTerminalPromptStep(rawPrompt: string, program: TerminalProg
     ...(origin ? { origin } : {}),
     ...(warning ? { warning } : {}),
   };
-  // ssh asks to trust an unknown host key with a typed yes/no (or the fingerprint); it is not a secret.
   const confirm = /\(yes\/no(\/\[fingerprint\])?\)\??\s*$/i.test(prompt);
   return {
-    purpose: prompt,
+    purpose: promptForDisplay(prompt),
     source,
     controls: [{
       id: FIELD_ID,
@@ -71,14 +71,12 @@ export interface TerminalPromptSessionOptions {
   prompt?: string;
   program?: TerminalProgram;
   command?: string;
-  /** Host-owned credential forms use the same sealed input and holder lifecycle. */
   step?: TerminalPromptStep;
   requester?: string;
   timeoutMs: number;
   remoteInput: boolean;
   publish(snapshot: InputHandoffSnapshot): void;
   finish(result: HandoffResult): void;
-  /** Delivers the answer to the waiting program; null makes it fail. Called once. */
   answer(value: string | null): void;
 }
 
@@ -129,7 +127,6 @@ export class TerminalPromptSession {
     return !this.ended && this.phase === 'ready' && this.acceptsRevision(revision);
   }
 
-  /** The current revision, or the one just before this screen was taken while nobody held it (see `decide`). */
   private acceptsRevision(revision: number): boolean {
     return revision === this.revision || (this.unheldClaimFrom !== null && revision === this.unheldClaimFrom && this.revision === revision + 1);
   }
@@ -142,7 +139,6 @@ export class TerminalPromptSession {
 
   async submit(submission: InputHandoffSubmission, actor?: InputHandoffHolder): Promise<boolean> {
     if (!this.isActionable(submission.expectedRevision)) return false;
-    // The revision before a quiet claim is good only for the device that claimed.
     if (submission.expectedRevision !== this.revision && !(actor && this.holder && sameHolder(actor, this.holder))) return false;
     if (!validateInputHandoffSubmissionForStep({ ...this.snapshot(), revision: submission.expectedRevision }, submission)) return false;
     let value: string | undefined;
@@ -187,7 +183,6 @@ export class TerminalPromptSession {
     this.end('cancelled', reason);
   }
 
-  /** The asking program went away (finished, killed or timed out on its side). */
   abandon(): void {
     this.answered = true;
     this.end('failed', 'failure', 'target_gone');

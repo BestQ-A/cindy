@@ -1,10 +1,11 @@
 import { builtInSkillsRoot, sharedBuiltInSkillsRoot } from '../maker-host/built-in-skill-activation';
+import { invalidateAgentSkillListCache } from '../maker-ipc/agentSkillListCacheCore.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { getAppDataDir, getUserDataDir } from '../userDataPath';
 import { createLogger } from '../logger';
-import { createOverrideSettingsFile } from '../maker-host/override-settings-file';
+import { createOverrideSettingsFile, type LockedPublication } from '../maker-host/override-settings-file';
 import {
   BUILT_IN_LEARN_SKILL_NAME,
   builtInSkillDescriptors,
@@ -12,7 +13,6 @@ import {
   type BuiltInSkillDescriptor,
 } from '../maker-host/built-in-skills';
 
-/** Device/profile-local user intent; independent of cloud installs and account changes. */
 interface SkillActivationPreferences {
   disabledPaths: string[];
   discoveryPaths?: Record<string, string[]>;
@@ -21,7 +21,7 @@ interface SkillActivationPreferences {
 
 export function skillActivationKey(source: string): string {
   let resolved = path.resolve(source);
-  try { resolved = fs.realpathSync.native(resolved); } catch { /* Allow cleanup after removal. */ }
+  try { resolved = fs.realpathSync.native(resolved); } catch { }
   if (path.basename(resolved).toLowerCase() === 'skill.md') resolved = path.dirname(resolved);
   resolved = canonicalBuiltInSkillActivationPath(
     resolved,
@@ -53,7 +53,6 @@ const store = createOverrideSettingsFile<SkillActivationPreferences>({
   preserveUnreadableFile: true,
 });
 
-/** An already verified snapshot may be reused within the same synchronous read. */
 export function readDisabledSkillPaths(descriptors?: readonly BuiltInSkillDescriptor[]): readonly string[] {
   store.invalidateIfChanged();
   const value = store.read();
@@ -65,9 +64,6 @@ export function readDisabledSkillPaths(descriptors?: readonly BuiltInSkillDescri
       catch { return false; }
     }),
   ]);
-  // Cindy's bundled copy normally wins through ~/.agents/skills. Claude uses an
-  // isolated config directory in Desktop dev, so mirror the same user preference
-  // to that runtime projection. Codex's own /skill-creator remains independent.
   for (const descriptor of descriptors ?? builtInSkillDescriptors(
     getUserDataDir(),
     getAppDataDir(),
@@ -79,14 +75,12 @@ export function readDisabledSkillPaths(descriptors?: readonly BuiltInSkillDescri
           paths.push(descriptor.nativeClaudePath);
         }
       } catch {
-        // A missing or user-owned projection must not disable a same-name user Skill.
       }
     }
   }
   return [...new Set(paths)];
 }
 
-/** Listing receives stored intent; resolving user aliases happens in its worker. */
 export function readDisabledSkillPathsForListing(): readonly string[] {
   store.invalidateIfChanged();
   return [...store.read().disabledPaths];
@@ -96,7 +90,6 @@ export function isCindySkillEnabled(source: string): boolean {
   return !readDisabledSkillPaths().includes(skillActivationKey(source));
 }
 
-/** Listing fallback reads stored intent only; never walks user discovery aliases. */
 export function isCindyLearnSkillEnabledForListing(descriptors: readonly { name: string }[]): boolean {
   if (!descriptors.some((skill) => skill.name === BUILT_IN_LEARN_SKILL_NAME)) return false;
   const disabled = readDisabledSkillPathsForListing();
@@ -117,10 +110,7 @@ export function isCindyLearnSkillEnabled(): boolean {
     : false;
 }
 
-/** Listing reads user intent; execution checks the current Skill's integrity. */
 export function isCindyLearnSkillEnabledForCommandListing(): boolean {
-  // Use the same active path as execution, without enumerating or hashing files.
-  // A retired profile copy must not veto an explicitly reenabled shared copy.
   const source = path.join(sharedBuiltInSkillsRoot(getAppDataDir()), '.active', BUILT_IN_LEARN_SKILL_NAME);
   return !readDisabledSkillPathsForListing().includes(skillActivationKey(source));
 }
@@ -141,7 +131,6 @@ export function snapshotSkillActivation(source: string): SkillActivationSnapshot
     ? { key, revision: value.revisions?.[key], aliases: value.discoveryPaths?.[key] ?? [] } : null;
 }
 
-/** Compare the captured intent inside the settings lock; later toggles always win. */
 export async function clearSkillActivationSnapshot(snapshot: SkillActivationSnapshot, canMutate: () => boolean): Promise<void> {
   await store.updateAtomic(({ value }) => {
     const { key } = snapshot;
@@ -153,9 +142,11 @@ export async function clearSkillActivationSnapshot(snapshot: SkillActivationSnap
     delete revisions[key];
     return { disabledPaths: value.disabledPaths.filter((item) => item !== key), discoveryPaths, revisions };
   }, skillMutationWriteOptions(canMutate));
+  invalidateAgentSkillListCache();
 }
 
-export async function setCindySkillEnabled(source: string, enabled: boolean, canMutate: () => boolean = () => true, discoveryPaths: readonly string[] = []): Promise<void> {
+export async function setCindySkillEnabled(source: string, enabled: boolean, canMutate: () => boolean = () => true,
+  discoveryPaths: readonly string[] = [], publishLocked?: LockedPublication): Promise<void> {
   const key = skillActivationKey(source);
   await store.updateAtomic(({ value }) => {
     const aliases = { ...value.discoveryPaths };
@@ -169,10 +160,10 @@ export async function setCindySkillEnabled(source: string, enabled: boolean, can
       ? value.disabledPaths.filter((item) => item !== key)
       : [...new Set([...value.disabledPaths, key])].sort(),
     };
-  }, skillMutationWriteOptions(canMutate));
+  }, { ...skillMutationWriteOptions(canMutate), publishLocked });
+  invalidateAgentSkillListCache();
 }
 
-/** Run the filesystem rename and preference migration under the same settings lock. */
 export async function renameSkillWithActivation(
   source: string,
   destination: string,
@@ -195,4 +186,5 @@ export async function renameSkillWithActivation(
     if (value.disabledPaths.includes(oldKey)) discoveryPaths[newKey] = [destination];
     return { disabledPaths: [...new Set(disabledPaths)].sort(), discoveryPaths, revisions };
   }, skillMutationWriteOptions(canMutate));
+  invalidateAgentSkillListCache();
 }

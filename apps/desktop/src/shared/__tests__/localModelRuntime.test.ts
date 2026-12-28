@@ -98,8 +98,6 @@ describe('localModelRuntime', () => {
     expect(classifyOllamaPullError('connection refused')).toBe('refused');
   });
 
-  // #6311 / maintainer comment6230690779: explicit DNS failures take priority
-  // over model/permission guesses, including status-like numbers inside a hostname.
   it.each([
     ['lookup huggingface.co: no such host', undefined],
     ['getaddrinfo ENOTFOUND huggingface.co', undefined],
@@ -117,6 +115,21 @@ describe('localModelRuntime', () => {
     ['pull model manifest: 401: unauthorized', 'unauthorized'],
   ] as const)('preserves model response %s as %s', (message, expected) => {
     expect(classifyOllamaPullError(message)).toBe(expected);
+  });
+
+  it.each([
+    ['write blobs/sha256-abc-partial: There is not enough space on the disk.', 'disk-full'],
+    ['write blobs/sha256-abc-partial: The disk is full.', 'disk-full'],
+    ['write blobs/sha256-abc-partial: disk quota exceeded', 'disk-full'],
+    ['open blobs/sha256-abc-partial: Access is denied.', 'permission-denied'],
+    ['rename blobs/sha256-abc-partial: The process cannot access the file because it is being used by another process.', 'permission-denied'],
+    ['read ECONNRESET', 'refused'],
+    ['ollama pull interrupted', 'refused'],
+    ['Get https://registry.example/v2/blobs: read: connection reset by peer', 'generic'],
+    ['Get "https://registry.example/v2/blobs": dial tcp: connect: connection refused', 'generic'],
+    ['read tcp 10.0.0.5:443: read: connection reset by peer', 'generic'],
+  ] as const)('classifies storage and connection failure %s as %s', (message, expected) => {
+    expect(classifyOllamaPullError(new Error(message))).toBe(expected);
   });
 
   it('picks mlx then mxfp8 by unified memory', () => {
@@ -443,14 +456,6 @@ describe('localModelRuntime', () => {
   });
 });
 
-// 测试价值
-// - 生产入口与可观察结果：installDownloadProgress / pullDownloadProgress 决定设置页 Ollama
-//   安装与模型拉取进度条在没有 download 字段时显示什么。
-// - Bug／规则依据：verified-downloads.md「下载进度与界面」；启动 Ollama、安装结果和重启后恢复的
-//   暂停拉取不带 download，不能让进度条清零或显示错误阶段。
-// - 现有覆盖缺口：新增的兼容转换，无其它入口覆盖。
-// - 最小失败输入：下载完成后的 starting／success；磁盘恢复的 paused 记录。
-// - tier：unit（纯函数）。
 describe('standard download progress for Ollama surfaces', () => {
   const lastBytes = {
     phase: 'verifying' as const,
@@ -488,8 +493,6 @@ describe('standard download progress for Ollama surfaces', () => {
     ).toMatchObject({ phase: 'paused', loaded: 40, total: 100, percent: 40, speedBps: 0 });
   });
 
-  // PR #10938 review: a paused checkpoint copied the last live frame, so the meter kept showing
-  // speed and time left (or "verifying") while the button already offered to resume.
   it('lets a settled pull outrank the last live meter frame it still carries', () => {
     const live = {
       ...initialDownloadProgress('verifying', 100),

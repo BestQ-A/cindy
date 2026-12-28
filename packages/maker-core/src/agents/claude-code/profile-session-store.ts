@@ -1,6 +1,3 @@
-/** Adapter for official SDK session mutations in a selected CLI profile.
- * It changes neither process.env nor the SDK's transcript/fork semantics.
- */
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type {
@@ -9,6 +6,7 @@ import type {
   SessionStoreEntry,
 } from "@anthropic-ai/claude-agent-sdk";
 import { findClaudeSessionJsonl } from "./claude-projects-fs.js";
+import { forEachHandleLine } from "./jsonl-file-stream.js";
 
 export async function claudeProfileSessionStore(
   projectsRoot: string,
@@ -41,14 +39,23 @@ export async function claudeProfileSessionStore(
   };
   return {
     async load(key) {
+      const file = filename(key);
+      let handle: fs.FileHandle;
       try {
-        return (await fs.readFile(filename(key), "utf8"))
-          .split("\n")
-          .filter((line) => line.trim())
-          .map((line) => JSON.parse(line) as SessionStoreEntry);
+        handle = await fs.open(file, "r");
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
         throw error;
+      }
+      const entries: SessionStoreEntry[] = [];
+      try {
+        await forEachHandleLine(handle, (bytes) => {
+          const line = bytes.toString("utf8");
+          if (line.trim()) entries.push(JSON.parse(line) as SessionStoreEntry);
+        });
+        return entries;
+      } finally {
+        await handle.close();
       }
     },
     async append(key, entries) {

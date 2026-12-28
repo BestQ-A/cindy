@@ -1,13 +1,19 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { GhostHostUiContribution } from '@cindy/plugin-protocol';
+import { sharedTaskHostPeer } from '@cindy/device-link';
+import { TaskComposerPet, TaskPetInput } from '../ComposerPetSlot';
+import { webcrypto } from 'node:crypto';
+import { composerPetApproval, messageActionApproval, type GhostHostUiContribution } from '@cindy/plugin-protocol';
+import { MessageActionContext, PluginMessageSurface } from '../PluginMessageSurface';
 import { Editor } from '@tiptap/core';
 import Document from '@tiptap/extension-document';
 import Paragraph from '@tiptap/extension-paragraph';
 import Text from '@tiptap/extension-text';
 import { getApprovedGhostHostUi, type InstalledGhost } from '../../../shared/ghost';
 import { NativePluginUiState } from '../../../main/mcp-apps/nativeState';
+import { parsePluginUiUpdates } from '../../../main/mcp-apps/pluginUiInterests';
+import { createGhostPageBridge } from '../../../shared/ghostPageBridge';
 import type { PluginUiStateChange } from '../../../shared/pluginUi';
 import { getDraft, plainTextToTiptapDoc, saveDraft } from '@/lib/composerDraftStore';
 import { setDataOwnerGeneration } from '@/contexts/dataOwnerGeneration';
@@ -16,43 +22,45 @@ import { PluginUiHost } from '../PluginUiHost';
 const installed = vi.hoisted(() => ({ ghosts: [] as InstalledGhost[] }));
 const translation = vi.hoisted(() => ({ read: vi.fn(() => ({ t: (key: string) => key })) }));
 const page = vi.hoisted(() => ({ mounted: vi.fn(), released: vi.fn(),
-  bindings: [] as { id: string; contributionId: string }[], inputs: [] as unknown[] }));
+  bindings: [] as { id: string; contributionId: string }[], inputs: [] as unknown[],
+  targets: [] as { deviceId?: string; sessionId?: string | null; viewId?: string }[] }));
 vi.mock('../useInstalledGhosts', () => ({ useInstalledGhosts: (enabled = true) => enabled ? installed.ghosts : [],
   readInstalledGhostsSnapshot: () => installed.ghosts }));
 vi.mock('react-i18next', () => ({ useTranslation: translation.read }));
-// Presenter lifetime is covered separately at McpAppCard; replace only that boundary here.
 vi.mock('../PluginUiView', async () => {
   const { useEffect } = await import('react');
-  return { PluginUiView: ({ context, input, composerAction }: { context?: unknown; input?: unknown; composerAction?: (typeof page.bindings)[number] }) => {
+  return { PluginUiView: ({ context, input, composerAction, petSurface, onUnavailable, deviceId, sessionId, viewId }: {
+    context?: unknown; input?: unknown; composerAction?: (typeof page.bindings)[number];
+    petSurface?: unknown; onUnavailable?(): void; deviceId?: string; sessionId?: string | null; viewId?: string;
+  }) => {
     useEffect(() => {
       page.mounted(context);
       page.inputs.push(input);
+      page.targets.push({ deviceId, sessionId, viewId });
       if (composerAction) page.bindings.push(composerAction);
-      return page.released;
+      return () => { page.released(); };
     }, []);
-    return <div>Local page</div>;
+    return <div>Local page{petSurface !== undefined && <button onClick={onUnavailable}>Fail</button>}</div>;
   } };
 });
-import { memo } from 'react';
+import { createRef, memo } from 'react';
 import { EMPTY_PLUGIN_UI_MESSAGE_CANDIDATES, PluginUiBody, PluginUiComposerActionScope, PluginUiComposerActionStatus, PluginUiProvider, PluginUiSlot, PluginUiSlotControls, PluginUiWorkdirButton, PluginUiSidebarSections, readPluginUiEntries, renderPluginUiBody, usePluginUiMessageCandidates, type PluginUiMessageCandidates } from '../PluginUiContributions';
 
-// 生产入口：真实 Provider/正文/控件；只替换已装投影与 IPC，Main 订阅适配器不替换。
-// 规则与旧回归：无候选历史行不发请求、不构造数据；原测试只覆盖 App frame。
-// 最小输入：100/1000 条原文或两个可见控件共享一个源，观察原文、IPC 和源释放。tier: unit。
 let receive: ((update: { epoch: string; updates: PluginUiStateChange[] }) => void) | undefined;
 let receiveAction: (input: unknown) => void;
 let host: NativePluginUiState;
 let invoke: ReturnType<typeof vi.fn>;
 beforeEach(() => {
-  // jsdom has no scrolling implementation; Radix Select focuses options with it.
   Element.prototype.scrollIntoView ??= () => {};
   translation.read.mockClear();
   page.mounted.mockClear(); page.released.mockClear();
   page.bindings.length = 0;
   page.inputs.length = 0;
+  page.targets.length = 0;
   installed.ghosts = [];
   const authority = {};
   host = new NativePluginUiState({ owner: () => 'owner', authority: () => authority, demand: () => {},
+    messageHost: () => getApprovedGhostHostUi(installed.ghosts[0]),
     send: (_caller, epoch, updates) => receive?.({ epoch, updates }) });
   invoke = vi.fn(async (_session: unknown, input: { op: string; epoch: string; entries: [] }) =>
     input.op === 'native-interest' ? { updates: host.subscribe('renderer:1', input.epoch, input.entries) } : {});
@@ -63,8 +71,7 @@ beforeEach(() => {
   } } } as unknown as typeof window.electronAPI;
 });
 
-// Unit: composer.header must enter the same on-demand view lifecycle as the toolbar.
-it.each(['composer.toolbar', 'composer.header'] as const)('opens a %s page only on demand and releases it on close', async position => {
+it.each(['composer.toolbar', 'composer.header', 'statusbar', 'statusbar.trailing'] as const)('opens a %s page only on demand and releases it on close', async position => {
   const ghost: InstalledGhost = { enabled: true, dir: '/fixture',
     approval: { state: 'approved', revision: 'one' }, manifest: { schemaVersion: 3, id: 'planner', name: 'Planner',
       kind: 'chip', entry: 'main.js', version: '1', tools: [], mcpApps: {
@@ -75,9 +82,17 @@ it.each(['composer.toolbar', 'composer.header'] as const)('opens a %s page only 
   installed.ghosts = [ghost];
   render(<PluginUiProvider><PluginUiSlot position={position} sessionId="task-a" /></PluginUiProvider>);
   expect(page.mounted).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole('button', { name: 'Open here' }));
+  const trigger = screen.getByRole('button', { name: 'Open here' });
+  if (position === 'statusbar' || position === 'statusbar.trailing') {
+    expect([...trigger.classList]).toEqual(expect.arrayContaining([
+      'h-6', 'rounded-lg', 'border-0', 'px-1.5', 'first:-ms-1.5', 'last:-me-1.5', 'font-normal',
+    ]));
+  }
+  fireEvent.click(trigger);
   expect(await screen.findByText('Local page')).toBeTruthy();
-  // Suspense can commit the page before its passive mount effect runs.
+  const popup = screen.getByRole('dialog', { name: 'Open here' });
+  expect(popup.dataset.side).toBe('top');
+  expect(popup.dataset.align).toBe(position === 'statusbar.trailing' ? 'end' : 'start');
   await waitFor(() => expect(page.mounted).toHaveBeenCalledTimes(1));
   fireEvent.click(screen.getByRole('button', { name: 'Open here' }));
   await waitFor(() => {
@@ -86,10 +101,82 @@ it.each(['composer.toolbar', 'composer.header'] as const)('opens a %s page only 
   });
 });
 
-// Unit: actual native controls, lifetime and draft receiver, with only the
-// sandbox page replaced. Legacy popover tests cannot catch latent slots or a
-// previous page landing a queued write after the next click. Hidden slots opt
-// in through their declaration; a static action needs no state publisher.
+it('renders an icon only on assistant replies and reads the chosen reply only on click, in any order', async () => {
+  vi.stubGlobal('crypto', webcrypto);
+  setDataOwnerGeneration('owner');
+  const contributions: GhostHostUiContribution[] = [{ id: 'lookup', title: 'Look up', icon: 'languages', iconOnly: true,
+    tool: 'inspect', position: 'message.actions', messageAccess: 'append' }];
+  installed.ghosts = [{ enabled: true, dir: '/fixture', approvedMessageActions: messageActionApproval({ contributions }),
+    approval: { state: 'approved', revision: 'one' }, manifest: { schemaVersion: 3, id: 'notes', name: 'Notes',
+      kind: 'chip', entry: 'main.js', version: '1', tools: [{ name: 'inspect', description: 'Read' }], mcpApps: {
+        ui: { resources: [{ uri: 'ui://view', file: 'view.html' }], tools: { inspect: { visibility: ['app'] } } }, host: { contributions },
+      } } }];
+  const read = vi.fn((id: string) => [{ id: '0.0', text: id, kind: 'paragraph' as const }]);
+  const actions = () => invoke.mock.calls.filter(([, input]) => input.op === 'plugin-action').map(([, input]) => input.input);
+  const surfaces = (suffix: string) => ['a', 'b', 'c'].map(id =>
+    new PluginMessageSurface('task', id, id + suffix, () => read(id), true));
+  const replies = (targets: PluginMessageSurface[]) => <PluginUiProvider>{targets.map(target =>
+    <MessageActionContext.Provider key={target.clientId} value={target}>
+      <PluginUiSlot position="message.actions" sessionId="task" role="assistant" clientId={target.clientId} />
+      <PluginUiSlot position="message.actions" sessionId="task" role="user" clientId={target.clientId} />
+    </MessageActionContext.Provider>)}</PluginUiProvider>;
+  const { rerender } = render(replies(surfaces('')));
+  const buttons = screen.getAllByRole('button', { name: 'Look up' });
+  expect(buttons).toHaveLength(3);
+  expect(buttons[0].textContent).toBe('');
+  expect(buttons[0].querySelector('svg')).toBeTruthy();
+  expect(read).not.toHaveBeenCalled();
+  fireEvent.click(buttons[2]);
+  await waitFor(() => expect(actions()).toHaveLength(1));
+  fireEvent.click(buttons[0]);
+  await waitFor(() => expect(actions()).toHaveLength(2));
+  expect(actions()).toMatchObject([{ clientId: 'c', blocks: [{ text: 'c' }] }, { clientId: 'a', blocks: [{ text: 'a' }] }]);
+  expect(read.mock.calls).toEqual([['c'], ['a']]);
+  expect(page.mounted).not.toHaveBeenCalled();
+  const instance = invoke.mock.calls.find(([, input]) => input.op === 'plugin-action')![1].instanceId;
+  const { api } = createGhostPageBridge({
+    ping: async () => ({ ok: true, id: instance, nativeUiConsumers: host.consumers(instance) }),
+    send: async payload => ({ observed: parsePluginUiUpdates(instance, payload)
+      .map(update => host.publish(instance, update.id, update.target, () => update.state)) }),
+  });
+  await api.ping();
+  await act(async () => {
+    expect(await api.ui.updateContribution('lookup', () => ({
+      title: 'Looking up', message: { version: actions()[0].version, busy: true, items: [] },
+    }), { sessionId: 'task', clientId: 'c' })).toEqual({ ok: true, observed: true });
+  });
+  expect((await screen.findByRole('button', { name: 'Looking up' }) as HTMLButtonElement).disabled).toBe(true);
+  const edited = surfaces(' edited');
+  rerender(replies(edited));
+  expect(screen.getAllByRole('button', { name: 'Look up' })).toHaveLength(3);
+  expect((buttons[2] as HTMLButtonElement).disabled).toBe(false);
+  expect(read).toHaveBeenCalledTimes(2);
+  fireEvent.click(buttons[2]);
+  await waitFor(() => expect(actions()).toHaveLength(3));
+  const target = { sessionId: 'task', clientId: 'c' };
+  await act(async () => {
+    await api.ui.updateContribution('lookup', () => ({ title: 'New lookup',
+      message: { version: actions()[2].version, busy: true, items: [] } }), target);
+  });
+  await screen.findByRole('button', { name: 'New lookup' });
+  await act(async () => {
+    await api.ui.updateContribution('lookup', () => ({ title: 'Stale',
+      message: { version: actions()[0].version, items: [] } }), target);
+  });
+  expect((buttons[2] as HTMLButtonElement).disabled).toBe(true);
+  expect(buttons[2].getAttribute('aria-label')).toBe('New lookup');
+  await act(async () => {
+    await api.ui.updateContribution('lookup', () => ({ message: { version: actions()[2].version,
+      items: [{ block: '0.0', position: 'after', text: 'New note' }] } }), target);
+  });
+  await waitFor(() => expect(edited[2].snapshot().size).toBe(1));
+  await act(async () => {
+    await api.ui.updateContribution('lookup', () => ({ visible: false,
+      message: { version: actions()[0].version, items: [] } }), target);
+  });
+  expect(edited[2].snapshot().size).toBe(1);
+});
+
 it('reveals only configured header slots and rejects stale actions across clearing, switching and reopening', async () => {
   setDataOwnerGeneration('owner', 1);
   const sessionId = 'inline-composer-ui';
@@ -142,7 +229,6 @@ it('reveals only configured header slots and rejects stale actions across cleari
     expect(screen.queryByRole('button', { name: 'Empty slot' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Static action' })).toBeTruthy();
     expect(page.mounted).not.toHaveBeenCalled();
-    // A title-only or failed initial projection must not flash the configured slot.
     await act(async () => { host.publish('planner', 'quick', undefined, () => ({ title: 'No visibility state' })); });
     expect(screen.queryByRole('button', { name: 'No visibility state' })).toBeNull();
     await showQuick(true);
@@ -212,8 +298,6 @@ it('reveals only configured header slots and rejects stale actions across cleari
   }
 });
 
-// Unit: a declared action template is not a placeholder. Actual items arrive
-// through the existing native state channel and retain stable IDs after reorder.
 it('renders only published dynamic items and dispatches their IDs through the declared action', async () => {
   installed.ghosts = [{ enabled: true, dir: '/fixture', approval: { state: 'approved', revision: 'one' },
     manifest: { schemaVersion: 3, id: 'collection', name: 'Collection', kind: 'chip', entry: 'main.js', version: '1',
@@ -247,8 +331,6 @@ it('renders only published dynamic items and dispatches their IDs through the de
   editor.destroy();
 });
 
-// Unit: a collection may use the existing visible popover presentation too;
-// selected item data must not disappear when the action is a View, not a tool.
 it('passes a dynamic item value to an explicitly opened popover', async () => {
   installed.ghosts = [{ enabled: true, dir: '/fixture', approval: { state: 'approved', revision: 'one' },
     manifest: { schemaVersion: 3, id: 'collection', name: 'Collection', kind: 'chip', entry: 'main.js', version: '1', tools: [],
@@ -273,8 +355,6 @@ it('passes a dynamic item value to an explicitly opened popover', async () => {
   editor.destroy();
 });
 
-// Unit: repeated items share a declaration but not a click lifetime. Opening
-// another item must pass its ID and release the previous item's queued writes.
 it('binds inline collection values to separate click lifetimes', async () => {
   setDataOwnerGeneration('owner', 1);
   const sessionId = 'inline-items';
@@ -311,10 +391,6 @@ it('binds inline collection values to separate click lifetimes', async () => {
   } finally { view.unmount(); releaseEditor(); editor.destroy(); }
 });
 
-// Unit: consecutive declared queue actions must reach the real draft receiver
-// in order. A failed action advances, and a replace action invalidates pending work.
-// #13396: typing while a dynamic action runs must preserve its pending queue
-// and native-state subscription; the static-only fixture did not cover this rerender.
 it.each([false, true])('serializes declared actions (dynamic: %s) across typing and replacement', async dynamic => {
   setDataOwnerGeneration('owner', 1);
   const sessionId = 'queued-actions';
@@ -396,8 +472,6 @@ it.each([false, true])('serializes declared actions (dynamic: %s) across typing 
   } finally { view.unmount(); release(); editor.destroy(); }
 });
 
-// Unit: queued work has no page until execution, is invalidated with its source,
-// and an unresponsive action cannot hold the editor beyond the existing call ceiling.
 it.each(['hidden', 'disabled', 'revoked', 'timeout'] as const)('releases queued actions on %s', async change => {
   setDataOwnerGeneration('owner', 1);
   const sessionId = 'queue-cleanup';
@@ -448,8 +522,6 @@ it.each(['hidden', 'disabled', 'revoked', 'timeout'] as const)('releases queued 
   } finally { vi.useRealTimers(); view.unmount(); release(); editor.destroy(); }
 });
 
-// Unit: duplicated presenters (inline and overflow) are one logical entry.
-// Closing only the overflow presenter must not cancel an already accepted action.
 it('retains an action when one of its duplicate presenters unmounts', async () => {
   setDataOwnerGeneration('owner', 1);
   const sessionId = 'duplicate-action';
@@ -476,8 +548,6 @@ it('retains an action when one of its duplicate presenters unmounts', async () =
   } finally { view.unmount(); release(); editor.destroy(); }
 });
 
-// Unit: the workdir chip is a native folder shortcut until a plugin contributes.
-// An approved popover must open from its menu and disappear on revocation.
 it('keeps the native folder action and opens a workdir plugin only after selection', async () => {
   const openDirectory = vi.fn();
   const scene = () => <PluginUiProvider><PluginUiWorkdirButton sessionId="task-a" path="/project" onOpenDirectory={openDirectory}>
@@ -506,9 +576,6 @@ it('keeps the native folder action and opens a workdir plugin only after selecti
   expect(screen.getByRole('button', { name: 'ccAgent.layout.openWorkingDirAria' })).toBeTruthy();
 });
 
-// Unit: the new header slot must leave no wrapper or IPC when empty,
-// and approved native controls must disappear on disable/revocation. The toolbar
-// popover regression does not exercise header tool/select dispatch.
 it('exposes header controls through the existing actions and removes the empty header', async () => {
   const scene = <PluginUiProvider><PluginUiSlot position="composer.header" sessionId="task-a" /></PluginUiProvider>;
   const view = render(scene);
@@ -562,8 +629,6 @@ const sidebarGhost = { enabled: true, dir: '/fixture',
       },
     } } } satisfies InstalledGhost;
 
-// #15790, unit: lifecycle tests do not cover manifest and live titles of collapsed
-// sections sharing a plugin, or their independent installation-source tooltips.
 it('respects each collapsed section’s plugin name preference when its title changes', async () => {
   setDataOwnerGeneration('sidebar-title-owner');
   const ghost = { ...structuredClone(sidebarGhost), installationSource: { kind: 'local' as const } };
@@ -597,9 +662,6 @@ it('respects each collapsed section’s plugin name preference when its title ch
   expect(page.mounted).not.toHaveBeenCalled();
 });
 
-// Unit, sidebar lifecycle: no page before expansion; close/revoke releases the View.
-// Existing popover tests cannot cover a persistent sidebar section. Empty directory
-// must keep the original aside with no native IPC. Frame protocol is tested separately.
 it('keeps the sidebar view through collapse and releases it immediately on revocation', async () => {
   setDataOwnerGeneration('sidebar-owner');
   const Sections = () => {
@@ -632,8 +694,6 @@ it('keeps the sidebar view through collapse and releases it immediately on revoc
   expect(page.released).toHaveBeenCalledTimes(2); expect(screen.getByText('Original sidebar')).toBeTruthy();
 });
 
-// #15475, unit: a fresh sidebar must restore only the instance and contribution
-// the user expanded. The animation test above never remounts an expanded section.
 it('restores each sidebar section on remount and waits for visibility to load its page', async () => {
   let visibility!: IntersectionObserverCallback;
   vi.stubGlobal('IntersectionObserver', class {
@@ -699,9 +759,6 @@ it('restores each sidebar section on remount and waits for visibility to load it
   localStorage.removeItem(legacyKey);
 });
 
-// Unit: titlebar actions use the original native action IPC and disappear on revoke.
-// Existing toolbar buttons do not cover the newly approved placement. No candidate
-// must add a control consumer or invoke IPC; original title content stays in place.
 it('runs an approved titlebar action and restores the original chrome after revocation', async () => {
   const Chrome = () => {
     const entries = readPluginUiEntries('window.titlebar');
@@ -797,15 +854,15 @@ it('does not subscribe history when the installed plugin only matches another ki
   expect(screen.getByText('Original')).toBeTruthy(); expect(invoke).not.toHaveBeenCalled(); expect(context).not.toHaveBeenCalled();
 });
 
-it('shares a visible control source, applies its update, and releases it when the controls unmount', async () => {
+it.each(['statusbar', 'statusbar.trailing'] as const)('shares a visible %s status source and releases it after unmount', async position => {
   const ghost: InstalledGhost = { enabled: true, dir: '/fixture',
     approval: { state: 'approved', revision: 'one' }, manifest: { schemaVersion: 3, id: 'planner', name: 'Planner',
       kind: 'chip', entry: 'main.js', version: '1', tools: [], mcpApps: {
         ui: { resources: [{ uri: 'ui://view', file: 'view.html' }], tools: {} },
-        host: { contributions: [{ id: 'progress', title: 'Ready', position: 'statusbar', kind: 'status' }] },
+        host: { contributions: [{ id: 'progress', title: 'Ready', position, kind: 'status' }] },
       } } };
   installed.ghosts = [ghost];
-  const view = render(<PluginUiProvider><PluginUiSlot position="statusbar" sessionId="task-a" /><PluginUiSlot position="statusbar" sessionId="task-a" /></PluginUiProvider>);
+  const view = render(<PluginUiProvider><PluginUiSlot position={position} sessionId="task-a" /><PluginUiSlot position={position} sessionId="task-a" /></PluginUiProvider>);
   await waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
   expect(host.consumers('planner')).toHaveLength(1);
   await act(async () => { host.publish('planner', 'progress', undefined, () => ({ title: 'Working' })); });
@@ -862,4 +919,148 @@ it.each([100, 1000])('subscribes only visible native controls among %i mounted h
   view.unmount();
   expect(elements.size).toBe(0);
   expect(disconnect).toHaveBeenCalledTimes(1);
+});
+
+it('keeps one authorized pet across prompt changes, offers a retry on failure and releases it on disable', async () => {
+  const host = { views: [{ id: 'buddy', title: 'Buddy', resourceUri: 'ui://pet' }],
+    composerPet: { view: 'buddy', width: 48, height: 60, overhang: 12 } };
+  const ghost: InstalledGhost = { enabled: true, dir: '/fixture', approval: { state: 'approved', revision: 'one' },
+    manifest: { schemaVersion: 3, id: 'buddy', name: 'Buddy', kind: 'chip', entry: 'main.js', version: '1', tools: [],
+      mcpApps: { host, ui: { resources: [{ uri: 'ui://pet', file: 'view.html' }], tools: {} } } } };
+  const anchor = createRef<HTMLDivElement>();
+  const task = (waiting = false) => <PluginUiProvider><section data-pet-bounds="">
+    {waiting && <div>Confirm</div>}
+    <TaskComposerPet scope="task" activity={waiting ? 'waiting' : 'running'}>
+      {!waiting && <div ref={anchor}><TaskPetInput anchor={anchor} editor={null} /></div>}
+    </TaskComposerPet>
+  </section></PluginUiProvider>;
+  installed.ghosts = [ghost];
+  const view = render(task());
+  expect(page.mounted).not.toHaveBeenCalled();
+  installed.ghosts = [{ ...ghost, approvedComposerPet: composerPetApproval(host) }];
+  view.rerender(task());
+  const content = await screen.findByText('Local page');
+  view.rerender(task(true));
+  expect(screen.getByText('Local page')).toBe(content);
+  view.rerender(task());
+  expect(page.mounted).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByText('Fail'));
+  expect(screen.getByRole('alert').textContent).toContain('mcpApps.loadFailed');
+  fireEvent.click(screen.getByText('mcpApps.retry'));
+  expect(await screen.findByText('Local page')).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(page.mounted).toHaveBeenCalledTimes(2);
+  installed.ghosts = [{ ...installed.ghosts[0], enabled: false }];
+  view.rerender(task());
+  expect(screen.queryByText('Local page')).toBeNull();
+  expect(page.released).toHaveBeenCalledTimes(2);
+});
+
+it.each(['statusbar', 'statusbar.trailing'] as const)('isolates opted-in remote %s status from actions and local controls', async position => {
+  const ghost: InstalledGhost = { enabled: true, dir: '/fixture',
+    approval: { state: 'approved', revision: 'one' }, manifest: { schemaVersion: 3, id: 'planner', name: 'Planner',
+      kind: 'chip', entry: 'main.js', version: '1', tools: [{ name: 'run', description: 'Run' }], agent: { hostTools: ['history'] }, mcpApps: {
+        ui: { resources: [{ uri: 'ui://view', file: 'view.html' }], tools: {} },
+        host: { contributions: [
+          { id: 'progress', title: 'Ready', position, kind: 'status', remoteSessions: true },
+          { id: 'local', title: 'Local', position, kind: 'status' },
+          { id: 'action', title: 'Run', position, tool: 'run', remoteSessions: true },
+        ] },
+      } } };
+  installed.ghosts = [ghost];
+  const authority = {};
+  host = new NativePluginUiState({ owner: () => 'owner', authority: () => authority, remoteAvailable: () => true,
+    demand: () => {}, send: (_caller, epoch, updates) => receive?.({ epoch, updates }) });
+  const slot = (deviceId: string, disabled = false) => <PluginUiProvider>
+    <PluginUiSlot position={position} sessionId="task-a" deviceId={deviceId} disabled={disabled} />
+  </PluginUiProvider>;
+  const view = render(slot('a'));
+  await waitFor(() => expect(host.consumers('planner')).toEqual([expect.objectContaining({ id: 'progress', deviceId: 'a' })]));
+  expect(screen.getByText('Ready')).toBeTruthy();
+  expect(screen.queryByText('Local')).toBeNull();
+  expect(screen.queryByText('Run')).toBeNull();
+  await act(async () => { host.publish('planner', 'progress', host.consumers('planner')![0], () => ({ title: 'A' })); });
+  expect(screen.getByText('A')).toBeTruthy();
+  view.rerender(slot('b'));
+  expect(screen.queryByText('A')).toBeNull();
+  await waitFor(() => expect(host.consumers('planner')?.[0]?.deviceId).toBe('b'));
+  installed.ghosts = [{ ...ghost, manifest: { ...ghost.manifest, agent: {} } }];
+  view.rerender(slot('b'));
+  await waitFor(() => expect(host.consumers('planner')).toBeUndefined());
+  expect(screen.queryByText('Ready')).toBeNull();
+  installed.ghosts = [ghost];
+  view.rerender(slot('b'));
+  await waitFor(() => expect(host.consumers('planner')?.[0]?.deviceId).toBe('b'));
+  view.rerender(slot('b', true));
+  await waitFor(() => expect(host.consumers('planner')).toBeUndefined());
+});
+
+it.each(['statusbar', 'statusbar.trailing'] as const)('renders and runs opted-in remote %s buttons against the target device only', async position => {
+  const ghost: InstalledGhost = { enabled: true, dir: '/fixture',
+    approval: { state: 'approved', revision: 'one' }, manifest: { schemaVersion: 3, id: 'planner', name: 'Planner',
+      kind: 'chip', entry: 'main.js', version: '1', tools: [{ name: 'run', description: 'Run' }],
+      agent: { hostTools: ['history'] }, mcpApps: {
+        ui: { resources: [{ uri: 'ui://view', file: 'view.html' }], tools: {} },
+        host: { views: [{ id: 'view', title: 'View', resourceUri: 'ui://view', scope: 'task' }], contributions: [
+          { id: 'run', title: 'Run remote', position, kind: 'button', tool: 'run', remoteSessions: true },
+          { id: 'open', title: 'Open remote', position, kind: 'button', view: 'view', presentation: 'popover', remoteSessions: true },
+          { id: 'plain', title: 'Not remote', position, kind: 'button', tool: 'run' },
+          { id: 'no-kind', title: 'No kind', position, tool: 'run', remoteSessions: true },
+          { id: 'no-popover', title: 'No popover', position, kind: 'button', view: 'view', remoteSessions: true },
+        ] },
+      } } };
+  installed.ghosts = [ghost];
+  let allowed = true;
+  const authority = {};
+  host = new NativePluginUiState({ owner: () => 'owner', authority: () => authority,
+    remoteAvailable: deviceId => allowed && (deviceId === 'device-b' || deviceId === 'device-c'),
+    demand: () => {}, send: (_caller, epoch, updates) => receive?.({ epoch, updates }) });
+  const slot = (deviceId: string, disabled = false) => <PluginUiProvider>
+    <PluginUiSlot position={position} sessionId="task-a" deviceId={deviceId} disabled={disabled} />
+  </PluginUiProvider>;
+  const view = render(slot('device-b'));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Run remote' })).toBeTruthy());
+  expect(screen.getByRole('button', { name: 'Open remote' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Not remote' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'No kind' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'No popover' })).toBeNull();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Run remote' }));
+  expect(invoke).toHaveBeenCalledWith('task-a', { op: 'plugin-action', instanceId: 'planner', id: 'run', value: undefined, deviceId: 'device-b' });
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open remote' }));
+  expect(await screen.findByText('Local page')).toBeTruthy();
+  expect(page.targets.at(-1)).toEqual({ deviceId: 'device-b', sessionId: 'task-a', viewId: 'view' });
+
+  view.rerender(slot('device-c'));
+  await waitFor(() => expect(host.consumers('planner')?.[0]?.deviceId).toBe('device-c'));
+  expect(screen.queryByText('Local page')).toBeNull();
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Run remote' })).toBeTruthy());
+  fireEvent.click(screen.getByRole('button', { name: 'Run remote' }));
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith('task-a', { op: 'plugin-action', instanceId: 'planner', id: 'run', value: undefined, deviceId: 'device-c' }));
+
+  view.rerender(slot('device-b'));
+  await waitFor(() => expect(host.consumers('planner')?.[0]?.deviceId).toBe('device-b'));
+  allowed = false;
+  act(() => host.refreshRemote());
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Run remote' })).toBeNull());
+  expect(screen.queryByRole('button', { name: 'Open remote' })).toBeNull();
+  allowed = true;
+  act(() => host.refreshRemote());
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Run remote' })).toBeTruthy());
+
+  view.rerender(slot(sharedTaskHostPeer('task-a', 'device-b')));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Run remote' })).toBeNull());
+  view.rerender(slot('device-b', true));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Run remote' })).toBeNull());
+  view.rerender(slot('device-b'));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Run remote' })).toBeTruthy());
+
+  installed.ghosts = [{ ...ghost, manifest: { ...ghost.manifest, agent: {} } }];
+  view.rerender(slot('device-b'));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Run remote' })).toBeNull());
+  installed.ghosts = [{ ...ghost, enabled: false }];
+  view.rerender(slot('device-b'));
+  expect(screen.queryByRole('button', { name: 'Run remote' })).toBeNull();
+  view.unmount();
 });

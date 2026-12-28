@@ -1,5 +1,6 @@
 package com.xdtmaker.realtimeaudio
 
+import java.util.concurrent.atomic.AtomicBoolean
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
@@ -58,8 +59,6 @@ class XdtMobileRealtimeAudioModule : Module() {
       }
     },
   )
-  // Serializes all lifecycle mutations (start / stop / stopAndDrain / prewarm /
-  // keep-alive cleanup / background teardown), mirroring iOS sessionStateQueue.
   private val stateExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
     Thread(runnable, "xdt-realtime-audio-state").apply { isDaemon = true }
   }
@@ -68,6 +67,7 @@ class XdtMobileRealtimeAudioModule : Module() {
   private var prewarmCleanupTask: ScheduledFuture<*>? = null
   private val recentChunks = ArrayDeque<Map<String, Any>>(MAX_RECENT_CHUNKS)
   private var captureId: String = ""
+  private var dictationStartCue: AtomicBoolean? = null
   private var sessionActivatedAt: Double = 0.0
   private var engineStartedAt: Double = 0.0
   private var isCapturing: Boolean = false
@@ -76,19 +76,18 @@ class XdtMobileRealtimeAudioModule : Module() {
   private var previousAudioMode: Int? = null
   private var previousSpeakerphone: Boolean? = null
   private var audioFocusRequest: AudioFocusRequest? = null
+  private var voiceCallRoute: VoiceCallRoute? = null
 
   override fun definition() = ModuleDefinition {
     Name("XdtMobileRealtimeAudio")
 
     Events(EVENT_AUDIO_CHUNK, EVENT_AUDIO_ERROR, EVENT_PLAYBACK_LEVEL, EVENT_PLAYBACK_FINISHED)
 
-    // Plain Map<String, Any?> options: avoids R8 stripping Expo Record metadata.
     AsyncFunction("start") { options: Map<String, Any?>? ->
       runOnStateThread {
         startCaptureLocked(options)
         mapOf(
           "backend" to "android-native",
-          // Port types only: device names/addresses can contain personal information.
           "inputPortTypes" to capture.currentInputPortTypes(),
           "inputSampleRate" to capture.inputSampleRate,
           "inputChannels" to 1,
@@ -96,6 +95,7 @@ class XdtMobileRealtimeAudioModule : Module() {
           "sessionActivatedAt" to sessionActivatedAt,
           "engineStartedAt" to engineStartedAt,
           "voiceProcessingActive" to capture.voiceProcessingActive,
+          "captureRound" to capture.captureRound,
         )
       }
     }
@@ -106,7 +106,6 @@ class XdtMobileRealtimeAudioModule : Module() {
       }
     }
 
-    // Additive full-duplex voice-call playback methods (probed by JS for old binaries).
     AsyncFunction("enqueuePlayback") { itemId: String, base64Pcm16: String, sampleRate: Double, done: Boolean ->
       runOnStateThread {
         if (!isCapturing || !voiceProcessingMode) return@runOnStateThread false
@@ -122,9 +121,16 @@ class XdtMobileRealtimeAudioModule : Module() {
       }
     }
 
-    AsyncFunction("setCaptureMuted") { muted: Boolean ->
+    AsyncFunction("setCaptureMuted") { muted: Boolean, requestedRound: Double? ->
       runOnStateThread {
-        capture.captureMuted = muted
+        val round = if (requestedRound != null) {
+          captureRound(requestedRound)
+        } else {
+          capture.captureRound + if (muted == capture.captureMuted) 0L else 1L
+        }
+        if (round == null || !capture.updateCaptureMuted(muted, round)) {
+          throw CodedException("ERR_CAPTURE_ROUND", "Microphone mute request is out of date.", null)
+        }
       }
     }
 
@@ -136,8 +142,18 @@ class XdtMobileRealtimeAudioModule : Module() {
       }
     }
 
-    // Additive parity with iOS: returns only audio captured before stoppedAt
-    // that JS has not already acknowledged via chunkIndex > afterIndex.
+    AsyncFunction("playDictationStartCue") { requestedCaptureId: String ->
+      runOnStateThread {
+        val cue = dictationStartCue
+        if (!isCapturing || voiceProcessingMode || captureId != requestedCaptureId || cue == null) {
+          false
+        } else {
+          player.playCue("connected") { cue.get() }
+          true
+        }
+      }
+    }
+
     AsyncFunction("stopAndDrain") { afterIndex: Int, stoppedAt: Double ->
       runOnStateThread {
         stopCaptureLocked(releasePrewarmed = false)
@@ -178,8 +194,6 @@ class XdtMobileRealtimeAudioModule : Module() {
       }
     }
 
-    // Foreground-only voice input: release live capture and speculative prewarm
-    // immediately when leaving the foreground.
     OnActivityEntersBackground {
       runOnStateThreadBestEffort {
         stopCaptureLocked(releasePrewarmed = true)
@@ -193,6 +207,9 @@ class XdtMobileRealtimeAudioModule : Module() {
       stateExecutor.shutdown()
     }
   }
+
+  private fun captureRound(value: Double): Long? =
+    value.takeIf { it in 0.0..9_007_199_254_740_991.0 && it == floor(it) }?.toLong()
 
   private fun <T> runOnStateThread(block: () -> T): T {
     return try {
@@ -220,7 +237,7 @@ class XdtMobileRealtimeAudioModule : Module() {
     return context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
   }
 
-  private fun hasExternalAudioRoute(manager: AudioManager): Boolean {
+  private fun hasLegacyExternalAudioRoute(manager: AudioManager): Boolean {
     val outputs = runCatching { manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return false
     return outputs.any { device ->
       when (device.type) {
@@ -230,7 +247,7 @@ class XdtMobileRealtimeAudioModule : Module() {
         AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
         AudioDeviceInfo.TYPE_USB_HEADSET,
         AudioDeviceInfo.TYPE_USB_DEVICE -> true
-        else -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && device.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+        else -> false
       }
     }
   }
@@ -241,7 +258,7 @@ class XdtMobileRealtimeAudioModule : Module() {
     if (previousAudioMode == null) {
       previousAudioMode = manager.mode
     }
-    if (previousSpeakerphone == null) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && previousSpeakerphone == null) {
       previousSpeakerphone = manager.isSpeakerphoneOn
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -257,22 +274,21 @@ class XdtMobileRealtimeAudioModule : Module() {
       runCatching { manager.requestAudioFocus(focusReq) }
     }
     runCatching { manager.mode = AudioManager.MODE_IN_COMMUNICATION }
-    if (!hasExternalAudioRoute(manager)) {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        val speaker = manager.availableCommunicationDevices.firstOrNull {
-          it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-        }
-        if (speaker != null) {
-          runCatching { manager.setCommunicationDevice(speaker) }
-        }
-      } else {
-        runCatching { manager.isSpeakerphoneOn = true }
-      }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      val route = VoiceCallRoute(manager, stateExecutor)
+      voiceCallRoute = route
+      route.start()
+    } else if (!hasLegacyExternalAudioRoute(manager)) {
+      runCatching { manager.isSpeakerphoneOn = true }
     }
   }
 
   @Suppress("DEPRECATION")
   private fun restoreVoiceCommunicationAudioLocked() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      voiceCallRoute?.stop()
+      voiceCallRoute = null
+    }
     val manager = getAudioManager()
     val prevMode = previousAudioMode
     val prevSpeaker = previousSpeakerphone
@@ -281,9 +297,7 @@ class XdtMobileRealtimeAudioModule : Module() {
     previousSpeakerphone = null
     audioFocusRequest = null
     if (manager == null) return
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      runCatching { manager.clearCommunicationDevice() }
-    } else if (prevSpeaker != null) {
+    if (prevSpeaker != null) {
       runCatching { manager.isSpeakerphoneOn = prevSpeaker }
     }
     if (prevMode != null) {
@@ -301,7 +315,6 @@ class XdtMobileRealtimeAudioModule : Module() {
       if (!hasMicrophonePermission()) return
       capture.prewarm(targetSampleRate)
     } catch (_: Throwable) {
-      // Best-effort only; start() surfaces configuration failures.
     } finally {
       schedulePrewarmCleanupLocked()
     }
@@ -320,6 +333,7 @@ class XdtMobileRealtimeAudioModule : Module() {
       .takeIf { it.isFinite() && it > 0.0 }
       ?.roundToInt()
       ?: 24_000
+    dictationStartCue = if (!voiceProcessing && options?.get("enableStartCue") == true) AtomicBoolean(true) else null
     captureId = options?.get("captureId") as? String ?: ""
     recentChunks.clear()
 
@@ -339,7 +353,12 @@ class XdtMobileRealtimeAudioModule : Module() {
         enterVoiceCommunicationAudioLocked()
         player.start(playbackSampleRate)
       }
-      capture.start(targetSampleRate, voiceProcessing = voiceProcessing) { errorMessage ->
+      capture.start(
+        targetSampleRate,
+        voiceProcessing = voiceProcessing,
+        captureMuted = voiceProcessing && options?.get("captureMuted") == true,
+        captureRound = if (voiceProcessing) (options?.get("captureRound") as? Number)?.toDouble()?.let(::captureRound) ?: 0L else 0L,
+      ) { errorMessage ->
         if (stateExecutor.isShutdown) return@start
         stateExecutor.execute {
           if (!isCapturing || captureId != activeCaptureId) return@execute
@@ -396,6 +415,8 @@ class XdtMobileRealtimeAudioModule : Module() {
   }
 
   private fun stopCaptureLocked(releasePrewarmed: Boolean) {
+    dictationStartCue?.set(false)
+    dictationStartCue = null
     val wasVoiceProcessing = voiceProcessingMode
     drainTask?.cancel(false)
     drainTask = null

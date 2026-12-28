@@ -1,11 +1,5 @@
-/**
- * 任务级上下文窗口档位的控制投影（AI 任务工具用；纯函数，Desktop 与 Node Host 共用）。
- *
- * 档位表与上下文圆环浮层同一份推导（`resolveContextWindowBudgetTiers`），写入与界面同一条链路
- * （register.ts `commitSessionContextWindowBudget`）。这里只负责把「用户想要的窗口」翻译成界面
- * 会写入的预算值：选「模型默认」写 null，不把默认值快照进任务；超过上限的值拒绝而不是静默夹紧。
- */
 import type { AgentKind } from '@cindy/maker-core';
+import type { Catalog } from '@cindy/model-providers';
 import {
   contextWindowBudgetTierPercent,
   MAX_CONTEXT_WINDOW_BUDGET,
@@ -13,23 +7,95 @@ import {
   normalizeContextWindowBudget,
   resolveContextWindowBudgetTiers,
 } from '../../shared/sessionContextWindowBudget.js';
+import { isProviderShareAgentDeviceId } from '../../shared/providerShare.js';
+import { resolveRouteContextWindowBounds, resolveShareClientDefaultWindow } from '../../shared/sessionContextWindow.js';
 import type { SessionContextWindowBounds } from '../../shared/sessionContextWindowBounds.js';
+import { readModelContextLimit, resolveModelCompactionPct } from '../maker-host/model-context-limit-store.js';
 
-/** 宿主读到的原始事实：任务当前路由、该路由的权威边界与模型级压缩阈值。 */
+export type RemoteContextWindowCatalogReader = (
+  deviceId: string,
+) => Promise<{ views: Pick<Catalog, 'providers'>['providers'] }>;
+
+export function resolveSessionContextWindowCompactionPercent(input: {
+  agentDeviceId?: string | null;
+  agent: AgentKind;
+  providerId: string | null;
+  modelId: string;
+  catalog: Pick<Catalog, 'providers'>;
+  settledElsewhere: boolean;
+}): number | null {
+  if (input.settledElsewhere) {
+    if (!isProviderShareAgentDeviceId(input.agentDeviceId)) return null;
+    return resolveModelCompactionPct(
+      input.catalog,
+      input.agent,
+      input.providerId,
+      input.modelId,
+      input.agentDeviceId,
+    );
+  }
+  return resolveModelCompactionPct(input.catalog, input.agent, input.providerId, input.modelId);
+}
+
+export async function resolveRemoteSessionContextWindowBounds(input: {
+  agentDeviceId: string;
+  agent: AgentKind;
+  providerId: string | null;
+  modelId: string;
+  budget: number | null;
+  budgetCustomized: boolean;
+  readCatalog: RemoteContextWindowCatalogReader;
+  onError?: (error: unknown) => void;
+}): Promise<SessionContextWindowBounds | null> {
+  let catalog: { views: Pick<Catalog, 'providers'>['providers'] };
+  try {
+    catalog = await input.readCatalog(input.agentDeviceId);
+  } catch (error) {
+    input.onError?.(error);
+    return null;
+  }
+  const share = isProviderShareAgentDeviceId(input.agentDeviceId);
+  const remoteBounds = resolveRouteContextWindowBounds(
+    { providers: catalog.views },
+    input.agent,
+    input.providerId,
+    input.modelId,
+    share ? 'share' : 'remote',
+  );
+  if (!remoteBounds) return null;
+  const clientLimit = share
+    ? readModelContextLimit(input.agent, remoteBounds.providerId, input.modelId, input.agentDeviceId)
+    : null;
+  const budget = typeof input.budget === 'number' && Number.isFinite(input.budget) && input.budget > 0
+    ? Math.round(input.budget)
+    : null;
+  return {
+    providerId: remoteBounds.providerId,
+    defaultWindow: share
+      ? resolveShareClientDefaultWindow(clientLimit, remoteBounds.defaultWindow, remoteBounds.maxWindow)
+      : remoteBounds.defaultWindow,
+    maxWindow: remoteBounds.maxWindow,
+    modelLimit: null,
+    budget,
+    budgetCustomized: input.budgetCustomized === true,
+    defaultEffectiveWindow: null,
+    maxEffectiveWindow: null,
+    effectiveWindowsReported: false,
+  };
+}
+
 export interface SessionContextWindowSource {
   agent: AgentKind;
   providerId: string | null;
   modelId: string;
   bounds: SessionContextWindowBounds | null;
-  /** 该路由的自动压缩阈值（百分比，模型级设置）；未知为 null。 */
   compactionPercent: number | null;
+  runtimeWindow?: number | null;
 }
 
 export interface SessionContextWindowOptionView {
   tokens: number;
-  /** default = 模型默认（选它即恢复默认）；percent = 占上限的比例档；current = 已存值不在档位里时补的当前档。 */
   kind: 'default' | 'percent' | 'current';
-  /** 占上限的百分比；上限未知时为 null。 */
   percent: number | null;
 }
 
@@ -37,22 +103,14 @@ export interface SessionContextWindowView {
   harness: AgentKind;
   model: string;
   providerId: string | null;
-  /** false = 路由未知或有歧义，没有可靠档位（只能恢复默认）。 */
   available: boolean;
-  /** 任务当前选中的窗口（tokens）。 */
   currentWindow: number | null;
-  /** 恢复默认后会得到的窗口。 */
   defaultWindow: number | null;
-  /** 任务能设的最大窗口（目录物理上限与模型级上限取更紧者）；null = 没有已知上限。 */
   maxWindow: number | null;
-  /** 用户是否给这个任务单独设过窗口。 */
   customized: boolean;
-  /** 已存的原始任务预算；null = 跟随默认。 */
   budget: number | null;
-  /** 同一路由上用户设过的模型级上限（全局，影响所有任务）。 */
   modelLimit: number | null;
   options: SessionContextWindowOptionView[];
-  /** 模型级自动压缩阈值（百分比，全局设置）；未知为 null。 */
   compactionPercent: number | null;
 }
 
@@ -69,12 +127,14 @@ export function projectSessionContextWindow(source: SessionContextWindowSource):
     storedBudget,
   });
   const available = tiers.defaultTokens !== null && tiers.options.length > 0 && tiers.selectedTokens !== null;
+  const runtimeWindow = typeof source.runtimeWindow === 'number' && Number.isFinite(source.runtimeWindow)
+    && source.runtimeWindow > 0 ? Math.round(source.runtimeWindow) : null;
   return {
     harness: source.agent,
     model: source.modelId,
     providerId: bounds?.providerId ?? source.providerId,
     available,
-    currentWindow: tiers.selectedTokens,
+    currentWindow: available ? tiers.selectedTokens : (runtimeWindow ?? tiers.selectedTokens),
     defaultWindow: tiers.defaultTokens,
     maxWindow: tiers.ceiling,
     customized: bounds?.budgetCustomized === true && storedBudget !== null,
@@ -93,10 +153,6 @@ export function projectSessionContextWindow(source: SessionContextWindowSource):
 
 export type SessionContextWindowRequest = number | 'default' | 'max';
 
-/**
- * 把请求翻译成要写入的任务预算（null = 跟随默认），规则与界面一致：
- * 选中「模型默认」那一档写 null；显式值必须是 [MIN, MAX] 内的整数，且不能超过任务能设的上限。
- */
 export function resolveSessionContextWindowBudget(
   view: SessionContextWindowView,
   request: SessionContextWindowRequest,

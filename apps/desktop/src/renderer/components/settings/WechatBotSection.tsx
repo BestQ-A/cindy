@@ -1,5 +1,6 @@
 import { imBotSettings } from './ImBotSection.settings-search';
 import { Button } from '@/components/ui/button';
+import { Switch } from '@/components/ui/switch';
 import { Check, FolderOpen, Loader2, RotateCw, Trash2, Unplug } from 'lucide-react';
 import { useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -64,18 +65,19 @@ export function WechatBotSection({
   onToggle,
   companion,
   host,
+  onReadFailed,
 }: {
   expanded: boolean;
   onToggle: () => void;
   companion?: { id: string; name: string };
-  /**
-   * Set when the teammate runs on another computer: its WeChat API. Authorizing opens a browser and
-   * scanning happens on that computer, so connecting stays there; assignment and release work from here.
-   */
   host?: { name: string; api: Window['electronAPI']['wechatBot'] };
+  onReadFailed?: (failed: boolean) => void;
 }) {
   const controller = useWechatBot(host?.api);
+  const { unread } = controller;
+  useEffect(() => onReadFailed?.(unread === 'failed'), [onReadFailed, unread]);
   const [routeSummary, setRouteSummary] = useImChannelSettingsSummary('wechat');
+  if (unread) return null;
   return (
     <WechatBotSectionView
       expanded={expanded}
@@ -88,12 +90,21 @@ export function WechatBotSection({
         <ImDefaultSettingsSection channel="wechat" embedded onSummaryChange={setRouteSummary} />
       }
       workingDirectory={
-        <WechatWorkingDirectory
-          settings={controller.channelSettings}
-          pending={controller.isUpdatingWorkingDir}
-          onChoose={() => void controller.chooseWorkingDirectory()}
-          onReset={() => void controller.resetWorkingDirectory()}
-        />
+        <>
+          <WechatWorkingDirectory
+            settings={controller.channelSettings}
+            pending={controller.isUpdatingWorkingDir}
+            onChoose={() => void controller.chooseWorkingDirectory()}
+            onReset={() => void controller.resetWorkingDirectory()}
+          />
+          {!host && typeof controller.channelSettings?.syncDesktopReplies === 'boolean' && (
+            <WechatSyncDesktopRepliesSetting
+              checked={controller.channelSettings?.syncDesktopReplies === true}
+              pending={controller.isUpdatingSyncDesktopReplies}
+              onChange={(enabled) => void controller.setSyncDesktopReplies(enabled)}
+            />
+          )}
+        </>
       }
     />
   );
@@ -114,12 +125,12 @@ export function WechatBotSectionView({
   host,
 }: {
   idPrefix?: string;
-  /** Names the execution target without instantiating a local or remote controller. */
   messageTargetName?: string;
   canDisconnect?: boolean;
   controller: Omit<
     ReturnType<typeof useWechatBot>,
     'isUpdatingWorkingDir' | 'chooseWorkingDirectory' | 'resetWorkingDirectory'
+    | 'isUpdatingSyncDesktopReplies' | 'setSyncDesktopReplies'
   >;
   routeSummary: import('./ImDefaultSettingsSection').ImDefaultSettingsSummary | null;
   defaultSettings: React.ReactNode;
@@ -129,10 +140,6 @@ export function WechatBotSectionView({
   expanded: boolean;
   onToggle: () => void;
   companion?: { id: string; name: string };
-  /**
-   * Set when the teammate runs on another computer: its WeChat API. Authorizing opens a browser and
-   * scanning happens on that computer, so connecting stays there; assignment and release work from here.
-   */
   host?: { name: string; api: Window['electronAPI']['wechatBot'] };
 }) {
   const { t } = useTranslation();
@@ -195,7 +202,6 @@ export function WechatBotSectionView({
       description: t('settings.wechatBot.unbind.description'),
       confirmText: t('settings.wechatBot.unbind.confirm'),
       cancelText: t('settings.wechatBot.unbind.cancel'),
-      // 解绑会删除本机微信凭证并清理未完成的执行，不可撤回（DESIGN.md §4 Destructive actions）。
       confirmVariant: 'destructive',
     });
     if (accepted) await unbind();
@@ -450,6 +456,35 @@ export function WechatWorkingDirectory({
   );
 }
 
+export function WechatSyncDesktopRepliesSetting({
+  checked,
+  pending,
+  onChange,
+}: {
+  checked: boolean;
+  pending: boolean;
+  onChange: (enabled: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const title = t('settings.wechatBot.syncDesktopReplies.title');
+  return (
+    <section className="flex items-start justify-between gap-3" aria-label={title}>
+      <div className="min-w-0">
+        <h3 className="text-13 font-medium text-[var(--settings-section-title)]">{title}</h3>
+        <p className="mt-1 text-12 leading-[1.55] text-[var(--settings-section-desc)]">
+          {t('settings.wechatBot.syncDesktopReplies.hint')}
+        </p>
+      </div>
+      <Switch data-setting-id={imBotSettings.wechat.id}
+        checked={checked}
+        onCheckedChange={onChange}
+        disabled={pending}
+        aria-label={title}
+      />
+    </section>
+  );
+}
+
 const STATUS_TONE: Record<WechatBotPhase, ImBotStatusTone> = {
   disconnected: 'off',
   authorizing: 'progress',
@@ -471,7 +506,6 @@ export function useWechatListStatus(): { configured: boolean; tone: ImBotStatusT
   };
 }
 
-/** 个人微信的「谁来回复」: 微信本来就是单实例 + 伙伴归属(凭证不动), 直接用它的接口。 */
 function useWechatReplyTarget(wechat: ReturnType<typeof useWechatBot>): ImReplyTarget {
   const bots = useBotProfiles();
   const { channelSettings, setCompanion, isUpdatingCompanion } = wechat;
@@ -485,13 +519,13 @@ function useWechatReplyTarget(wechat: ReturnType<typeof useWechatBot>): ImReplyT
   };
 }
 
-/** 设置 → IM 机器人 → 微信。个人微信只有扫码这一种方式。 */
 export function WechatBotSettings() {
   const { t } = useTranslation();
   const { confirm } = useConfirmDialog();
   const wechat = useWechatBot();
-  const { state, channelSettings, isAuthorizing, isUnbinding, isUpdatingWorkingDir, authorize, cancelAuthorization,
-    unbind, chooseWorkingDirectory, resetWorkingDirectory, isUpdatingCompanion } = wechat;
+  const { state, channelSettings, isAuthorizing, isUnbinding, isUpdatingWorkingDir, isUpdatingSyncDesktopReplies,
+    authorize, cancelAuthorization, unbind, chooseWorkingDirectory, resetWorkingDirectory, setSyncDesktopReplies,
+    isUpdatingCompanion } = wechat;
 
   const authorizationSteps = (
     <ol className="mt-1 grid gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-chip)] px-4 py-3 text-12 leading-[1.55] text-[var(--text-secondary)]">
@@ -531,11 +565,9 @@ export function WechatBotSettings() {
 
   const replyTarget = useWechatReplyTarget(wechat);
   const toCompanion = !!replyTarget.companionBotId;
-  // 选了项目时任务放进项目; 「对话」时才看下面这个微信自己的对话目录。
   const inProject = !!usePersonalChannelProject('wechat').state?.projectDir;
   const authorizationPending = state.phase === 'authorizing' || state.phase === 'waiting_confirmation';
   const disabledByPolicy = state.phase === 'disabled_by_policy';
-  // 在填写页连上之后进这个机器人的设置页(解绑后的返回列表也只看设置页)。
   const nav = useImBotNav();
   useEffect(() => {
     if (state.bound && nav.page === 'setup') nav.open('personal');
@@ -588,7 +620,6 @@ export function WechatBotSettings() {
       defaults={(
         <>
           <ImBotDefaultsCard channel="wechat" appName={t('settings.imBot.apps.wechat')} settingId={imBotSettings.wechat.id} />
-          {/* 选了项目时任务放进项目; 「不放进项目」时才看这个微信自己的对话目录。 */}
           {inProject ? null : (
             <SettingsCard>
               <SettingsBlock>
@@ -597,6 +628,17 @@ export function WechatBotSettings() {
                   pending={isUpdatingWorkingDir}
                   onChoose={() => void chooseWorkingDirectory()}
                   onReset={() => void resetWorkingDirectory()}
+                />
+              </SettingsBlock>
+            </SettingsCard>
+          )}
+          {typeof channelSettings?.syncDesktopReplies === 'boolean' && (
+            <SettingsCard>
+              <SettingsBlock>
+                <WechatSyncDesktopRepliesSetting
+                  checked={channelSettings?.syncDesktopReplies === true}
+                  pending={isUpdatingSyncDesktopReplies}
+                  onChange={(enabled) => void setSyncDesktopReplies(enabled)}
                 />
               </SettingsBlock>
             </SettingsCard>

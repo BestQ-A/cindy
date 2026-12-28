@@ -14,6 +14,7 @@ vi.mock('@/lib/toast', () => ({ toast: {
   success: mocks.success, error: mocks.error, warning: mocks.warning, dismiss: mocks.dismiss,
 } }));
 import { LocalSkillControls } from '../LocalSkillControls';
+import { readIdleReminder } from '../../lib/idleSkillReminder';
 import { resetUninstallCleanupNotices } from '../../lib/uninstallCleanupNotifications';
 
 const skill = { id: 'global-example', name: 'example', kind: 'skill', absolutePath: '/fixture/.agents/skills/example',
@@ -77,6 +78,18 @@ describe('Local Skill management', () => {
     expect(mocks.refresh).toHaveBeenCalledOnce();
   });
 
+  it('keeps a Skill the user turned back on out of the idle reminder', async () => {
+    localStorage.clear();
+    const { rerender } = render(<LocalSkillControls skill={skill} />);
+    fireEvent.click(screen.getByRole('switch'));
+    await waitFor(() => expect(mocks.success).toHaveBeenCalledWith('skillhub.management.disabledToast'));
+    expect(readIdleReminder(null).kept).toEqual({});
+    rerender(<LocalSkillControls skill={{ ...skill, cindyEnabled: false }} />);
+    fireEvent.click(screen.getByRole('switch'));
+    await waitFor(() => expect(mocks.success).toHaveBeenCalledWith('skillhub.management.enabledToast'));
+    expect(readIdleReminder(null).kept).toEqual({ [skill.absolutePath]: expect.any(Number) });
+  });
+
   it('treats Main confirmation cancellation as a no-op', async () => {
     mocks.uninstall.mockResolvedValueOnce({ success: false, errorCode: 'CANCELLED', message: '' });
     const onUninstalled = vi.fn();
@@ -134,6 +147,23 @@ describe('Local Skill management', () => {
     expect(mocks.retry).toHaveBeenCalledWith('receipt');
     expect(mocks.uninstall).toHaveBeenCalledOnce();
     expect(mocks.success).toHaveBeenCalledWith('skillhub.management.cleanupComplete');
+  });
+
+  it('dismisses an old cleanup action without refreshing after an owner change', async () => {
+    mocks.warning.mockReturnValueOnce('old-notice');
+    mocks.uninstall.mockResolvedValueOnce({ success: true, cleanupToken: 'receipt' });
+    mocks.retry.mockRejectedValueOnce(new Error('[OWNER_CHANGED] Skill uninstall account changed'));
+    render(<LocalSkillControls skill={skill} />);
+    await chooseUninstall();
+    await waitFor(() => expect(mocks.warning).toHaveBeenCalledOnce());
+    const { onClick } = mocks.warning.mock.calls[0][1].action;
+    mocks.refresh.mockClear();
+    await act(async () => { onClick(); });
+    expect(mocks.dismiss).toHaveBeenCalledWith('old-notice');
+    expect(mocks.error).not.toHaveBeenCalled();
+    expect(mocks.refresh).not.toHaveBeenCalled();
+    onClick();
+    expect(mocks.retry).toHaveBeenCalledOnce();
   });
 
   it('directs plugin-owned Skills to plugin management without allowing uninstall', async () => {

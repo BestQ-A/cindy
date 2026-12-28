@@ -1,3 +1,7 @@
+import { messages } from '../../desktop/src/main/localDb/schema.js';
+import { imText } from '../../desktop/src/main/im/shared/imText.js';
+import { createId } from '@paralleldrive/cuid2';
+import { sql } from 'drizzle-orm';
 import { createMessageClearRecovery } from '../../desktop/src/main/localDb/messageClearRecovery.js';
 import { supersedeRetriedUserTurnWithPorts } from '../../desktop/src/main/localDb/retriedUserTurnSupersede.js';
 import { readVisiblePiUserEntry, patchMessageAgentMetaWithResultRow } from '../../desktop/src/main/localDb/messageMutations.js';
@@ -7,6 +11,7 @@ import { trackMessagePrRefs } from '../../desktop/src/main/localDb/messagePrRefs
 import { createLogger } from '../../desktop/src/main/logger.js';
 import { messageToCamel } from "../../desktop/src/main/localDb/mapper.js";
 import {
+  readVisibleMessage,
   writeMessageRow,
   type MessageWriteOptions,
 } from "../../desktop/src/main/localDb/messageWrite.js";
@@ -14,7 +19,65 @@ import type { CurrentDbClientSnapshot } from "../../desktop/src/main/localDb/cli
 import type { AgentMeta } from "../../desktop/src/renderer/lib/ccAgent.types.js";
 import { hostChatAttachments } from "./media-store.js";
 
-/** HTTP/event presentation around the same durable insert used by Desktop. */
+export function imClaimPersistence(db: CurrentDbClientSnapshot['client']['drizzle'], publishMessage?: (message: ReturnType<typeof messageToCamel>) => void) {
+  const pending = new Set<string>();
+  const key = (id: string, clientId: string) => JSON.stringify([id, clientId]);
+  const prefix = 'im-queued-claim:';
+  const claimed = sql`role = 'message_tombstone' AND rewind_at = 1 AND client_id GLOB 'im-queued-claim:*'`;
+  const withoutLockWait = <T>(write: () => T) => {
+    const previous = db.get<{ timeout: number }>(sql`PRAGMA busy_timeout`).timeout;
+    try { db.run(sql`PRAGMA busy_timeout = 0`); return write(); }
+    finally { db.run(sql.raw('PRAGMA busy_timeout = ' + previous)); }
+  };
+  const store = {
+    claim(id: string, clientId: string) {
+      const receipt = createId();
+      withoutLockWait(() => db.transaction(tx => {
+        tx.run(sql`INSERT INTO messages (id, session_id, client_id, role, content, created_at, rewind_at)
+          VALUES (${receipt}, ${id}, ${prefix + clientId}, 'message_tombstone', '{}', ${Date.now()}, 1)`);
+        tx.run(sql`UPDATE sessions SET list_message_count = NULL WHERE id = ${id}`);
+      }));
+      return (startedAt?: number) => withoutLockWait(() => db.transaction(tx => {
+        if (!startedAt || !tx.run(sql`DELETE FROM messages WHERE id = ${receipt} AND ${claimed}`).changes) throw new Error('SESSION_CLOSED');
+        tx.run(sql`UPDATE sessions SET active_turn_started_at = ${startedAt}, list_message_count = NULL WHERE id = ${id}`);
+      }));
+    },
+    rejected: (id: string, clientId: string) => pending.has(key(id, clientId)) || !!db.get(sql`SELECT 1 FROM messages
+      WHERE session_id = ${id} AND client_id = ${clientId} AND role = 'message_tombstone'`),
+    write(id: string, clientId: string, failure: { code: string; message: string }, notify: boolean) {
+      const now = Date.now();
+      return db.transaction(tx => {
+        tx.run(sql`INSERT INTO messages (id, session_id, client_id, role, content, created_at, rewind_at)
+          SELECT ${createId()}, id, ${clientId}, 'message_tombstone', '{}', ${now}, ${now} FROM sessions WHERE id = ${id}
+          ON CONFLICT(session_id, client_id) DO UPDATE SET role = 'message_tombstone', rewind_at = excluded.rewind_at`);
+        tx.run(sql`UPDATE sessions SET list_message_count = NULL WHERE id = ${id}`);
+        const update = tx.update(messages).set({ role: 'error', content: JSON.stringify({ ...failure, isTerminal: true }), rewindAt: null })
+          .where(sql`session_id = ${id} AND client_id = ${prefix + clientId} AND ${claimed}`);
+        if (notify) return update.returning().get();
+        update.run();
+      });
+    },
+    reject(id: string, clientId: string, _startedAt: number | undefined, failure: { code: string; message: string }, notify = false) {
+      const input = key(id, clientId);
+      pending.add(input);
+      let row;
+      try {
+        row = withoutLockWait(() => store.write(id, clientId, failure, notify && !!publishMessage));
+        pending.delete(input);
+      } catch { createLogger('im:claims').warn('IM rejection deferred to owner startup'); }
+      if (row) publishMessage?.(messageToCamel(row));
+    },
+    recover() {
+      const rows = withoutLockWait(() => db.all<{ session_id: string; client_id: string }>(sql`SELECT session_id, client_id FROM messages WHERE ${claimed}`));
+      for (const row of rows) store.reject(row.session_id, row.client_id.slice(prefix.length), undefined,
+        { code: 'SESSION_CLOSED', message: imText('logic.errors.sessionClosedMidTurn') });
+    },
+  };
+  return store;
+}
+
+type MessageRow = Awaited<ReturnType<typeof writeMessageRow>>['row'];
+
 export function createHostMessageStore(deps: {
   getOwner: () => CurrentDbClientSnapshot | null;
   publish: (event: unknown) => void;
@@ -29,10 +92,9 @@ export function createHostMessageStore(deps: {
     input: Record<string, unknown>,
     options?: MessageWriteOptions & {
       shouldBroadcast?: () => boolean;
-      /** As the desktop's createMessage: generated-image delivery commits its own media reference
-       * after its guarded content update (generatedImageDelivery.ts). */
       deferMediaRefs?: boolean;
     },
+    committedRow?: MessageRow,
   ) => {
     const owner = deps.getOwner();
     if (!owner) throw new Error("DbClient not ready");
@@ -59,6 +121,50 @@ export function createHostMessageStore(deps: {
         : input.createdAt;
     const agentKind =
       input.agentKind === "claude-code" ? "cc" : input.agentKind;
+    const finish = async (row: MessageRow, created: boolean) => {
+      let pending = pendingPublication.get(owner.client);
+      if (!pending) pendingPublication.set(owner.client, (pending = new Set()));
+      const resuming = !created && pending.has(row.id);
+      if (created) pending.add(row.id);
+      const assertOwner = () => {
+        if (deps.getOwner() !== owner) throw new Error("message owner changed");
+      };
+      const dropIfHidden = async () => {
+        const visible = await readVisibleMessage(owner.client, row.id);
+        if (!visible) pending.delete(row.id);
+      };
+      assertOwner();
+      if (resuming) {
+        await dropIfHidden();
+        assertOwner();
+        if (!pending.has(row.id)) return messageToCamel(row);
+      }
+      if (!options?.deferMediaRefs) {
+        await (deps.commitMediaRefs ?? hostChatAttachments.commitMessageMediaRefs)(
+          { sessionId, role: row.role, content: row.content },
+          owner.client.drizzle,
+        );
+        assertOwner();
+        if (resuming) {
+          await dropIfHidden();
+          assertOwner();
+        }
+      }
+      const message = messageToCamel(row);
+      const publishing = pending.has(row.id);
+      if (publishing && options?.shouldBroadcast?.() !== false) {
+        deps.publish({
+          type: "message_created",
+          sessionId,
+          messageId: message.id,
+          message,
+        });
+      }
+      if (publishing) trackMessagePrRefs(owner.client, message);
+      pending.delete(row.id);
+      return message;
+    };
+    if (committedRow) return finish(committedRow, true);
     const { row, created } = await writeMessageRow(
       owner.client,
       sessionId,
@@ -77,39 +183,12 @@ export function createHostMessageStore(deps: {
           ? { createdAt }
           : {}),
       },
-      options,
+      { ...options, onLateCommit: lateRow => finish(lateRow, true) },
     );
-    let pending = pendingPublication.get(owner.client);
-    if (!pending) pendingPublication.set(owner.client, (pending = new Set()));
-    if (created) pending.add(row.id);
-    if (deps.getOwner() !== owner) throw new Error("message owner changed");
-    if (!options?.deferMediaRefs) {
-      await (deps.commitMediaRefs ?? hostChatAttachments.commitMessageMediaRefs)(
-        { sessionId, role: row.role, content: row.content },
-        owner.client.drizzle,
-      );
-      if (deps.getOwner() !== owner) throw new Error("message owner changed");
-    }
-    const message = messageToCamel(row);
-    const publishing = pending.has(row.id);
-    if (publishing && options?.shouldBroadcast?.() !== false) {
-      deps.publish({
-        type: "message_created",
-        sessionId,
-        messageId: message.id,
-        message,
-      });
-    }
-    // The desktop createMessage hook (localDb/ipc/messages.ts): every published row records its PR
-    // references, broadcast or not, without waiting; corrections settle it first (messagePrRefs.ts).
-    if (publishing) trackMessagePrRefs(owner.client, message);
-    pending.delete(row.id);
-    return message;
+    return finish(row, created);
   };
 }
 
-/** Recovery uses the same row mutations as Desktop, with the initiating
- * account captured for every cleanup and publication after asynchronous IO. */
 export function createHostMessageRecovery(deps: {
   getOwner: () => CurrentDbClientSnapshot | null;
   publish: (event: unknown) => void;
@@ -139,8 +218,6 @@ export function createHostMessageRecovery(deps: {
   });
   return {
     rewindPersistedUserMessageAfterClear,
-    /** A zero-output retry replaced its failed turn: hide the old user row and its error row, as the
-     * desktop does (localDb/retriedUserTurnSupersede.ts), and tell clients they were deleted. */
     supersedeRetriedUserTurn: (sessionId: string, args: { supersededUserClientId: string; retryUserClientId: string }) =>
       supersedeRetriedUserTurnWithPorts(sessionId, args, {
         captureOwnerBroadcastScope: capture,

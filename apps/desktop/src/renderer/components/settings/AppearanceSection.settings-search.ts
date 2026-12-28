@@ -2,7 +2,6 @@ import { TAB_LABEL_KEY } from '@/lib/tabLabels';
 import { APP_ICONS, SELECTABLE_WALLPAPER_IDS } from '../../../shared/appearanceSettings';
 import { defineSettings, type SettingsSearchModule } from './settingsSearchTypes';
 
-/** Search entries owned by the Appearance tab (AppearanceSection + StreamFadeSection). */
 export const UI_FONT_PRESETS = [
   {
     id: 'default',
@@ -54,6 +53,15 @@ export const appearanceSettings = defineSettings({
     sectionKey: 'settings.tabs.appearance',
     aliases: ['general.appearance', 'settings-search-target-general-appearance'],
   },
+  userBubble: {
+    id: 'appearance.userBubble',
+    tab: 'appearance',
+    targetId: 'settings-search-target-appearance-user-bubble',
+    titleKey: 'settings.appearance.userBubble.title',
+    sectionKey: 'settings.tabs.appearance',
+    descriptionKey: 'settings.appearance.userBubble.hint',
+    aliases: ['chat bubble', 'message color', '聊天气泡', '消息颜色'],
+  },
   fonts: {
     id: 'appearance.fonts',
     tab: 'appearance',
@@ -67,6 +75,16 @@ export const appearanceSettings = defineSettings({
     targetId: 'settings-search-target-appearance-sidebar',
     titleKey: 'settings.appearance.sidebarAndPanels',
     sectionKey: 'settings.appearance.sidebarAndPanels',
+  },
+  liveView: {
+    id: 'appearance.liveView',
+    tab: 'appearance',
+    targetId: 'settings-search-target-appearance-live-view',
+    fallbackTargetId: 'settings-search-target-appearance-sidebar',
+    titleKey: 'settings.appearance.liveView.label',
+    descriptionKey: 'settings.appearance.liveView.hint',
+    sectionKey: 'settings.appearance.sidebarAndPanels',
+    aliases: ['Cindy Live', 'OBS'],
   },
   chatLayout: {
     id: 'appearance.chatLayout',
@@ -87,6 +105,28 @@ export const appearanceSettings = defineSettings({
     titleKey: 'settings.appearance.chatLayout.width',
     descriptionKey: 'settings.appearance.chatLayout.hint',
     sectionKey: 'settings.appearance.sidebarAndPanels',
+  },
+  workerReports: {
+    id: 'appearance.workerReports',
+    tab: 'appearance',
+    targetId: 'settings-worker-reports',
+    titleKey: 'settings.appearance.workerReports.title',
+    sectionKey: 'settings.appearance.sidebarAndPanels',
+    options: [
+      { value: 'preview', labelKey: 'settings.appearance.workerReports.preview' },
+      { value: 'oneLine', labelKey: 'settings.appearance.workerReports.oneLine' },
+    ],
+  },
+  selectionMenuPlacement: {
+    id: 'appearance.selectionMenuPlacement',
+    tab: 'appearance',
+    targetId: 'settings-selection-menu-placement',
+    titleKey: 'settings.appearance.selectionMenuPlacement.label',
+    sectionKey: 'settings.appearance.sidebarAndPanels',
+    options: [
+      { value: 'auto', labelKey: 'settings.appearance.selectionMenuPlacement.auto' },
+      { value: 'below', labelKey: 'settings.appearance.selectionMenuPlacement.below' },
+    ],
   },
   playlist: {
     id: 'appearance.playlist',
@@ -178,7 +218,6 @@ export const appearanceSettings = defineSettings({
     sectionKey: 'settings.appearance.themeLabel',
     descriptionKey: 'settings.appearance.appIcon.description',
     options: APP_ICONS.map((value) => ({ value, labelKey: `settings.appearance.appIcon.options.${value}` })),
-    // Only macOS can swap the Dock icon at runtime (see main/app-icon.ts).
     isVisible: ({ platform }) => platform === 'darwin',
   },
   themeLabel: {
@@ -333,18 +372,20 @@ export const appearanceSettings = defineSettings({
     titleKey: 'settings.streamFade.runningIndicator.label',
     sectionKey: 'settings.sections.streamFade',
     descriptionKey: 'settings.streamFade.runningIndicator.hint',
-    // 颜色控件(色块 + 取色器)随样式切换显示,名称与预设名并入这一项的搜索词。
     keywordKeys: [
       'settings.streamFade.sparkleColor.label',
       'settings.streamFade.orbColor.label',
+      'settings.streamFade.matrixColor.label',
       ...['orange', 'crimson', 'ocean', 'aurora', 'violet', 'silver'].map((id) => `settings.streamFade.sparkleColor.presets.${id}`),
       ...['crimson', 'aurora', 'ocean', 'sunset', 'mint', 'silver'].map((id) => `settings.streamFade.orbColor.presets.${id}`),
+      ...['orange', 'green', 'crimson', 'ocean', 'violet', 'silver'].map((id) => `settings.streamFade.matrixColor.presets.${id}`),
       'settings.streamFade.colorPicker.custom',
     ],
-    aliases: ['orb', 'orb color', 'sparkle color', 'pixel cat', 'thinking animation', '光球', '光球颜色', '闪光颜色', '像素猫', '运行动画', '思考动画'],
+    aliases: ['orb', 'orb color', 'sparkle color', 'pixel cat', 'dot matrix', 'led', 'thinking animation', '光球', '光球颜色', '闪光颜色', '像素猫', '点阵', '点阵颜色', '运行动画', '思考动画'],
     options: [
       { value: 'sparkle', labelKey: 'settings.streamFade.runningIndicator.options.sparkle' },
       { value: 'orb', labelKey: 'settings.streamFade.runningIndicator.options.orb' },
+      { value: 'matrix', labelKey: 'settings.streamFade.runningIndicator.options.matrix' },
       { value: 'cat', labelKey: 'settings.streamFade.runningIndicator.options.cat' },
     ],
   },

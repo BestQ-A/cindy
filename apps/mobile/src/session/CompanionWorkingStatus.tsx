@@ -23,7 +23,6 @@ import type { RemoteMessage } from './types';
 
 const TEAMMATE_COLLECTION_ID = 'teammates';
 
-/** Loads the account's cached roster when the route does not already name the Bot. */
 function useCompanionRosterCache(needed: boolean): string {
   const { user } = useAuth();
   const userId = user?.id ?? '';
@@ -38,13 +37,11 @@ function useCompanionRosterCache(needed: boolean): string {
   return userId;
 }
 
-/** The route's resource names the Bot; a cached roster link covers ordinary task entries. */
-function useCompanionBotId(deviceId: string, sessionId: string, resourceBotId: string): string {
-  const userId = useCompanionRosterCache(!resourceBotId);
+function useCompanionBotId(deviceId: string, sessionId: string, resourceBotId: string, needed: boolean): string {
+  const userId = useCompanionRosterCache(needed && !resourceBotId);
   return resourceBotId || cachedBotIdForSession(userId, TEAMMATE_COLLECTION_ID, deviceId, sessionId);
 }
 
-/** Name and avatar for a chat opened from a task link or notification: the cached roster row, display only. */
 export function useCompanionDisplayResource(deviceId: string, sessionId: string, resource: RemoteCollectionItem | null,
   enabled: boolean): RemoteCollectionItem | null {
   const userId = useCompanionRosterCache(enabled && !resource);
@@ -54,17 +51,18 @@ export function useCompanionDisplayResource(deviceId: string, sessionId: string,
   return botId ? cachedBotItem(userId, TEAMMATE_COLLECTION_ID, deviceId, botId) : null;
 }
 
-/** One live reply position; optional host copy enriches the same factual phase. */
+const IDLE_PHASE = { phase: null, turnId: '' } as const;
+
 export function useCompanionWorkingLabel({ sessionId, deviceId, botId, active, messages, reconnectAttempt, recoveryLabel }: {
   sessionId: string; deviceId: string; botId: string; active: boolean;
   messages: readonly RemoteMessage[]; reconnectAttempt: RemoteSessionRunStatus['reconnectAttempt']; recoveryLabel?: string;
 }) {
   const { t } = useTranslation();
   const activity = useSyncExternalStore(remoteSessionStore.subscribe, () => remoteSessionStore.getSessionLiveActivity(sessionId));
-  const { phase: fallbackPhase, turnId } = useMemo(() => companionWorkingPhase(messages), [messages]);
+  const { phase: fallbackPhase, turnId } = useMemo(() => (active ? companionWorkingPhase(messages) : IDLE_PHASE), [active, messages]);
   const phase = readWorkingPhase(activity?.workingPhase) ?? (isCompactingWorkingStatus(activity?.compactDetail) ? 'compacting' : fallbackPhase);
   const shown = active && activity?.phase !== 'needs-interaction' && activity?.phase !== 'error' && activity?.phase !== 'completed' && (!!recoveryLabel || !!reconnectAttempt || phase !== null);
-  const companionBotId = useCompanionBotId(deviceId, sessionId, botId);
+  const companionBotId = useCompanionBotId(deviceId, sessionId, botId, active);
   const copy = useCompanionGenerationCopy({ deviceId, botId: companionBotId, phase, active: shown && !recoveryLabel && !reconnectAttempt, turnId });
   if (!shown) return null;
   if (recoveryLabel) return recoveryLabel;
@@ -73,16 +71,10 @@ export function useCompanionWorkingLabel({ sessionId, deviceId, botId, active, m
   return reconnectAttempt.attempt === undefined ? label : `${label} · ${reconnectAttempt.attempt}/${reconnectAttempt.maxAttempts}`;
 }
 
-/** Desktop BotAvatar `xs`: the composer status line stays compact on a phone. */
 export const COMPANION_STATUS_AVATAR_SIZE = 20;
 
-/**
- * Composer-owned live status (Desktop BotWorkingStatus): the avatar breathes in Heart Orange (the
- * list's running ring), three dots wave where the system spinner used to be, and the copy is paced.
- */
 export function CompanionWorkingStatus({ label, avatar }: { label: string | null; avatar?: ReactNode }) {
   const styles = useThemedStyles(makeStyles);
-  // Terminal events unmount immediately; cadence only applies while the lifecycle is active.
   if (!label) return null;
   return <View style={styles.row} accessibilityLiveRegion="polite" testID="companion.workingStatus">
     {avatar ? <View style={styles.avatar}>{avatar}<CompanionPresenceRing active width={1.5} /></View> : null}

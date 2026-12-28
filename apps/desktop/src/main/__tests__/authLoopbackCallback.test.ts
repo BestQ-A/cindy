@@ -1,8 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  authLoopbackResultPageUrl,
+  closeAuthLoopbackServer,
   createAuthBrowserAuthorizationSlot,
   createAuthLoopbackDevBridgeSlot,
+  handleAuthLoopbackRequest,
   parseAuthLoopbackCallback,
   raceAuthBrowserCancellation,
   renderAuthLoopbackPage,
@@ -74,7 +80,6 @@ describe('auth loopback callback page', () => {
     });
     expect(html).toContain('class="detail"');
     expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
-    // 新品牌卡带合法的 U-10 内联缩放脚本,断言收敛为「注入载荷绝不以原文出现」
     expect(html).not.toContain('<script>alert(1)</script>');
   });
 });
@@ -124,8 +129,6 @@ describe('auth browser authorization cancellation slot', () => {
   });
 });
 
-// ── PR3:desktop-login 品牌卡接线 + dev-only loopback bridge seam(v6.13)──────
-
 describe('auth loopback page brand wiring (PR3)', () => {
   it('routes the login callback page to the wave4 brand card with acceptance labels', () => {
     const html = renderAuthLoopbackPage({
@@ -171,7 +174,6 @@ describe('auth loopback dev bridge seam (v6.13)', () => {
     trigger!({ error: 'SOCIAL_EXCHANGE_FAILED' });
     expect(finished).toEqual([{ error: 'SOCIAL_EXCHANGE_FAILED' }]);
     expect(htmls).toHaveLength(1);
-    // ①真实 error 页壳(非 mock 字符串):品牌卡 + error variant + 原始错误码 detail
     expect(htmls[0]).toContain('data-cindy-oauth-result="error"');
     expect(htmls[0]).toContain('data-cindy-oauth-visual="failure"');
     expect(htmls[0]).toContain('SOCIAL_EXCHANGE_FAILED');
@@ -188,11 +190,9 @@ describe('auth loopback dev bridge seam (v6.13)', () => {
       },
       onCallbackHtml: (html) => fixtureSeen.push(html),
     });
-    // renderError 闭包持有 state(模拟 authManager 业务段),但渲染输入不含 state,
-    // bridge 面上只有 result 与 HTML——state 仅进程内内存传递,不经 fixture 落盘。
     slot.attach(
       () => {
-        expect(secretState).toBeTruthy(); // state 停留在宿主闭包
+        expect(secretState).toBeTruthy();
       },
       (result) => renderError(result),
     );
@@ -229,5 +229,75 @@ describe('auth loopback dev bridge seam (v6.13)', () => {
     expect(readyCalls).toBe(0);
     expect(htmlCalls).toBe(0);
     expect(finished).toBe(0);
+  });
+});
+
+describe('auth loopback callback over HTTP', () => {
+  const servers: Server[] = [];
+  afterEach(() => {
+    for (const server of servers.splice(0)) closeAuthLoopbackServer(server);
+  });
+
+  async function listen() {
+    const results: AuthLoopbackResult[] = [];
+    const server = createServer((request, response) => {
+      const result = handleAuthLoopbackRequest(request, response, {
+        state: 'own-state',
+        authApiBaseUrl: 'https://auth.example.invalid/',
+      });
+      if (result) results.push(result);
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const open = (path: string, init?: RequestInit) =>
+      fetch(`${base}${path}`, { redirect: 'manual', ...init });
+    return { results, open, server };
+  }
+
+  it('hands the code to the app and sends the browser to a page without it', async () => {
+    const { results, open } = await listen();
+    const response = await open('/auth/callback?code=fixture-code&state=own-state');
+    expect(results).toEqual([{ code: 'fixture-code' }]);
+    expect(response.status).toBe(302);
+    expect(response.headers.get('location')).toBe(
+      'https://auth.example.invalid/desktop/login-callback?status=ok',
+    );
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(response.headers.get('referrer-policy')).toBe('no-referrer');
+  });
+
+  it('shows the error page without ending the sign-in when the state is not its own', async () => {
+    const { results, open } = await listen();
+    const other = await open('/auth/callback?code=other-code&state=other-state');
+    expect(other.headers.get('location')).toMatch(/\?status=error&detail=STATE_MISMATCH$/);
+    expect(results).toEqual([]);
+    await open('/auth/callback?code=own-code&state=own-state');
+    expect(results).toEqual([{ code: 'own-code' }]);
+  });
+
+  it('ignores other paths and methods', async () => {
+    const { results, open } = await listen();
+    expect((await open('/favicon.ico')).status).toBe(404);
+    expect(
+      (await open('/auth/callback?code=own-code&state=own-state', { method: 'POST' })).status,
+    ).toBe(404);
+    expect(results).toEqual([]);
+  });
+
+  it('only forwards plain error codes to the result page', () => {
+    const base = 'https://auth.example.invalid';
+    expect(authLoopbackResultPageUrl(base, { error: 'USER_CANCELLED' })).toBe(
+      `${base}/desktop/login-callback?status=error&detail=USER_CANCELLED`,
+    );
+    expect(authLoopbackResultPageUrl(base, { error: '<b>https://example.com</b>' })).toBe(
+      `${base}/desktop/login-callback?status=error`,
+    );
+  });
+
+  it('stops listening once closed', async () => {
+    const { open, server } = await listen();
+    closeAuthLoopbackServer(server);
+    await expect(open('/auth/callback?code=late&state=own-state')).rejects.toThrow();
   });
 });

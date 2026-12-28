@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { __testing as authOwnerTesting, invalidateMobileAuthOwnerForSwitch, rememberMobileAccessToken, setMobileAuthOwner } from '@/auth/authOwnerGeneration';
 import { i18n } from '@/i18n';
 import { setMobileDebugSink } from '@/debug/mobileDebugLog';
 import { serializeMobileDebugRecord } from '@/debug/mobileDebugRecord';
@@ -11,7 +12,6 @@ import { __testing as relayRoutingTesting, setActiveSelfHostedRelay } from '@/de
 const nativeMedia = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock('@/device-link/agentNetMediaApi', () => ({ mobileAgentNetMediaRequest: nativeMedia.request }));
 
-// 文案已 i18n 化;固定 zh-CN 让字面量断言与语言环境解耦(全局 mock 默认 en-US)。
 beforeAll(async () => {
   await i18n.changeLanguage('zh-CN');
 });
@@ -42,8 +42,6 @@ describe('apiFetchRaw', () => {
     current = false; finish({ handled: true, value: {} }); await rejected;
   });
 
-  // Unit: invitation shares carry account authorization and may not follow
-  // redirects. Existing API coverage checked headers/cache, not redirect policy.
   it('passes an explicit redirect refusal to the native transport', async () => {
     const fetch = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
     vi.stubGlobal('fetch', fetch);
@@ -92,8 +90,6 @@ describe('apiFetchRaw', () => {
     expect(fetch.mock.calls[0]![1].headers).toMatchObject({ 'X-Chat-Actor': 'actor-1', Authorization: 'Bearer tok', 'Content-Type': 'application/json' });
   });
 
-  // #4841 (unit): the Expo 58 wrapper extends Error, so the RN case alone
-  // misses Android DNS failures at the real API boundary.
   it.each([
     ['RN', new TypeError('Network request failed')],
     ['Expo Android DNS', new Error('fetch failed: java.net.UnknownHostException: Unable to resolve host "relay.example.invalid": No address associated with hostname')],
@@ -120,7 +116,6 @@ describe('apiFetchRaw', () => {
 
   it('turns browser fetch failures into an actionable local-dev message', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
-    // Web 预览环境(存在 document)才附加 CORS 排查提示
     vi.stubGlobal('document', {});
 
     const err = await apiFetchRaw('/api/auth/login', { baseUrl: 'https://auth.example.invalid' }).catch((e: unknown) => e);
@@ -176,8 +171,6 @@ describe('apiFetchRaw', () => {
     );
   });
 
-  // PR #7145 r4371434693: caller cancellation must reach native fetch and
-  // settle promptly even if transport ignores abort; existing tests only timed out.
   it.each([0, 100])('aborts caller-owned requests without a timeout/auth side effect (timeout=%s)', async timeoutMs => {
     vi.useFakeTimers();
     let nativeSignal: AbortSignal | null | undefined;
@@ -327,6 +320,54 @@ describe('apiFetchRaw', () => {
     }
   });
 
+  it.each([
+    { change: 'nothing', apply: () => {}, calls: 1 },
+    { change: 'the token was renewed', apply: () => rememberMobileAccessToken('token-a2'), calls: 1 },
+    { change: 'a switch is in progress', apply: () => invalidateMobileAuthOwnerForSwitch(), calls: 0 },
+    { change: 'a switch failed', apply: () => { invalidateMobileAuthOwnerForSwitch(); setMobileAuthOwner('account-a'); }, calls: 1 },
+    { change: 'another account signed in', apply: () => { setMobileAuthOwner('account-b'); rememberMobileAccessToken('token-b'); }, calls: 0 },
+    { change: 'the same account moved to another region', apply: () => setMobileAuthOwner('account-a', 'cn'), calls: 0 },
+    { change: 'a switch is in progress for an unknown token', token: 'unknown', apply: () => invalidateMobileAuthOwnerForSwitch(), calls: 0 },
+  ])('ends the session for a late ACCOUNT_UNAVAILABLE only while its account is current: $change', async ({ apply, calls, token = 'token-a' }) => {
+    const handler = vi.fn();
+    const dispose = registerAccountUnavailableHandler(handler);
+    let respond!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { respond = resolve; })));
+    setMobileAuthOwner('account-a');
+    rememberMobileAccessToken('token-a');
+    try {
+      const request = apiFetchRaw('/api/resource', { baseUrl: 'https://resource.example.com', token });
+      apply();
+      respond(new Response(JSON.stringify({ error: { code: 'ACCOUNT_UNAVAILABLE' } }), { status: 401 }));
+      await expect(request).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE', status: 401 });
+      expect(handler).toHaveBeenCalledTimes(calls);
+    } finally {
+      dispose();
+      authOwnerTesting.reset();
+    }
+  });
+
+  it.each([31, 32])('keeps the account captured at send after %i other token bindings', async count => {
+    const callback = vi.fn();
+    const off = registerAccountUnavailableHandler(callback);
+    const pending = Promise.withResolvers<Response>();
+    vi.stubGlobal('fetch', vi.fn(() => pending.promise));
+    try {
+      setMobileAuthOwner('a', 'cn');
+      rememberMobileAccessToken('fixture-before');
+      const response = apiFetchRaw('/x', { baseUrl: 'https://resource.example.invalid', token: 'fixture-before' });
+      setMobileAuthOwner('b', 'cn');
+      for (let i = 0; i < count; i++) rememberMobileAccessToken('fixture-' + i);
+      pending.resolve(new Response(JSON.stringify({ error: { code: 'ACCOUNT_UNAVAILABLE' } }), { status: 401 }));
+      await expect(response).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
+      expect(callback).not.toHaveBeenCalled();
+    } finally {
+      off();
+      authOwnerTesting.reset();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('parses Retry-After onto ApiError.retryAt for 429 and 503 responses', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-26T04:00:00.000Z'));
@@ -342,8 +383,6 @@ describe('apiFetchRaw', () => {
       });
   });
 
-  // Foreground send diagnostics (unit): 429/408/5xx HTTP errors previously threw ApiError
-  // silently with zero debug logs. Gap: prior tests verified ApiError fields, not redacted logging.
   it('logs redacted http error diagnostics for 429 and 503 without leaking ids, queries, or response bodies', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-26T04:00:00Z'));
@@ -386,9 +425,6 @@ describe('apiFetchRaw', () => {
   });
 });
 
-// Self-hosted relay (docs/self-hosted-relay-plan.md §5.3, §8): every device-link REST consumer goes
-// through apiFetchRaw, so this is where the account token must never reach a self-hosted relay and
-// where a relay 401 must lose any meaning for the Cindy account (no refresh code, no sign-out).
 describe('apiFetchRaw with a self-hosted relay', () => {
   const RELAY = 'https://relay.home.example';
   afterEach(() => {
@@ -417,11 +453,9 @@ describe('apiFetchRaw with a self-hosted relay', () => {
   it('never sends the account token to a known relay without a usable credential', async () => {
     const fetchMock = vi.fn(async () => new Response('{}'));
     vi.stubGlobal('fetch', fetchMock);
-    // Credential missing on this phone (e.g. restored backup without THIS_DEVICE_ONLY keychain items).
     setActiveSelfHostedRelay({ relayId: 'relay-1', name: 'Home', baseUrl: RELAY, credential: null, signing: null });
     await expect(apiFetchRaw('/api/device-link/devices', { baseUrl: RELAY, token: 'account-token' }))
       .rejects.toMatchObject({ code: 'RELAY_CREDENTIAL_UNAVAILABLE' });
-    // Switched back to the official relay: a late request still holding the relay address stays blocked.
     setActiveSelfHostedRelay(null);
     await expect(apiFetchRaw('/api/device-link/media', { baseUrl: 'https://RELAY.home.example/', token: 'account-token' }))
       .rejects.toMatchObject({ code: 'RELAY_CREDENTIAL_UNAVAILABLE' });

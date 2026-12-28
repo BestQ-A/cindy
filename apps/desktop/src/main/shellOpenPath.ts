@@ -1,41 +1,64 @@
-/** Resolve user-openable local paths without exposing media-store paths to renderer. */
-
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import { resolveRealpathWithPercentFallback } from './percentEncodedPathCore.js';
 import { stripWinNamespace } from './filePathPolicy.js';
 
+import type { CindyPackageOpenResolution } from './cindy-brain/openFileInstallCore.js';
 import * as cindyMediaBlobStore from './cindy-media/blobStore.desktop.js';
+import { isCindyPackageFilePath } from '../shared/cindyFile';
 import { stripWindowsDriveUriSlash } from '../shared/pathText';
+import { isTaskEditor, type OpenPathResult, type TaskEditor } from '../shared/openPathResult';
 
-/**
- * Chat history persists managed media as a stable `cindy-media://` reference.
- * Resolve that reference inside main immediately before a user-initiated OS
- * open; ordinary callers retain the existing absolute-path contract.
- */
+const EDITOR_BUNDLES: Record<TaskEditor, string> = {
+  vscode: 'com.microsoft.VSCode',
+  cursor: 'com.todesktop.230313mzl4w4u92',
+};
+
+const execFileAsync = promisify(execFile);
+
+export async function openTaskDirectoryInEditor(
+  directory: string,
+  editor: unknown,
+  deps: {
+    isPathAllowed(path: string): boolean;
+    requestIsCurrent(): boolean;
+    platform?: NodeJS.Platform;
+    realpath?(path: string): Promise<string>;
+    stat?(path: string): Promise<{ isDirectory(): boolean }>;
+    launch?(file: string, args: string[]): Promise<unknown>;
+  },
+): Promise<OpenPathResult> {
+  if ((deps.platform ?? process.platform) !== 'darwin' || !isTaskEditor(editor)
+    || !deps.requestIsCurrent() || typeof directory !== 'string' || !path.posix.isAbsolute(directory)
+    || !deps.isPathAllowed(directory)) return { success: false };
+  try {
+    const target = await (deps.realpath ?? fs.realpath)(directory);
+    if (!deps.isPathAllowed(target) || !(await (deps.stat ?? fs.stat)(target)).isDirectory()
+      || !deps.requestIsCurrent()) return { success: false };
+    const args = ['-b', EDITOR_BUNDLES[editor], target];
+    if (deps.launch) await deps.launch('/usr/bin/open', args);
+    else await execFileAsync('/usr/bin/open', args, { timeout: 10_000 });
+    return { success: true };
+  } catch {
+    return { success: false };
+  }
+}
+
 export function resolveShellOpenPathTarget(
   value: string,
   platform: NodeJS.Platform = process.platform,
 ): string | null {
   if (!value) return null;
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
-  // `/D:/x` 是 URI pathname 形态的盘符路径(模型常在 markdown 链接里这么写);
-  // Windows 上剥掉前导斜杠还给盘符,否则 normalize 会产出当前盘下的非法
-  // `\D:\x`。POSIX 的 `/D:` 是合法根目录名,不动。
   const target = platform === 'win32' ? stripWindowsDriveUriSlash(value) : value;
-  // path.normalize 把正斜杠 Windows 路径(`C:/x/a.docx`,常见于模型输出与命令
-  // 文本)折成本机分隔符:shell.openPath 对「正斜杠 + 仅用户层文件关联」的组合
-  // 解析失败,showItemInFolder 对正斜杠更是静默无反应。POSIX 上是幂等操作。
   if (pathApi.isAbsolute(target)) return pathApi.normalize(target);
   if (target.startsWith('cindy-media://')) return cindyMediaBlobStore.resolveSafe(target).absPath;
   return null;
 }
 
-/**
- * 只有用户本机的原件才交给声明了 `fileOpener` 的插件打开。Cindy 媒体库里的文件和其它
- * 电脑文件的缓存副本(远程文件缓存、聊天附件缓存)照旧交给系统默认应用:插件改了副本,
- * 改动回不到原来那台电脑。
- */
-export function isLocalOriginalForPluginOpen(
+export function isLocalOriginalFile(
   input: string,
   resolvedPath: string,
   managedCopyRoots: readonly string[],
@@ -55,36 +78,88 @@ export function isLocalOriginalForPluginOpen(
   });
 }
 
-/** Resolve the file and cache roots before giving a path to a plugin. */
-export async function resolveLocalOriginalForPluginOpen(
+interface OriginalFileSystem {
+  realpath(path: string): Promise<string>;
+  stat(path: string): Promise<{ isFile(): boolean }>;
+}
+
+async function resolveLocalOriginalFile(
   input: string,
   filePath: string,
   managedCopyRoots: readonly string[],
   isPathAllowed: (filePath: string) => boolean,
-  files: {
-    realpath(path: string): Promise<string>;
-    stat(path: string): Promise<{ isFile(): boolean }>;
-  } = fs,
-): Promise<string | null> {
-  if (!isLocalOriginalForPluginOpen(input, filePath, managedCopyRoots)) return null;
+  files: OriginalFileSystem,
+  allowFallback: boolean,
+) {
+  if (!isLocalOriginalFile(input, filePath, managedCopyRoots)) return null;
   try {
-    const [target, ...roots] = await Promise.all([
-      files.realpath(filePath),
+    const [resolved, ...roots] = await Promise.all([
+      resolveRealpathWithPercentFallback(filePath, {
+        allowFallback,
+        isAllowed: isPathAllowed,
+        realpathFn: (file) => files.realpath(file),
+      }),
       ...managedCopyRoots.filter(Boolean).map(async (root) => {
         try {
           return await files.realpath(root);
         } catch (error) {
-          // A cache that has not been created cannot contain this file.
           if ((error as NodeJS.ErrnoException).code === 'ENOENT') return root;
           throw error;
         }
       }),
     ]);
-    if (!isPathAllowed(target) || !isLocalOriginalForPluginOpen(input, target, [...managedCopyRoots, ...roots])) {
-      return null;
-    }
-    return (await files.stat(target)).isFile() ? target : null;
+    if (!resolved.ok || !isPathAllowed(resolved.realPath)) return null;
+    const allRoots = [...managedCopyRoots, ...roots];
+    if (!isLocalOriginalFile(input, resolved.absPath, allRoots)
+      || !isLocalOriginalFile(input, resolved.realPath, allRoots)) return null;
+    return (await files.stat(resolved.realPath)).isFile() ? resolved : null;
   } catch {
     return null;
+  }
+}
+
+export async function resolveLocalOriginalForPluginOpen(
+  input: string,
+  filePath: string,
+  managedCopyRoots: readonly string[],
+  isPathAllowed: (filePath: string) => boolean,
+  files: OriginalFileSystem = fs,
+): Promise<string | null> {
+  const original = await resolveLocalOriginalFile(input, filePath, managedCopyRoots, isPathAllowed, files, false);
+  return original?.realPath ?? null;
+}
+
+export async function resolveChatFileForReveal(
+  filePath: string,
+  managedCopyRoots: readonly string[],
+  isPathAllowed: (filePath: string) => boolean,
+): Promise<string | null> {
+  if (!path.isAbsolute(filePath)) return null;
+  const original = await resolveLocalOriginalFile(
+    filePath, path.normalize(filePath), managedCopyRoots, isPathAllowed, fs, true,
+  );
+  return original?.absPath ?? null;
+}
+
+export async function resolveLocalCindyPackageForOpen(
+  filePath: string,
+  isPathAllowed: (filePath: string) => boolean,
+  files: {
+    realpath(path: string): Promise<string>;
+    stat(path: string): Promise<{ isFile(): boolean }>;
+  } = fs,
+): Promise<CindyPackageOpenResolution> {
+  if (!isCindyPackageFilePath(filePath)) return { kind: 'not-package' };
+  if (!isPathAllowed(filePath)) return { kind: 'blocked' };
+  try {
+    const target = await files.realpath(filePath);
+    if (!isPathAllowed(target)) return { kind: 'blocked' };
+    if (!(await files.stat(target)).isFile()) return { kind: 'not-package' };
+    return {
+      kind: 'package',
+      targetPath: isCindyPackageFilePath(target) ? target : filePath,
+    };
+  } catch {
+    return { kind: 'blocked' };
   }
 }

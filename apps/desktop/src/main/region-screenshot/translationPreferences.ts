@@ -1,5 +1,6 @@
 import { app } from 'electron';
 import path from 'node:path';
+import { resolveBusinessUserDataDir } from '../attachedClientDataCore.js';
 import {
   createOverrideSettingsFile,
   portableOverrideSettings,
@@ -12,13 +13,12 @@ import { isScreenshotTranslationPreference, type ScreenshotTranslationPreference
 const log = createLogger('screenshot-translation');
 const listeners = new Set<(preference: ScreenshotTranslationPreference) => void>();
 
-/** All live screenshot surfaces observe the same committed client preference. */
 export function onScreenshotTranslationPreferenceChanged(listener: (preference: ScreenshotTranslationPreference) => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
 const store = createOverrideSettingsFile<{ targetLanguage: ScreenshotTranslationPreference }>({
-  filePath: () => path.join(app.getPath('userData'), 'screenshot-translation-settings.json'),
+  filePath: () => path.join(resolveBusinessUserDataDir(app.getPath('userData')), 'screenshot-translation-settings.json'),
   defaults: { targetLanguage: 'ui' },
   normalize: (raw) => {
     const value = raw && typeof raw === 'object' ? (raw as Record<string, unknown>).targetLanguage : undefined;
@@ -29,7 +29,6 @@ const store = createOverrideSettingsFile<{ targetLanguage: ScreenshotTranslation
   preserveUnreadableFile: true,
 });
 
-/** Client-wide language preference; no screenshot content or account data is stored. */
 export function readScreenshotTranslationPreference(): ScreenshotTranslationPreference {
   store.invalidateIfChanged();
   return store.read().targetLanguage;
@@ -52,11 +51,10 @@ export async function writeScreenshotTranslationPreference(value: unknown): Prom
 
 const basePortableSettings = portableOverrideSettings(store);
 
-/** New-computer setup: values the user changed here (docs/product-rules/new-device-setup-migration.md). */
 export const screenshotTranslationPortableSettings: PortableOverrideSettings = {
   readCustomized: () => basePortableSettings.readCustomized(),
-  async applyPatch(select) {
-    const written = await basePortableSettings.applyPatch(select);
+  async applyPatch(...args) {
+    const written = await basePortableSettings.applyPatch(...args);
     if (written) {
       const value = readScreenshotTranslationPreference();
       for (const listener of listeners) {

@@ -6,28 +6,24 @@ import { extractCommandOutputPathCandidates } from '../../../shared/commandOutpu
 import { GHOST_CALL_TOOL_NAMES } from '../../../shared/ghost';
 import { messages } from '../schema';
 
-/** Read-model headers only. Full content is read by ID after visible items are selected.
- * Candidate artifact results are conservative: the shared parser remains authoritative.
- * Invalid legacy JSON stays intact instead of disappearing from the history.
- * Plain-text tool output (Codex stores most results this way) is folded like a
- * JSON result; otherwise one long turn exhausts the scan budget on outlines alone.
- * Media and card payloads require JSON, so plain text can only carry `xdt-file://`
- * links or a bare `cindy-media://` URL. Real deliveries are short; long logs that
- * merely mention those schemes are folded too.
- */
 export function historyOutlineContent(): SQL<string> {
   const body = messages.content;
+  const contains = (marker: string) => sql`instr(CAST(${body} AS BLOB), CAST(${marker} AS BLOB)) > 0`;
   const callNames = sql.join(GHOST_CALL_TOOL_NAMES.map(name => sql`${name}`), sql`, `);
   const pluginTarget = (path: string) => sql`CASE WHEN json_type(${body}, ${`${path}.namespace`}) IS NULL
     THEN json_object('ghost_id', json_extract(${body}, ${`${path}.ghost_id`}))
     ELSE json_object('ghost_id', json_extract(${body}, ${`${path}.ghost_id`}),
       'namespace', json_extract(${body}, ${`${path}.namespace`})) END`;
   return sql<string>`CASE
-    WHEN ${messages.role} = 'tool_result' AND NOT json_valid(${body})
-      AND NOT (length(${body}) <= 16384
-        AND (instr(${body}, 'xdt-file://') > 0 OR instr(${body}, 'cindy-media://') > 0))
-      THEN json_quote(CASE WHEN instr(${body}, '<tool_use_error>') > 0 THEN '<tool_use_error>' ELSE '' END)
-    WHEN NOT json_valid(${body}) THEN ${body}
+    WHEN ${messages.role} NOT IN ('thinking', 'tool_use', 'tool_result', 'assistant') THEN ${body}
+    WHEN NOT json_valid(${body}) THEN CASE
+      WHEN ${messages.role} <> 'tool_result' THEN ${body}
+      WHEN length(${body}) <= 16384 AND (${contains('xdt-file://')} OR ${contains('cindy-media://')}) THEN ${body}
+      ELSE json_quote(CASE WHEN CASE
+        WHEN json_valid(${messages.agentMeta}) AND json_type(${messages.agentMeta}, '$.toolResultIsError') = 'true' THEN 1
+        WHEN json_valid(${messages.agentMeta}) AND json_type(${messages.agentMeta}, '$.toolResultIsError') = 'false' THEN 0
+        ELSE ${contains('<tool_use_error>')} END
+        THEN '<tool_use_error>' ELSE '' END) END
     WHEN ${messages.role} = 'thinking' THEN json_object('isRedacted', json(CASE
       WHEN (json_type(${body}, '$') = 'text' AND length(json_extract(${body}, '$')) > 0)
         OR length(json_extract(${body}, '$.text')) > 0 OR json_extract(${body}, '$.isRedacted') = 1
@@ -66,29 +62,33 @@ export function historyOutlineContent(): SQL<string> {
             FROM json_each(${body}, '$.input.changes')), '[]')))
         END)
     WHEN ${messages.role} = 'tool_result'
-      AND instr(${body}, 'xdt_') = 0 AND instr(${body}, 'xdt-file:') = 0 AND instr(${body}, 'cindy-media:') = 0
-      -- A send_to_session receipt stays readable: the teammate chat lists the task it started.
-      AND NOT (length(${body}) <= 16384 AND instr(${body}, '"target_session_id"') > 0 AND instr(${body}, '"wake_kind"') > 0)
-      THEN json_quote(CASE WHEN instr(${body}, '<tool_use_error>') > 0 OR CASE
-        WHEN json_valid(json_extract(${body}, '$')) THEN
-          json_extract(json_extract(${body}, '$'), '$.ok') IS 0
-          OR json_extract(json_extract(${body}, '$'), '$.success') IS 0
-          OR lower(json_extract(json_extract(${body}, '$'), '$.status')) IN ('error', 'failed', 'failure')
-        ELSE 0 END THEN '<tool_use_error>' ELSE '' END)
+      AND NOT (${contains('xdt_')} OR ${contains('xdt-file:')} OR ${contains('cindy-media:')})
+      AND NOT (length(${body}) <= 16384 AND (
+        (${contains('"target_session_id"')} AND ${contains('"wake_kind"')}) OR ${contains('cindy_process_media')}))
+      THEN json_quote(CASE WHEN CASE
+        WHEN json_valid(${messages.agentMeta}) AND json_type(${messages.agentMeta}, '$.toolResultIsError') IN ('true', 'false')
+          THEN json_extract(${messages.agentMeta}, '$.toolResultIsError')
+        WHEN ${contains('<tool_use_error>')} OR CASE
+          WHEN json_valid(json_extract(${body}, '$')) THEN
+            json_extract(json_extract(${body}, '$'), '$.ok') IS 0
+            OR json_extract(json_extract(${body}, '$'), '$.success') IS 0
+            OR lower(json_extract(json_extract(${body}, '$'), '$.status')) IN ('error', 'failed', 'failure')
+          ELSE 0 END THEN 1
+        ELSE 0 END
+        THEN '<tool_use_error>' ELSE '' END)
     WHEN ${messages.role} = 'assistant'
       AND length(CASE WHEN json_valid(${messages.agentMeta}) THEN json_extract(${messages.agentMeta}, '$.parentUuid') END) > 0 THEN json_quote('')
     ELSE ${body} END`;
 }
 
 
-/**
- * Command artifact inference is CPU work on the main thread, repeated for every
- * outline page of the same immutable tool_use row (切换伙伴即重算, #5503). Cache the
- * inferred paths per row; the key carries the command length and a content hash so
- * a re-used id with different text never serves stale paths.
- */
 const COMMAND_ARTIFACT_CACHE_LIMIT = 2048;
+const MAX_CACHE_ENTRY_CHARS = 2048;
 const commandArtifactCache = new Map<string, readonly string[]>();
+
+function fitsHistoryCache(key: string, value: unknown): boolean {
+  return key.length <= MAX_CACHE_ENTRY_CHARS && key.length + JSON.stringify(value).length <= MAX_CACHE_ENTRY_CHARS;
+}
 
 function commandArtifactCacheKey(id: string, command: string): string {
   let hash = 2166136261;
@@ -103,27 +103,21 @@ function cachedCommandArtifacts(id: string, command: string): readonly string[] 
   const key = commandArtifactCacheKey(id, command);
   const hit = commandArtifactCache.get(key);
   if (hit) {
-    // Refresh recency so hot sessions stay cached while old pages age out.
     commandArtifactCache.delete(key);
     commandArtifactCache.set(key, hit);
     return hit;
   }
   const paths = extractCommandOutputPathCandidates(command);
+  if (!fitsHistoryCache(key, paths)) return paths;
   if (commandArtifactCache.size >= COMMAND_ARTIFACT_CACHE_LIMIT) {
     const oldest = commandArtifactCache.keys().next().value;
     if (oldest !== undefined) commandArtifactCache.delete(oldest);
   }
-  commandArtifactCache.set(key, paths);
-  return paths;
+  const compactPaths = paths.length && command.length > MAX_CACHE_ENTRY_CHARS ? structuredClone(paths) : paths;
+  commandArtifactCache.set(key, compactPaths);
+  return compactPaths;
 }
 
-/**
- * Tool-use outline cache: avoids repeating `parseMessageToolUse`, `describeToolUse`,
- * command truncation, and artifact extraction when switching back to or paginating
- * the same immutable rows. Keyed by `(id, toolUseId, historyContentStamp, contentHash)`
- * so an in-place rewrite of the same row id (even equal-length with the same 24-char
- * tail) always misses instead of serving stale artifacts.
- */
 interface CachedToolUseArtifactSpec {
   readonly path: string;
   readonly source: 'command' | 'tool';
@@ -134,7 +128,6 @@ interface CachedToolUseArtifactSpec {
 interface CachedToolUseOutline {
   readonly isCommand: boolean;
   readonly truncatedInput: Readonly<Record<string, unknown>> | null;
-  /** True when `truncatedInput` contains nested objects/arrays (e.g. `changes`, `args`). */
   readonly truncatedInputHasNested: boolean;
   readonly artifacts: readonly CachedToolUseArtifactSpec[];
 }
@@ -160,7 +153,6 @@ function hashToolUseContent(content: unknown): string {
   }
   const record = content as Record<string, unknown>;
   const input = record.input;
-  // Avoid copying huge command strings through JSON.stringify just to key the cache.
   if (input && typeof input === 'object' && !Array.isArray(input)) {
     const inp = input as Record<string, unknown>;
     const keys = Object.keys(inp);
@@ -196,14 +188,14 @@ function getCachedToolUseOutline(key: string): CachedToolUseOutline | undefined 
 }
 
 function setCachedToolUseOutline(key: string, entry: CachedToolUseOutline): void {
+  if (!fitsHistoryCache(key, entry)) return;
   if (toolUseOutlineCache.size >= TOOL_USE_OUTLINE_CACHE_LIMIT) {
     const oldest = toolUseOutlineCache.keys().next().value;
     if (oldest !== undefined) toolUseOutlineCache.delete(oldest);
   }
-  toolUseOutlineCache.set(key, entry);
+  toolUseOutlineCache.set(key, entry.truncatedInputHasNested ? structuredClone(entry) : entry);
 }
 
-/** Test seam: cache occupancy, and a reset so individual tests start cold. */
 export function commandArtifactCacheSize(): number {
   return commandArtifactCache.size;
 }
@@ -215,17 +207,6 @@ export function resetCommandArtifactCache(): void {
   toolUseOutlineCache.clear();
 }
 
-/**
- * An approximate fact that changes when a hidden body is rewritten in place (a later full
- * tool result, a background completion). The outline already reads every body, so length
- * and tail add CPU but no IO; grouping revisions hash it, and it never reaches the wire.
- * A rewrite with the same length and the same last 24 characters is not detected.
- * Keep that character-length contract: byte length would miss edits whose UTF-8 byte
- * count stays constant while their character count changes. A 96-byte suffix covers
- * the maximum UTF-8 span of the legacy 24-character suffix; hex keeps a truncated
- * leading code point opaque but comparable. Embedded NUL needs the legacy path because
- * SQLite text functions deliberately stop there.
- */
 export function historyOutlineContentStamp(): SQL<string> {
   return sql<string>`CASE
     WHEN typeof(${messages.content}) <> 'text'
@@ -270,11 +251,7 @@ function materializeToolUseOutline<T extends HistoryMessageSource>(
   };
 }
 
-/** File content/patches never cross the outline query; commands yield only paths on the wire. */
 export function withHistoryArtifacts<T extends HistoryMessageSource>(row: T): T & Pick<HistoryMessageSource, 'historyArtifacts'> {
-  // SDK routing/usage bookkeeping is repeated on thousands of hidden child rows.
-  // Keep explicit turn ownership only for folded plugin calls. Other SDK
-  // bookkeeping still stays out of the outline scan budget.
   if (row.agentMeta) {
     const { uuid: _uuid, sdkSessionId: _sdkSessionId, requestId: _requestId,
       replyToClientId, usage: _usage, ...agentMeta } = row.agentMeta as Record<string, unknown>;
@@ -289,8 +266,6 @@ export function withHistoryArtifacts<T extends HistoryMessageSource>(row: T): T 
   const cached = getCachedToolUseOutline(cacheKey);
   if (cached) return materializeToolUseOutline(row, cached);
   const tool = parseMessageToolUse(row);
-  // Outline rows never render human command intent; skipping it eliminates full shell
-  // lexing / shape analysis across hundreds of Bash/exec rows on the main thread.
   const descriptor = describeToolUse(tool.toolName, tool.input, { includeCommandIntent: false });
   const paths = descriptor.kind === 'command'
     ? [...cachedCommandArtifacts(String(row.id), descriptor.command)] : createdPathsFromDescriptor(descriptor);
@@ -298,15 +273,12 @@ export function withHistoryArtifacts<T extends HistoryMessageSource>(row: T): T 
     ? [{ path: descriptor.filePath, exclude: 'command' as const }]
     : descriptor.kind === 'fileChange' ? descriptor.changes.filter((change) => change.action !== 'add')
       .map((change) => ({ path: change.path, exclude: change.action === 'delete' || change.action === 'move' ? 'all' as const : 'command' as const })) : [];
-  // Extract from the complete command first: output paths may occur after a
-  // long script/heredoc. Only the bounded outline enters the scan budget/cache;
-  // visible messages and expanded details are hydrated from the original row.
   const isCommand = descriptor.kind === 'command';
   let truncatedInputHasNested = false;
   const truncatedInput = isCommand
     ? Object.fromEntries(Object.entries((tool.input ?? {}) as Record<string, unknown>).map(([key, value]) => {
-        const next = (key === 'command' || key === 'displayCommand') && typeof value === 'string'
-          ? value.slice(0, 256) : value;
+        const next = (key === 'command' || key === 'displayCommand') && typeof value === 'string' && value.length > 256
+          ? Buffer.from(value.slice(0, 256), 'utf16le').toString('utf16le') : value;
         if (next !== null && typeof next === 'object') truncatedInputHasNested = true;
         return [key, next];
       }))
@@ -326,7 +298,7 @@ export function withHistoryArtifacts<T extends HistoryMessageSource>(row: T): T 
   ];
   const entry: CachedToolUseOutline = {
     isCommand,
-    truncatedInput: truncatedInputHasNested && truncatedInput ? structuredClone(truncatedInput) : truncatedInput,
+    truncatedInput,
     truncatedInputHasNested,
     artifacts,
   };

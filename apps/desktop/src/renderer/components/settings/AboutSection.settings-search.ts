@@ -1,7 +1,6 @@
 import { TAB_LABEL_KEY } from '@/lib/tabLabels';
 import { defineSettings, type SettingsSearchModule } from './settingsSearchTypes';
 
-/** Static search metadata owned by this settings module; no component mounting or IPC. */
 export const aboutSettings = defineSettings({
   about: {
     id: 'about',
@@ -12,11 +11,13 @@ export const aboutSettings = defineSettings({
   },
   appVersionLabel: {
     id: 'settings.about.appVersionLabel',
-    isVisible: ({ region, hostClientMode }) => region === 'cn' && !hostClientMode,
+    isVisible: ({ hostClientMode }) => !hostClientMode,
     fallbackTargetId: 'settings-panel-about',
     tab: 'about',
     targetId: 'settings-search-settings-about-appVersionLabel',
     titleKey: 'settings.about.appVersionLabel',
+    keywordKeys: ['settings.about.checkForUpdates.downloadingProgressLabel'],
+    aliases: ['检查更新', '手动更新', '更新版本', 'check for updates'],
     sectionKey: 'settings.tabs.about',
   },
   desktopClientVersionLabel: {
@@ -25,6 +26,8 @@ export const aboutSettings = defineSettings({
     tab: 'about',
     targetId: 'settings-search-settings-about-desktopClientVersionLabel',
     titleKey: 'settings.about.desktopClientVersionLabel',
+    keywordKeys: ['settings.about.checkForUpdates.downloadingProgressLabel'],
+    aliases: ['检查更新', '手动更新', '更新版本', 'check for updates'],
     sectionKey: 'settings.tabs.about',
   },
   hostVersionLabel: {
@@ -46,6 +49,17 @@ export const aboutSettings = defineSettings({
     aliases: ['自动更新', '手动更新', '应用更新', 'auto update', 'manual update'],
     sectionKey: 'settings.tabs.about',
   },
+  engineRoot: {
+    id: 'settings.about.storage.engineRoot',
+    isVisible: ({ hostClientMode }) => !hostClientMode,
+    fallbackTargetId: 'settings-panel-about',
+    tab: 'about',
+    targetId: 'settings-search-settings-about-engineRoot',
+    titleKey: 'settings.about.storage.engineRoot',
+    descriptionKey: 'settings.about.storage.engineRootHint',
+    aliases: ['引擎目录', '引擎下载目录', '下载目录', 'engine directory', 'engine folder', 'download folder', 'Claude Code', 'Codex'],
+    sectionKey: 'settings.tabs.about',
+  },
   debugLogLabel: {
     id: 'settings.about.debugLogLabel',
     fallbackTargetId: 'settings-panel-about',
@@ -61,6 +75,16 @@ export const aboutSettings = defineSettings({
     tab: 'about',
     targetId: 'settings-search-settings-about-logsDirLabel',
     titleKey: 'settings.about.logsDirLabel',
+    sectionKey: 'settings.tabs.about',
+  },
+  officialGroup: {
+    id: 'settings.about.social.officialGroupLabel',
+    fallbackTargetId: 'settings-panel-about',
+    tab: 'about',
+    targetId: 'settings-search-settings-about-officialGroup',
+    titleKey: 'settings.about.social.officialGroupLabel',
+    descriptionKey: 'settings.about.social.officialGroupDescription',
+    aliases: ['官方群', '反馈群', '交流群', '社区', 'community', 'feedback group'],
     sectionKey: 'settings.tabs.about',
   },
 });

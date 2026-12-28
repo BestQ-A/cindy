@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
 import {
   ActivityIndicator,
   AppState,
@@ -8,6 +8,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  type TextStyle,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -74,6 +75,7 @@ import {
   encodeCtrlKey,
   type AnsiTone,
   type TerminalBufferSnapshot,
+  type TerminalLine,
 } from './terminalBuffer';
 import {
   classifyRemoteTerminalError,
@@ -134,6 +136,43 @@ function toneColor(tone: AnsiTone, colors: ThemeColors): string {
   }
 }
 
+const TerminalRow = memo(function TerminalRow({
+  line,
+  colors,
+  lineStyle,
+  spanStyle,
+}: {
+  line: TerminalLine;
+  colors: ThemeColors;
+  lineStyle: TextStyle;
+  spanStyle: TextStyle;
+}) {
+  return (
+    <Text selectable style={lineStyle}>
+      {line.spans.length === 0
+        ? ' '
+        : line.spans.map((span, idx) => (
+            <Text
+              key={idx}
+              style={[
+                spanStyle,
+                {
+                  color: span.inverse ? colors.ctaText : toneColor(span.tone, colors),
+                  backgroundColor: span.inverse ? colors.cta : undefined,
+                  fontWeight: span.bold ? fontWeight.bold : fontWeight.regular,
+                  fontStyle: span.italic ? 'italic' : 'normal',
+                  textDecorationLine: span.underline ? 'underline' : 'none',
+                  opacity: span.dim ? 0.65 : 1,
+                },
+              ]}
+            >
+              {span.text}
+            </Text>
+          ))}
+    </Text>
+  );
+});
+
 export default function RemoteTerminalScreen() {
   const params = useLocalSearchParams<{
     deviceId?: string | string[];
@@ -161,6 +200,7 @@ export default function RemoteTerminalScreen() {
   const [ctrlArmed, setCtrlArmed] = useState(false);
   const [secureInput, setSecureInput] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const pendingRestart = useRef<symbol | null>(null);
   const [autoFollow, setAutoFollow] = useState(true);
 
   const bufferRef = useRef<AnsiTerminalBuffer>(new AnsiTerminalBuffer({ cols: 80 }));
@@ -168,18 +208,16 @@ export default function RemoteTerminalScreen() {
     bufferRef.current.snapshot(),
   );
 
+  const inputEpochRef = useRef(0);
+  const deviceIdRef = useRef(deviceId);
+  deviceIdRef.current = deviceId;
   const sessionIdRef = useRef<string | null>(null);
   const generationRef = useRef<string | null>(null);
-  /** Highest contiguous output seq applied to `bufferRef`; never skips across an unfilled gap. */
   const lastSeqRef = useRef<number>(0);
   const replayingRef = useRef<boolean>(false);
-  /** True while a detected gap, failed/incomplete replay, or pre-exit tail still awaits `read` catch-up. */
   const gapPendingRef = useRef<boolean>(false);
-  /** Observed process exit held until output catch-up reaches the host's final cursor. */
   const pendingExitRef = useRef<RemoteTerminalExitInfo | null>(null);
-  /** Highest host output cursor observed from open/ping/exit; never finalize `exited` below it. */
   const knownHostCursorRef = useRef<number>(0);
-  /** True when an exit signal omitted `cursor` (older host) and still needs one post-exit `read`. */
   const pendingExitNeedsTailReadRef = useRef<boolean>(false);
   const bufferedEventsRef = useRef<RemoteTerminalPushPayload[]>([]);
   const draftRef = useRef<string>('');
@@ -197,6 +235,12 @@ export default function RemoteTerminalScreen() {
 
   const flushSnapshot = useCallback(() => {
     setSnapshot(bufferRef.current.snapshot());
+  }, []);
+
+  const showExit = useCallback((exit: RemoteTerminalExitInfo | null) => {
+    inputEpochRef.current += 1;
+    setExitInfo(exit);
+    setPhase('exited');
   }, []);
 
   const updateDraft = useCallback((next: string) => {
@@ -221,8 +265,14 @@ export default function RemoteTerminalScreen() {
     }
   }, []);
 
+  const retireRestart = useCallback(() => {
+    pendingRestart.current = null;
+    if (mountedRef.current) setRestarting(false);
+  }, []);
+
   const applyClosedEvent = useCallback(
     (reason: RemoteTerminalCloseReason) => {
+      retireRestart();
       sessionIdRef.current = null;
       generationRef.current = null;
       resetStreamSyncState();
@@ -237,7 +287,7 @@ export default function RemoteTerminalScreen() {
         setPhase('disconnected');
       }
     },
-    [resetStreamSyncState],
+    [resetStreamSyncState, retireRestart],
   );
 
   const catchUpOutput = useCallback(
@@ -271,7 +321,6 @@ export default function RemoteTerminalScreen() {
           bufferRef.current.append(chunk.data);
           lastSeqRef.current = Math.max(lastSeqRef.current, chunk.seq);
         }
-        // Advance contiguous cursor to host reply.cursor (covers resetRequired skips or empty chunks).
         lastSeqRef.current = Math.max(lastSeqRef.current, reply.cursor);
         const prevCursor = cursor;
         cursor = reply.cursor;
@@ -313,7 +362,6 @@ export default function RemoteTerminalScreen() {
           return;
         }
 
-        // A terminal `closed` push always takes precedence even when catch-up fails.
         const closedEvent = bufferedEventsRef.current.find(
           (item): item is RemoteTerminalPushPayload & { event: { type: 'closed'; reason: RemoteTerminalCloseReason } } =>
             item.event.type === 'closed',
@@ -324,8 +372,6 @@ export default function RemoteTerminalScreen() {
         }
 
         if (!outcome.completed) {
-          // Keep the gap open and preserve buffered future frames so the next heartbeat or
-          // reconnect retries `read` from `lastSeqRef.current` without losing missing output.
           gapPendingRef.current = true;
           return;
         }
@@ -360,7 +406,6 @@ export default function RemoteTerminalScreen() {
           const items = remoteTerminalPushDataChunks(ev);
           const firstSeq = items[0]?.seq ?? ev.seq;
           if (firstSeq > lastSeqRef.current + 1) {
-            // Another gap opened while replaying; stop draining and keep remaining frames buffered.
             needAnotherCatchUp = true;
             break;
           }
@@ -395,12 +440,11 @@ export default function RemoteTerminalScreen() {
         if (pendingExitRef.current) {
           const finalExit = pendingExitRef.current;
           pendingExitRef.current = null;
-          setExitInfo(finalExit);
-          setPhase('exited');
+          showExit(finalExit);
         }
       }
     },
-    [applyClosedEvent, catchUpOutput, flushSnapshot],
+    [applyClosedEvent, catchUpOutput, flushSnapshot, showExit],
   );
 
   const applyPushPayload = useCallback(
@@ -423,8 +467,6 @@ export default function RemoteTerminalScreen() {
       if (ev.type === 'data') {
         const items = remoteTerminalPushDataChunks(ev);
         const firstSeq = items[0]?.seq ?? ev.seq;
-        // Detect any silent push drop — including loss of the very first frame (lastSeq === 0,
-        // firstSeq >= 2): hold this frame and catch up from the last contiguous seq before applying.
         if (firstSeq > lastSeqRef.current + 1 && sessionIdRef.current && generationRef.current) {
           gapPendingRef.current = true;
           bufferPushEvent(payload);
@@ -455,12 +497,9 @@ export default function RemoteTerminalScreen() {
           knownHostCursorRef.current = Math.max(knownHostCursorRef.current, ev.cursor);
         }
         if (ev.cursor !== undefined && ev.cursor <= lastSeqRef.current) {
-          setExitInfo(ev.exit);
-          setPhase('exited');
+          showExit(ev.exit);
           return;
         }
-        // Final frames emitted right before process exit may have been lost in transit;
-        // catch up to the host's final cursor before finalizing `exited`.
         pendingExitRef.current = ev.exit;
         if (ev.cursor === undefined) {
           pendingExitNeedsTailReadRef.current = true;
@@ -471,11 +510,12 @@ export default function RemoteTerminalScreen() {
         }
       }
     },
-    [applyClosedEvent, bufferPushEvent, catchUpAndDrain, flushSnapshot],
+    [applyClosedEvent, bufferPushEvent, catchUpAndDrain, flushSnapshot, showExit],
   );
 
   const closeCurrentSession = useCallback(
     async (explicit = false) => {
+      retireRestart();
       const sid = sessionIdRef.current;
       sessionIdRef.current = null;
       generationRef.current = null;
@@ -491,7 +531,6 @@ export default function RemoteTerminalScreen() {
         try {
           await invoke(deviceId, DL_REMOTE_TERMINAL_CHANNEL, [{ op: 'close', sessionId: sid }]);
         } catch {
-          // Best-effort teardown; host watchdog also reclaims idle sessions.
         }
       }
       if (explicit && mountedRef.current) {
@@ -499,11 +538,12 @@ export default function RemoteTerminalScreen() {
         setPhase('disconnected');
       }
     },
-    [deviceId, invoke, resetStreamSyncState],
+    [deviceId, invoke, resetStreamSyncState, retireRestart],
   );
 
   const connectOrReattach = useCallback(
     async (reattach: boolean) => {
+      retireRestart();
       if (!deviceId || isScopedPeer(deviceId)) {
         setErrorKind('revoked');
         setPhase('error');
@@ -567,8 +607,6 @@ export default function RemoteTerminalScreen() {
         knownHostCursorRef.current = Math.max(keepBuffer ? knownHostCursorRef.current : 0, opened.cursor);
         bufferRef.current.setCols(opened.cols);
 
-        // Hold live push events until reconnect replay drains so live frames cannot
-        // advance lastSeqRef past un-replayed history.
         if (needsCatchUp) {
           gapPendingRef.current = true;
           bufferedEventsRef.current = [];
@@ -588,8 +626,7 @@ export default function RemoteTerminalScreen() {
 
         if (opened.status === 'exited' && !needsCatchUp) {
           pendingExitRef.current = null;
-          setExitInfo(opened.exit);
-          setPhase('exited');
+          showExit(opened.exit);
         } else {
           pendingExitRef.current = opened.status === 'exited' ? opened.exit : null;
           setExitInfo(null);
@@ -606,10 +643,9 @@ export default function RemoteTerminalScreen() {
         setPhase('error');
       }
     },
-    [catchUpAndDrain, deviceId, flushSnapshot, initialCwd, invoke, resetStreamSyncState],
+    [catchUpAndDrain, deviceId, flushSnapshot, initialCwd, invoke, resetStreamSyncState, retireRestart, showExit],
   );
 
-  // Initial connect and cleanup on unmount.
   useEffect(() => {
     mountedRef.current = true;
     void connectOrReattach(false);
@@ -623,7 +659,6 @@ export default function RemoteTerminalScreen() {
     };
   }, [closeCurrentSession, connectOrReattach]);
 
-  // Subscribe to host terminal output / exit / closed push events.
   useEffect(() => {
     if (!deviceId) return;
     const offEvent = subscribeRemoteTerminalEvent(
@@ -646,7 +681,6 @@ export default function RemoteTerminalScreen() {
     };
   }, [applyPushPayload, deviceId]);
 
-  // Auto-reattach or catch up missed output when Device Link returns online.
   useEffect(() => {
     const prev = prevLinkStatusRef.current;
     prevLinkStatusRef.current = linkStatus;
@@ -660,7 +694,6 @@ export default function RemoteTerminalScreen() {
     }
   }, [catchUpAndDrain, closeReason, connectOrReattach, linkStatus, phase]);
 
-  // Keepalive heartbeat while running in foreground.
   useEffect(() => {
     if (phase !== 'running' || !deviceId) return;
     let active = AppState.currentState === 'active';
@@ -688,7 +721,6 @@ export default function RemoteTerminalScreen() {
           if (reply.status === 'exited') {
             pendingExitRef.current = reply.exit ?? { code: null, signal: null };
             if (reply.cursor === undefined) {
-              // Older host omitted final cursor on ping: confirm tail via one post-exit `read`.
               pendingExitNeedsTailReadRef.current = true;
             }
           }
@@ -706,8 +738,7 @@ export default function RemoteTerminalScreen() {
           if (pendingExitRef.current && !replayingRef.current) {
             const finalExit = pendingExitRef.current;
             pendingExitRef.current = null;
-            setExitInfo(finalExit);
-            setPhase('exited');
+            showExit(finalExit);
           }
         })
         .catch(() => {
@@ -725,18 +756,26 @@ export default function RemoteTerminalScreen() {
       sub.remove();
       clearInterval(timer);
     };
-  }, [catchUpAndDrain, deviceId, invoke, phase]);
+  }, [catchUpAndDrain, deviceId, invoke, phase, showExit]);
 
   const sendData = useCallback(
     async (data: string) => {
       const sid = sessionIdRef.current;
+      const inputEpoch = inputEpochRef.current;
+      const generation = generationRef.current;
       if (!sid || !deviceId || phaseRef.current !== 'running' || !data) return;
       try {
         await invoke(deviceId, DL_REMOTE_TERMINAL_CHANNEL, [
           { op: 'write', sessionId: sid, data },
         ]);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          inputEpochRef.current !== inputEpoch ||
+          deviceIdRef.current !== deviceId ||
+          sessionIdRef.current !== sid ||
+          generationRef.current !== generation
+        ) return;
         const kind = classifyRemoteTerminalError(err);
         if (kind === 'offline') {
           setPhase('disconnected');
@@ -761,8 +800,10 @@ export default function RemoteTerminalScreen() {
       ) {
         return;
       }
+      const previousCols = geometryRef.current.cols;
       geometryRef.current = { cols: nextCols, rows: nextRows };
       bufferRef.current.setCols(nextCols);
+      if (nextCols !== previousCols) flushSnapshot();
       if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
       resizeTimerRef.current = setTimeout(() => {
         resizeTimerRef.current = null;
@@ -773,7 +814,7 @@ export default function RemoteTerminalScreen() {
         ]).catch(() => undefined);
       }, RESIZE_DEBOUNCE_MS);
     },
-    [deviceId, invoke],
+    [deviceId, flushSnapshot, invoke],
   );
 
   const sendShortcut = useCallback(
@@ -841,7 +882,6 @@ export default function RemoteTerminalScreen() {
         await sendData(pending.length > 0 ? `${pending}${text}` : text);
       }
     } catch {
-      // Clipboard read unavailable; ignore cleanly.
     }
   }, [sendData, updateDraft]);
 
@@ -856,14 +896,19 @@ export default function RemoteTerminalScreen() {
 
   const handleRestart = useCallback(async () => {
     const sid = sessionIdRef.current;
-    if (!sid || !deviceId || restarting) return;
+    const generation = generationRef.current;
+    if (!sid || !deviceId || pendingRestart.current !== null) return;
+    const ticket = Symbol();
+    pendingRestart.current = ticket;
+    const current = () => mountedRef.current && pendingRestart.current === ticket
+      && sessionIdRef.current === sid && generationRef.current === generation;
     setRestarting(true);
     try {
       const { cols, rows } = geometryRef.current;
       const raw = await invoke(deviceId, DL_REMOTE_TERMINAL_CHANNEL, [
         { op: 'restart', sessionId: sid, cols, rows },
       ]);
-      if (!mountedRef.current) return;
+      if (!current()) return;
       const opened = parseRemoteTerminalOpenReply(raw);
       if (opened) {
         resetStreamSyncState();
@@ -880,13 +925,13 @@ export default function RemoteTerminalScreen() {
         }
       }
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!current()) return;
       setErrorKind(classifyRemoteTerminalError(err));
       setPhase('error');
     } finally {
-      if (mountedRef.current) setRestarting(false);
+      if (pendingRestart.current === ticket) retireRestart();
     }
-  }, [catchUpAndDrain, deviceId, flushSnapshot, invoke, resetStreamSyncState, restarting]);
+  }, [catchUpAndDrain, deviceId, flushSnapshot, invoke, resetStreamSyncState, retireRestart]);
 
   const statusDotColor = useMemo(() => {
     switch (phase) {
@@ -979,7 +1024,6 @@ export default function RemoteTerminalScreen() {
         }
       />
 
-      {/* Compact status strip */}
       <View style={styles.statusStrip} testID="remoteTerminal.statusStrip">
         <View style={[styles.statusDot, { backgroundColor: statusDotColor }]} />
         <TerminalIcon
@@ -1022,7 +1066,6 @@ export default function RemoteTerminalScreen() {
           </View>
         ) : (
           <>
-            {/* Terminal output surface */}
             <Pressable
               accessibilityLabel={t('remoteTerminal.outputArea')}
               onLayout={handleViewportLayout}
@@ -1058,28 +1101,13 @@ export default function RemoteTerminalScreen() {
                   testID="remoteTerminal.outputScroll"
                 >
                   {snapshot.lines.map((line) => (
-                    <Text key={line.id} selectable style={styles.terminalLine}>
-                      {line.spans.length === 0 ? ' ' : line.spans.map((span, idx) => (
-                        <Text
-                          key={idx}
-                          style={[
-                            styles.terminalSpan,
-                            {
-                              color: span.inverse
-                                ? colors.ctaText
-                                : toneColor(span.tone, colors),
-                              backgroundColor: span.inverse ? colors.cta : undefined,
-                              fontWeight: span.bold ? fontWeight.bold : fontWeight.regular,
-                              fontStyle: span.italic ? 'italic' : 'normal',
-                              textDecorationLine: span.underline ? 'underline' : 'none',
-                              opacity: span.dim ? 0.65 : 1,
-                            },
-                          ]}
-                        >
-                          {span.text}
-                        </Text>
-                      ))}
-                    </Text>
+                    <TerminalRow
+                      key={line.id}
+                      line={line}
+                      colors={colors}
+                      lineStyle={styles.terminalLine}
+                      spanStyle={styles.terminalSpan}
+                    />
                   ))}
                 </ScrollView>
               )}
@@ -1104,7 +1132,6 @@ export default function RemoteTerminalScreen() {
               ) : null}
             </Pressable>
 
-            {/* Exited / Disconnected action banner */}
             {phase === 'exited' ? (
               <View style={styles.actionBanner} testID="remoteTerminal.exitedBanner">
                 <Text style={styles.actionBannerText}>{statusText}</Text>
@@ -1140,7 +1167,6 @@ export default function RemoteTerminalScreen() {
               </View>
             ) : null}
 
-            {/* Mobile shortcut key bar */}
             <View style={styles.shortcutBarWrap} testID="remoteTerminal.shortcutBar">
               <ScrollView
                 contentContainerStyle={styles.shortcutBar}
@@ -1159,20 +1185,21 @@ export default function RemoteTerminalScreen() {
                   }}
                   style={({ pressed }) => [
                     styles.shortcutKey,
-                    ctrlArmed && styles.shortcutKeyActive,
                     !inputEnabled && styles.shortcutKeyDisabled,
                     pressed && mobileInteractionStyles.pressed,
                   ]}
                   testID="remoteTerminal.key.ctrl"
                 >
-                  <Text
-                    style={[
-                      styles.shortcutKeyText,
-                      ctrlArmed && styles.shortcutKeyTextActive,
-                    ]}
-                  >
-                    Ctrl
-                  </Text>
+                  <View style={[styles.shortcutKeyChip, ctrlArmed && styles.shortcutKeyActive]}>
+                    <Text
+                      style={[
+                        styles.shortcutKeyText,
+                        ctrlArmed && styles.shortcutKeyTextActive,
+                      ]}
+                    >
+                      Ctrl
+                    </Text>
+                  </View>
                 </Pressable>
 
                 <Pressable
@@ -1186,25 +1213,26 @@ export default function RemoteTerminalScreen() {
                   }}
                   style={({ pressed }) => [
                     styles.shortcutKey,
-                    secureInput && styles.shortcutKeyActive,
                     !inputEnabled && styles.shortcutKeyDisabled,
                     pressed && mobileInteractionStyles.pressed,
                   ]}
                   testID="remoteTerminal.key.secret"
                 >
-                  <Lock
-                    color={secureInput ? colors.ctaText : colors.textPrimary}
-                    size={iconSize.xs}
-                    strokeWidth={iconStroke.regular}
-                  />
-                  <Text
-                    style={[
-                      styles.shortcutKeyText,
-                      secureInput && styles.shortcutKeyTextActive,
-                    ]}
-                  >
-                    {t('remoteTerminal.keys.secret')}
-                  </Text>
+                  <View style={[styles.shortcutKeyChip, secureInput && styles.shortcutKeyActive]}>
+                    <Lock
+                      color={secureInput ? colors.ctaText : colors.textPrimary}
+                      size={iconSize.xs}
+                      strokeWidth={iconStroke.regular}
+                    />
+                    <Text
+                      style={[
+                        styles.shortcutKeyText,
+                        secureInput && styles.shortcutKeyTextActive,
+                      ]}
+                    >
+                      {t('remoteTerminal.keys.secret')}
+                    </Text>
+                  </View>
                 </Pressable>
 
                 <Pressable
@@ -1219,7 +1247,9 @@ export default function RemoteTerminalScreen() {
                   ]}
                   testID="remoteTerminal.key.ctrlC"
                 >
-                  <Text style={styles.shortcutKeyText}>Ctrl+C</Text>
+                  <View style={styles.shortcutKeyChip}>
+                    <Text style={styles.shortcutKeyText}>Ctrl+C</Text>
+                  </View>
                 </Pressable>
 
                 <Pressable
@@ -1234,7 +1264,9 @@ export default function RemoteTerminalScreen() {
                   ]}
                   testID="remoteTerminal.key.tab"
                 >
-                  <Text style={styles.shortcutKeyText}>Tab</Text>
+                  <View style={styles.shortcutKeyChip}>
+                    <Text style={styles.shortcutKeyText}>Tab</Text>
+                  </View>
                 </Pressable>
 
                 <Pressable
@@ -1249,7 +1281,9 @@ export default function RemoteTerminalScreen() {
                   ]}
                   testID="remoteTerminal.key.esc"
                 >
-                  <Text style={styles.shortcutKeyText}>Esc</Text>
+                  <View style={styles.shortcutKeyChip}>
+                    <Text style={styles.shortcutKeyText}>Esc</Text>
+                  </View>
                 </Pressable>
 
                 <Pressable
@@ -1262,13 +1296,15 @@ export default function RemoteTerminalScreen() {
                     void sendData(TERMINAL_SHORTCUT_SEQUENCES.backspace);
                   }}
                   style={({ pressed }) => [
-                    styles.shortcutIconKey,
+                    styles.shortcutKey,
                     !backspaceEnabled && styles.shortcutKeyDisabled,
                     pressed && mobileInteractionStyles.pressed,
                   ]}
                   testID="remoteTerminal.key.backspace"
                 >
-                  <Delete color={colors.textPrimary} size={iconSize.sm} strokeWidth={iconStroke.regular} />
+                  <View style={styles.shortcutIconKey}>
+                    <Delete color={colors.textPrimary} size={iconSize.sm} strokeWidth={iconStroke.regular} />
+                  </View>
                 </Pressable>
 
                 <Pressable
@@ -1277,13 +1313,15 @@ export default function RemoteTerminalScreen() {
                   disabled={!inputEnabled}
                   onPress={() => sendShortcut(TERMINAL_SHORTCUT_SEQUENCES.up, 'flush-draft')}
                   style={({ pressed }) => [
-                    styles.shortcutIconKey,
+                    styles.shortcutKey,
                     !inputEnabled && styles.shortcutKeyDisabled,
                     pressed && mobileInteractionStyles.pressed,
                   ]}
                   testID="remoteTerminal.key.up"
                 >
-                  <ArrowUp color={colors.textPrimary} size={iconSize.sm} strokeWidth={iconStroke.regular} />
+                  <View style={styles.shortcutIconKey}>
+                    <ArrowUp color={colors.textPrimary} size={iconSize.sm} strokeWidth={iconStroke.regular} />
+                  </View>
                 </Pressable>
 
                 <Pressable
@@ -1292,13 +1330,15 @@ export default function RemoteTerminalScreen() {
                   disabled={!inputEnabled}
                   onPress={() => sendShortcut(TERMINAL_SHORTCUT_SEQUENCES.down, 'flush-draft')}
                   style={({ pressed }) => [
-                    styles.shortcutIconKey,
+                    styles.shortcutKey,
                     !inputEnabled && styles.shortcutKeyDisabled,
                     pressed && mobileInteractionStyles.pressed,
                   ]}
                   testID="remoteTerminal.key.down"
                 >
-                  <ArrowDown color={colors.textPrimary} size={iconSize.sm} strokeWidth={iconStroke.regular} />
+                  <View style={styles.shortcutIconKey}>
+                    <ArrowDown color={colors.textPrimary} size={iconSize.sm} strokeWidth={iconStroke.regular} />
+                  </View>
                 </Pressable>
 
                 <Pressable
@@ -1307,13 +1347,15 @@ export default function RemoteTerminalScreen() {
                   disabled={!inputEnabled}
                   onPress={() => sendShortcut(TERMINAL_SHORTCUT_SEQUENCES.left, 'flush-draft')}
                   style={({ pressed }) => [
-                    styles.shortcutIconKey,
+                    styles.shortcutKey,
                     !inputEnabled && styles.shortcutKeyDisabled,
                     pressed && mobileInteractionStyles.pressed,
                   ]}
                   testID="remoteTerminal.key.left"
                 >
-                  <ArrowLeft color={colors.textPrimary} size={iconSize.sm} strokeWidth={iconStroke.regular} />
+                  <View style={styles.shortcutIconKey}>
+                    <ArrowLeft color={colors.textPrimary} size={iconSize.sm} strokeWidth={iconStroke.regular} />
+                  </View>
                 </Pressable>
 
                 <Pressable
@@ -1322,13 +1364,15 @@ export default function RemoteTerminalScreen() {
                   disabled={!inputEnabled}
                   onPress={() => sendShortcut(TERMINAL_SHORTCUT_SEQUENCES.right, 'flush-draft')}
                   style={({ pressed }) => [
-                    styles.shortcutIconKey,
+                    styles.shortcutKey,
                     !inputEnabled && styles.shortcutKeyDisabled,
                     pressed && mobileInteractionStyles.pressed,
                   ]}
                   testID="remoteTerminal.key.right"
                 >
-                  <ArrowRight color={colors.textPrimary} size={iconSize.sm} strokeWidth={iconStroke.regular} />
+                  <View style={styles.shortcutIconKey}>
+                    <ArrowRight color={colors.textPrimary} size={iconSize.sm} strokeWidth={iconStroke.regular} />
+                  </View>
                 </Pressable>
 
                 <Pressable
@@ -1343,12 +1387,14 @@ export default function RemoteTerminalScreen() {
                   ]}
                   testID="remoteTerminal.key.paste"
                 >
-                  <ClipboardPaste
-                    color={colors.textPrimary}
-                    size={iconSize.xs}
-                    strokeWidth={iconStroke.regular}
-                  />
-                  <Text style={styles.shortcutKeyText}>{t('remoteTerminal.keys.paste')}</Text>
+                  <View style={styles.shortcutKeyChip}>
+                    <ClipboardPaste
+                      color={colors.textPrimary}
+                      size={iconSize.xs}
+                      strokeWidth={iconStroke.regular}
+                    />
+                    <Text style={styles.shortcutKeyText}>{t('remoteTerminal.keys.paste')}</Text>
+                  </View>
                 </Pressable>
 
                 <Pressable
@@ -1361,17 +1407,18 @@ export default function RemoteTerminalScreen() {
                   ]}
                   testID="remoteTerminal.key.clear"
                 >
-                  <Eraser
-                    color={colors.textPrimary}
-                    size={iconSize.xs}
-                    strokeWidth={iconStroke.regular}
-                  />
-                  <Text style={styles.shortcutKeyText}>{t('remoteTerminal.keys.clear')}</Text>
+                  <View style={styles.shortcutKeyChip}>
+                    <Eraser
+                      color={colors.textPrimary}
+                      size={iconSize.xs}
+                      strokeWidth={iconStroke.regular}
+                    />
+                    <Text style={styles.shortcutKeyText}>{t('remoteTerminal.keys.clear')}</Text>
+                  </View>
                 </Pressable>
               </ScrollView>
             </View>
 
-            {/* Command / interactive input bar */}
             <View style={styles.inputBar}>
               <TextInput
                 ref={inputRef}
@@ -1587,6 +1634,13 @@ function makeStyles(colors: ThemeColors) {
       paddingVertical: spacing.xs,
     },
     shortcutKey: {
+      flexDirection: 'column',
+      alignItems: 'center',
+      justifyContent: 'center',
+      minHeight: 44,
+      marginVertical: -spacing.xs,
+    },
+    shortcutKeyChip: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'center',

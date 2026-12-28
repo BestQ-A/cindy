@@ -1,37 +1,17 @@
-/**
- * Remote peer app-update check & trigger (owner-approved 2026-11-26):
- * a computer on the same account asks another Cindy Desktop whether a newer
- * release is available on that device's own channel/platform, and—after the
- * user confirms in a secondary confirmation dialog—asks it to run its built-in
- * updater (`updateService.ts` check -> download -> relaunch).
- *
- * - `status` is read-only. Older Desktops do not list the channel ->
- *   CHANNEL_NOT_ALLOWED, so the requester simply hides the update icon instead
- *   of guessing from version numbers across potentially different channels.
- * - `install` validates `expectedVersion`, replies immediately before
- *   relaunching (so macOS exit does not swallow the RPC reply), and runs the
- *   target's existing built-in updater state machine.
- * - Raw `update-*` IPC channels remain permanently forbidden in allowlist.ts.
- * - Same-account Desktop only: shared-task guests and provider-share guests are
- *   refused by the target's dispatch. No new relay frame or capability bit is
- *   needed; official and self-hosted relays forward it as a normal invoke.
- */
 export const PEER_APP_UPDATE_CHANNEL = 'device-link:peer-app-update:v1';
 export const PEER_APP_UPDATE_VERSION = 1;
-/** Reading manifest or validating/acknowledging an install request. */
 export const PEER_APP_UPDATE_TIMEOUT_MS = 20_000;
 export const DEFAULT_AUTO_UPDATE_WINDOW_DURATION_HOURS = 2;
 
 export interface AutoUpdateWindow {
-  /** Local start hour in 24-hour clock (`0..23`). */
   startHour: number;
-  /** Window length in hours (`1..24`). Defaults to 2 hours (e.g. 03:00–05:00). */
   durationHours: number;
 }
 
 export type PeerAppUpdateRequest =
   | { action: 'status'; forceRefresh?: boolean }
-  | { action: 'install'; expectedVersion: string }
+  | { action: 'install'; expectedVersion: string; whenIdle?: true }
+  | { action: 'cancel-idle-install' }
   | {
       action: 'set-policy';
       autoRelaunchOnIdle?: boolean;
@@ -47,35 +27,37 @@ export type PeerAppUpdateState =
   | 'unsupported'
   | 'failed';
 
+export type PeerAppUpdateIdleWait = 'tasks' | 'remote' | 'person' | 'unknown';
+
+export interface PeerAppUpdateIdleInstall {
+  targetVersion: string;
+  waitingFor: PeerAppUpdateIdleWait;
+  requestedBy?: string;
+}
+
 export interface PeerAppUpdateStatus {
   version: number;
   state: PeerAppUpdateState;
   currentVersion: string;
   targetVersion?: string;
-  /** True when restarting would interrupt running tasks or background work. */
   busy?: boolean;
-  /** Number of currently running agent tasks (turns) on the target device. */
   activeTaskCount?: number;
-  /** True when non-resumable background work (background Bash, generation, scheduler, subagents) is active. */
   hasNonResumableBackgroundWork?: boolean;
-  /** Target OS platform (`darwin` / `win32` / `linux`) for confirmation hints. */
   platform?: string;
-  /** Present when state === 'failed' or a recent remote install failed. */
   errorCode?: string;
-  /** Failure code from a recent background remote install attempt on this version. */
   lastErrorCode?: string;
-  /** Whether idle auto-relaunch is enabled on the target device. */
+  channelChecked?: boolean;
   autoRelaunchOnIdle?: boolean;
-  /** Optional target-local update window; `null` means anytime while idle. */
   autoUpdateWindow?: AutoUpdateWindow | null;
-  /** False when the target cannot install unattended (e.g. Linux system `.deb` or headless Host). */
   unattendedInstallSupported?: boolean;
-  /** True when the target accepts remote `set-policy` updates. */
   canManageAutoUpdate?: boolean;
-  /** Target IANA timezone name (e.g. `Asia/Shanghai`) for displaying the local window. */
   timeZone?: string;
-  /** Target runtime kind (`desktop` vs headless `host`). */
   runtimeKind?: 'desktop' | 'host';
+  installing?: true;
+  idleInstallSupported?: boolean;
+  idleBlockedBy?: PeerAppUpdateIdleWait | null;
+  idleInstall?: PeerAppUpdateIdleInstall;
+  idleInstallDeclined?: true;
 }
 
 export interface PeerAppUpdateInstallAccepted {
@@ -85,7 +67,6 @@ export interface PeerAppUpdateInstallAccepted {
   targetVersion: string;
 }
 
-/** Error codes carried in `[CODE]` of an IPC_ERROR message. */
 export type PeerAppUpdateErrorCode =
   | 'PEER_APP_UPDATE_INVALID'
   | 'PEER_APP_UPDATE_UNSUPPORTED'
@@ -104,6 +85,9 @@ const STATES: ReadonlySet<string> = new Set<PeerAppUpdateState>([
   'unsupported',
   'failed',
 ]);
+
+const IDLE_WAITS: ReadonlySet<string> = new Set<PeerAppUpdateIdleWait>(['tasks', 'remote', 'person', 'unknown']);
+const MAX_REQUESTER_NAME_LENGTH = 128;
 
 const record = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
@@ -133,10 +117,6 @@ export function parseAutoUpdateWindow(value: unknown): AutoUpdateWindow | null {
   return { startHour, durationHours };
 }
 
-/**
- * Returns whether `localHour` (0..23) falls inside `window`, including windows
- * that wrap past midnight (e.g. `23:00–01:00`). `null`/`undefined` means no restriction.
- */
 export function isHourInAutoUpdateWindow(
   localHour: number,
   window: AutoUpdateWindow | null | undefined,
@@ -149,7 +129,6 @@ export function isHourInAutoUpdateWindow(
   return offset < window.durationHours;
 }
 
-/** Formats an update window as `HH:00–HH:00` in 24-hour clock. */
 export function formatAutoUpdateWindow(window: AutoUpdateWindow): string {
   const pad = (hour: number) => String(((hour % 24) + 24) % 24).padStart(2, '0');
   const endHour = (window.startHour + window.durationHours) % 24;
@@ -169,8 +148,10 @@ export function parsePeerAppUpdateRequest(value: unknown): PeerAppUpdateRequest 
   if (root.action === 'install') {
     const expectedVersion = cleanVersion(root.expectedVersion);
     if (!expectedVersion) return null;
-    return { action: 'install', expectedVersion };
+    if (root.whenIdle !== undefined && typeof root.whenIdle !== 'boolean') return null;
+    return { action: 'install', expectedVersion, ...(root.whenIdle === true ? { whenIdle: true } : {}) };
   }
+  if (root.action === 'cancel-idle-install') return { action: 'cancel-idle-install' };
   if (root.action === 'set-policy') {
     const hasAutoRelaunch = Object.prototype.hasOwnProperty.call(root, 'autoRelaunchOnIdle');
     const hasWindow = Object.prototype.hasOwnProperty.call(root, 'autoUpdateWindow');
@@ -199,6 +180,20 @@ export function parsePeerAppUpdateRequest(value: unknown): PeerAppUpdateRequest 
   return null;
 }
 
+const parseIdleWait = (value: unknown): PeerAppUpdateIdleWait =>
+  typeof value === 'string' && IDLE_WAITS.has(value) ? (value as PeerAppUpdateIdleWait) : 'unknown';
+
+function parseIdleInstall(value: unknown): PeerAppUpdateIdleInstall | null {
+  const root = record(value);
+  const targetVersion = cleanVersion(root?.targetVersion);
+  if (!root || !targetVersion) return null;
+  const waitingFor = parseIdleWait(root.waitingFor);
+  const requestedBy = typeof root.requestedBy === 'string'
+    ? root.requestedBy.trim().slice(0, MAX_REQUESTER_NAME_LENGTH)
+    : '';
+  return { targetVersion, waitingFor, ...(requestedBy ? { requestedBy } : {}) };
+}
+
 export function parsePeerAppUpdateStatus(value: unknown): PeerAppUpdateStatus | null {
   const root = record(value);
   if (!root || typeof root.state !== 'string' || !STATES.has(root.state)) return null;
@@ -211,6 +206,7 @@ export function parsePeerAppUpdateStatus(value: unknown): PeerAppUpdateStatus | 
       : parseAutoUpdateWindow(root.autoUpdateWindow) ?? undefined;
   const runtimeKind =
     root.runtimeKind === 'desktop' || root.runtimeKind === 'host' ? root.runtimeKind : undefined;
+  const idleInstall = parseIdleInstall(root.idleInstall);
   return {
     version: typeof root.version === 'number' ? root.version : PEER_APP_UPDATE_VERSION,
     state: root.state as PeerAppUpdateState,
@@ -227,6 +223,7 @@ export function parsePeerAppUpdateStatus(value: unknown): PeerAppUpdateStatus | 
       : {}),
     ...(typeof root.platform === 'string' && root.platform.trim() ? { platform: root.platform.trim() } : {}),
     ...(typeof root.errorCode === 'string' && root.errorCode.trim() ? { errorCode: root.errorCode.trim() } : {}),
+    ...(root.channelChecked === true ? { channelChecked: true } : {}),
     ...(typeof root.lastErrorCode === 'string' && root.lastErrorCode.trim() ? { lastErrorCode: root.lastErrorCode.trim() } : {}),
     ...(typeof root.autoRelaunchOnIdle === 'boolean' ? { autoRelaunchOnIdle: root.autoRelaunchOnIdle } : {}),
     ...(hasAutoUpdateWindow && parsedWindow !== undefined ? { autoUpdateWindow: parsedWindow } : {}),
@@ -238,6 +235,13 @@ export function parsePeerAppUpdateStatus(value: unknown): PeerAppUpdateStatus | 
       ? { timeZone: root.timeZone.trim() }
       : {}),
     ...(runtimeKind ? { runtimeKind } : {}),
+    ...(root.installing === true ? { installing: true as const } : {}),
+    ...(typeof root.idleInstallSupported === 'boolean' ? { idleInstallSupported: root.idleInstallSupported } : {}),
+    ...(root.idleBlockedBy !== undefined
+      ? { idleBlockedBy: root.idleBlockedBy === null ? null : parseIdleWait(root.idleBlockedBy) }
+      : {}),
+    ...(idleInstall ? { idleInstall } : {}),
+    ...(root.idleInstallDeclined === true ? { idleInstallDeclined: true as const } : {}),
   };
 }
 
@@ -255,7 +259,6 @@ export function parsePeerAppUpdateInstallAccepted(value: unknown): PeerAppUpdate
   };
 }
 
-/** Reads `[PEER_APP_UPDATE_*]` out of an IPC error message; null for anything else. */
 export function peerAppUpdateErrorCode(message: unknown): PeerAppUpdateErrorCode | null {
   const match = typeof message === 'string' ? /\[(PEER_APP_UPDATE_[A-Z_]+)\]/.exec(message) : null;
   return (match?.[1] as PeerAppUpdateErrorCode | undefined) ?? null;

@@ -1,9 +1,12 @@
-import type { DeviceThermalState, JsHeapSnapshot, RuntimeHealthMetrics } from "./jankMetrics";
+import type { DeviceThermalState, GcTotals, JsHeapSnapshot, RuntimeHealthMetrics } from "./jankMetrics";
 
 interface HermesStats {
   js_allocatedBytes?: unknown;
   js_heapSize?: unknown;
   js_numGCs?: unknown;
+  js_externalBytes?: unknown;
+  js_gcTime?: unknown;
+  js_totalAllocatedBytes?: unknown;
 }
 
 export interface RuntimeHealthGlobals {
@@ -38,10 +41,6 @@ function getNativeThermalReader(): (() => DeviceThermalState | null) | null {
   return cachedThermalReader;
 }
 
-/**
- * Reads the current JS heap footprint from Hermes (`HermesInternal.getInstrumentedStats`)
- * or Chromium/V8 (`performance.memory`). Returns `null` when unsupported.
- */
 export function readJsHeapSnapshot(
   runtime: RuntimeHealthGlobals = globalThis as RuntimeHealthGlobals,
 ): JsHeapSnapshot | null {
@@ -67,15 +66,21 @@ export function readJsHeapSnapshot(
           && stats.js_numGCs >= 0
             ? Math.round(stats.js_numGCs)
             : undefined;
+        const externalMb =
+          typeof stats.js_externalBytes === "number"
+          && Number.isFinite(stats.js_externalBytes)
+          && stats.js_externalBytes >= 0
+            ? roundMb(stats.js_externalBytes)
+            : undefined;
         return {
           usedMb: roundMb(allocated),
           heapMb: roundMb(heap),
           ...(gcCount !== undefined ? { gcCount } : {}),
+          ...(externalMb !== undefined ? { externalMb } : {}),
         };
       }
     }
   } catch {
-    // Hermes stats are optional and engine-dependent.
   }
   try {
     const mem = runtime.performance?.memory;
@@ -94,15 +99,26 @@ export function readJsHeapSnapshot(
       };
     }
   } catch {
-    // Non-standard memory API unavailable.
   }
   return null;
 }
 
-/**
- * Samples device thermal state (when the installed native binary exposes `thermalState`)
- * and JS heap memory. Safely returns `null` on older native builds or unsupported runtimes.
- */
+export function readGcTotals(
+  runtime: RuntimeHealthGlobals = globalThis as RuntimeHealthGlobals,
+): GcTotals | null {
+  try {
+    const stats = runtime.HermesInternal?.getInstrumentedStats?.();
+    const count = Number(stats?.js_numGCs);
+    const time = Number(stats?.js_gcTime);
+    const allocated = Number(stats?.js_totalAllocatedBytes);
+    return [count, time, allocated].every(Number.isFinite)
+      ? { count, time, allocatedMb: allocated / BYTES_PER_MB }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export function readRuntimeHealthMetrics(
   readThermal: () => DeviceThermalState | null = () => getNativeThermalReader()?.() ?? null,
   runtime: RuntimeHealthGlobals = globalThis as RuntimeHealthGlobals,

@@ -1,6 +1,8 @@
-import { constants, promises as fs } from 'node:fs';
+import { constants, lstatSync, promises as fs, statSync, type BigIntStats } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+
+import { resolveApprovedUserDataRoot } from '../utils/approvedUserDataRoot.js';
 
 export function inside(root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
@@ -17,17 +19,146 @@ export async function entry(file: string) {
   });
 }
 
-export async function directoryIdentity(dir: string): Promise<string> {
-  const info = await entry(dir);
-  if (!info?.isDirectory() || info.isSymbolicLink()) throw new Error('DIRECTORY_CHANGED');
+export function workspaceEntryIdentity(info: BigIntStats): string {
   return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 }
 
-/** Relative links leaving the tree retain their original referent after relocation. */
+export async function directoryIdentity(dir: string): Promise<string> {
+  const info = await entry(dir);
+  if (!info?.isDirectory() || info.isSymbolicLink()) throw new Error('DIRECTORY_CHANGED');
+  return workspaceEntryIdentity(info);
+}
+
+export function directoryDeviceInode(dir: string, follow = false): string | null {
+  try {
+    const info = (follow ? statSync : lstatSync)(dir, { bigint: true });
+    return info.isDirectory() && info.ino !== 0n ? `${info.dev}:${info.ino}` : null;
+  } catch {
+    return null;
+  }
+}
+
 function relocatedLink(link: string, relativeFile: string, logicalRoot: string): string {
   if (path.isAbsolute(link)) return link;
   const resolved = path.resolve(logicalRoot, path.dirname(relativeFile), link);
   return inside(logicalRoot, resolved) ? link : resolved;
+}
+
+const pathSeparatorPattern = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
+
+function samePathSegment(a: string, b: string): boolean {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function samePathPrefix(a: string, b: string): boolean {
+  if (process.platform === 'win32') {
+    return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase();
+  }
+  return a === b;
+}
+
+function splitRawPath(raw: string): { prefix: string; segments: string[] } {
+  const prefix = path.parse(raw).root;
+  const segments = raw.slice(prefix.length).split(pathSeparatorPattern).filter(Boolean);
+  return { prefix, segments };
+}
+
+function stripRawPrefix(raw: string, base: string): string[] | null {
+  const rawParts = splitRawPath(raw);
+  const baseParts = splitRawPath(base);
+  if (!samePathPrefix(rawParts.prefix, baseParts.prefix)) return null;
+  if (rawParts.segments.length < baseParts.segments.length) return null;
+  for (let i = 0; i < baseParts.segments.length; i += 1) {
+    if (!samePathSegment(rawParts.segments[i]!, baseParts.segments[i]!)) return null;
+  }
+  return rawParts.segments.slice(baseParts.segments.length);
+}
+
+function findApprovedAlias(raw: string, logicalRoot: string): string[] | null {
+  const { prefix, segments } = splitRawPath(raw);
+  const name = path.basename(logicalRoot);
+  const logicalParent = path.dirname(logicalRoot);
+  let dir = prefix;
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i]!;
+    if (segment === '..') break;
+    dir = path.join(dir, segment);
+    if (!samePathSegment(segment, name)) continue;
+    const home = resolveApprovedUserDataRoot(path.dirname(dir));
+    if (home.status === 'approved' && path.relative(home.physicalPath, logicalParent) === '') {
+      return segments.slice(i + 1);
+    }
+  }
+  return null;
+}
+
+async function realpathSegments(base: string, segments: string[]): Promise<string | null> {
+  if (segments.length === 0) return fs.realpath(base).catch(() => null);
+  const parentParts = segments.slice(0, -1);
+  const leaf = segments[segments.length - 1]!;
+  const parentPath = parentParts.length > 0
+    ? `${base.endsWith(path.sep) ? base : `${base}${path.sep}`}${parentParts.join(path.sep)}`
+    : base;
+  const parent = await fs.realpath(parentPath).catch(() => null);
+  return parent && path.join(parent, leaf);
+}
+
+async function resolveAliasedPath(
+  root: string,
+  realRoot: string,
+  logicalRoot: string,
+  initial: string[],
+): Promise<string | undefined> {
+  if (initial.length === 0) return undefined;
+  let current = realRoot;
+  const queue = [...initial];
+  let hops = 0;
+  while (queue.length > 1) {
+    const segment = queue.shift()!;
+    if (segment === '.') continue;
+    if (segment === '..') {
+      const parent = path.dirname(current);
+      if (parent === current || !inside(realRoot, parent)) {
+        const physical = await realpathSegments(parent, queue);
+        return physical && inside(realRoot, physical) ? path.relative(realRoot, physical) : undefined;
+      }
+      current = parent;
+      continue;
+    }
+    const next = path.join(current, segment);
+    const info = await entry(next);
+    if (!info) return undefined;
+    if (info.isSymbolicLink()) {
+      if (++hops > 40) return undefined;
+      const target = await fs.readlink(next);
+      if (path.isAbsolute(target)) {
+        const aliasRest = findApprovedAlias(target, logicalRoot);
+        if (aliasRest) {
+          current = realRoot;
+          queue.unshift(...aliasRest);
+          continue;
+        }
+        const rootRest = [root, realRoot, logicalRoot]
+          .map((base) => stripRawPrefix(target, base))
+          .find((value) => value !== null);
+        if (rootRest) {
+          current = realRoot;
+          queue.unshift(...rootRest);
+          continue;
+        }
+        const physical = await realpathSegments(target, queue);
+        return physical && inside(realRoot, physical) ? path.relative(realRoot, physical) : undefined;
+      }
+      queue.unshift(...splitRawPath(target).segments);
+      continue;
+    }
+    if (!info.isDirectory()) return undefined;
+    current = next;
+  }
+  const leaf = queue[0];
+  if (leaf === undefined) return '';
+  const physical = path.resolve(current, leaf);
+  return inside(realRoot, physical) ? path.relative(realRoot, physical) : undefined;
 }
 
 async function internalAbsoluteLink(
@@ -40,8 +171,10 @@ async function internalAbsoluteLink(
   if (inside(root, raw)) return path.relative(root, raw);
   if (inside(realRoot, raw)) return path.relative(realRoot, raw);
   if (inside(logicalRoot, raw)) return undefined;
-  // An absolute link may use a system alias for the parent of the workspace.
-  // Resolve the parent only, so a link to a link does not get flattened.
+  const aliasRest = findApprovedAlias(raw, logicalRoot);
+  if (aliasRest) {
+    return resolveAliasedPath(root, realRoot, logicalRoot, aliasRest);
+  }
   const parent = await fs.realpath(path.dirname(raw)).catch(() => null);
   const physical = parent && path.join(parent, path.basename(raw));
   return physical && inside(realRoot, physical) ? path.relative(realRoot, physical) : undefined;
@@ -106,7 +239,6 @@ async function fileHash(file: string, realRoot: string): Promise<string> {
   }
 }
 
-/** Hash names, contents, permissions and link semantics without following links. */
 export async function inspectTree(
   root: string,
   logicalRoot = root,
@@ -151,7 +283,6 @@ export async function inspectTree(
   return { digest: hash.digest('hex'), bytes: bytes.toString(), files, links };
 }
 
-/** Resume only inside a transaction-owned root. Existing entries must match; never overwrite. */
 export async function copyTree(
   source: string,
   destination: string,
@@ -186,24 +317,16 @@ export async function copyTree(
       }
       const rawLink = await fs.readlink(from);
       let link = relocatedLink(rawLink, relative, source);
-      // In particular, Windows junctions made by an earlier move can still
-      // point inside the previous physical tree. That tree is not permanent.
       const internal = await internalAbsoluteLink(source, realSource, logicalRoot, rawLink);
       if (internal !== undefined) link = path.resolve(logicalRoot, internal);
-      // NTFS directory junctions do not need Developer Mode. File symlinks do;
-      // insufficient privilege fails before the original directory is moved.
       const directory = await fs.stat(from).then(
         (value) => value.isDirectory(),
         (error: NodeJS.ErrnoException) => {
-          // Node does not expose a dangling Windows link's file/directory kind.
-          // Guessing would change its semantics or require a different privilege.
           if (process.platform === 'win32') throw error;
           return false;
         },
       );
       if (process.platform === 'win32' && directory) {
-        // Internal relative links stay inside the moved workspace rather than
-        // bouncing back through the old source junction.
         const base = path.dirname(path.join(installedAt, relative));
         link = path.resolve(base, link);
       }
@@ -220,8 +343,6 @@ export async function copyTree(
       if (relative === '') realDestination = await fs.realpath(to);
       for (const name of (await fs.readdir(from)).sort()) await visit(path.join(relative, name));
       await fs.chmod(to, Number(info.mode & 0o777n));
-      // On APFS setting an older mtime can also change birthtime. Keep the
-      // transaction-owned root identity stable across interrupted copies.
       if (!resume || relative !== '')
         await fs.utimes(to, Number(info.atimeMs) / 1000, Number(info.mtimeMs) / 1000);
       if (process.platform !== 'win32') {
@@ -243,8 +364,6 @@ export async function copyTree(
         reportBytes(Number(info.size));
         return;
       }
-      // Copy from the verified handle, not a pathname which could have become a
-      // symlink since lstat. wx also atomically refuses any destination entry.
       const { handle: input, before } = await openRegular(from, realSource);
       const output = await fs.open(to, 'wx', 0o600).catch(async (error) => {
         await input.close();

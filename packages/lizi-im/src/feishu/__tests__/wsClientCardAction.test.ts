@@ -1,8 +1,5 @@
-/**
- * 卡片回调入站: 白名单门 + 群卡片 senderId 归一成发卡 lane(消息侧同键,
- * /ctr 锁与接管 binding 才能对齐);私聊卡保持 operator.open_id。
- */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loadFeishuSdk } from '../sdk.js';
 
 import { feishuEvents } from '../events.js';
 import type { IMCardActionEvent } from '../../types.js';
@@ -131,7 +128,6 @@ function collectCardActions(): IMCardActionEvent[] {
   return events;
 }
 
-/** handleCardAction 用 setImmediate 延迟一 tick 再 emit, 等它落地。 */
 async function settleImmediate(): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
 }
@@ -153,6 +149,7 @@ afterEach(async () => {
 });
 
 beforeAll(async () => {
+  await loadFeishuSdk();
   wsClient = await import('../wsClient.js');
 });
 
@@ -165,8 +162,6 @@ afterAll(() => {
 });
 
 describe('feishu card action inbound', () => {
-  // feishu-cards-v1, unit. Real SDK handler shape: form submits contain name and
-  // form_value only. The callback ACK precedes the new event, never a legacy command.
   it('handles native form submissions with no button value after ACK', async () => {
     await connect();
     const id = 'a'.repeat(48);
@@ -187,6 +182,19 @@ describe('feishu card action inbound', () => {
       expect(legacy).toEqual([]);
     } finally { feishuEvents.off('taskCard', received); }
   });
+  it('keeps the owner identity and restores the original scope for interleaved private callbacks', async () => {
+    await connect();
+    const events = collectCardActions();
+    for (const root of ['b', 'a']) {
+      mocks.resolveCardLane.mockReturnValueOnce('feishu-root:om_' + root + ':oc_chat1');
+      await mocks.eventHandlers['card.action.trigger']!(cardActionPayload({ messageId: 'om_card_' + root }));
+    }
+    await settleImmediate();
+    expect(events).toMatchObject(['b', 'a'].map(root => ({
+      senderId: OWNER, scopeKey: 'feishu-root:om_' + root + ':oc_chat1', messageId: 'om_card_' + root,
+    })));
+  });
+
   it('normalizes group card senderId to the registered lane', async () => {
     mocks.resolveCardLane.mockReturnValue('g/oc_chat1/omt_t1');
     await connect();

@@ -12,14 +12,28 @@ export default {
     'src/renderer/voice-input/workletUrl': 'export const getVoiceInputWorkletUrl = () => "";',
     'src/renderer/hooks/useProviders': `const providers = [{ id: 'openai', name: 'OpenAI', source: 'builtin', connected: true, agents: ['codex'], auth: { method: 'oauth' }, routing: { codex: { upstream: 'https://example.test', authStrategy: 'oauth-passthrough' } }, models: { codex: [{ id: 'fixture-chat', name: 'Fixture', contextWindow: 200000, efforts: [], defaultEffort: null }] } }]; export const useProviders = () => ({ providers, loading: false });`,
     'src/renderer/hooks/useDeviceProviders': {
-      partial: `export const useDeviceProviders = () => ({ providers: [], loading: false, unsupported: false });`,
+      partial: `import { useEffect, useState } from 'react';
+const remoteProviders = [{ id: 'openai', name: 'OpenAI', source: 'builtin', connected: true, agents: ['codex'], auth: { method: 'oauth' }, routing: { codex: { upstream: 'https://example.test', authStrategy: 'oauth-passthrough' } }, models: { codex: [{ id: 'fixture-chat', name: 'Fixture', contextWindow: 200000, efforts: [], defaultEffort: null }] } }];
+export const prefetchDeviceProviders = async () => null;
+export const useDeviceProviders = () => {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const load = () => setReady(true);
+    window.addEventListener('fixture-remote-models-ready', load);
+    return () => window.removeEventListener('fixture-remote-models-ready', load);
+  }, []);
+  if (!window.__uiPage.ctx.data.remoteModelsBusy) return { providers: [], loading: false, unsupported: false };
+  return { providers: ready ? remoteProviders : [], loading: false, unsupported: false, error: ready ? null : '[DEVICE_LINK_BUSY] busy' };
+};`,
     },
     'src/renderer/hooks/useConnectedSource': `export const useConnectedSource = () => ({ hasConnectedSource: true, loading: false });`,
     'src/renderer/hooks/useAvailableAgents': {
       partial: `export const useAvailableAgents = () => ({ agents: [], loading: false });`,
     },
     'src/renderer/hooks/useAgentCapabilities': {
-      partial: `export const useAgentCapabilities = () => ({ capabilities: null, loading: false });`,
+      partial: `const remoteCapabilities = { availableModels: [{ id: 'fixture-chat', displayName: 'Fixture', contextWindow: 200000, efforts: [], defaultEffort: null }], hasFastMode: false, effortLevels: [], permissionModes: [] };
+export const prefetchDeviceCapabilities = async () => {};
+export const useAgentCapabilities = () => ({ capabilities: window.__uiPage.ctx.data.remoteModelsBusy ? remoteCapabilities : null, loading: false });`,
     },
     'src/renderer/components/new-chat/ExtraDirsButton': `export const ExtraDirsButton = () => null;`,
     'src/renderer/components/new-chat/PermissionSelector': `export const PermissionSelector = () => null;`,
@@ -29,6 +43,9 @@ export default {
     'src/renderer/voice-input/useVoiceInput': `import { useState, useRef } from 'react'; export function useVoiceInput(editor) { const [state, setState] = useState('idle'); const current = useRef(state); const update = value => { current.current = value; setState(value); }; return { state, getState: () => current.current, isListening: state === 'listening', isBusy: state !== 'idle', speakerFiltered: state === 'listening' && window.__uiPage.ctx.case === 'voice-speaker-filtered', draftText: '', start: () => { update('listening'); return true; }, stop: async () => { update('idle'); editor?.commands.setContent('<p>Dictated message</p>'); }, cancel: async () => update('idle') }; }`,
   },
   cases: {
+    'pending-image': {
+      about: 'An image can be removed while its cache write is pending, typing stays live and send waits for the original',
+    },
     'late-attachment': {
       about: 'A cache result from the unmounted composer restores its image without replacing fresh text inside the 120ms save window',
     },
@@ -69,9 +86,26 @@ export default {
       data: { followUp: 'queue' },
       viewport: { width: 360, height: 420 },
     },
+    'wide-prefix-paste': {
+      about: 'Pasted quote and list prefixes leave room for the body in a narrow composer',
+      viewport: { width: 360, height: 480 },
+    },
     'quote-comment': {
       about:
         'A `> ` quote stays put and left-aligned with the comment typed under it during IME composition; Tab nests a list item',
+    },
+    'remote-models-busy': {
+      about: 'A new task on a busy computer keeps the message and waits visibly; cancelling makes it editable again',
+      data: { remoteModelsBusy: true },
+    },
+    'remote-models-recovered': {
+      about: 'The waiting message is sent once after the busy computer returns its models',
+      data: { remoteModelsBusy: true },
+    },
+    'remote-models-busy-narrow': {
+      about: 'The wait for a busy computer fits a narrow composer',
+      data: { remoteModelsBusy: true },
+      viewport: { width: 360, height: 400 },
     },
     default: {
       about:
@@ -86,6 +120,61 @@ export default {
     await page.locator('[contenteditable="true"]').waitFor();
   },
   async check(page, ui) {
+    if (ui.case.startsWith('remote-models-')) {
+      const editor = page.locator('.ProseMirror');
+      const send = page.getByRole('button', { name: await ui.t('newChat.sendButton.send'), exact: true });
+      const waiting = page.getByText(await ui.t('newChat.modelSelector.remoteSendWaiting'), { exact: true });
+      await editor.fill('Check the build on the other computer');
+      assert.equal(await send.isEnabled(), true);
+      await send.click();
+      await waiting.waitFor();
+      assert.equal(await editor.getAttribute('contenteditable'), 'false');
+      assert.equal(await page.getByTestId('sent').textContent(), '');
+      if (ui.case === 'remote-models-recovered') {
+        await page.evaluate(() => window.dispatchEvent(new Event('fixture-remote-models-ready')));
+        await page.waitForFunction(() =>
+          document.querySelector('[data-testid="sent"]')?.textContent === 'Check the build on the other computer');
+        await waiting.waitFor({ state: 'detached' });
+        return;
+      }
+      await page.getByRole('button', { name: await ui.t('newChat.modelSelector.remoteSendWaitingCancel'), exact: true }).click();
+      await waiting.waitFor({ state: 'detached' });
+      assert.equal(await editor.getAttribute('contenteditable'), 'true');
+      assert.equal(await editor.textContent(), 'Check the build on the other computer');
+      assert.equal(await page.getByTestId('sent').textContent(), '');
+      await send.click();
+      await waiting.waitFor();
+      return;
+    }
+    if (ui.case === 'pending-image') {
+      const editor = page.locator('.ProseMirror');
+      const send = page.getByRole('button', { name: await ui.t('newChat.sendButton.send'), exact: true });
+      const add = async () => {
+        await page.locator('input[type="file"]').setInputFiles({
+          name: 'pending.png', mimeType: 'image/png', buffer: Buffer.from('fixture-image-bytes'),
+        });
+        await page.locator('[data-pending-image]').waitFor();
+      };
+      await add();
+      await editor.click();
+      await page.keyboard.type('Typing during import');
+      assert.equal(await editor.textContent(), 'Typing during import');
+      assert.equal(await send.isDisabled(), true);
+      await ui.capture('typing-during-import');
+      await page.locator('[data-pending-image]').hover();
+      await page.getByRole('button', { name: 'Remove pending.png' }).click();
+      await page.evaluate(() => window.__composerImageCache.finish());
+      await page.locator('[data-pending-image]').waitFor({ state: 'detached' });
+      assert.equal(await page.locator('img[alt="pending.png"]').count(), 0);
+      assert.equal(await send.isEnabled(), true);
+      await add();
+      await page.evaluate(() => window.__composerImageCache.finish());
+      await page.locator('img[alt="pending.png"]').waitFor();
+      assert.equal(await send.isEnabled(), true);
+      assert.equal(await editor.textContent(), 'Typing during import');
+      await ui.capture('ready-with-original');
+      return;
+    }
     if (ui.case === 'late-attachment') {
       await page.locator('input[type="file"]').setInputFiles({
         name: 'late.png', mimeType: 'image/png', buffer: Buffer.from('fixture-image-bytes'),
@@ -97,18 +186,20 @@ export default {
       await toggle.click();
       const editor = page.locator('.ProseMirror');
       await editor.waitFor();
-      // One renderer turn pins the cache completion inside the real debounce window.
-      const savedBefore = await page.evaluate(() => {
+      const { initial, savedBefore } = await page.evaluate(() => {
+        const readText = () => JSON.stringify(window.__composerImageCache.getDraft()?.text ?? null);
+        const initial = readText();
         document.querySelector('.ProseMirror').editor.commands.insertContent('Keep unsaved text');
-        const saved = window.__composerImageCache.getDraft()?.text;
+        const savedBefore = readText();
         window.__composerImageCache.finish();
-        return saved;
+        return { initial, savedBefore };
       });
-      assert.ok(!JSON.stringify(savedBefore).includes('Keep unsaved text'));
+      assert.equal(savedBefore, initial);
+      assert.ok(!savedBefore.includes('Keep unsaved text'));
       await page.locator('img[alt="late.png"]').waitFor();
       assert.equal(await editor.textContent(), 'Keep unsaved text');
       await ui.capture('late-image-preserves-text');
-      await page.waitForFunction(() => JSON.stringify(window.__composerImageCache.getDraft()?.text).includes('Keep unsaved text'));
+      await page.waitForFunction(() => JSON.stringify(window.__composerImageCache.getDraft()?.text ?? null).includes('Keep unsaved text'));
       return;
     }
     if (ui.case === 'follow-up-voice') {
@@ -121,7 +212,6 @@ export default {
       const targetBox = await target.boundingBox();
       await page.mouse.move(micBox.x + micBox.width / 2, micBox.y + micBox.height / 2);
       await page.mouse.down();
-      // Past the 450ms long-press threshold the release target is armed.
       await page.getByText(await ui.t('newChat.chatInput.voiceInput.releaseToStop')).first().waitFor();
       await page.waitForTimeout(600);
       await page.mouse.move(targetBox.x + targetBox.width / 2, targetBox.y + targetBox.height / 2, { steps: 8 });
@@ -143,14 +233,10 @@ export default {
       const draft = async (text) => { await editor.click(); await page.keyboard.type(text); };
       const openTip = async () => { await (await sendButton(mode)).hover(); await tip.waitFor(); };
 
-      // Typing while the task runs adds nothing to the composer.
       await draft('Add a regression test too');
       assert.equal(await tip.count(), 0, 'nothing appears while typing');
       await ui.capture('typing');
 
-      // Regression: both press and release during the 500ms hover delay must be reflected
-      // when the tip opens (DESIGN.md §14.6 modifier preview). Existing checks only press
-      // after opening, missing the stale-state window reported in review.
       if (!modifierIsSendKey) {
         for (const heldAtEntry of [false, true]) {
           if (heldAtEntry) await page.keyboard.down('Control');
@@ -164,7 +250,6 @@ export default {
         }
       }
 
-      // Resting on Send opens the tip: the lit row next to the button is the default.
       await openTip();
       assert.equal(await tip.locator('[data-row="default"]').getAttribute('data-mode'), mode);
       assert.equal(await tip.locator('[data-row="default"][data-active]').count(), 1);
@@ -174,7 +259,6 @@ export default {
         'the other mode names a key only when Enter is the send key');
       await ui.capture('tip');
       if (!modifierIsSendKey) {
-        // Holding the modifier slides the highlight to the other mode; nothing is sent.
         await page.keyboard.down('Control');
         await tip.locator('[data-row="alternate"][data-active]').waitFor();
         await ui.capture('tip-modifier-held');
@@ -185,7 +269,6 @@ export default {
       await sent(mode + ':Add a regression test too');
       assert.equal(await tip.count(), 0, 'sending closes the tip');
 
-      // Keys: the send key delivers the default; with Enter as the send key, modifier+Enter sends the other way.
       await draft('Second note');
       await page.keyboard.press(modifierIsSendKey ? 'ControlOrMeta+Enter' : 'Enter');
       await sent(mode + ':Second note');
@@ -195,7 +278,6 @@ export default {
         await sent(other + ':Third note');
       }
 
-      // The other row sends this one message the other way and leaves the default alone.
       await draft('Fourth note');
       await openTip();
       await tip.locator('[data-row="alternate"]').hover();
@@ -205,7 +287,6 @@ export default {
       await sent(other + ':Fourth note');
       assert.equal(await page.evaluate(() => localStorage.getItem('chat.followUpBehavior')), mode === 'steer' ? 'steer' : null);
 
-      // The swap makes the other mode the default in place: the rows trade places, nothing is sent.
       await draft('Fifth note');
       await openTip();
       const swap = tip.getByRole('menuitem', {
@@ -226,7 +307,6 @@ export default {
       await (await sendButton(other)).click();
       await sent(other + ':Fifth note');
 
-      // Swapping again restores the original default; the run ends on the resting tip.
       await draft('Sixth note');
       await (await sendButton(other)).hover();
       await tip.waitFor();
@@ -268,10 +348,66 @@ export default {
       assert.equal(await page.getByTestId('sent').textContent(), ui.data.recommendation);
       return;
     }
+    if (ui.case === 'wide-prefix-paste') {
+      const editor = page.locator('.ProseMirror');
+      const prefix = '>' + ' '.repeat(110);
+      for (const [name, text, body] of [
+        ['quote', prefix + 'Visible sentence', 'Visible sentence'],
+        ['rtl', prefix + 'مرحبا بالعالم', 'مرحبا بالعالم'],
+        ['token', prefix + 'abcdefghijklmno'.repeat(4), 'abcdefghijklmno'],
+        ['tabs', '>' + '\t'.repeat(8) + 'Visible text\nnext', 'Visible text'],
+        ['mixed', prefix + 'Visible words\n1、中文，标点\nplain', 'Visible words'],
+      ]) {
+        await editor.focus();
+        await editor.evaluate((root, text) => {
+          const data = new DataTransfer();
+          data.setData('text/plain', text);
+          if (text.includes('\n')) data.setData('text/html', '<p>Formatted source</p>');
+          root.dispatchEvent(new ClipboardEvent('paste', {
+            bubbles: true, cancelable: true, clipboardData: data,
+          }));
+        }, text);
+        const bounds = await editor.evaluate((root, body) => {
+          const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+          while (walker.nextNode()) {
+            const node = walker.currentNode;
+            const start = node.data.indexOf(body);
+            if (start < 0) continue;
+            const range = document.createRange();
+            range.setStart(node, start);
+            range.setEnd(node, start + body.length);
+            const box = root.getBoundingClientRect();
+            const rect = range.getBoundingClientRect();
+            return {
+              overflow: root.scrollWidth - root.clientWidth,
+              left: rect.left - box.left,
+              right: box.left + root.clientWidth - rect.right,
+              lines: range.getClientRects().length,
+            };
+          }
+          throw new Error('Missing pasted body');
+        }, body);
+        assert.ok(
+          bounds.overflow <= 1 && bounds.left >= -1 && bounds.right >= -1 && bounds.lines > 0 && bounds.lines <= 2,
+          `${name}: ${JSON.stringify(bounds)}`,
+        );
+        await ui.capture(name);
+        await editor.press('ControlOrMeta+A');
+        const copied = await editor.evaluate(root => {
+          const data = new DataTransfer();
+          root.dispatchEvent(new ClipboardEvent('copy', {
+            bubbles: true, cancelable: true, clipboardData: data,
+          }));
+          return data.getData('text/plain');
+        });
+        assert.equal(copied, text);
+        await editor.press('ArrowRight');
+        await editor.press('Enter');
+        await page.waitForFunction(expected => document.querySelector('[data-testid="sent"]').textContent === expected, text);
+      }
+      return;
+    }
     if (ui.case === 'quote-comment') {
-      // User report (2026-11-17 video): composing a Chinese comment under a
-      // `> ` quote made the quote jump left on every IME composition. jsdom has
-      // no layout, so measure the real glyph position while Chromium composes.
       const editor = page.locator('.ProseMirror');
       await editor.click();
       await editor.pressSequentially('> ');
@@ -297,12 +433,9 @@ export default {
       await page.waitForFunction(() => !document.querySelector('.ProseMirror').editor.view.composing);
       await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
       assert.ok(Math.abs((await firstGlyphLeft(0)) - quoteLeft) < 0.5, 'quote moved after composing');
-      // `>` starts at the same left edge as the comment typed under it.
       assert.ok(Math.abs((await firstGlyphLeft(1)) - quoteLeft) < 1, 'quote and comment are misaligned');
       await ui.capture('quote-comment');
 
-      // #11117 review: a long letter run moves the quote row onto another
-      // layout branch; its `>` must stay on the same left edge.
       await editor.press('Shift+Enter');
       await editor.pressSequentially('> abcdefghijklmn');
       const longRunQuoteLeft = await editor.evaluate((root) => {
@@ -355,10 +488,6 @@ export default {
         await hint.waitFor();
         assert.equal(await hint.textContent(), await ui.t(`newChat.chatInput.voiceInput.${key}`));
       };
-      // Playwright fill mutates the DOM selection outside ProseMirror's input
-      // flow. After a hold/drag, that selection can be restored before deletion.
-      // Use the real next keyboard interaction and verify the entire document
-      // is selected before deleting, so a partial clear cannot hide a hint path.
       const clearWithKeyboard = async () => {
         await editor.press('ControlOrMeta+A');
         await page.waitForFunction(() => {
@@ -373,7 +502,6 @@ export default {
       };
       const card = page.locator('[data-split-group-composer-drop-target]');
       const cardBox = await card.boundingBox();
-      // Start in the card's padding, outside the single text line.
       await page.mouse.move(cardBox.x + 4, cardBox.y + 4);
       await hintText('holdComposer');
       await ui.capture('hover');
@@ -387,7 +515,6 @@ export default {
       assert.equal(await hint.count(), 0);
       assert.equal(await caretColor(), typingCaret, 'Stopping restores the typing caret');
 
-      // The gap above the toolbar is also part of the input surface.
       const editorBox = await editor.boundingBox();
       await page.mouse.move(cardBox.x + cardBox.width / 2, editorBox.y + editorBox.height + 5);
       await page.mouse.down();
@@ -411,9 +538,6 @@ export default {
       assert.equal(await page.evaluate(() => window.getSelection()?.toString()), '');
       await page.mouse.move(rect.x + 2, middle.y, { steps: 12 });
       assert.equal(await page.evaluate(() => window.getSelection()?.toString()), '');
-      // Exercise selection changes that escape move/selectstart cancellation
-      // (an already-running native selection gesture). The editor must retain
-      // the insertion point, not adopt the expanded DOM selection.
       const insertionPoint = await editor.evaluate((node) => node.editor.state.selection.from);
       await editor.evaluate((node) => {
         const text = node.querySelector('p').firstChild;
@@ -426,15 +550,12 @@ export default {
       await page.mouse.up();
       await page.locator('.ProseMirror[contenteditable="true"]').waitFor();
       assert.equal(await page.evaluate(() => window.getSelection()?.toString()), '');
-      // A queued native selection change can arrive after pointerup/mouseup.
-      // It must still be rejected until a new user interaction begins.
       await editor.evaluate((node) => {
         const text = node.querySelector('p').firstChild;
         document.getSelection().setBaseAndExtent(text, 2, text, 5);
       });
       await page.waitForFunction(() => document.getSelection()?.isCollapsed);
       assert.equal(await editor.evaluate((node) => node.editor.state.selection.empty), true);
-      // Releasing restores ordinary text selection.
       const releasedText = await editor.locator('p').boundingBox();
       await page.mouse.move(releasedText.x + 5, releasedText.y + releasedText.height / 2);
       await page.mouse.down();
@@ -458,7 +579,6 @@ export default {
       await page.locator('.ProseMirror[contenteditable="true"]').waitFor();
       return;
     }
-    // Screenshot harness defaults to reduced motion; opt in to verify real transitions.
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     const editor = page.locator('[contenteditable]');
     const callName = await ui.t('bots.voiceMode.startConversation');
@@ -478,7 +598,6 @@ export default {
     assert.equal(await call.evaluate((node) => node === document.activeElement), true);
     await editor.fill('   ');
     assert.equal(await call.count(), 1);
-    // Sample the real transition rather than asserting Tailwind class strings.
     await editor.fill('Hello Cindy');
     assert.equal(await call.count(), 0);
     assert.equal(await send.isEnabled(), true);
@@ -512,7 +631,6 @@ export default {
     await send.focus();
     await page.keyboard.down('Enter');
     await call.waitFor();
-    // Playwright's second down is a native repeated keydown, not a synthetic click.
     await page.keyboard.down('Enter');
     await page.keyboard.up('Enter');
     assert.equal(await page.getByTestId('end-call').count(), 0);

@@ -1,16 +1,6 @@
-/**
- * Which status events carry a context snapshot (tokens used, window) to write back to the task row,
- * and what that snapshot is. Moved out of prepareSessionEvent (sessionEventPreparation.ts) so the
- * Node Host decides from the same events with the same rules; its model-window gate reads the usage
- * these snapshots write.
- *
- * prepareSessionEvent calls isContextCompactionSnapshot where it computed isCompactionSnapshot, before
- * its foreground-turn bookkeeping (it reads the session's instance and turn generation), and
- * contextSnapshotForStatus where it assembled pendingContextSnapshot.
- */
 import type { AgentEvent, Session } from '@cindy/maker-core';
+import { isTurnContinuationBoundaryEvent } from '@cindy/maker-shared/turn-continuation';
 
-/** The fields of a status event's data these decisions read. */
 export interface ContextSnapshotStatusData {
   isRunning?: boolean;
   status?: string;
@@ -19,25 +9,21 @@ export interface ContextSnapshotStatusData {
   contextSnapshotAuthoritative?: boolean;
 }
 
-/** prepareSessionEvent's isCompactionSnapshot: an authoritative Pi compaction snapshot of the current turn. */
-export function isContextCompactionSnapshot(
+function isContextCompactionSnapshot(
   session: Pick<Session, 'instanceId' | 'getTurnGeneration'>,
   event: AgentEvent,
   data: ContextSnapshotStatusData,
 ): boolean {
-  return event.source === 'pi' && data.isRunning === true
-    && data.contextSnapshotAuthoritative === true && event.turnScope !== 'background'
+  return event.source === 'pi' && (data.isRunning === true || (data.isRunning === false && data.status === 'Done'))
+    && data.contextSnapshotAuthoritative === true
+    && (event.turnScope !== 'background' || data.isRunning === false)
     && (event.sessionInstanceId === undefined || event.sessionInstanceId === session.instanceId)
     && (event.sessionTurnGeneration === undefined || event.sessionTurnGeneration === session.getTurnGeneration())
     && typeof data.contextTokens === 'number' && Number.isFinite(data.contextTokens) && data.contextTokens >= 0
     && typeof data.contextWindow === 'number' && Number.isFinite(data.contextWindow) && data.contextWindow > 0;
 }
 
-/**
- * The snapshot a status event carries: on an authoritative compaction snapshot, or when a turn ends
- * (isRunning false, Done) with its token count; otherwise none (prepareSessionEvent keeps no snapshot).
- */
-export function contextSnapshotForStatus(
+function contextSnapshotForStatus(
   isCompactionSnapshot: boolean,
   data: ContextSnapshotStatusData,
 ): { contextTokens: number; contextWindow: number } | null {
@@ -51,4 +37,40 @@ export function contextSnapshotForStatus(
     };
   }
   return null;
+}
+
+function readAcpContextSnapshot(
+  value: unknown,
+): { contextTokens: number; contextWindow: number } | null {
+  const { contextTokens, contextWindow } = (value && typeof value === 'object' ? value : {}) as {
+    contextTokens?: unknown;
+    contextWindow?: unknown;
+  };
+  if (typeof contextTokens !== 'number' || !Number.isSafeInteger(contextTokens) || contextTokens < 0
+    || typeof contextWindow !== 'number' || !Number.isSafeInteger(contextWindow) || contextWindow <= 0) return null;
+  return { contextTokens, contextWindow };
+}
+
+export function contextSnapshotForEvent(
+  session: Pick<Session, 'agentKind' | 'instanceId' | 'getTurnGeneration'>,
+  event: AgentEvent,
+): { contextTokens: number; contextWindow: number } | null {
+  if (event.type === 'status' && event.data) {
+    const data = event.data as ContextSnapshotStatusData;
+    const isCompactionSnapshot = isContextCompactionSnapshot(session, event, data);
+    if (event.source === 'pi' && data.contextTokens === 0 && !isCompactionSnapshot) return null;
+    return contextSnapshotForStatus(isCompactionSnapshot, data);
+  }
+  if (event.turnScope === 'background' || event.sessionInstanceId !== session.instanceId
+    || event.sessionTurnGeneration !== session.getTurnGeneration()
+    || isTurnContinuationBoundaryEvent(event) || session.agentKind !== 'acp') return null;
+  if (event.type === 'error') {
+    return readAcpContextSnapshot((event.data as { contextSnapshot?: unknown } | undefined)?.contextSnapshot);
+  }
+  if (event.type !== 'done') return null;
+  const data = event.data as { type?: string; status?: string; stopReason?: string; silentStop?: boolean;
+    contextSnapshot?: unknown } | undefined;
+  if (data?.type !== 'acp/prompt_end' || data.status !== 'completed' || data.stopReason !== 'end_turn'
+    || data.silentStop === true) return null;
+  return readAcpContextSnapshot(data.contextSnapshot);
 }

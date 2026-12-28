@@ -1,26 +1,17 @@
 #!/usr/bin/env node
-/**
- * check-engineering-guards.mjs — Executable CI gate replacing prose-only rules from:
- *   - docs/dev-rules/architecture-invariants.md (§1, §2, §5)
- *   - docs/dev-rules/electron-security-and-process-boundaries.md (§2, §3, §4, §7)
- *   - docs/dev-rules/engineering-conventions.md (§1, §2, §3.4/§4, §7, §8.5)
- *   - docs/dev-rules/database-and-migrations.md (sync SQLite outside localDb)
- *
- * Usage:
- *   node scripts/check-engineering-guards.mjs            # Check (CI blocking)
- *   node scripts/check-engineering-guards.mjs --update   # Tighten baseline (ratchet only)
- *   node scripts/check-engineering-guards.mjs --init     # Initialize missing baseline
- */
 
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { SCAN_ROOTS as COMMENT_SCAN_ROOTS, scanRepositoryComments } from './shared/comment-policy.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BASELINE_REL = 'scripts/engineering-guards-baseline.json';
 const BASELINE_PATH = path.join(ROOT, BASELINE_REL);
+const SOURCE_SCAN_ROOTS = ['apps', 'packages'];
 const SKIP_DIRS = new Set([
   'node_modules',
   '.git',
@@ -37,6 +28,22 @@ const SKIP_DIRS = new Set([
 ]);
 
 const requireDesktop = createRequire(new URL('../apps/desktop/package.json', import.meta.url));
+
+const MODEL_IDENTITY_RULES_REL = 'packages/model-providers/catalog/model-identity.json';
+const MODEL_IDENTITY_RULES = JSON.parse(fs.readFileSync(path.join(ROOT, MODEL_IDENTITY_RULES_REL), 'utf8'));
+const MODEL_VENDORS = new Set([
+  ...MODEL_IDENTITY_RULES.families.flatMap((family) => family.vendors ?? []),
+  ...(MODEL_IDENTITY_RULES.publishers ?? []),
+]);
+const MODEL_FAMILY_IDS = new Set(MODEL_IDENTITY_RULES.families.map((family) => family.id));
+const MODEL_VOCABULARY_ALLOWLIST = [
+  'packages/model-providers/src/modelIdentity/',
+  'packages/model-providers/src/providerBranding.ts',
+  'packages/model-providers/src/compactModelName.ts',
+];
+const MODEL_VENDOR_ALTERNATION_RE = /\((?:\?:)?([^()]*\|[^()]*)\)/g;
+const MODEL_FAMILY_MAPPING_RE = /['"]?([a-z0-9][a-z0-9_-]*)['"]?\s*:\s*['"]([a-z0-9][a-z0-9_-]*)['"]/g;
+const MODEL_VOCABULARY_MIN_HITS = 4;
 let cachedTs;
 function loadTs() {
   if (!cachedTs) cachedTs = requireDesktop('typescript');
@@ -56,6 +63,11 @@ export const STRICT_RULES = [
   'noSvgDirectAnimation',
   'noOptionalChainingOnSecurityHooks',
   'noUnsafeInodeIsInteger',
+  'noSignedBigintInodeComparison',
+  'noOrdinaryComments',
+  'noUnapprovedNativeMessageBox',
+  'noLocalModelVocabulary',
+  'noAdHocExecutionPolicyGates',
 ];
 
 export const RATCHET_RULES = [
@@ -67,6 +79,8 @@ export const RATCHET_RULES = [
   'noUnsafeInodeNumberCast',
   'requireMotionReduceOnLoopAnim',
   'memoCustomComparatorPropCoverage',
+  'mobileWholeDeviceLinkSubscription',
+  'mobileInlineScreenOptions',
 ];
 
 const LOCKED_BW_BOOLEANS = {
@@ -111,6 +125,47 @@ const SECURITY_HOOK_METHOD_NAMES = new Set([
 ]);
 const SECURITY_NAV_EVENTS = new Set(['will-navigate', 'will-redirect']);
 const STAT_FUNC_NAMES = new Set(['stat', 'lstat', 'fstat', 'statSync', 'lstatSync', 'fstatSync']);
+const NATIVE_MESSAGE_BOX_ALLOWLIST = new Set([
+  'apps/desktop/src/main/agent-island/archiveConfirmation.ts',
+  'apps/desktop/src/main/agent-island/service.ts',
+  'apps/desktop/src/main/installCliCommand.ts',
+  'apps/desktop/src/main/logSupport.ts',
+  'apps/desktop/src/main/region-screenshot/index.ts',
+  'apps/desktop/src/main/region-screenshot/save.ts',
+  'apps/desktop/src/main/remote-desktop/privacyScreen.ts',
+  'apps/desktop/src/main/rsb-browser-webauthn.ts',
+  'apps/desktop/src/main/setup-migration/transferPrompt.ts',
+]);
+const EXECUTION_POLICY_FORCE_CONFIRM_ALLOWLIST = new Set([
+  'apps/desktop/src/main/policy/executionPolicyBridgeCore.ts',
+  'apps/desktop/src/main/im/shared/channelToolPolicy.ts',
+  'apps/desktop/src/main/remote-agent/wire.ts',
+  'packages/maker-core/src/agents/acp/session.ts',
+  'packages/maker-core/src/agents/pi/index.ts',
+]);
+const EXECUTION_POLICY_MATCHER_IMPORT_ALLOWLIST = new Set([
+  'apps/desktop/src/main/policy/executionPolicyBridgeCore.ts',
+  'apps/desktop/src/main/im/shared/channelToolPolicy.ts',
+  'apps/desktop/src/main/remote-agent/wire.ts',
+]);
+const EXECUTION_POLICY_DESTRUCTIVE_ALLOWLIST = new Set([
+  'apps/desktop/src/main/destructiveGuard.ts',
+  'apps/desktop/src/main/im/shared/channelToolPolicy.ts',
+  'apps/desktop/src/main/im/shared/turnRunner.ts',
+]);
+const EXECUTION_POLICY_CANONICAL_MATCHERS = new Set([
+  'channelForceConfirmToolCall',
+  'channelForceConfirmMutatingToolCall',
+  'channelGuestForceConfirmToolCall',
+  'channelGuestForceConfirmMutatingToolCall',
+  'sharedTaskGuestForceConfirmToolCall',
+  'createSharedTaskGuestMemoryTurnPolicy',
+]);
+const EXECUTION_POLICY_DESTRUCTIVE_HELPERS = new Set([
+  'checkDestructiveToolCall',
+  'checkChannelDestructiveToolCall',
+  'buildDestructiveDenyMessage',
+]);
 
 function hasOptionalChainInExpression(ts, expr) {
   let cur = expr;
@@ -417,7 +472,6 @@ function inspectMemoCustomComparator(ts, sf, code, callExpr, topLevelFns, add) {
 
   function scanComparator(node) {
     if (isDynamic) return;
-    // Direct delegation or Object.keys(prev) / helper(prev, next)
     if (ts.isCallExpression(node)) {
       for (const arg of node.arguments) {
         if (ts.isIdentifier(arg) && cmpParamNames.has(arg.text)) {
@@ -426,17 +480,14 @@ function inspectMemoCustomComparator(ts, sf, code, callExpr, topLevelFns, add) {
         }
       }
     }
-    // Object spread { ...prev }
     if (ts.isSpreadAssignment(node) && ts.isIdentifier(node.expression) && cmpParamNames.has(node.expression.text)) {
       isDynamic = true;
       return;
     }
-    // for (const k in prev)
     if (ts.isForInStatement(node) && ts.isIdentifier(node.expression) && cmpParamNames.has(node.expression.text)) {
       isDynamic = true;
       return;
     }
-    // prev.propName
     if (
       ts.isPropertyAccessExpression(node) &&
       ts.isIdentifier(node.expression) &&
@@ -444,7 +495,6 @@ function inspectMemoCustomComparator(ts, sf, code, callExpr, topLevelFns, add) {
     ) {
       coveredProps.add(node.name.text);
     }
-    // prev['propName']
     if (
       ts.isElementAccessExpression(node) &&
       ts.isIdentifier(node.expression) &&
@@ -454,7 +504,6 @@ function inspectMemoCustomComparator(ts, sf, code, callExpr, topLevelFns, add) {
     ) {
       coveredProps.add(node.argumentExpression.text);
     }
-    // const { a, b } = prev
     if (
       ts.isVariableDeclaration(node) &&
       ts.isObjectBindingPattern(node.name) &&
@@ -498,10 +547,6 @@ function inspectMemoCustomComparator(ts, sf, code, callExpr, topLevelFns, add) {
   }
 }
 
-/**
- * Scan a single file's source text and return structured rule hits.
- * Exported for unit testing.
- */
 export function scanFileSource(relPath, code) {
   const rel = toPosix(relPath);
   const ts = loadTs();
@@ -518,13 +563,13 @@ export function scanFileSource(relPath, code) {
   const inDesktopRenderer = rel.startsWith('apps/desktop/src/renderer/');
   const inDesktopMain = rel.startsWith('apps/desktop/src/main/');
   const inDesktopPreload = rel.startsWith('apps/desktop/src/preload/');
+  const inMobile = rel.startsWith('apps/mobile/');
   const isSharedCore = inDesktopMain && rel.endsWith('Core.ts');
   const isLoggerFile = rel.endsWith('/logger.ts') || rel === 'apps/desktop/src/main/logger.ts';
   const inLocalDb = rel.startsWith('apps/desktop/src/main/localDb/') || rel.startsWith('apps/desktop/drizzle/');
   const isTsxOrJsx = rel.endsWith('.tsx') || rel.endsWith('.jsx');
   const topLevelFns = isTsxOrJsx ? collectTopLevelFunctions(ts, sf) : null;
 
-  // Track .ino access vs non-bigint stat calls within file (production files)
   let fileReadsIno = false;
   const nonBigintStatLines = [];
 
@@ -547,7 +592,26 @@ export function scanFileSource(relPath, code) {
   }
 
   function visit(node) {
-    // 1. Static imports, re-exports, and `import x = require(...)`
+    if (
+      inMobile &&
+      (ts.isJsxSelfClosingElement(node) || ts.isJsxOpeningElement(node)) &&
+      node.tagName.getText(sf) === 'Stack.Screen'
+    ) {
+      const attrs = node.attributes.properties.filter((prop) => ts.isJsxAttribute(prop));
+      const options = attrs.find((prop) => prop.name.getText(sf) === 'options')?.initializer;
+      const isLayoutScreen = attrs.some((prop) => prop.name.getText(sf) === 'name');
+      if (
+        !isLayoutScreen &&
+        options && ts.isJsxExpression(options) &&
+        options.expression && ts.isObjectLiteralExpression(options.expression)
+      ) {
+        add(
+          'mobileInlineScreenOptions',
+          lineOf(sf, node),
+          'inline Stack.Screen options re-render the whole navigator on every page render; pass a stable object',
+        );
+      }
+    }
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
       const clause = node.importClause;
       const isTypeOnly = Boolean(clause?.isTypeOnly) || (
@@ -556,6 +620,32 @@ export function scanFileSource(relPath, code) {
         clause.namedBindings.elements.every((el) => el.isTypeOnly)
       );
       checkImportSpecifier(node.moduleSpecifier.text, Boolean(isTypeOnly), node);
+      if (!isTypeOnly && clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+        for (const el of clause.namedBindings.elements) {
+          if (el.isTypeOnly) continue;
+          const importedName = el.propertyName ? el.propertyName.text : el.name.text;
+          if (
+            EXECUTION_POLICY_CANONICAL_MATCHERS.has(importedName) &&
+            !EXECUTION_POLICY_MATCHER_IMPORT_ALLOWLIST.has(rel)
+          ) {
+            add(
+              'noAdHocExecutionPolicyGates',
+              lineOf(sf, el),
+              `do not import ${importedName} directly outside the unified execution policy bridge; route through executionPolicyBridgeCore.ts`,
+            );
+          }
+          if (
+            EXECUTION_POLICY_DESTRUCTIVE_HELPERS.has(importedName) &&
+            !EXECUTION_POLICY_DESTRUCTIVE_ALLOWLIST.has(rel)
+          ) {
+            add(
+              'noAdHocExecutionPolicyGates',
+              lineOf(sf, el),
+              `do not import ${importedName} directly outside the unified execution policy controller`,
+            );
+          }
+        }
+      }
     }
 
     if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -566,6 +656,32 @@ export function scanFileSource(relPath, code) {
         clause.elements.every((el) => el.isTypeOnly)
       );
       checkImportSpecifier(node.moduleSpecifier.text, Boolean(isTypeOnly), node);
+      if (!isTypeOnly && clause && ts.isNamedExports(clause)) {
+        for (const el of clause.elements) {
+          if (el.isTypeOnly) continue;
+          const exportedName = el.propertyName ? el.propertyName.text : el.name.text;
+          if (
+            EXECUTION_POLICY_CANONICAL_MATCHERS.has(exportedName) &&
+            !EXECUTION_POLICY_MATCHER_IMPORT_ALLOWLIST.has(rel)
+          ) {
+            add(
+              'noAdHocExecutionPolicyGates',
+              lineOf(sf, el),
+              `do not re-export ${exportedName} outside the unified execution policy bridge; route through executionPolicyBridgeCore.ts`,
+            );
+          }
+          if (
+            EXECUTION_POLICY_DESTRUCTIVE_HELPERS.has(exportedName) &&
+            !EXECUTION_POLICY_DESTRUCTIVE_ALLOWLIST.has(rel)
+          ) {
+            add(
+              'noAdHocExecutionPolicyGates',
+              lineOf(sf, el),
+              `do not re-export ${exportedName} outside the unified execution policy controller`,
+            );
+          }
+        }
+      }
     }
 
     if (
@@ -577,7 +693,6 @@ export function scanFileSource(relPath, code) {
       checkImportSpecifier(node.moduleReference.expression.text, Boolean(node.isTypeOnly), node);
     }
 
-    // 2. Dynamic import() and require()
     if (ts.isCallExpression(node)) {
       if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
         if (inDesktopMain) {
@@ -596,7 +711,6 @@ export function scanFileSource(relPath, code) {
         }
       }
 
-      // Bare console.log(...)
       if (
         (inDesktopMain || inDesktopRenderer) &&
         !isLoggerFile &&
@@ -608,7 +722,21 @@ export function scanFileSource(relPath, code) {
         add('noBareConsoleLog', lineOf(sf, node), 'use unified logger instead of bare console.log');
       }
 
-      // Preload raw ipcRenderer exposure & sendSync
+      if (
+        inDesktopMain &&
+        !NATIVE_MESSAGE_BOX_ALLOWLIST.has(rel) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === 'dialog' &&
+        node.expression.name.text === 'showMessageBox'
+      ) {
+        add(
+          'noUnapprovedNativeMessageBox',
+          lineOf(sf, node),
+          'use confirmInWindow/confirmThreeInWindow from mainConfirmation.ts instead of dialog.showMessageBox',
+        );
+      }
+
       if (inDesktopPreload && ts.isPropertyAccessExpression(node.expression)) {
         const obj = node.expression.expression.getText(sf);
         const prop = node.expression.name.text;
@@ -636,11 +764,9 @@ export function scanFileSource(relPath, code) {
             }
           }
         }
-        // ipcRenderer.on(channel, rawCallbackIdentifier) leaks IpcRendererEvent
         if (obj === 'ipcRenderer' && (prop === 'on' || prop === 'once' || prop === 'addListener')) {
           const listenerArg = node.arguments[1];
           if (listenerArg && ts.isIdentifier(listenerArg)) {
-            // Check whether it's an inline wrapper declared locally (heuristic: only flag direct callback forwarding if named callback/cb/listener/handler)
             if (/^(?:cb|callback|fn)$/i.test(listenerArg.text)) {
               add('preloadNoRawIpcRenderer', lineOf(sf, node), `wrap ipcRenderer.${prop} listener to strip IpcRendererEvent`);
             }
@@ -648,7 +774,6 @@ export function scanFileSource(relPath, code) {
         }
       }
 
-      // ipcRenderer.sendSync in renderer/preload
       if (
         (inDesktopRenderer || inDesktopPreload) &&
         ts.isPropertyAccessExpression(node.expression) &&
@@ -657,7 +782,19 @@ export function scanFileSource(relPath, code) {
         add('noNewSendSync', lineOf(sf, node), 'avoid synchronous ipcRenderer.sendSync on hot paths');
       }
 
-      // webRequest.onHeadersReceived outside main/security/csp.ts
+      if (
+        inMobile &&
+        rel !== 'apps/mobile/src/device-link/useDeviceLinkActions.ts' &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === 'useDeviceLink'
+      ) {
+        add(
+          'mobileWholeDeviceLinkSubscription',
+          lineOf(sf, node),
+          'useDeviceLink() re-renders on every presence change; use useDeviceLinkActions() and the selectors in deviceLinkStateStore.ts',
+        );
+      }
+
       if (
         inDesktopMain &&
         rel !== 'apps/desktop/src/main/security/csp.ts' &&
@@ -667,7 +804,6 @@ export function scanFileSource(relPath, code) {
         add('singleCspHeadersListener', lineOf(sf, node), 'onHeadersReceived must only be registered in main/security/csp.ts');
       }
 
-      // Renderer manual [CODE] regex on error.message
       if (
         inDesktopRenderer &&
         ts.isPropertyAccessExpression(node.expression) &&
@@ -681,7 +817,6 @@ export function scanFileSource(relPath, code) {
         }
       }
 
-      // Sync better-sqlite3 .prepare(...) outside localDb/
       if (
         inDesktopMain &&
         !inLocalDb &&
@@ -696,7 +831,6 @@ export function scanFileSource(relPath, code) {
         }
       }
 
-      // stat/lstat/fstat calls for prodNonBigintInode
       let statName = null;
       if (ts.isIdentifier(node.expression) && STAT_FUNC_NAMES.has(node.expression.text)) {
         statName = node.expression.text;
@@ -707,7 +841,6 @@ export function scanFileSource(relPath, code) {
         nonBigintStatLines.push(lineOf(sf, node));
       }
 
-      // Optional chaining on Electron security hooks (post-ablation guard: silently skips security hooks)
       if (inDesktopMain && ts.isPropertyAccessExpression(node.expression)) {
         const methodName = node.expression.name.text;
         const isDirectSecHook = SECURITY_HOOK_METHOD_NAMES.has(methodName);
@@ -726,7 +859,6 @@ export function scanFileSource(relPath, code) {
         }
       }
 
-      // Unsafe Number(x.ino) narrowing (post-ablation guard: 64-bit NTFS/APFS inodes exceed MAX_SAFE_INTEGER)
       if (
         ts.isIdentifier(node.expression) &&
         node.expression.text === 'Number' &&
@@ -741,8 +873,6 @@ export function scanFileSource(relPath, code) {
         );
       }
 
-      // Custom React.memo(Component, comparator) prop coverage guard (post-ablation guard:
-      // catches silent stale-UI bugs when a new destructured prop is added without updating comparator)
       if (isTsxOrJsx && node.arguments.length >= 2) {
         const callee = node.expression;
         const isMemoCall =
@@ -756,7 +886,6 @@ export function scanFileSource(relPath, code) {
         }
       }
 
-      // Number.isInteger(ino) instead of Number.isSafeInteger(ino) (post-ablation guard)
       if (
         ts.isPropertyAccessExpression(node.expression) &&
         ts.isIdentifier(node.expression.expression) &&
@@ -777,12 +906,35 @@ export function scanFileSource(relPath, code) {
       }
     }
 
-    // 3. new BrowserWindow(...)
+    if (ts.isBinaryExpression(node)) {
+      const op = node.operatorToken.kind;
+      const isOrderOp =
+        op === ts.SyntaxKind.GreaterThanToken ||
+        op === ts.SyntaxKind.GreaterThanEqualsToken ||
+        op === ts.SyntaxKind.LessThanToken ||
+        op === ts.SyntaxKind.LessThanEqualsToken;
+      if (isOrderOp) {
+        const unwrap = (expr) => (ts.isParenthesizedExpression(expr) ? unwrap(expr.expression) : expr);
+        const left = unwrap(node.left);
+        const right = unwrap(node.right);
+        const isInoExpr = (expr) =>
+          (ts.isPropertyAccessExpression(expr) && expr.name.text === 'ino') ||
+          (ts.isIdentifier(expr) && /(?:^|_)ino(?:de)?$/i.test(expr.text));
+        const isZeroBigInt = (expr) => ts.isBigIntLiteral(expr) && expr.text === '0n';
+        if ((isInoExpr(left) && isZeroBigInt(right)) || (isZeroBigInt(left) && isInoExpr(right))) {
+          add(
+            'noSignedBigintInodeComparison',
+            lineOf(sf, node),
+            'do not compare bigint inode with > 0n / <= 0n / < 0n / >= 0n (Node BigIntStats uses signed int64 and turns NTFS file IDs >= 2^63 negative); use !== 0n or === 0n',
+          );
+        }
+      }
+    }
+
     if (inDesktopMain && ts.isNewExpression(node) && node.expression.getText(sf) === 'BrowserWindow') {
       inspectBrowserWindowExpr(ts, sf, node, add);
     }
 
-    // 4. `as IpcErrorCode` outside shared/ipc-errors.ts
     if (
       rel !== 'apps/desktop/src/shared/ipc-errors.ts' &&
       ts.isAsExpression(node) &&
@@ -791,7 +943,6 @@ export function scanFileSource(relPath, code) {
       add('noIpcErrorCodeCast', lineOf(sf, node), 'extend IpcErrorCode union instead of casting `as IpcErrorCode`');
     }
 
-    // 5. SVG / Lucide icon direct animation class & reduced-motion guard on loop animations
     if (inDesktopRenderer && (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node))) {
       const tagName = node.tagName.getText(sf);
       for (const attr of node.attributes.properties) {
@@ -813,7 +964,66 @@ export function scanFileSource(relPath, code) {
       }
     }
 
-    // 6. Track `.ino` property access
+    if (
+      !EXECUTION_POLICY_FORCE_CONFIRM_ALLOWLIST.has(rel) &&
+      (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node) || ts.isMethodDeclaration(node)) &&
+      node.parent &&
+      ts.isObjectLiteralExpression(node.parent)
+    ) {
+      let propName = null;
+      if (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name)) {
+        propName = node.name.text;
+      } else if (
+        ts.isComputedPropertyName(node.name) &&
+        (ts.isStringLiteral(node.name.expression) || ts.isNoSubstitutionTemplateLiteral(node.name.expression))
+      ) {
+        propName = node.name.expression.text;
+      }
+      if (propName === 'forceConfirmToolCall') {
+        add(
+          'noAdHocExecutionPolicyGates',
+          lineOf(sf, node),
+          'do not construct ad-hoc TurnPermissionPolicy.forceConfirmToolCall outside executionPolicyBridgeCore.ts; resolve through the unified execution policy controller',
+        );
+      }
+    }
+
+    if (ts.isPropertyAccessExpression(node)) {
+      const member = node.name.text;
+      if (
+        EXECUTION_POLICY_CANONICAL_MATCHERS.has(member) &&
+        !EXECUTION_POLICY_MATCHER_IMPORT_ALLOWLIST.has(rel)
+      ) {
+        add(
+          'noAdHocExecutionPolicyGates',
+          lineOf(sf, node),
+          `do not access ${member} directly outside the unified execution policy bridge; route through executionPolicyBridgeCore.ts`,
+        );
+      }
+      if (
+        EXECUTION_POLICY_DESTRUCTIVE_HELPERS.has(member) &&
+        !EXECUTION_POLICY_DESTRUCTIVE_ALLOWLIST.has(rel)
+      ) {
+        add(
+          'noAdHocExecutionPolicyGates',
+          lineOf(sf, node),
+          `do not access ${member} directly outside the unified execution policy controller`,
+        );
+      }
+    }
+
+    if (
+      rel !== 'packages/maker-shared/src/executionPolicy.ts' &&
+      ts.isIdentifier(node) &&
+      node.text === 'SUBJECT_SEAL'
+    ) {
+      add(
+        'noAdHocExecutionPolicyGates',
+        lineOf(sf, node),
+        'SUBJECT_SEAL is private to packages/maker-shared/src/executionPolicy.ts and cannot be referenced or forged outside it',
+      );
+    }
+
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'ino') {
       fileReadsIno = true;
     }
@@ -832,9 +1042,62 @@ export function scanFileSource(relPath, code) {
   return hits;
 }
 
-function walkSourceFiles(rootDir) {
+export function scanModelVocabulary(relPath, code) {
+  const rel = toPosix(relPath);
+  if (MODEL_VOCABULARY_ALLOWLIST.some((entry) => rel.startsWith(entry))) return [];
+  const hits = [];
+  const detail = `resolve models with @cindy/model-providers model identity; add vendors or families to ${MODEL_IDENTITY_RULES_REL} through the Server catalog`;
+  let mappings = 0;
+  let firstMapping = 0;
+  code.split('\n').forEach((line, index) => {
+    for (const match of line.matchAll(MODEL_VENDOR_ALTERNATION_RE)) {
+      const vendors = match[1].split('|').filter((token) => MODEL_VENDORS.has(token.replace(/\\/g, '').toLowerCase()));
+      if (vendors.length >= MODEL_VOCABULARY_MIN_HITS) {
+        hits.push({ rule: 'noLocalModelVocabulary', file: rel, line: index + 1, detail: `local model vendor list (${vendors.slice(0, 4).join(', ')}, …): ${detail}` });
+      }
+    }
+    for (const match of line.matchAll(MODEL_FAMILY_MAPPING_RE)) {
+      if (MODEL_VENDORS.has(match[1]) && MODEL_FAMILY_IDS.has(match[2])) {
+        mappings += 1;
+        firstMapping ||= index + 1;
+      }
+    }
+  });
+  if (mappings >= MODEL_VOCABULARY_MIN_HITS) {
+    hits.push({ rule: 'noLocalModelVocabulary', file: rel, line: firstMapping, detail: `local vendor-to-family map: ${detail}` });
+  }
+  return hits;
+}
+
+function listGitScanFiles(rootDir) {
+  const result = spawnSync(
+    'git',
+    ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--deduplicate', '--', ...COMMENT_SCAN_ROOTS],
+    { cwd: rootDir, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } },
+  );
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    if (result.stderr.startsWith('fatal: not a git repository')) return undefined;
+    throw new Error(`git ls-files failed: ${result.stderr.trim()}`);
+  }
+  return result.stdout.split('\0').filter(Boolean).sort();
+}
+
+function isSourceFile(rel) {
+  return /\.[cm]?[jt]sx?$/.test(rel) && !isTestFile(rel);
+}
+
+function walkSourceFiles(rootDir, gitFiles) {
+  if (gitFiles) {
+    return gitFiles.filter((rel) =>
+      SOURCE_SCAN_ROOTS.some((root) => rel.startsWith(`${root}/`)) &&
+      !rel.split('/').some((part) => SKIP_DIRS.has(part)) &&
+      isSourceFile(rel) &&
+      fs.statSync(path.join(rootDir, rel), { throwIfNoEntry: false })?.isFile()
+    );
+  }
+
   const files = [];
-  const scanRoots = ['apps', 'packages'];
   function walk(dir) {
     if (!fs.existsSync(dir)) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -842,23 +1105,25 @@ function walkSourceFiles(rootDir) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(full);
-      } else if (/\.[cm]?[jt]sx?$/.test(entry.name)) {
+      } else {
         const rel = toPosix(path.relative(rootDir, full));
-        if (!isTestFile(rel)) files.push(rel);
+        if (isSourceFile(rel)) files.push(rel);
       }
     }
   }
-  for (const r of scanRoots) walk(path.join(rootDir, r));
+  for (const root of SOURCE_SCAN_ROOTS) walk(path.join(rootDir, root));
   return files.sort();
 }
 
 const FAST_PREFILTER_RE =
-  /apps\/(?:desktop|mobile)|['"`](?:electron|node:)|\bimport\s*\(|\bconsole\.log\b|\bBrowserWindow\b|\bonHeadersReceived\b|\bsetWindowOpenHandler\b|\bsetPermissionRequestHandler\b|will-navigate|will-redirect|\bIpcErrorCode\b|\.message\.match\b|\banimate-(?:spinner|spin|pulse|bounce|ping)\b|\bsendSync\b|\.prepare\s*\(|\.ino\b|\bisInteger\s*\(|\bmemo\s*(?:<[^>]*>)?\s*\(/;
+  /apps\/(?:desktop|mobile)|['"`](?:electron|node:)|\bimport\s*\(|\bconsole\.log\b|\bBrowserWindow\b|\bonHeadersReceived\b|\bsetWindowOpenHandler\b|\bsetPermissionRequestHandler\b|will-navigate|will-redirect|\bIpcErrorCode\b|\.message\.match\b|\banimate-(?:spinner|spin|pulse|bounce|ping)\b|\bsendSync\b|\.prepare\s*\(|\.ino\b|\b0n\b|\bisInteger\s*\(|\bmemo\s*(?:<[^>]*>)?\s*\(|\bshowMessageBox\b|\bforceConfirmToolCall\b|\bchannel(?:Guest)?ForceConfirm(?:Mutating)?ToolCall\b|\bsharedTaskGuestForceConfirmToolCall\b|\bcreateSharedTaskGuestMemoryTurnPolicy\b|\bcheck(?:Channel)?DestructiveToolCall\b|\bbuildDestructiveDenyMessage\b|\bSUBJECT_SEAL\b|\buseDeviceLink\s*\(|<Stack\.Screen\b/;
 
 export function scanRepository(rootDir = ROOT) {
   const allHits = [];
-  for (const rel of walkSourceFiles(rootDir)) {
+  const gitFiles = listGitScanFiles(rootDir);
+  for (const rel of walkSourceFiles(rootDir, gitFiles)) {
     const code = fs.readFileSync(path.join(rootDir, rel), 'utf8');
+    allHits.push(...scanModelVocabulary(rel, code));
     if (
       rel !== 'apps/desktop/forge.config.ts' &&
       !rel.startsWith('apps/desktop/src/preload/') &&
@@ -869,6 +1134,7 @@ export function scanRepository(rootDir = ROOT) {
     }
     allHits.push(...scanFileSource(rel, code));
   }
+  allHits.push(...scanRepositoryComments(rootDir, gitFiles));
   return allHits;
 }
 
@@ -879,7 +1145,6 @@ function buildRatchetCounts(hits) {
     if (!RATCHET_RULES.includes(h.rule)) continue;
     counts[h.rule][h.file] = (counts[h.rule][h.file] ?? 0) + 1;
   }
-  // Sort keys deterministically
   for (const rule of RATCHET_RULES) {
     const sorted = {};
     for (const k of Object.keys(counts[rule]).sort()) sorted[k] = counts[rule][k];

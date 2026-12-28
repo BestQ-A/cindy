@@ -28,7 +28,6 @@ export interface TeammateSearchMatch {
   key: string;
   kind: 'bot' | 'group';
   name: string;
-  /** 已归档的群:段内不再列出,只能从这里找回。 */
   archived?: boolean;
   detail: string;
   /** 所在文件夹路径（从根到当前文件夹名），未分组为空或省略。 */
@@ -37,14 +36,6 @@ export interface TeammateSearchMatch {
   avatar: Parameters<typeof BotAvatar>[0]['bot'] | null;
 }
 
-/**
- * 侧栏总搜索里的伙伴 / 群聊命中(2026-10-13:伙伴段不再有独立搜索框)。
- * 本机伙伴按名字、简介、技能与所在文件夹路径匹配,含已隐藏、不含已停止;
- * 远程伙伴按名字、简介、电脑名与所在文件夹路径;
- * 群聊按群名、成员名与所在文件夹路径,含已归档的群(段内不列出,在这里找回)。
- * 只读已有的名册投影,不发起额外查询。
- * 锁定任务分组时不搜索名册，避免组内搜索混入伙伴或群聊。
- */
 export function useTeammateSearchMatches(
   rawQuery: string,
   lockedSessionGroupName: string | null,
@@ -53,7 +44,6 @@ export function useTeammateSearchMatches(
   const allBots = useBotProfiles();
   const rosterRemoteBots = useRemoteBots();
   const { config: hierarchyConfig } = useBotHierarchy();
-  // 与伙伴段同一份名册:隐藏已交给别的电脑的本机副本,每个云端伙伴只在主力电脑上列一行。
   const bots = useMemo(() => withoutShadowedBots(allBots, cloud), [allBots, cloud]);
   const remoteBots = useMemo(() => cloudRemoteBots(cloud, rosterRemoteBots), [rosterRemoteBots, cloud]);
   const { groups } = useBotGroupList();
@@ -120,21 +110,18 @@ export function useTeammateSearchMatches(
         detail: group.members.map((member) => member.name).join(t('commonUi.listSeparator')),
         ...(breadcrumb.length > 0 ? { breadcrumb } : {}),
         route: `/bots/groups/${encodeURIComponent(group.id)}`,
-        avatar: group.members[0] ?? null,
+        avatar: group.avatarUrl ? group : group.members[0] ?? null,
       }];
     });
-
     return [...local, ...remote, ...groupMatches];
   }, [bots, remoteBots, groups, hierarchyConfig, rawQuery, lockedSessionGroupName, t]);
 }
 
-/** 与会话结果行同几何(rounded-lg、px-3 py-2.5、20px 标记、13 号标题、类型小标签)。 */
 export function TeammateSearchResults({
   matches,
   onSelected,
 }: {
   matches: readonly TeammateSearchMatch[];
-  /** 选中后的附加动作;内联展开态默认保留查询,便于连续点开。 */
   onSelected?: () => void;
 }) {
   const { t } = useTranslation();

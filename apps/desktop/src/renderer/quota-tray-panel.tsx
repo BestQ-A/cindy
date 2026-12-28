@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
-import { ArrowLeft, ArrowUpRight, ChevronRight, MonitorSmartphone, RefreshCw, Settings } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, ChevronRight, MonitorSmartphone, Pin, PinOff, RefreshCw, Settings } from 'lucide-react';
 import wordmarkLight from '../../native/menubar/wordmark-light.png';
 import wordmarkDark from '../../native/menubar/wordmark-dark.png';
 import type { MenubarRouteNode, MenubarRouting, MenubarRoutingScopeId, MenubarView } from '../shared/menubarQuota';
@@ -20,17 +20,11 @@ import './styles/quota-tray.css';
 declare global { interface Window { quotaTray: QuotaTrayBridge } }
 type Tab = 'tabUnread' | 'tabOngoing' | 'tabUsage';
 const tabs: Tab[] = ['tabUnread', 'tabOngoing', 'tabUsage'];
-/**
- * Longest the hidden card waits for fonts and images before it reports itself ready. A window
- * reloaded while hidden never paints, so `image.decode()` never settles there; waiting on it
- * unbounded left the card unable to open on hover (main shows it only after `painted`).
- */
 const PREWARM_WAIT_MS = 1000;
-/** Page slides last as long as the Swift panel's `Motion.page`. */
 const PAGE_SLIDE_MS = 500;
 let lastTab: Exclude<Tab, 'tabUnread'> | undefined;
 
-function Card({ view, now, hidden }: { view: MenubarView; now: number; hidden: boolean }) {
+function Card({ view, now, hidden, pinned }: { pinned?: boolean; view: MenubarView; now: number; hidden: boolean }) {
   const s = view.strings;
   const design = view.presentation ?? QUOTA_PANEL_DESIGN;
   const short = screen.availHeight < design.metrics.shortScreenHeight;
@@ -50,7 +44,6 @@ function Card({ view, now, hidden }: { view: MenubarView; now: number; hidden: b
   const [showingExpiring, setShowingExpiring] = useState(false);
   const [openPools, setOpenPools] = useState<Set<string>>(() => new Set());
   const prevRoutingRef = useRef<MenubarRouting | undefined>(view.routing);
-  // The page being left stays mounted while it slides out, as both pages do in the Swift panel.
   const [leaving, setLeaving] = useState<string | null>(null);
   const [spins, setSpins] = useState(0);
   const inner = useRef<HTMLDivElement>(null);
@@ -60,8 +53,6 @@ function Card({ view, now, hidden }: { view: MenubarView; now: number; hidden: b
   const isDetail = page.startsWith('detail:') && !!view.details[page.slice(7)];
   const devices = view.devices ?? [];
   const currentPage = view.gate || (page === 'devices' && !devices.length) ? 'main' : page.startsWith('detail:') && !isDetail ? 'main' : page;
-  // A page that fell back stays left, as in the Swift panel: the list or detail returning later must
-  // not pull the card off the main page by itself.
   useLayoutEffect(() => {
     if (currentPage !== page) setPage(currentPage);
   }, [currentPage, page]);
@@ -140,15 +131,9 @@ function Card({ view, now, hidden }: { view: MenubarView; now: number; hidden: b
     const timer = setTimeout(() => setLeaving(null), PAGE_SLIDE_MS);
     return () => clearTimeout(timer);
   }, [leaving, page]);
-  // Ask for whole pixels at or above the exact content height. `offsetHeight` rounds each part to
-  // the nearest pixel, so a request could fall a fraction short: the overflow showed a scrollbar,
-  // which on Windows and Linux narrows the page, wraps a line more, asks for more, hides the
-  // scrollbar again and asks for less, so the card jumped up and down nonstop (2026-11-26). The
-  // parts have no vertical transforms (pages only slide sideways), so their boxes are their layout.
   const measure = () => window.quotaTray.resize(Math.ceil([inner.current, header.current, footer.current]
     .reduce((height, element) => height + (element?.getBoundingClientRect().height ?? 0), 0)));
   useLayoutEffect(() => {
-    // Each page is its own element, so the observer follows the page on screen.
     const observer = new ResizeObserver(measure);
     for (const element of [inner.current, header.current, footer.current]) if (element) observer.observe(element);
     measure();
@@ -156,13 +141,10 @@ function Card({ view, now, hidden }: { view: MenubarView; now: number; hidden: b
   }, [currentPage]);
   useLayoutEffect(() => {
     let cancelled = false;
-    // Prewarm the real card, including font metrics, before revealing the window.
     const images = [...document.images].map(image => image.decode().catch(() => {}));
     const assets = Promise.all([document.fonts.ready, ...images]);
     void Promise.race([assets, new Promise(resolve => setTimeout(resolve, PREWARM_WAIT_MS))]).then(() => {
       if (cancelled) return;
-      // Hidden Electron windows pause animation frames. Measure decoded assets
-      // synchronously and send the final bounds before presentation readiness.
       measure();
       window.quotaTray.painted();
     });
@@ -250,7 +232,6 @@ function Card({ view, now, hidden }: { view: MenubarView; now: number; hidden: b
   const body = (which: string) => which === 'manage' ? <Manage view={view}/> : which === 'usage' ? <Usage view={view} onOpenDetail={sourceId => openDetail(sourceId)}/> :
     which === 'devices' ? <Devices view={view} now={now} onOpenDeviceManagement={window.quotaTray.openDeviceManagement}/> :
     which.startsWith('detail:') ? <Detail view={view} id={which.slice(7)} initialGroupId={detailGroupId}/> : mainPage;
-  // The header's device button: other devices online, and the menu-bar dot while this computer is controlled.
   const othersOnline = devices.filter(device => device.online && !device.isSelf).length;
   const controllers = devices.filter(device => device.controlling).map(device => device.name);
   const devicesSummary = [
@@ -258,7 +239,7 @@ function Card({ view, now, hidden }: { view: MenubarView; now: number; hidden: b
     othersOnline ? text(view, 'devicesOtherOnline', { n: othersOnline }) : s.devicesNoneOnline,
   ].join('\n');
   return <div className="panel" data-visible={!hidden} style={style}>
-    <header ref={header}>
+    <header ref={header} data-pinned={pinned}>
       {currentPage === 'main' ? <><picture><source media="(prefers-color-scheme: dark)" srcSet={wordmarkDark}/><img className="wordmark" src={wordmarkLight} alt="Cindy"/></picture>
         <small>{relative(view, view.updatedAtMs, now, true)}</small>
         {devices.length > 0 && <button className="devices-button" aria-label={s.devicesTitle} aria-description={devicesSummary} title={devicesSummary}
@@ -278,6 +259,10 @@ function Card({ view, now, hidden }: { view: MenubarView; now: number; hidden: b
         <svg viewBox="0 0 1 1" aria-hidden="true"><polygon points="0,0 1,.4354 1,.5636 0,1 0,.6551 .352,.4995 0,.3442"/></svg>
         {s.openApp}<kbd>Ctrl O</kbd>
       </button>
+      {pinned !== undefined && <button className="icon-button pin-panel" aria-label={pinned ? s.unpinPanel : s.pinPanel}
+        title={pinned ? s.unpinPanel : s.pinPanel} onClick={() => window.quotaTray.setPinned(!pinned)}>
+        {pinned ? <PinOff size={16}/> : <Pin size={16}/>}
+      </button>}
       {!view.gate && <button className="icon-button" aria-label={s.settings} onClick={() => go('manage')}><Settings size={17}/></button>}
     </footer>
   </div>;
@@ -285,11 +270,15 @@ function Card({ view, now, hidden }: { view: MenubarView; now: number; hidden: b
 
 export function QuotaTray() {
   const [view, setView] = useState<MenubarView | null>(null);
+  const [pinned, setPinned] = useState<boolean>();
   const [generation, setGeneration] = useState(0);
   const [hidden, setHidden] = useState(true);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    const unsubscribe = window.quotaTray.subscribe(setView);
+    const unsubscribe = window.quotaTray.subscribe((view, pinned) => {
+      setView(view);
+      setPinned(pinned);
+    });
     const offHidden = window.quotaTray.onWindowHiddenChange(hidden => {
       setHidden(hidden);
       if (hidden) setGeneration(value => value + 1);
@@ -303,5 +292,5 @@ export function QuotaTray() {
     const timer = setInterval(() => setNow(Date.now()), 15_000);
     return () => clearInterval(timer);
   }, [!!view]);
-  return view ? <Card key={generation} view={view} now={now} hidden={hidden}/> : <header aria-busy="true"><strong>CINDY.</strong><progress/></header>;
+  return view ? <Card key={generation} view={view} now={now} hidden={hidden} pinned={pinned}/> : <header aria-busy="true"><strong>CINDY.</strong><progress/></header>;
 }

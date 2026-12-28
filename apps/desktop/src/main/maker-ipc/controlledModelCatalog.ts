@@ -1,106 +1,105 @@
 import { PROVIDER_SHARE_GROUP_STATUS_REQUEST, scrubSharedProviderCatalog, type InvokeResultPayload } from '@cindy/device-link';
-import { CONTROLLED_MODEL_CATALOG_RETRY_SHARE, MODEL_CATALOG_READ_CHANNELS, type ControlledModelLocation } from '../../shared/controlledModelCatalog.js';
+import { isAccessRevokedRemoteError, PEER_APP_UNAVAILABLE_REMOTE_ERROR_MARKERS } from '@cindy/maker-shared/device-link-contract';
+import { CONTROLLED_MODEL_CATALOG_RETRY_SHARE, MODEL_CATALOG_READ_CHANNELS, isLiveShareCatalogRead, type ControlledModelLocation } from '../../shared/controlledModelCatalog.js';
 import { extractIpcError } from '../../shared/ipcError.js';
 import type { IpcErrorCode } from '../../shared/ipc-errors.js';
 import { PLUGIN_ENGINES_INVOKE, parseOfferedPluginEngines, pluginEngineKeyFromProviderId } from '../../shared/pluginEngines.js';
 import { isProviderShareAgentDeviceId, providerShareIdOfAgentDeviceId } from '../../shared/providerShare.js';
 import { throwIpcError } from '../utils/ipcValidate.js';
 
-/**
- * Plugin engine list of a source, read through the task computer like its model catalog
- * (plugin-harnesses.md). Kept apart from MODEL_CATALOG_READ_CHANNELS: the provider metadata
- * snapshot path does not cover plugin engines.
- */
 const PLUGIN_ENGINE_LIST = PLUGIN_ENGINES_INVOKE.LIST;
 
-/**
- * The source read must settle before the controller's own 30s request does, so the controller
- * receives this computer's answer (a temporary failure) instead of timing out itself.
- */
 export const CONTROLLED_SOURCE_READ_TIMEOUT_MS = 20_000;
 
-/**
- * Temporary source failures keep their temporary meaning across the extra hop. Reporting them as
- * PRECONDITION_FAILED made Desktop and Mobile pickers drop a share's catalog (and stop retrying)
- * every time the sharer's computer was briefly slow or offline.
- */
 const TEMPORARY_SOURCE_FAILURES: Readonly<Record<string, IpcErrorCode>> = {
   TIMEOUT: 'DEVICE_LINK_TIMEOUT', INVOKE_TIMEOUT: 'DEVICE_LINK_TIMEOUT', DEVICE_LINK_TIMEOUT: 'DEVICE_LINK_TIMEOUT',
+  UPSTREAM_INVOKE_TIMEOUT: 'DEVICE_LINK_TIMEOUT', REQUEST_TIMEOUT: 'DEVICE_LINK_TIMEOUT',
   DEVICE_OFFLINE: 'DEVICE_LINK_DEVICE_OFFLINE', DEVICE_LINK_DEVICE_OFFLINE: 'DEVICE_LINK_DEVICE_OFFLINE',
   NOT_CONNECTED: 'DEVICE_LINK_NOT_CONNECTED', DEVICE_LINK_NOT_CONNECTED: 'DEVICE_LINK_NOT_CONNECTED',
   LINK_CLOSED: 'DEVICE_LINK_NOT_CONNECTED', LINK_NOT_OPEN: 'DEVICE_LINK_NOT_CONNECTED',
   PEER_RESET: 'DEVICE_LINK_NOT_CONNECTED', NETWORK_ERROR: 'DEVICE_LINK_NOT_CONNECTED',
+  ...Object.fromEntries(PEER_APP_UNAVAILABLE_REMOTE_ERROR_MARKERS.map((marker) => [marker, 'DEVICE_LINK_NOT_CONNECTED' as const])),
   BACKPRESSURE: 'DEVICE_LINK_BUSY', RATE_LIMITED: 'DEVICE_LINK_BUSY', SERVICE_UNAVAILABLE: 'DEVICE_LINK_BUSY',
   DEVICE_LINK_BUSY: 'DEVICE_LINK_BUSY',
   DEVICE_UNRESPONSIVE: 'DEVICE_LINK_DEVICE_UNRESPONSIVE', DEVICE_LINK_DEVICE_UNRESPONSIVE: 'DEVICE_LINK_DEVICE_UNRESPONSIVE',
 };
 
 function temporarySourceFailure(code: unknown, message: unknown): IpcErrorCode | undefined {
-  const fromMessage = typeof message === 'string' ? /^\[([A-Z_]+)\]/.exec(message)?.[1] : undefined;
+  const text = typeof message === 'string' ? message.trim() : '';
+  const fromMessage = /^\[([A-Z_]+)\]/.exec(text)?.[1] ?? /^(?:Error:\s*)?([A-Z][A-Z0-9_]{2,})(?:\b|$)/.exec(text)?.[1];
   const key = typeof code === 'string' && code !== 'IPC_ERROR' ? code : fromMessage;
   return key ? TEMPORARY_SOURCE_FAILURES[key] : undefined;
 }
 
 export interface ControlledModelCatalogDeps {
+  assertReceivedShareNotRemoved: ((shareId: string, pluginEngineDeviceId?: string) => void) | null;
+  isAccessRevokedByPeer?(deviceId: string): boolean;
   assertCaller(): void;
   captureOwner(): () => void;
   retryShareDirectory(agentDeviceId: string): Promise<{ receivedChangeSequence?: number }>;
-  locations(): Promise<LocationsSnapshot>;
+  locations(options?: { forceRefresh?: boolean }): Promise<LocationsSnapshot>;
   invoke(deviceId: string, channel: string, args: unknown[], assertOwner: () => void): Promise<InvokeResultPayload>;
 }
 
 type LocationsSnapshot = { status: 'complete' | 'degraded'; locations: ControlledModelLocation[] };
 
-/**
- * How long a complete source directory may admit the *next* read before it is forwarded.
- *
- * Every forwarded read used to fetch the directory twice: once to admit the source and once to
- * re-check it after the source answered. Each fetch is a server directory read (~350–650ms on
- * the 2026-12-03 Mac mini trace), and a controller opening a picker sends its catalog reads in
- * bursts of 6–7 about a second apart, so every burst paid a full directory round trip up front
- * even though the previous burst had just fetched the same directory.
- *
- * Reusing it is only for admission. The post-read re-check still reads the directory after the
- * source answered and alone decides whether a catalog is published, so a revocation inside this
- * window can at most let one read-only request reach a source whose result is then discarded
- * (the source enforces its own access too). A source missing from the reused directory is not
- * refused from it: admission reads the directory again. Degraded directories are never reused.
- */
-export const CONTROLLED_SOURCE_ADMISSION_REUSE_MS = 5_000;
+export const CONTROLLED_SOURCE_ADMISSION_REUSE_MS = 30_000;
 
-/** B supplies both the locations and their catalogs; A's received shares are irrelevant. */
 export function createControlledModelCatalogReader(deps: ControlledModelCatalogDeps) {
-  /**
-   * Last complete directory, kept with the owner fence of the request that read it. `at` is when
-   * this request asked for it (it may have joined a read already in flight, so the directory can
-   * be older by at most one directory read); a read requested before a newer one, or before a
-   * share directory retry, never replaces it.
-   */
   let recent: { snapshot: LocationsSnapshot; at: number; assertOwner: () => void } | undefined;
+  let inFlightLocations: {
+    generation: number;
+    forceRefresh: boolean;
+    promise: Promise<LocationsSnapshot>;
+    assertOwner: () => void;
+  } | undefined;
   let directoryGeneration = 0;
-  const readLocations = async (assertOwner: () => void): Promise<LocationsSnapshot> => {
+  const readLocations = async (assertOwner: () => void, options?: { forceRefresh?: boolean }): Promise<LocationsSnapshot> => {
     const generation = directoryGeneration;
-    const startedAt = Date.now();
-    const snapshot = await deps.locations();
-    assertOwner();
-    if (generation === directoryGeneration && (!recent || recent.at <= startedAt)) {
-      recent = snapshot.status === 'complete' ? { snapshot, at: startedAt, assertOwner } : undefined;
+    const forceRefresh = options?.forceRefresh === true;
+    const existing = inFlightLocations;
+    if (existing && existing.generation === generation && (!forceRefresh || existing.forceRefresh)) {
+      let sameOwner = false;
+      try {
+        existing.assertOwner();
+        sameOwner = true;
+      } catch {
+        if (inFlightLocations === existing) inFlightLocations = undefined;
+      }
+      if (sameOwner) {
+        const snapshot = await existing.promise;
+        existing.assertOwner();
+        assertOwner();
+        return snapshot;
+      }
     }
-    return snapshot;
+    const startedAt = Date.now();
+    const promise = deps.locations(forceRefresh ? { forceRefresh: true } : undefined);
+    const flight = { generation, forceRefresh, promise, assertOwner };
+    inFlightLocations = flight;
+    try {
+      const snapshot = await promise;
+      assertOwner();
+      if (generation === directoryGeneration && (!recent || recent.at <= startedAt)) {
+        recent = snapshot.status === 'complete' ? { snapshot, at: startedAt, assertOwner } : undefined;
+      }
+      return snapshot;
+    } finally {
+      if (inFlightLocations === flight) inFlightLocations = undefined;
+    }
   };
   const admissionLocations = async (deviceId: string, assertOwner: () => void): Promise<LocationsSnapshot> => {
     const cached = recent;
     if (cached && Date.now() - cached.at <= CONTROLLED_SOURCE_ADMISSION_REUSE_MS
       && cached.snapshot.locations.some(location => location.agentDeviceId === deviceId)) {
       try {
-        // The account that read it must still be the current one.
         cached.assertOwner();
         return cached.snapshot;
       } catch {
         if (recent === cached) recent = undefined;
       }
     }
-    return readLocations(assertOwner);
+    return readLocations(assertOwner, { forceRefresh: true });
   };
   return async (raw: unknown): Promise<unknown> => {
     deps.assertCaller();
@@ -119,8 +118,6 @@ export function createControlledModelCatalogReader(deps: ControlledModelCatalogD
         || Object.keys(request).some(key => key !== 'op' && key !== 'agentDeviceId')) {
         throwIpcError('INVALID_PARAMS', 'Invalid shared model directory retry');
       }
-      // The share directory is being re-read: admit later reads only from a directory read
-      // that started after the retry settled.
       directoryGeneration += 1;
       recent = undefined;
       const result = await deps.retryShareDirectory(deviceId).finally(() => {
@@ -149,18 +146,30 @@ export function createControlledModelCatalogReader(deps: ControlledModelCatalogD
       && Object.keys(providerOptions).every(key => key === 'capabilities')
       && Array.isArray(providerOptions.capabilities)
       && providerOptions.capabilities.every((value: unknown) => typeof value === 'string'));
+    const liveShareRead = isProviderShareAgentDeviceId(request.agentDeviceId)
+      && isLiveShareCatalogRead(request.channel as string, request.args);
     if (agentRead ? request.args.length !== 1 || !['claude-code', 'codex', 'pi'].includes(request.args[0] as string)
-      : request.channel === 'maker:provider:list' ? !validProviderOptions && !shareStatusRead : request.args.length !== 0) {
+      : request.channel === 'maker:provider:list' ? !validProviderOptions && !shareStatusRead && !liveShareRead : request.args.length !== 0) {
       throwIpcError('INVALID_PARAMS', 'Invalid model catalog arguments');
     }
     const deviceId = request.agentDeviceId;
     const snapshot = await admissionLocations(deviceId, assertOwner);
+    const assertSourceAccess = () => {
+      assertOwner();
+      const shareId = providerShareIdOfAgentDeviceId(deviceId);
+      if (shareId) {
+        if (pluginEngineRead) deps.assertReceivedShareNotRemoved?.(shareId, deviceId);
+        else deps.assertReceivedShareNotRemoved?.(shareId);
+      } else if (!isProviderShareAgentDeviceId(deviceId) && deps.isAccessRevokedByPeer?.(deviceId)) {
+        throwIpcError('DEVICE_LINK_ACCESS_REVOKED', 'The model computer has revoked access from the task computer');
+      }
+    };
+    assertSourceAccess();
     const source = snapshot.locations.find(location => location.agentDeviceId === deviceId);
     if (!source) {
       if (snapshot.status === 'degraded') throwIpcError('MODEL_VISIBILITY_NOT_READY', 'Model source directory is temporarily unavailable');
       throwIpcError('PRECONDITION_FAILED', 'Model source is unavailable on the task computer');
     }
-    // A share is one provider: a built-in provider share offers no plugin engine, so it is not asked.
     const sharedProviderId = isProviderShareAgentDeviceId(deviceId) ? source.favoriteSource?.providerId : undefined;
     if (pluginEngineRead && sharedProviderId !== undefined && !pluginEngineKeyFromProviderId(sharedProviderId)) return [];
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -174,6 +183,10 @@ export function createControlledModelCatalogReader(deps: ControlledModelCatalogD
         }),
       ]);
     } catch (error) {
+      assertSourceAccess();
+      if (!isProviderShareAgentDeviceId(deviceId) && isAccessRevokedRemoteError(error)) {
+        throwIpcError('DEVICE_LINK_ACCESS_REVOKED', 'The model computer has revoked access from the task computer');
+      }
       const row = error && typeof error === 'object' ? error as { code?: unknown; message?: unknown } : {};
       const temporary = temporarySourceFailure(row.code, row.message);
       if (!temporary) throw error;
@@ -183,37 +196,38 @@ export function createControlledModelCatalogReader(deps: ControlledModelCatalogD
       if (timer) clearTimeout(timer);
     }
     assertOwner();
-    // A revoked/paused share or a disabled device must not publish a late catalog.
-    // Always a directory read that ends after the source answered, never the admission reuse.
-    const current = await readLocations(assertOwner);
+    const current = await readLocations(assertOwner, { forceRefresh: true });
+    assertSourceAccess();
     if (!current.locations.some(location => location.agentDeviceId === deviceId)) {
       if (current.status === 'degraded') throwIpcError('MODEL_VISIBILITY_NOT_READY', 'Model source directory is temporarily unavailable');
       throwIpcError('PRECONDITION_FAILED', 'Model source is no longer available');
     }
     if (!result.ok) {
-      // Keep source readiness/compatibility semantics across the extra hop.
-      // Authorization above still wins over an obsolete source response.
+      if (!isProviderShareAgentDeviceId(deviceId) && result.error.code === 'ACCESS_REVOKED') {
+        throwIpcError('DEVICE_LINK_ACCESS_REVOKED', 'The model computer has revoked access from the task computer');
+      }
       if (result.error.code === 'IPC_ERROR') {
         const error = extractIpcError(new Error(result.error.message));
         if (error) throwIpcError(error.code, error.message);
+      }
+      if (String(result.error.code) === 'MODEL_VISIBILITY_NOT_READY') {
+        throwIpcError('MODEL_VISIBILITY_NOT_READY', result.error.message);
       }
       if (result.error.code === 'CHANNEL_NOT_ALLOWED') {
         throwIpcError('DEVICE_LINK_CHANNEL_NOT_ALLOWED', result.error.message);
       }
       const temporary = temporarySourceFailure(result.error.code, result.error.message);
       if (temporary) throwIpcError(temporary, 'Model source is temporarily unavailable');
+      if (result.error.code === 'ACCESS_REVOKED' || result.error.code === 'REMOTE_DISABLED') {
+        throwIpcError('PRECONDITION_FAILED', 'Model source refused access on the task computer');
+      }
       throwIpcError('PRECONDITION_FAILED', 'Model source is currently unavailable');
     }
     if (pluginEngineRead) {
-      // Only well-formed engine views travel on. Account usage is read from the computer that has
-      // the engine, never through the task computer, so the usage flag is dropped here; a share
-      // keeps only the engine it was granted for.
       return parseOfferedPluginEngines(result.result)
         .filter(engine => sharedProviderId === undefined || engine.providerId === sharedProviderId)
         .map(({ reportsUsage: _reportsUsage, ...engine }) => engine);
     }
-    // 分享来的供应商与控制端直读(ipc.ts)用同一份受邀者投影，远控时的模型列表同样按组判断能否选用
-    // (provider-sharing.md §5.1)。
     return request.channel === 'maker:provider:list' && isProviderShareAgentDeviceId(deviceId)
       ? scrubSharedProviderCatalog(result.result)
       : result.result;

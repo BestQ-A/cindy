@@ -10,7 +10,9 @@ import { createAutoPermissionReviewer } from '../../../desktop/src/main/maker-ho
 import { createToolLoopReviewer } from '../../../desktop/src/main/maker-host/tool-loop-reviewer.js';
 import type { createAnthropicResponsesBridgeHost } from '../../../desktop/src/main/maker-host/anthropicResponsesBridgeHostCore.js';
 import { hostOutbound } from '../outbound.mjs';
+import { readHostBoundSubscriptionBelowReserve } from '../device-link-usage-plugins.js';
 import { createHostAuxiliaryModelChain } from './auxiliary-model-chain.js';
+import type { HostAuxiliaryModels } from './auxiliary-models.js';
 import type { createHostProviderConfig } from './provider-config.js';
 import type { HostGateway } from './runtime.js';
 
@@ -21,28 +23,18 @@ interface AutoReviewLogger {
   warn(message: string, fields?: Record<string, unknown>): void;
 }
 
-/** Thrown by the one port the two review paths never reach (release table, section two). */
 export const HOST_UTILITY_PROFILE_CHAIN_UNWIRED = 'The Host does not read the utility model profiles yet; only the auxiliary-model chain is wired';
 
-/**
- * The desktop's Auto-review and tool-loop review (maker-host/index.ts), built from the same
- * shared code over this profile's services:
- * - the one-shot requests (oneShotCandidatesCore.ts) with the account gateway, the profile's
- *   provider credentials, the Codex runtime's subscription bridge and the Host outbound fetch;
- * - the dedicated Auto-review candidates, then the auxiliary chain the user customized
- *   (autoReviewModelRouterCore.ts);
- * - the tool-loop reviewer over the auxiliary chain.
- * Not here, by design: the managed local model runtime (the Host has none, so that candidate
- * fails) and the legacy utility profile chain, which neither review path reads.
- */
 export function createHostAutoReview(options: {
   userDataDir: string;
   getMaker(): Maker;
+  hasQueuedWorkerUserInput?: AutoReviewDelegate['hasQueuedWorkerUserInput'];
   gateway?: HostGateway | null;
   reportGatewayKeyRejected?(key: string): void;
   providerConfig: ReturnType<typeof createHostProviderConfig>;
   bridge?: (() => SubscriptionBridge | null) | null;
   expandRouteRef?: (routeId: string) => string[];
+  auxiliary?: HostAuxiliaryModels;
   logger: AutoReviewLogger;
 }) {
   const config = options.providerConfig;
@@ -51,7 +43,8 @@ export function createHostAutoReview(options: {
     if (!value) throw new Error('The ChatGPT subscription bridge needs the Host Codex runtime');
     return value;
   };
-  const { settings, chain } = createHostAuxiliaryModelChain({
+  const auxiliary = options.auxiliary;
+  const { settings, chain } = auxiliary ?? createHostAuxiliaryModelChain({
     userDataDir: options.userDataDir,
     expandRouteRef: options.expandRouteRef,
   });
@@ -60,8 +53,13 @@ export function createHostAutoReview(options: {
     listRouteGuardProviders,
     verdictForModelRoute: (...args) => verdictForModelRouteWithProviders(listRouteGuardProviders, ...args),
   });
+  const oneShotFetch = auxiliary
+    ? hostOutbound.admittedOutboundUndiciFetch(() => auxiliary.assertDispatchAllowed())
+    : hostOutbound.outboundUndiciFetch;
   const oneShot = createOneShotCandidates({
     createUsageRecorder: createAuxiliaryUsageRecorder,
+    readLegacySubscriptionBelowReserve: (provider, model, reservePercent) =>
+      readHostBoundSubscriptionBelowReserve(provider, '', model ?? '', reservePercent),
     readClaudeApiKey: () => options.gateway?.credential || null,
     getChatgptBridgeAuth: (...args) => bridge().getChatgptBridgeAuth(...args),
     getChatgptBridgeAuthForDispatch: (...args) => bridge().getChatgptBridgeAuthForDispatch(...args),
@@ -70,13 +68,17 @@ export function createHostAutoReview(options: {
     readCachedGenericOAuthAccessToken: (...args) => config.oauth.readCachedGenericOAuthAccessToken(...args),
     readGenericOAuthAccessToken: (...args) => config.oauth.readGenericOAuthAccessToken(...args),
     getGenericOAuthLoginGeneration: (...args) => config.oauth.getGenericOAuthLoginGeneration(...args),
-    undiciFetch: (...args) => hostOutbound.outboundUndiciFetch(...args),
+    undiciFetch: (...args) => {
+      auxiliary?.assertDispatchAllowed();
+      return oneShotFetch(...args);
+    },
     claudeUpstreamEndpoint: () => options.gateway?.endpoint ?? '',
     reportCindyGatewayKeyRejected: key => { if (key) options.reportGatewayKeyRejected?.(key); },
     readCustomProviderKey: (providerId, agent) => config.readKey(providerId, agent),
     ensureManagedOllamaReadyForSession: async () => { throw new Error('The Host does not run the managed local model runtime'); },
     getUtilityModelChainProfiles: () => { throw new Error(HOST_UTILITY_PROFILE_CHAIN_UNWIRED); },
     getEffectiveAuxiliaryModelChain: () => chain.getEffectiveAuxiliaryModelChain(),
+    ...auxiliary?.oneShotHealth,
   });
   const requestAutoReviewText = createAutoReviewModelRouter({
     logger: options.logger,
@@ -122,14 +124,13 @@ export function createHostAutoReview(options: {
     };
   };
   let contextResolver: AutoReviewDelegate['prepareRequest'];
-  // As the desktop before its resolver is set: no review without the authorization context.
+  reviewAutoPermissionAction.hasQueuedWorkerUserInput = options.hasQueuedWorkerUserInput;
   reviewAutoPermissionAction.prepareRequest = async request => {
     if (!contextResolver) throw new Error('Authorization context is not ready');
     return contextResolver(request);
   };
   return {
     reviewAutoPermissionAction, toolLoopReviewer, oneShot, settings, chain, isOneShotRouteDisabled, memoryReview,
-    /** The desktop's setAutoReviewContextResolver. */
     setContextResolver(resolver: AutoReviewDelegate['prepareRequest']) { contextResolver = resolver; },
   };
 }

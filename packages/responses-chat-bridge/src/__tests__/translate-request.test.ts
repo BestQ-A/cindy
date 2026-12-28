@@ -2,6 +2,7 @@ import { chatCompatibilityCapabilities } from '@cindy/model-compat';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 
+import { ChatSseTranslator } from '../chat-sse-translator.js';
 import {
   translateResponsesRequest,
   translateResponsesRequestWithContext,
@@ -64,14 +65,12 @@ describe('translateResponsesRequest', () => {
         { type: 'message', role: 'user', content: 'hi' },
       ],
     });
-    // 默认（未声明 developerRole）→ system：instructions 与 input 里的 developer 消息都降级为 system。
     const out = translateResponsesRequest(source);
     expect(out.messages).toEqual([
       { role: 'system', content: 'top-level dev prompt' },
       { role: 'system', content: 'mid-conversation dev note' },
       { role: 'user', content: 'hi' },
     ]);
-    // 上游原生支持 developer 时（capability 显式声明）保留 developer。
     const keep = translateResponsesRequest(source, { capabilities: { developerRole: 'developer' } });
     expect(keep.messages[0]).toEqual({ role: 'developer', content: 'top-level dev prompt' });
     expect(keep.messages[1]).toEqual({ role: 'developer', content: 'mid-conversation dev note' });
@@ -106,11 +105,6 @@ describe('translateResponsesRequest', () => {
     ]);
   });
 
-  // #10844 / #11080：会话里换到 Chat Completions 兼容模型后，Codex 重放历史。工具容器声明
-  // 占据 input[0]，指令消息落到 input[1]，且带 internal_chat_message_metadata_passthrough。
-  // 修复前（#10607 之前）单段 content 对象整条被判成 unsupported_feature，报 input[1].content，
-  // 切换后的第一轮消息全部失败。现有 #10605 用例只覆盖 user / agent_message 角色，没覆盖
-  // 换模型后重放的 developer 消息形状。
   it.each([
     {
       label: 'a single structured content part',
@@ -236,9 +230,6 @@ describe('translateResponsesRequest', () => {
   });
 
   it('degrades untranslatable tool-output media to a placeholder instead of failing the request (#2805)', () => {
-    // 上下文压缩 / 历史重放会把此前被拦截的图片以 input_image 重新带进工具
-    // 输出:纯文本路由(无 imageInput 能力)此前 fail-closed 拒绝整单,会话
-    // 从此每轮都被拒 —— 应降级为占位文本,保会话可用。
     const out = translateResponsesRequest(base({
       input: [
         { type: 'function_call', call_id: 'call_img', name: 'ReadImage', arguments: '{}' },
@@ -261,7 +252,6 @@ describe('translateResponsesRequest', () => {
   });
 
   it('still moves translatable tool-output media to a user message on image routes', () => {
-    // 对照组:路由支持图片时维持既有「搬运到后续 user 消息」语义。
     const out = translateResponsesRequest(base({
       input: [
         { type: 'function_call', call_id: 'call_img', name: 'ReadImage', arguments: '{}' },
@@ -302,6 +292,26 @@ describe('translateResponsesRequest', () => {
     expect(tool.content).not.toContain('file_123');
   });
 
+  it.each(['', '  '])('replays a zero-argument tool call (%j) as an empty object, not an invented input field', (args) => {
+    const stream = new ChatSseTranslator('m');
+    stream.push({ id: 'chatcmpl_1', choices: [{
+      delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'list_tabs', arguments: args } }] },
+      finish_reason: 'tool_calls',
+    }] });
+    const completed = stream.finish().at(-1) as {
+      response: { output: NonNullable<Exclude<ResponsesRequest['input'], string>> };
+    };
+    expect(completed.response.output).toEqual([expect.objectContaining({ type: 'function_call', arguments: args })]);
+
+    const out = translateResponsesRequest(base({
+      input: [...completed.response.output, { type: 'function_call_output', call_id: 'c1', output: 'ok' }],
+    }));
+    expect(out.messages[0]).toMatchObject({
+      role: 'assistant',
+      tool_calls: [{ id: 'c1', function: { name: 'list_tabs', arguments: '{}' } }],
+    });
+  });
+
   it('injects a reasoning_content placeholder on tool-call assistant messages for thinking models', () => {
     const out = translateResponsesRequest(base({
       input: [
@@ -311,10 +321,8 @@ describe('translateResponsesRequest', () => {
       ],
     }), { capabilities: { toolCallReasoningPlaceholder: true } });
     const assistant = out.messages[0] as { role: string; reasoning_content?: string; tool_calls?: unknown[] };
-    // DeepSeek/Kimi 要求带 tool_calls 的 assistant 携带非空 reasoning_content,否则上游 400。
     expect(assistant.role).toBe('assistant');
     expect(assistant.reasoning_content).toBe('tool call');
-    // 未开启该 capability 时不注入(标准 OpenAI 不需要)。
     const plain = translateResponsesRequest(base({
       input: [{ type: 'function_call', call_id: 'c1', name: 'Bash', arguments: '{}' }],
     }));
@@ -482,7 +490,6 @@ describe('translateResponsesRequest', () => {
       tool_choice: 'required',
     }), { capabilities: { forceAutoToolChoice: true } });
     expect(required.tool_choice).toBe('auto');
-    // 不开 forceAutoToolChoice 时保留具名强制。
     const kept = translateResponsesRequest(base({
       tools: [{ type: 'function', name: 'Bash', parameters: { type: 'object' } }],
       tool_choice: { type: 'function', name: 'Bash' },
@@ -695,6 +702,57 @@ describe('translateResponsesRequest', () => {
         { type: 'message', role: 'assistant', content: null, tool_calls: [{ id: 'call_1' }] },
       ],
     }))).toThrow('input[0].content');
+    expect(() => translateResponsesRequest(base({
+      input: [
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '\n' }], tool_calls: [{ id: 'call_1' }] },
+      ],
+    }))).toThrow('input[0].content');
+  });
+
+  it('drops whitespace-only and empty assistant turns before subagent notifications without corrupting prior history', () => {
+    const out = translateResponsesRequest(base({
+      input: [
+        { type: 'message', role: 'user', content: 'start team' },
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'spawned worker' }] },
+        { type: 'message', role: 'user', content: 'wait for report' },
+        { type: 'reasoning', summary: [{ type: 'summary_text', text: 'still waiting' }] },
+        { type: 'message', id: 'msg_blank', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: '\n' }] },
+        { type: 'message', role: 'assistant', content: '' },
+        { type: 'message', role: 'assistant', content: '   \t\n' },
+        { type: 'message', role: 'user', content: '<subagent_notification>worker done</subagent_notification>' },
+      ],
+    }), { capabilities: { reasoningHistoryField: 'reasoning_content' } });
+
+    expect(out.messages).toEqual([
+      { role: 'user', content: 'start team' },
+      { role: 'assistant', content: 'spawned worker' },
+      { role: 'user', content: 'wait for report' },
+      { role: 'user', content: '<subagent_notification>worker done</subagent_notification>' },
+    ]);
+  });
+
+  it('keeps tool calls and reasoning intact while omitting whitespace-only assistant text in the same turn', () => {
+    const out = translateResponsesRequest(base({
+      input: [
+        { type: 'message', role: 'user', content: 'inspect' },
+        { type: 'reasoning', summary: [{ type: 'summary_text', text: 'need tool' }] },
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '\n' }] },
+        { type: 'function_call', call_id: 'call_1', name: 'read', arguments: '{}' },
+        { type: 'message', role: 'assistant', content: '   ' },
+        { type: 'function_call_output', call_id: 'call_1', output: 'ok' },
+      ],
+    }), { capabilities: { reasoningHistoryField: 'reasoning_content' } });
+
+    expect(out.messages).toEqual([
+      { role: 'user', content: 'inspect' },
+      {
+        role: 'assistant',
+        content: null,
+        reasoning_content: 'need tool',
+        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read', arguments: '{}' } }],
+      },
+      { role: 'tool', tool_call_id: 'call_1', content: 'ok' },
+    ]);
   });
 
   it('degrades an agent message without content instead of rejecting the request (#9344)', () => {
@@ -964,7 +1022,6 @@ describe('translateResponsesRequest', () => {
       tool_choice: { type: 'function', name: 'read', namespace: 'missing' },
     }));
 
-    // Dropping to the bare name would force a tool the selector never named.
     expect(out.tool_choice).toEqual({ type: 'function', function: { name: 'missing__read' } });
   });
 
@@ -1028,8 +1085,6 @@ describe('translateResponsesRequest', () => {
       tool_choice: { type: 'custom', name: 'now', namespace: 'clock' },
     }));
 
-    // The declared kind is function; a custom selector must not be flattened onto it, and a
-    // qualified miss keeps the namespace so the provider rejects the undeclared selector.
     expect(out.tool_choice).toEqual({ type: 'function', function: { name: 'clock__now' } });
   });
 
@@ -1081,7 +1136,6 @@ describe('translateResponsesRequest', () => {
 
     const names = (out.tools ?? []).map((tool) => (tool as { function: { name: string } }).function.name);
     expect(names).toHaveLength(1);
-    // Dots are legal in Responses identities but not in a Chat function name.
     expect(names[0]).not.toContain('.');
     expect(names[0]).toMatch(/^[A-Za-z0-9_-]+$/);
   });
@@ -1099,7 +1153,6 @@ describe('translateResponsesRequest', () => {
       tool_choice: { type: 'function', name: 'web_search', namespace: 'search' },
     }));
 
-    // The qualified loaded tool is advertised as search__web_search and must count as retained.
     expect(out.tool_choice).toEqual({ type: 'function', function: { name: 'search__web_search' } });
   });
 
@@ -1116,7 +1169,6 @@ describe('translateResponsesRequest', () => {
       tool_choice: { type: 'function', name: 'web_search' },
     }));
 
-    // The loaded function keeps the bare name, so it must still count as retained.
     expect(out.tool_choice).toEqual({ type: 'function', function: { name: 'web_search' } });
   });
 
@@ -1407,9 +1459,6 @@ describe('translateResponsesRequest', () => {
   });
 
   it('drops empty user messages produced by auto-compact collapsing image-only turns', () => {
-    // Codex auto-compact 的 replacement_history 把「无文字纯图片」用户消息折叠成单个
-    // 空 input_text；桥接层若原样透传，Moonshot/Kimi 会以
-    // "the message at position N with role 'user' must not be empty" 拒绝整次请求。
     const out = translateResponsesRequest(base({
       input: [
         { type: 'message', role: 'user', content: [{ type: 'input_text', text: '第一条' }] },
@@ -1509,7 +1558,6 @@ describe('translateResponsesRequest', () => {
         { type: 'web_search' },
       ],
     }), { onDroppedTool: (type, index) => dropped.push([type, index]) });
-    // namespace 子工具展平为 Chat function；真正没有 Chat 等价物的内建工具仍降级丢弃。
     expect(out.tools).toEqual([
       { type: 'function', function: { name: 'Bash', parameters: { type: 'object' } } },
       {
@@ -2039,9 +2087,6 @@ describe('translateResponsesRequest', () => {
   });
 
   it('replaces unsupported media inside tool results with a placeholder instead of rejecting (#2805)', () => {
-    // 行为变更(#2805):此前对工具结果里的不支持媒体 fail-closed 抛错,
-    // 压缩 / 重放历史带回的媒体会让会话每轮被拒、彻底卡死 —— 改为占位
-    // 降级,且不把原始媒体数据序列化进文本。
     for (const part of [
       { type: 'input_image', image_url: 'https://example.com/image.png' },
       { type: 'input_file', file_data: 'BASE64' },
@@ -2133,23 +2178,6 @@ describe('translateResponsesRequest', () => {
 });
 
 
-/*
- * 测试价值（properties from fix history）
- * - 生产入口与可观察结果：translateResponsesRequest / translateResponsesRequestWithContext，
- *   断言发往 Chat 上游的 messages / tools / tool_choice 结构（上游可见的请求体）。
- * - Bug依据：这一族修复都是「Codex 重放的某种合法历史形态让整单被判 unsupported 或被上游 400」：
- *   ea48875bf6d（单个 content part 对象）、fa5f484b636（additional_tools item）、
- *   fbca67f7aab（content:null 的 assistant）、b2c81aad401（tool_search 重放项）、
- *   22abecbfa73（auto-compact 产生的空 user）、776c93f2d14（已完成的 web_search 历史）、
- *   5032db09354（工具输出里不支持的媒体）、939e02bc9da（agent_message 历史）；
- *   工具目录：e15ddda1c15（Chat 工具名清洗）、f99c5136c68（非字符串 description）、
- *   d98fc56d389（畸形 inline custom 元数据）、fbaeeb81a86 / 57e923ba181 / 2a825a0beb8 /
- *   a3912d27da8 / eeb90cd18b5（tool_choice 选择器解析回本轮声明的 Chat 名）。
- * - 现有覆盖缺口：上方用例逐个钉住单一形态；没有用例把这些形态任意交错（孤儿输出、迟到重复、
- *   悬空调用、屏障延后、空 user 夹在工具轮次之间），也没有对任意工具名验证 Chat 名字母表与可逆性。
- * - 最小失败输入：见各 it 注释（回退对应修复后 fast-check 收缩出的反例）。
- * - tier：unit（纯函数，无 I/O）。实测耗时：本文件单独运行约 2s（property 部分 < 1s）。
- */
 describe('properties from fix history', () => {
   const CHAT_TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -2159,7 +2187,6 @@ describe('properties from fix history', () => {
     fc.constantFrom('', ' ', '\n', 'ok', '继续', 'a b'),
     fc.string({ maxLength: 8 }),
   );
-  // Codex 实际会发的 content 形态：字符串、part 数组、单个 part 对象（ea48875bf6d）。
   const contentArb = (partType: 'input_text' | 'output_text') => fc.oneof(
     textArb,
     fc.array(textArb.map((text) => ({ type: partType, text })), { maxLength: 3 }),
@@ -2173,7 +2200,6 @@ describe('properties from fix history', () => {
     fc.constant({ nested: { type: 'input_audio', data: 'AA==', format: 'wav' } }),
   );
 
-  // 调用 id 由计数器发放（同一轮内唯一）；输出项可引用任意已发放 id（迟到重复、乱序）、未知 id（孤儿）或缺省。
   type Step =
     | { k: 'user'; content: unknown; role: string }
     | { k: 'dev'; content: string; role: string }
@@ -2253,8 +2279,6 @@ describe('properties from fix history', () => {
   );
 
   it('any interleaving of replayable history items yields strict, non-empty Chat history in order', () => {
-    // Reverting fbca67f7aab shrinks to [{role:'assistant',content:null,...}] → throws unsupported_feature;
-    // reverting ea48875bf6d shrinks to a user message whose content is one {type:'input_text'} object.
     fc.assert(fc.property(fc.array(stepArb, { maxLength: 14 }), capabilitiesArb, (steps, capabilities) => {
       const input = buildInput(steps);
       const out = translateResponsesRequest(
@@ -2274,13 +2298,13 @@ describe('properties from fix history', () => {
         if (message.role !== 'assistant') continue;
         const calls = message.tool_calls ?? [];
         if (calls.length === 0) {
-          // A replayed assistant whose text is '' still becomes {role:'assistant',content:''}; that shape
-          // is reported upstream-dependent, so the law only rules out the null content fbca67f7aab fixed.
-          expect(typeof message.content === 'string' || Boolean(message.reasoning_content)).toBe(true);
+          expect(typeof message.content === 'string' && message.content.trim().length > 0).toBe(true);
           continue;
         }
+        if (typeof message.content === 'string') {
+          expect(message.content.trim().length).toBeGreaterThan(0);
+        }
         for (const call of calls) expect(call.function.name).toMatch(CHAT_TOOL_NAME);
-        // Strict providers (Kimi/Moonshot, llama.cpp templates) need every call answered immediately.
         const answered = messages.slice(index + 1, index + 1 + calls.length);
         expect(answered.map((m) => m.role)).toEqual(calls.map(() => 'tool'));
         expect(answered.map((m) => (m as { tool_call_id: string }).tool_call_id).sort())
@@ -2342,7 +2366,6 @@ describe('properties from fix history', () => {
   }
 
   it('every declared tool gets a legal, unique, reversible Chat name and tool_choice resolves to it', () => {
-    // Reverting e15ddda1c15 shrinks to tools:[{type:'function',name:'a.b'}] → Chat name 'a.b' fails the alphabet.
     fc.assert(fc.property(fc.array(declArb, { maxLength: 6 }), fc.boolean(), fc.nat(), (tools, inline, pick) => {
       const request = inline
         ? base({ input: [{ type: 'additional_tools', role: 'developer', tools } as never, { type: 'message', role: 'user', content: 'hi' }] })
@@ -2365,8 +2388,6 @@ describe('properties from fix history', () => {
         expect(spec?.namespace).toBe(decl.namespace);
       }
 
-      // A selector spelled the way Codex spells it must force exactly the declared tool when the
-      // spelling is unambiguous within this turn.
       if (declared.length === 0) return;
       const target = declared[pick % declared.length];
       const spelling = (decl: Declared): string => (decl.namespace ? `${decl.namespace}.${decl.name}` : decl.name);
@@ -2384,11 +2405,6 @@ describe('properties from fix history', () => {
   });
 
   it('tool_choice resolves only to the literal spelling or an unambiguous current-turn declaration of that kind', () => {
-    // Selector rules fixed one by one in the #9715 series (eeb90cd18b5, 08ff93321ad, 57e923ba181,
-    // 2a825a0beb8, fbaeeb81a86, f99c5136c68, 7c644b5b738, 7b59bc36bdc, e51542a36d5, cd6a3beccee,
-    // a3912d27da8): a forced selector may stay literal (the provider then rejects an undeclared
-    // name), but it may only be *rewritten* to a tool this turn declared, of the selector's kind,
-    // that the spelling names unambiguously. Replayed groups and replayed custom calls never answer.
     const nameArb = fc.constantFrom('read', 'now', 'exec', 'a.b', 'clock__now');
     const nsArb = fc.constantFrom('clock', 'functions', 'mcp.x');
     const leafArb = fc.record({ type: fc.constantFrom('function', 'custom'), name: nameArb });
@@ -2436,7 +2452,6 @@ describe('properties from fix history', () => {
         }));
         if (!request.tools) return;
         const forced = (request.tool_choice as { function: { name: string } }).function.name;
-        // The literal wire spelling an empty catalog would send (same clamp/hash as the bridge).
         const literal = ChatBridgeToolContext.fromRequest(base()).chatNameForResponse(
           selector.name,
           selector.namespace === 'functions' ? undefined : selector.namespace,

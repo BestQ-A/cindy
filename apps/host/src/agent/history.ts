@@ -1,12 +1,4 @@
-/**
- * History reads for cindy-host.
- *
- * The history view and work details are the desktop's reader (createHostHistoryReader below binds
- * its ports). readMessagesList and readMessagesAroundClientId are the Host's own reads for
- * `/api/messages/list`, `/api/sessions/messages` and the around-a-message read.
- */
-
-import { and, asc, desc, eq, gt, isNull, lt, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, isNull, ne, sql, type SQL } from 'drizzle-orm';
 import { capReferenceMessageRows, clampAroundRadius, requireReferenceContentCharLimit } from '../../../desktop/src/main/localDb/ipc/history.js';
 import { createLocalHistoryViewReader, type LocalHistoryViewReaderPorts } from '../../../desktop/src/main/localDb/ipc/localHistoryViewReader.js';
 import { MAX_HISTORY_SCAN_ROWS, type HistoryPageShape } from '../../../desktop/src/main/localDb/ipc/historyViewReader.js';
@@ -21,11 +13,14 @@ import { mergeDismissedIntoErrorContent } from '../../../desktop/src/shared/inte
 import { captureDataOwnerBroadcastScope, isDataOwnerBroadcastScopeCurrent } from '../../../desktop/src/main/device-link/broadcast-tap.js';
 import { messages as messageTable, sessions as sessionTable } from '../../../desktop/src/main/localDb/schema.js';
 import { getDbClient } from '../../../desktop/src/main/localDb/client/current.js';
+import { readGroupRunDeliveries } from '../../../desktop/src/main/scheduler-host/cindyGroupDeliveryStore.js';
+import { BOT_GROUP_NO_REPLY_SENTINEL } from '../../../desktop/src/shared/botGroupChat.js';
 import type { Message } from '../../../desktop/src/renderer/lib/ccAgent.types.js';
 import { explicitPorts } from './explicit-ports.js';
 import { recoverGeneratedImagesForHistory } from '../../../desktop/src/main/cindy-media/generatedImageRecovery.js';
 
 const messageRowid = sql<number>`"messages"."rowid"`;
+const SILENT_REFILL_MIN_BATCH = 50;
 
 export interface HistoryListOptions {
   limit?: number;
@@ -41,12 +36,8 @@ export async function readMessagesList(sessionId: string, opts: HistoryListOptio
   const limit = Math.max(1, Math.min(opts.limit ?? 200, 2000));
   const before = opts.before?.trim() || null;
   const after = opts.after?.trim() || null;
-  // As the desktop's messages list (localHistoryViewReader.ts createReadMessagesList): its first page
-  // starts the task's generated-image recovery without waiting (agent/generated-images.ts binds it).
-  // The history view reads outlines, which do not.
   if (!before && !after) void recoverGeneratedImagesForHistory(sessionId).catch(() => undefined);
 
-  // Session clearedAt boundary
   const [session] = await db
     .select({ clearedAt: sessionTable.clearedAt })
     .from(sessionTable)
@@ -73,31 +64,17 @@ export async function readMessagesList(sessionId: string, opts: HistoryListOptio
     if (row) afterCursor = row;
   }
 
-  const conds: Array<SQL | undefined> = [
-    eq(messageTable.sessionId, sessionId),
-    isNull(messageTable.rewindAt),
-  ];
-  if (clearedAt !== null) {
-    conds.push(gt(messageTable.createdAt, clearedAt));
-  }
-
+  const readsForwardFromCursor = afterCursor !== null
+    && (clearedAt === null || afterCursor.createdAt > clearedAt);
+  let position: SQL | undefined;
   if (beforeCursor) {
-    conds.push(
-      or(
-        lt(messageTable.createdAt, beforeCursor.createdAt),
-        and(eq(messageTable.createdAt, beforeCursor.createdAt), lt(messageRowid, beforeCursor.rowid)),
-      ),
-    );
-  } else if (afterCursor) {
-    conds.push(
-      or(
-        gt(messageTable.createdAt, afterCursor.createdAt),
-        and(eq(messageTable.createdAt, afterCursor.createdAt), gt(messageRowid, afterCursor.rowid)),
-      ),
-    );
+    position = sql`(${messageTable.createdAt}, ${messageRowid}) < (${beforeCursor.createdAt}, ${beforeCursor.rowid})`;
+  } else if (afterCursor && readsForwardFromCursor) {
+    position = sql`(${messageTable.createdAt}, ${messageRowid}) > (${afterCursor.createdAt}, ${afterCursor.rowid})`;
   }
+  let clearBound = clearedAt === null || readsForwardFromCursor ? undefined : gt(messageTable.createdAt, clearedAt);
 
-  const rows = await db
+  const read = (batchLimit: number) => db
     .select({
       id: messageTable.id,
       clientId: messageTable.clientId,
@@ -112,12 +89,39 @@ export async function readMessagesList(sessionId: string, opts: HistoryListOptio
       rowid: messageRowid,
     })
     .from(messageTable)
-    .where(and(...conds))
+    .where(and(eq(messageTable.sessionId, sessionId), isNull(messageTable.rewindAt), position, clearBound))
     .orderBy(
       afterCursor ? asc(messageTable.createdAt) : desc(messageTable.createdAt),
       afterCursor ? asc(messageRowid) : desc(messageRowid),
     )
-    .limit(limit);
+    .limit(batchLimit);
+
+  const rows: Awaited<ReturnType<typeof read>> = [];
+  let delivery: ReturnType<typeof readGroupRunDeliveries> | undefined;
+  let batchLimit = limit;
+  while (rows.length < limit) {
+    const batch = await read(batchLimit);
+    for (const row of batch) {
+      if (row.role === 'assistant' && row.content.includes(BOT_GROUP_NO_REPLY_SENTINEL)) {
+        const message = messageToCamel(row);
+        const meta = message.agentMeta;
+        const origin = meta?.origin;
+        if (origin?.kind === 'scheduler' && origin.runId && !meta?.parentUuid
+          && meta?.assistantPhase !== 'commentary' && !meta?.failedSamplingAttempt
+          && typeof message.content === 'string' && message.content.trim() === BOT_GROUP_NO_REPLY_SENTINEL
+          && (delivery ??= readGroupRunDeliveries())(origin.runId)?.text === 'SILENT') continue;
+      }
+      rows.push(row);
+      if (rows.length === limit) break;
+    }
+    if (batch.length < batchLimit || rows.length === limit) break;
+    const last = batch[batch.length - 1];
+    batchLimit = Math.max(limit - rows.length, SILENT_REFILL_MIN_BATCH);
+    if (afterCursor) clearBound = undefined;
+    position = afterCursor
+      ? sql`(${messageTable.createdAt}, ${messageRowid}) > (${last.createdAt}, ${last.rowid})`
+      : sql`(${messageTable.createdAt}, ${messageRowid}) < (${last.createdAt}, ${last.rowid})`;
+  }
 
   const orderedRows = afterCursor ? rows.slice().reverse() : rows;
   return orderedRows.map((row) => ({
@@ -127,37 +131,16 @@ export async function readMessagesList(sessionId: string, opts: HistoryListOptio
 }
 
 export interface HostHistoryReaderPorts {
-  /** The task's turn has not settled yet (the input queue's isTurnRunning, the executor's isRunning). */
   running(sessionId: string): boolean;
-  /** Rows of the task's turn not in the database yet (the input queue's liveHistory). */
   live(sessionId: string): Message[];
 }
 
-/**
- * The history view and work details (`/api/messages/history-view`, `/api/messages/work-details`):
- * the desktop's reader itself (localHistoryViewReader.ts createLocalHistoryViewReader), with list,
- * outline, hydrate, validate, revision and anchor as the desktop wrote them. The Host binds only the
- * process ports, every one written out below.
- */
 export function createHostHistoryReader(ports: HostHistoryReaderPorts) {
   return createLocalHistoryViewReader(explicitPorts<LocalHistoryViewReaderPorts>({
-    // The desktop binds isSessionTurnPendingCompletion (registerAll.ts, register.ts): running until the
-    // turn's rows have settled. The executor's isRunning is that boundary on the Host (turn-executor.mjs:
-    // a turn counts as running until its reply rows settle).
     running: (sessionId) => ports.running(sessionId),
     live: (sessionId) => ports.live(sessionId),
-    // Device Link reaches these routes on the Host as well: the shared inbound dispatch runs a peer's
-    // invoke inside its device-link context and device-link.ts calls the service in process
-    // (HOST_CONTRACT_CHANNELS, local-db:messages:view). The value is the same as the desktop's and only
-    // keeps a peer's in-flight page apart from a local one (historyViewReader.ts shareScope).
     isDeviceLinkCaller: () => isDeviceLinkInvoke(),
-    // The desktop imports a task's external history (Codex rollout, Claude transcript) before an
-    // unpaged read (runMessagesListImportSideEffects). It needs the desktop's agent registries and
-    // is not on the Host: the Host's own list (readMessagesList above) does not import either.
     importBeforeList: undefined,
-    // Local task images on durable assistant rows (restoreTaskImageRows): taskImageDelivery.ts loads
-    // Electron through the desktop media ingest and ref journal, so it cannot load on the Host yet;
-    // rows are returned as read (release table section 5, Host history reader ④, 甲类次要).
     restoreTaskImages: undefined,
   }));
 }
@@ -179,19 +162,20 @@ export async function readHostHistoryView(
   const historyDelta = context && !context.sharedTask && !isScopedPeer(context.controllerDeviceId)
     ? parseHistoryViewDeltaOptions(rawOpts) : null;
   const lazyDetails = rawOpts?.lazyDetails !== false;
+  const retryPending = !isDeviceLinkInvoke() && rawOpts?.retryPending === true;
   let shape: HistoryPageShape | undefined;
   const page = await reader.page(
     sid,
     resolvedBefore,
     lazyDetails,
-    workLines || historyDelta ? { workLines, onShape: (value) => { shape = value; } } : {},
+    workLines || historyDelta ? { workLines, onShape: (value) => { shape = value; } } : { retryPending },
   ).catch((error) => {
     if (isHistoryViewUnavailable(error)) context?.historyView?.disable();
     throw error;
   });
   if (resolvedBefore == null) {
     const liveKeys = historyViewLeaves(page.items)
-      .filter((item) => item.type === 'work' && item.summary.isStreaming)
+      .filter((item) => item.type === 'work' && (item.summary.isStreaming || item.summary.hasRunningTools === true))
       .map((item) => item.key);
     context?.historyView?.update(liveKeys, { workLines, shape });
   }
@@ -282,7 +266,6 @@ export async function readMessagesAroundClientId(
     ))
     .limit(1);
 
-  // Only absence of the message in an existing task is an exact-ID miss.
   if (!anchor) throw new DeviceLinkError('NOT_FOUND', '[NOT_FOUND] Message 不存在');
 
   const before = await db
@@ -303,11 +286,8 @@ export async function readMessagesAroundClientId(
     .where(and(
       eq(messageTable.sessionId, sessionId),
       isNull(messageTable.rewindAt),
+      sql`(${messageTable.createdAt}, ${messageRowid}) < (${anchor.createdAt}, ${anchor.rowid})`,
       ...visibleConds,
-      or(
-        lt(messageTable.createdAt, anchor.createdAt),
-        and(eq(messageTable.createdAt, anchor.createdAt), lt(messageRowid, anchor.rowid)),
-      ),
     ))
     .orderBy(desc(messageTable.createdAt), desc(messageRowid))
     .limit(radius);
@@ -330,11 +310,8 @@ export async function readMessagesAroundClientId(
     .where(and(
       eq(messageTable.sessionId, sessionId),
       isNull(messageTable.rewindAt),
+      sql`(${messageTable.createdAt}, ${messageRowid}) > (${anchor.createdAt}, ${anchor.rowid})`,
       ...visibleConds,
-      or(
-        gt(messageTable.createdAt, anchor.createdAt),
-        and(eq(messageTable.createdAt, anchor.createdAt), gt(messageRowid, anchor.rowid)),
-      ),
     ))
     .orderBy(asc(messageTable.createdAt), asc(messageRowid))
     .limit(radius);
@@ -351,10 +328,12 @@ export async function dismissHostErrorMessage(
   clientId: unknown,
   publish?: (message: Message) => void,
   waitForErrorPersisted?: (sessionId: string, clientId: string) => Promise<void>,
+  assertCommit?: () => void,
 ): Promise<Message> {
   const sid = requireString(sessionId, 'sessionId');
   const cid = requireString(clientId, 'clientId');
   await waitForErrorPersisted?.(sid, cid);
+  assertCommit?.();
   const ownerScope = captureDataOwnerBroadcastScope();
   const dbClient = getDbClient();
   if (!dbClient) throw new Error('DbClient not ready');
@@ -364,7 +343,7 @@ export async function dismissHostErrorMessage(
     .where(and(eq(messageTable.sessionId, sid), eq(messageTable.clientId, cid)))
     .limit(1);
   if (!row || row.role !== 'error') throwIpcError('NOT_FOUND', 'Error message 不存在');
-  const updatedRow = await writeMessageContentRow(dbClient, sid, cid, mergeDismissedIntoErrorContent(row.content));
+  const updatedRow = await writeMessageContentRow(dbClient, sid, cid, mergeDismissedIntoErrorContent(row.content), undefined, assertCommit);
   if (!updatedRow) throwIpcError('NOT_FOUND', 'Error message 不存在');
   const updated = messageToCamel(updatedRow);
   if (isDataOwnerBroadcastScopeCurrent(ownerScope)) publish?.(updated);

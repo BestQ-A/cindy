@@ -1,34 +1,36 @@
 import { readFileSync } from 'node:fs';
 
+import type { Catalog } from '@cindy/model-providers';
 import ts from 'typescript';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-/**
- * `resumeOrcaWorkerSessionIfMissing` 的运行期行为（不是源码文本断言）。
- *
- * 背景：worker 冷启（focus / 派活）在 `bootstrapSession` 之后还有多条失败出口 ——
- * 插件 authority 复核（assertCurrent 抛错）、关闭协同 / 归档 / 显式 idle 的取消标记、
- * 会话已不是 active。任何一条失败都必须把刚拉起的 runtime 关掉，否则已归档 worker
- * 会留在运行态（review P1 + Security）。
- *
- * 该函数闭合在 registerMakerIpc 里，依赖 15 个符号；这里沿用仓库既有的
- * 「切源码 + new Function 注入依赖」手法真实执行它，覆盖三条失败出口与成功出口。
- */
+const mockReadModelContextLimit = vi.fn<
+  (agent: string, providerId: string, modelId: string, agentDeviceId?: string) => number | null
+>(() => null);
+const mockReadModelCompactionPct = vi.fn<
+  (providerId: string, modelId: string, agentDeviceId?: string) => number | null
+>(() => null);
+
+vi.mock('../../maker-host/model-context-limit-store.js', () => ({
+  readModelContextLimit: (agent: string, providerId: string, modelId: string, agentDeviceId?: string) =>
+    mockReadModelContextLimit(agent, providerId, modelId, agentDeviceId),
+  readModelCompactionPct: (providerId: string, modelId: string, agentDeviceId?: string) =>
+    mockReadModelCompactionPct(providerId, modelId, agentDeviceId),
+}));
+
+import { createSessionContextBudget } from '../../maker-host/sessionContextBudgetCore';
+
 describe('resumeOrcaWorkerSessionIfMissing runtime cleanup', () => {
   const source = readFileSync(new URL('../register.ts', import.meta.url), 'utf8');
-  const fnSource = source.slice(
-    source.indexOf('  async function resumeOrcaWorkerSessionIfMissing('),
-    source.indexOf('  // focus 切换是纯 UI 操作,不再同步等待冷启动'),
-  );
+  const fnStart = source.indexOf('  async function resumeOrcaWorkerSessionIfMissing(');
+  const fnEnd = source.indexOf('  const orcaWorkerResumeScheduler = createOrcaWorkerResumeScheduler({', fnStart);
+  if (fnStart < 0 || fnEnd <= fnStart) throw new Error('resumeOrcaWorkerSessionIfMissing not found');
+  const fnSource = source.slice(fnStart, fnEnd);
 
   interface Overrides {
-    /** isCancelled 返回 true 的时机：'pre' | 'post' | null。 */
     cancelledAt?: 'pre' | 'post' | null;
-    /** 冷启动前读到的会话状态。 */
     sessionStatus?: string;
-    /** 冷启动后（post-bootstrap 复核）读到的会话状态；缺省与冷启动前相同。 */
     sessionStatusAfterBoot?: string;
-    /** 任务登记了下一次发送才生效的路线选择。 */
     stagedSelection?: boolean;
   }
 
@@ -40,14 +42,11 @@ describe('resumeOrcaWorkerSessionIfMissing runtime cleanup', () => {
       return { session: { id: opts.id } };
     });
     const markOrcaRoleIfNeeded = vi.fn(async () => undefined);
-    // cancelAt='pre' 表示任何时候都 true；'post' 表示只在 bootstrap 拉起 runtime 之后 true，
-    // 对应「冷启动过程中关闭协同 / 归档 / 显式 idle」。
     let booted = false;
     const isCancelled = vi.fn(() => {
       if (cancelledAt === 'pre') return true;
       return cancelledAt === 'post' && booted;
     });
-    // 预检查读一次、post-bootstrap 复核再读一次：支持“冷启动过程中被归档”。
     let statusReads = 0;
     const readStatus = () => {
       statusReads += 1;
@@ -80,9 +79,6 @@ describe('resumeOrcaWorkerSessionIfMissing runtime cleanup', () => {
       permissionModeOrAsk: (value: unknown) => value,
       directoryGrantsForRuntime: () => ({}),
       ensureRemoteReadyForSessionStart: async () => undefined,
-      // 本 PR 在 worker 唤醒路径补了任务级窗口预算注入（register.ts 的
-      // applySessionContextWindowBudgetToCreateOpts）；切片执行时它作为自由变量
-      // 出现，必须注入，否则 ReferenceError 盖住被测的失败出口语义。
       getActiveCatalog: () => undefined,
       applySessionContextWindowBudgetToCreateOpts: async () => undefined,
       bootstrapSession,
@@ -112,7 +108,6 @@ describe('resumeOrcaWorkerSessionIfMissing runtime cleanup', () => {
   it('closes the freshly booted session and rethrows when authority is revoked mid-boot', async () => {
     const { resume, target, closeSession, bootstrapSession, markOrcaRoleIfNeeded } =
       createRuntime();
-    // assertCurrent 调用序：ensure 前(1)、ensure 后(2)、bootstrap 后(3)。
     const assertCurrent = vi.fn(async () => {
       if (assertCurrent.mock.calls.length === 3) throw new Error('Revoked');
     });
@@ -169,9 +164,6 @@ describe('resumeOrcaWorkerSessionIfMissing runtime cleanup', () => {
     expect(closeSession).not.toHaveBeenCalled();
   });
 
-  // 2026-11-17: Workers at their subscription usage limit had a new source staged. Waking them
-  // (focus pre-warm or a Lead send) must not start the old route; the next send applies the
-  // choice and starts the new one.
   it('does not boot the old route while a route choice is staged', async () => {
     const { resume, target, bootstrapSession } = createRuntime({ stagedSelection: true });
 
@@ -193,5 +185,180 @@ describe('resumeOrcaWorkerSessionIfMissing runtime cleanup', () => {
 
     expect(markOrcaRoleIfNeeded).toHaveBeenCalledWith('worker-session-1', 'worker');
     expect(closeSession).not.toHaveBeenCalled();
+  });
+
+  describe('context window budget preservation on resume', () => {
+    const localCatalog: Pick<Catalog, 'providers'> = {
+      providers: [
+        {
+          id: 'xd',
+          name: 'Local Default',
+          kind: 'builtin',
+          routing: { codex: {} },
+          models: {
+            codex: [
+              {
+                id: 'gpt-6.3-astra',
+                name: 'Astra',
+                contextWindow: 272_000,
+                contextWindowMax: 1_000_000,
+                contextWindowVerified: true,
+              },
+            ],
+          },
+        } as unknown as Catalog['providers'][number],
+        {
+          id: 'custom-1m',
+          name: 'Local Custom',
+          kind: 'user',
+          routing: { codex: {} },
+          models: {
+            codex: [
+              {
+                id: 'gpt-6.3-astra',
+                name: 'Astra',
+                contextWindow: 536_000,
+                contextWindowMax: 1_000_000,
+                contextWindowVerified: true,
+              },
+            ],
+          },
+        } as unknown as Catalog['providers'][number],
+      ],
+    };
+
+    beforeEach(() => {
+      mockReadModelContextLimit.mockReset();
+      mockReadModelCompactionPct.mockReset();
+      mockReadModelContextLimit.mockImplementation((_agent, providerId, _modelId, agentDeviceId) =>
+        !agentDeviceId && providerId === 'xd' ? 272_000 : null,
+      );
+      mockReadModelCompactionPct.mockReturnValue(null);
+    });
+
+    async function resumeWithRealBudget(rowOverrides: {
+      agentKind?: string;
+      model?: string;
+      providerId?: string | null;
+      agentDeviceId?: string | null;
+      remoteHostId?: string | null;
+      bootstrapAssignedAgentDeviceId?: string | null;
+    }, storedBudget: number | null) {
+      const row = {
+        id: 'worker-session-1',
+        status: 'active',
+        orcaRole: 'worker',
+        agentKind: rowOverrides.agentKind ?? 'codex',
+        model: rowOverrides.model ?? 'gpt-6.3-astra',
+        providerId: rowOverrides.providerId ?? 'xd',
+        agentDeviceId: rowOverrides.agentDeviceId ?? null,
+        remoteHostId: rowOverrides.remoteHostId ?? null,
+        workingDir: '/workspace/proj',
+        sdkSessionId: 'sdk-1',
+      };
+      const budget = createSessionContextBudget({
+        resolveContextProviderId: (_catalog, _agent, providerId) => providerId ?? 'xd',
+        readSessionContextWindowBudget: () => storedBudget,
+        logger: { warn: vi.fn() },
+      });
+      let preBootstrapBudget: unknown;
+      let bootedOpts: (Parameters<typeof budget.applySessionContextWindowBudgetToCreateOpts>[1] & Record<string, unknown>) | undefined;
+      const bootstrapSession = vi.fn(async (opts: Parameters<typeof budget.applySessionContextWindowBudgetToCreateOpts>[1] & Record<string, unknown>) => {
+        preBootstrapBudget = opts.contextWindowBudget;
+        if (opts.agentDeviceId === undefined && !opts.remoteHostId && row.agentDeviceId) {
+          opts.agentDeviceId = row.agentDeviceId;
+        }
+        if (rowOverrides.bootstrapAssignedAgentDeviceId !== undefined) {
+          opts.agentDeviceId = rowOverrides.bootstrapAssignedAgentDeviceId;
+        }
+        if (opts.providerId === undefined) opts.providerId = row.providerId;
+        await budget.applySessionContextWindowBudgetToCreateOpts(row.id, opts, localCatalog);
+        bootedOpts = { ...opts };
+        return { session: { id: row.id } };
+      });
+      const bindings = {
+        maker: { getSession: () => undefined, closeSession: vi.fn(async () => undefined) },
+        getDbClient: () => ({
+          drizzle: {
+            select: () => ({
+              from: () => ({
+                where: () => ({
+                  limit: async () => [row],
+                }),
+              }),
+            }),
+          },
+        }),
+        sessions: { id: 'id', status: 'status' },
+        eq: () => ({}),
+        readSessionExtraDirsFromDb: async () => [],
+        readSessionWritableDirsFromDb: async () => [],
+        buildCreateOptsWithStderr: (opts: Record<string, unknown>) => opts,
+        dbToMakerAgentKind: (value: unknown) => value,
+        dbToMakerEngineKind: (value: unknown) => value,
+        isPluginEngineKind: (value: unknown) => value === 'acp',
+        permissionModeOrAsk: (value: unknown) => value,
+        directoryGrantsForRuntime: () => ({}),
+        ensureRemoteReadyForSessionStart: async () => undefined,
+        getActiveCatalog: () => localCatalog,
+        applySessionContextWindowBudgetToCreateOpts: budget.applySessionContextWindowBudgetToCreateOpts,
+        bootstrapSession,
+        markOrcaRoleIfNeeded: vi.fn(async () => undefined),
+        agentSwitchPending: { get: () => undefined },
+        log: { info: vi.fn(), warn: vi.fn() },
+      };
+      const js = ts.transpileModule(`${fnSource}\nreturn resumeOrcaWorkerSessionIfMissing;`, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022 },
+      }).outputText;
+      const resume = new Function(...Object.keys(bindings), js)(...Object.values(bindings)) as (
+        target: { id: string; teamId: string; leadSessionId: string; sessionId: string },
+      ) => Promise<boolean>;
+      await expect(resume({
+        id: 'worker-1',
+        teamId: 'team-1',
+        leadSessionId: 'lead-1',
+        sessionId: row.id,
+      })).resolves.toBe(true);
+      expect(preBootstrapBudget).toBeUndefined();
+      return bootedOpts!;
+    }
+
+    it.each(['share:team', 'device-mac-studio'])(
+      'preserves a 536K saved budget for remote executor %s instead of clamping to the local 272K limit',
+      async (agentDeviceId) => {
+        const opts = await resumeWithRealBudget({ agentDeviceId, providerId: 'xd' }, 536_000);
+        expect(opts.agentDeviceId).toBe(agentDeviceId);
+        expect(opts.providerId).toBe('xd');
+        expect(opts.contextWindowBudget).toBe(536_000);
+      },
+    );
+
+    it('preserves a 536K saved budget when provider group assignment routes a worker to a shared provider during bootstrap', async () => {
+      const opts = await resumeWithRealBudget(
+        { agentDeviceId: null, providerId: 'xd', bootstrapAssignedAgentDeviceId: 'share:team' },
+        536_000,
+      );
+      expect(opts.agentDeviceId).toBe('share:team');
+      expect(opts.contextWindowBudget).toBe(536_000);
+    });
+
+    it('uses the persisted provider route for local workers and still enforces local limits on the local default route', async () => {
+      const customOpts = await resumeWithRealBudget({ agentDeviceId: null, providerId: 'custom-1m' }, 536_000);
+      expect(customOpts.providerId).toBe('custom-1m');
+      expect(customOpts.contextWindowBudget).toBe(536_000);
+
+      const defaultOpts = await resumeWithRealBudget({ agentDeviceId: null, providerId: 'xd' }, 536_000);
+      expect(defaultOpts.providerId).toBe('xd');
+      expect(defaultOpts.contextWindowBudget).toBe(272_000);
+    });
+
+    it('does not forward agentDeviceId when resuming an SSH remote-host worker', async () => {
+      const sshOpts = await resumeWithRealBudget(
+        { agentDeviceId: 'share:team', remoteHostId: 'ssh-host', providerId: 'xd' },
+        536_000,
+      );
+      expect(sshOpts.agentDeviceId).toBeUndefined();
+      expect(sshOpts.contextWindowBudget).toBe(272_000);
+    });
   });
 });

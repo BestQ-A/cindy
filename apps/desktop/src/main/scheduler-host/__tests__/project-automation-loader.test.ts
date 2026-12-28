@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
-import { Scheduler, type CreateScheduleInput, type Schedule, type ScheduleStorage } from '@cindy/maker-scheduler';
+import { resolveSystemTimezone, Scheduler, type CreateScheduleInput, type Schedule, type ScheduleStorage } from '@cindy/maker-scheduler';
 
 import {
   __testing,
@@ -17,10 +17,6 @@ import { PROJECT_AUTOMATION_REL_SEGMENTS } from '../../../shared/projectAutomati
 
 const workingDir = 'C:\\project';
 
-// #11134 / unit: real loader + Scheduler updates + database mapper round trips.
-// Existing coverage never changed a project definition after its first persistent
-// run had bound a task. Cover both writers and an already-saved stale binding;
-// a fresh declaration must clear it durably, without changing explicit heartbeats.
 describe('project automation persistent task binding', () => {
   it.each(['reconcile', 'upsert', 'stale'] as const)('clears the old binding through %s', async (entry) => {
     const dir = await fs.mkdtemp(path.join(tmpdir(), 'cindy-project-binding-'));
@@ -55,7 +51,6 @@ describe('project automation persistent task binding', () => {
       const persistent = projectConfig({ agentKind: 'codex', model: 'gpt-5.5', persistentSession: true });
       await loader.upsertSchedule(dir, persistent);
       const [created] = await storage.list();
-      // The runner writes this after the first persistent run.
       await scheduler.update(created.id, { targetSessionId: 'old-codex-task' });
       await storage.update(created.id, { lastFiredAt: 123 });
       await loader.upsertSchedule(dir, { ...persistent, prompt: 'Updated checks' });
@@ -71,7 +66,6 @@ describe('project automation persistent task binding', () => {
       if (entry === 'upsert') await loader.upsertSchedule(dir, fresh);
       else {
         if (entry === 'stale') {
-          // Old releases already saved the new definition but retained its binding.
           await scheduler.update(created.id, __testing.scheduleConfigToUpdateInput(fresh, dir));
           await scheduler.update(created.id, { targetSessionId: 'old-codex-task' });
         }
@@ -92,12 +86,19 @@ describe('project automation persistent task binding', () => {
   });
 });
 
-// #13669 / unit: one physical project reached through two spellings (a junction or
-// symlinked app-data root) must stay one project. The reported symptom was a pending
-// "import repository automations" prompt that never clears and a second schedule created
-// under the alias path on confirmation.
+async function linkDirectory(target: string, link: string): Promise<boolean> {
+  try {
+    await fs.symlink(target, link, process.platform === 'win32' ? 'junction' : 'dir');
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code && ['EPERM', 'EACCES', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'].includes(code)) return false;
+    throw error;
+  }
+}
+
 describe('project automation working dir aliases', () => {
-  it('keeps an aliased spelling on the same project instead of asking again', async () => {
+  it('keeps an aliased spelling on the same project instead of asking again', async ({ skip }) => {
     const real = await fs.mkdtemp(path.join(tmpdir(), 'cindy-project-alias-'));
     const alias = `${real}-alias`;
     try {
@@ -105,13 +106,7 @@ describe('project automation working dir aliases', () => {
       await fs.mkdir(path.dirname(file), { recursive: true });
       const content = JSON.stringify({ version: 1, schedules: [projectConfig()] });
       await fs.writeFile(file, content);
-      try {
-        await fs.symlink(real, alias, process.platform === 'win32' ? 'junction' : 'dir');
-      } catch (err) {
-        // Creating symlinks can be denied to unprivileged Windows agents.
-        if ((err as { code?: string }).code === 'EPERM') return;
-        throw err;
-      }
+      if (!await linkDirectory(real, alias)) return skip();
 
       type Row = Parameters<typeof scheduleToCamel>[0];
       const rows = new Map<string, Row>();
@@ -144,14 +139,11 @@ describe('project automation working dir aliases', () => {
       await loader.reconcile(real, configHash);
       expect(rows.size).toBe(1);
 
-      // Discovery walks the alias spelling: it is the same project, not a new one.
       const discovery = await loader.reconcile(alias);
       expect(discovery.pendingImport).toBeUndefined();
       expect(discovery).toMatchObject({ inserted: 0, updated: 0, deleted: 0 });
-      // Confirming from the alias must not add a second schedule for the same config.
       await loader.reconcile(alias, configHash);
       expect(rows.size).toBe(1);
-      // ...and must not rewrite the spelling the row was created with.
       expect((await storage.list())[0].workingDir).toBe(real);
     } finally {
       await fs.rm(alias, { recursive: true, force: true });
@@ -160,10 +152,6 @@ describe('project automation working dir aliases', () => {
   });
 });
 
-// #10520 / unit: real loader and Scheduler CRUD, with in-memory disk/storage so
-// an event-loop turn drains all work except the explicitly held model validation.
-// Existing tests only rejected saves; they never interleaved successful creates
-// or permanent project deletion with an unfinished create.
 async function withConcurrentProject(
   run: (h: {
     dir: string;
@@ -178,6 +166,7 @@ async function withConcurrentProject(
     files: Map<string, string>;
     fileKey: (file: string) => string;
   }) => Promise<void>,
+  { realFiles = false } = {},
 ): Promise<void> {
   const dir = await fs.mkdtemp(path.join(tmpdir(), 'cindy-project-concurrency-'));
   const fileKey = (file: string) => process.platform === 'win32'
@@ -235,7 +224,10 @@ async function withConcurrentProject(
     getTeammateProjectState: async (folder: string) => fileKey(folder) === fileKey(dir)
       ? deleted ? 'deleted' as const : 'active' as const : null,
   });
+  const fixture = { dir, loader, stored, scheduler, sessionDirs, sessionProjectDirs, sessionRemoteHostIds, validate,
+    setDeleted: () => { deleted = true; }, files, fileKey };
   try {
+    if (realFiles) return await run(fixture);
     vi.spyOn(fs, 'stat').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
     vi.spyOn(fs, 'readFile').mockImplementation(async (file) => {
       const content = files.get(fileKey(String(file)));
@@ -249,17 +241,67 @@ async function withConcurrentProject(
       files.delete(fileKey(String(from)));
     });
     vi.spyOn(fs, 'rm').mockImplementation(async (file) => { files.delete(fileKey(String(file))); });
-    await run({ dir, loader, stored, scheduler, sessionDirs, sessionProjectDirs, sessionRemoteHostIds, validate,
-      setDeleted: () => { deleted = true; }, files, fileKey });
+    await run(fixture);
   } finally {
     vi.restoreAllMocks();
     await fs.rm(dir, { recursive: true, force: true });
   }
 }
 
-// #11839 / unit: exercise discovery, stale confirmation and scheduler deletion with
-// the same manual definition in a project and a managed copy. Ordinary import and
-// alias coverage alone cannot catch the extra pending item or its return after deletion.
+for (const order of ['saved', 'discovered'] as const) {
+  it(`keeps separate manifests when the ${order} path ends in a directory link and ..`, async ({ skip }) => {
+    await withConcurrentProject(async ({ dir, loader, stored, sessionDirs }) => {
+      const first = path.join(dir, 'first');
+      const second = path.join(dir, 'second');
+      const child = path.join(second, 'child');
+      const link = path.join(first, 'link');
+      await fs.mkdir(first);
+      await fs.mkdir(child, { recursive: true });
+      if (!await linkDirectory(child, link)) return skip();
+      const viaParent = link + path.sep + '..';
+      const resolutions = vi.spyOn(fs, 'realpath');
+      const [saved, discovered] = order === 'saved' ? [viaParent, second] : [second, viaParent];
+      const content = JSON.stringify({ version: 1, schedules: [projectConfig({ manual: true })] });
+      for (const project of [first, second]) {
+        const file = path.join(project, ...PROJECT_AUTOMATION_REL_SEGMENTS);
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        await fs.writeFile(file, content);
+      }
+      const hash = loader.computeHash(content);
+      sessionDirs.push(saved, discovered);
+      expect((await loader.listPendingImports()).map(item => item.workingDir)).toEqual([saved, discovered]);
+      expect((await loader.reconcile(saved, hash)).inserted).toBe(1);
+      expect((await loader.listPendingImports()).map(item => item.workingDir)).toEqual([discovered]);
+      expect((await loader.reconcile(discovered, hash)).inserted).toBe(1);
+      expect(stored.size).toBe(2);
+      expect(await loader.listPendingImports()).toEqual([]);
+      expect(resolutions).not.toHaveBeenCalledWith(viaParent);
+    }, { realFiles: true });
+  });
+}
+
+it('checks the manifest root for managed worktrees before following a link and ..', async () => {
+  await withConcurrentProject(async ({ dir, loader, sessionDirs, files, fileKey }) => {
+    const project = path.join(dir, 'ordinary');
+    const worktree = path.join(project, '.cindy-worktrees', 'task');
+    const projectPath = path.join(project, 'link') + path.sep + '..';
+    const managedAlias = path.join(dir, 'managed-alias');
+    const managedPath = path.join(managedAlias, 'link') + path.sep + '..';
+    const content = JSON.stringify({ version: 1, schedules: [projectConfig({ manual: true })] });
+    for (const cwd of [project, managedAlias]) {
+      files.set(fileKey(path.join(cwd, ...PROJECT_AUTOMATION_REL_SEGMENTS)), content);
+    }
+    vi.spyOn(fs, 'realpath').mockImplementation(async cwd => {
+      if (String(cwd) === projectPath) return worktree;
+      if (String(cwd) === managedPath) return project;
+      return String(cwd) === managedAlias ? worktree : String(cwd);
+    });
+    sessionDirs.push(projectPath, managedPath);
+    expect((await loader.listPendingImports()).map(item => item.workingDir)).toEqual([projectPath]);
+    expect((await loader.reconcile(managedPath, loader.computeHash(content))).inserted).toBe(0);
+  });
+});
+
 it.each(['.cindy-worktrees', '.xdt-worktrees'])('skips project automation imports from %s', async (container) => {
   await withConcurrentProject(async ({ dir, loader, stored, scheduler, sessionDirs, files, fileKey }) => {
     const project = path.join(dir, 'ordinary');
@@ -283,8 +325,6 @@ it.each(['.cindy-worktrees', '.xdt-worktrees'])('skips project automation import
     expect((await loader.reconcile(independent, configHash)).inserted).toBe(1);
     expect((await loader.reconcile(alias, configHash)).inserted).toBe(0);
 
-    // Explicit editor saves remain supported. A previously saved copy stays paused
-    // even if the checked-in definition changes, and deleting its row cannot reoffer it.
     await loader.upsertSchedule(worktree, config);
     const saved = [...stored.values()].find((schedule) => schedule.workingDir === worktree)!;
     await scheduler.pause(saved.id);
@@ -303,15 +343,6 @@ it.each(['.cindy-worktrees', '.xdt-worktrees'])('skips project automation import
   });
 });
 
-// Test value
-// - Production entry and visible result: listPendingImports shows the ordinary project's preview;
-//   reconcile imports its manual schedule only after the matching hash is confirmed.
-// - Bug / rule basis: PR #14971 review thread; worktreePaths.test.ts requires exact-case managed
-//   directory matching so a case variant remains grouping-only.
-// - Coverage gap: existing #11839 cases covered only canonical managed directory spellings.
-// - Minimum failing input: Windows path `C:/Repo/.CINDY-WORKTREES/topic` with a valid config.
-// - Tier: unit; in-memory DB and file fixtures exercise the production loader.
-// - Single-file command wall time: approximately 2.1 seconds.
 it('keeps case-variant worktree directories eligible for project automation imports', async () => {
   await withConcurrentProject(async ({ dir, loader, stored, sessionDirs, files, fileKey }) => {
     const workingDir = path.join(dir, '.CINDY-WORKTREES', 'intentional');
@@ -327,14 +358,6 @@ it('keeps case-variant worktree directories eligible for project automation impo
   });
 });
 
-// Test value
-// - Production entry and visible result: listPendingImports finds the base project's preview
-//   through a session whose execution cwd is a managed worktree; reconcile imports only on hash confirmation.
-// - Bug / rule basis: PR #14971 review thread; worktree execution must not hide ordinary project imports.
-// - Coverage gap: #11839 covered ordinary-cwd sessions, not sessions running only in a managed worktree.
-// - Minimum failing input: one session with a managed worktree workingDir and configured projectDir.
-// - Tier: unit; in-memory DB and fixture exercise the production loader.
-// - Single-file command wall time: approximately 2.1 seconds.
 it('discovers base project automations when a session runs in a managed worktree', async () => {
   await withConcurrentProject(async ({ dir, loader, stored, sessionDirs, sessionProjectDirs, files, fileKey }) => {
     const projectDir = path.join(dir, 'ordinary-project');
@@ -353,9 +376,6 @@ it('discovers base project automations when a session runs in a managed worktree
   });
 });
 
-// Test value: #11839 / unit. A migrated session can have a managed execution
-// directory but no project_dir (the nullable column was added without backfill).
-// The explicit-project test above cannot catch a missing base-project preview.
 it('discovers the base project for a managed worktree session without projectDir', async () => {
   await withConcurrentProject(async ({ dir, loader, stored, sessionDirs, files, fileKey }) => {
     const projectDir = path.join(dir, 'ordinary-project');
@@ -372,11 +392,6 @@ it('discovers the base project for a managed worktree session without projectDir
   });
 });
 
-// Test value: repeated local sessions must not delay the import preview with one
-// filesystem resolution per historical row. The existing base-project case uses
-// only one session, so it cannot detect redundant serial realpath calls.
-// #11839 review regression / unit: two sessions share one base project, with
-// both execution and project paths pointing to it.
 it('resolves each repeated project spelling once while discovering imports', async () => {
   await withConcurrentProject(async ({ dir, loader, sessionDirs, sessionProjectDirs, files, fileKey }) => {
     const projectDir = path.join(dir, 'ordinary-project');
@@ -392,19 +407,10 @@ it('resolves each repeated project spelling once while discovering imports', asy
     });
 
     expect((await loader.listPendingImports()).map((pending) => pending.workingDir)).toEqual([projectDir]);
-    // The preview also resolves the chosen project for its normal import checks.
-    // Only one of these three lookups belongs to discovery.
     expect(resolutions.filter((cwd) => fileKey(cwd) === fileKey(projectDir))).toHaveLength(3);
   });
 });
 
-// Test value
-// - Production entry and visible result: listPendingImports never presents a local configuration for a remote SSH session.
-// - Bug / rule basis: PR #14971 review thread; SSH session paths belong to the remote host, while this loader reads local disk.
-// - Coverage gap: the base-project candidate added for managed worktree sessions did not retain the session host identity.
-// - Minimum failing input: a managed-worktree SSH session whose remote project path also has a local fixture configuration.
-// - Tier: unit; the production loader's path selection is exercised with a colliding in-memory fixture.
-// - Single-file command wall time: approximately 2.3 seconds.
 it('does not discover local project automations from SSH session paths', async () => {
   await withConcurrentProject(async ({
     dir, loader, sessionDirs, sessionProjectDirs, sessionRemoteHostIds, files, fileKey,
@@ -458,14 +464,13 @@ describe('project automation concurrent mutations', () => {
       validate.mockImplementationOnce(gate.validate);
       const saving = kind === 'upsert' ? loader.upsertSchedule(dir, projectConfig()) : loader.reconcile(dir);
       await gate.started;
-      // Another project can progress while this one's model validation waits.
       const otherDir = path.join(dir, 'other-project');
       await loader.upsertSchedule(otherDir, projectConfig());
       stored.set('user-schedule', { ...projectSchedule({ desktop: false, feishu: false }), id: 'user-schedule', workingDir: dir, source: 'user' });
       const queuedDiscovery = loader.reconcile(dir);
       const queuedSave = expect(loader.upsertSchedule(dir, projectConfig({ id: 'late' })))
         .rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
-      setDeleted(); // The lifecycle deletes the profile before calling this cleanup entry.
+      setDeleted();
       const deleting = loader.deleteProjectSchedules(dir);
       await new Promise<void>((resolve) => setImmediate(resolve));
       gate.release();
@@ -474,7 +479,6 @@ describe('project automation concurrent mutations', () => {
       expect(await queuedDiscovery).toMatchObject({ inserted: 0, updated: 0, deleted: 0 });
       expect(await deleting).toBe(1);
       expect([...stored.values()].map((s) => s.id)).toEqual(['schedule-2', 'user-schedule']);
-      // Even if folder cleanup has not finished, late writers cannot recreate it.
       const alias = process.platform === 'win32' ? dir.toUpperCase() : dir;
       await expect(loader.upsertSchedule(alias, projectConfig())).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
       expect(await loader.reconcile(dir)).toMatchObject({ inserted: 0, updated: 0, deleted: 0 });
@@ -504,11 +508,28 @@ describe('project automation concurrent mutations', () => {
       expect(stored.size).toBe(2);
     });
   });
+
+  it('moves an existing schedule in place without recreating it', async () => {
+    await withConcurrentProject(async ({ dir, loader, stored, files, fileKey }) => {
+      const target = path.join(path.dirname(dir), 'retained-project');
+      await loader.upsertSchedule(dir, projectConfig({ id: 'daily', followTeammateModel: true }));
+      expect(stored.size).toBe(1);
+      const [originalId] = stored.keys();
+      const sourceFileKey = fileKey(path.join(dir, ...PROJECT_AUTOMATION_REL_SEGMENTS));
+      const targetFileKey = fileKey(path.join(target, ...PROJECT_AUTOMATION_REL_SEGMENTS));
+      const content = files.get(sourceFileKey)!;
+      files.delete(sourceFileKey);
+      files.set(targetFileKey, content);
+
+      const migrated = await loader.migrateProjectSchedules(dir, target);
+      expect(migrated).toBe(1);
+      expect([...stored.values()]).toMatchObject([{ id: originalId, workingDir: target }]);
+      expect(await loader.migrateProjectSchedules(dir, target)).toBe(0);
+      expect(await loader.reconcile(target)).toMatchObject({ inserted: 0, updated: 0, deleted: 0 });
+    });
+  });
 });
 
-// #8237, unit: actual disk -> loader -> scheduler inputs. Existing reconciliation
-// tests did not distinguish repository discovery from an explicit editor save.
-// A valid file, with or without a hook, must create nothing before confirmation.
 describe('project automation import approval', () => {
   it.each([undefined, { command: 'node check.mjs' }])('requires the reviewed file snapshot before importing %j', async (preRunHook) => {
     const dir = await fs.mkdtemp(path.join(tmpdir(), 'cindy-import-approval-'));
@@ -555,7 +576,6 @@ describe('project automation import approval', () => {
       expect((await loader.reconcile(dir)).pendingImport).toBeUndefined();
       expect(create).toHaveBeenCalledTimes(1);
 
-      // A direct editor save must not authorize a different file-defined change.
       await write({ ...config, prompt: 'unapproved repository update' });
       await loader.upsertSchedule(dir, projectConfig({ id: 'mine', prompt: 'explicit save', preRunHook }));
       expect(stored).toHaveLength(2);
@@ -568,7 +588,6 @@ describe('project automation import approval', () => {
       expect(update).not.toHaveBeenCalled();
       expect(stored[0].prompt).toBe('changed while the confirmation is open');
 
-      // Missing or broken files cannot silently erase saved automations/history.
       await fs.writeFile(file, '{broken');
       expect(await loader.reconcile(dir)).toMatchObject({ skipped: 'parse-error', deleted: 0 });
       await fs.rm(file);
@@ -586,9 +605,6 @@ describe('project automation import approval', () => {
     }
   });
 
-  // User decision (2026-11-08): a teammate's project is Cindy's own folder; its automations never ask for import.
-  // PR #9314 review: only a real teammate project of this account; a repository whose path merely
-  // looks like one (…/owners/x/bots/y/workspace) still asks.
   it('syncs a teammate project without asking, but asks for a folder that only looks like one', async () => {
     const root = await fs.mkdtemp(path.join(tmpdir(), 'cindy-teammate-project-'));
     const dir = path.join(root, 'owners', 'ab12', 'bots', 'bot-1', 'workspace');
@@ -646,7 +662,7 @@ function projectSchedule(notify: Schedule['notify']): Schedule {
     projectConfigId: 'daily',
     kind: 'cron',
     cronExpr: '0 9 * * *',
-    timezone: 'Asia/Shanghai',
+    timezone: resolveSystemTimezone(),
     recurring: true,
     manual: false,
     agentKind: 'claude-code',
@@ -662,8 +678,6 @@ function projectSchedule(notify: Schedule['notify']): Schedule {
   };
 }
 
-// #8886 / unit: a project editor writes config, not the regular scheduler input.
-// Existing reconciliation coverage omitted deadlines and could silently lose them.
 it('reconciles deadline additions, changes and removal from project configuration', () => {
   const expireAt = 1_800_000_000_000;
   const config = projectConfig({ expireAt });
@@ -708,8 +722,6 @@ describe('project automation WeCom group notification reconciliation', () => {
 });
 
 describe('project automation provider reconciliation', () => {
-  // PR #6832, unit: real file upsert/reconcile plus DB mappers. Existing provider
-  // coverage did not distinguish a device-only edit or removal from no change.
   it('persists, changes and clears the runtime location through project reconciliation', async () => {
     const dir = await fs.mkdtemp(path.join(tmpdir(), 'cindy-project-device-'));
     try {
@@ -736,8 +748,6 @@ describe('project automation provider reconciliation', () => {
         logger: { warn: vi.fn(), debug: vi.fn() },
       });
       const config = { ...projectConfig({ model: 'remote-model', providerId: 'remote-provider' }), agentDeviceId: 'studio' };
-      // PR #9314 hand-over acceptance: a teammate arriving on a new computer read "no file" just
-      // before its first save, and that cached read hid the new file from the restore right after.
       expect(await loader.loadProjectSchedules(dir)).toBeNull();
       expect(await loader.upsertSchedule(dir, config)).toMatchObject({ inserted: 1, updated: 0 });
       expect((await loader.loadProjectSchedules(dir))?.map((item) => item.id)).toEqual([config.id]);
@@ -752,7 +762,6 @@ describe('project automation provider reconciliation', () => {
       expect(saved?.providerId).toBe('remote-provider');
       expect(await loader.reconcile(dir)).toMatchObject({ updated: 0 });
       expect(update).toHaveBeenCalledTimes(2);
-      // 2026-11-16 / unit: disk opt-in survives editor reconstruction and a fresh loader read.
       const review = projectConfig({ id: 'future-default-task', followTeammateModel: true });
       await loader.upsertSchedule(dir, review);
       expect(await loader.followsTeammateModel(dir, review.id)).toBe(true);
@@ -767,7 +776,6 @@ describe('project automation provider reconciliation', () => {
       expect(await restarted.followsTeammateModel(dir, review.id)).toBe(false);
       await expect(loader.removeSchedule(dir, review.id)).resolves.toMatchObject({ deleted: 1 });
       await expect(restarted.followsTeammateModel(dir, review.id)).rejects.toThrow('automation was removed');
-      // PR #9314 review: a teammate's own writes keep a file they cannot read instead of replacing it.
       const file = path.join(dir, ...PROJECT_AUTOMATION_REL_SEGMENTS);
       await fs.writeFile(file, '{"version":1,"schedules":[', 'utf8');
       await expect(loader.upsertSchedule(dir, config, { keepUnreadable: true })).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
@@ -777,7 +785,6 @@ describe('project automation provider reconciliation', () => {
     }
   });
 
-  // PR #9904 review: a save rejected by model validation must not leave the rejected choice in schedules.json.
   it.each([false, true])('restores the unchanged project file when a save is rejected (update=%s)', async (existing) => {
     const dir = await fs.mkdtemp(path.join(tmpdir(), 'cindy-project-reject-'));
     try {
@@ -803,10 +810,6 @@ describe('project automation provider reconciliation', () => {
     }
   });
 
-  // PR #9904 / unit: upsertSchedule must preserve later disk writes when validation rejects.
-  // The previous test only covered immediate failures with no intervening writer.
-  // Matrix: create/update x later save/remove/raw edit/file deletion; the original error
-  // survives and neither rollback nor the read cache may resurrect the earlier snapshot.
   it.each([false, true].flatMap((existing) =>
     ['save', 'remove', 'edit', 'delete-file'].map((change) => ({ existing, change }))))(
     'keeps a later $change after a rejected save (update=$existing)', async ({ existing, change }) => {
@@ -843,9 +846,7 @@ describe('project automation provider reconciliation', () => {
         const rejected = expect(loader.upsertSchedule(dir, projectConfig({ model: 'unavailable' })))
           .rejects.toThrow('model unavailable');
         await validating;
-        // Cache the pending write too: a skipped restoration must invalidate this read.
         await loader.loadProjectSchedules(dir);
-        // Loader writes now wait behind validation; raw disk edits remain external.
         let later: Promise<unknown> | undefined;
         if (change === 'save') later = loader.upsertSchedule(dir, projectConfig({ id: 'other' }));
         else if (change === 'remove') later = loader.removeSchedule(dir, 'daily');
@@ -926,7 +927,6 @@ describe('project automation explicit Harness reconciliation', () => {
       await fs.mkdir(path.dirname(file), { recursive: true });
       const config = { ...projectConfig(), ...override };
       await fs.writeFile(file, JSON.stringify({ version: 1, schedules: [config] }));
-      // File loading must not access the scheduler or database.
       const loader = new ProjectAutomationLoader({
         get scheduler(): never { throw new Error('file loading must not access the scheduler'); },
         get storage(): never { throw new Error('file loading must not access storage'); },
@@ -938,4 +938,45 @@ describe('project automation explicit Harness reconciliation', () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+});
+
+it('defaults project automations without a timezone to the system timezone', async () => {
+  const dir = await fs.mkdtemp(path.join(tmpdir(), 'cindy-project-timezone-'));
+  const originalResolvedOptions = Intl.DateTimeFormat.prototype.resolvedOptions;
+  const resolvedOptions = vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions').mockImplementation(
+    function (this: Intl.DateTimeFormat) {
+      return { ...originalResolvedOptions.call(this), timeZone: 'America/New_York' };
+    },
+  );
+  try {
+    const file = path.join(dir, ...PROJECT_AUTOMATION_REL_SEGMENTS);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    const content = JSON.stringify({ version: 1, schedules: [projectConfig()] });
+    await fs.writeFile(file, content);
+    const create = vi.fn(async (input: CreateScheduleInput) => ({
+      ...projectSchedule({ desktop: true, feishu: false }),
+      ...input,
+      id: 'schedule-timezone',
+    }));
+    const loader = new ProjectAutomationLoader({
+      scheduler: {
+        create,
+        update: vi.fn(),
+        delete: vi.fn(),
+      } as unknown as ConstructorParameters<typeof ProjectAutomationLoader>[0]['scheduler'],
+      storage: { list: async () => [] } as unknown as ConstructorParameters<typeof ProjectAutomationLoader>[0]['storage'],
+      getDb: () => ({
+        select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }),
+        insert: () => ({ values: () => ({ onConflictDoUpdate: async () => {} }) }),
+      }) as unknown as ReturnType<ConstructorParameters<typeof ProjectAutomationLoader>[0]['getDb']>,
+      logger: { warn: vi.fn(), debug: vi.fn() },
+      getTeammateProjectState: async () => 'active',
+    });
+
+    expect(await loader.reconcile(dir, loader.computeHash(content))).toMatchObject({ inserted: 1 });
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ timezone: 'America/New_York' }));
+  } finally {
+    resolvedOptions.mockRestore();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

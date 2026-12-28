@@ -18,10 +18,41 @@ describe('shared scheduler event projection', () => {
       type: 'unknown',
       rawType: 'completed',
     });
+    expect(normalizeSchedulerEvent({ type: 'session-bound', scheduleId: 's1', runId: 'r1', sessionId: '' })).toEqual({
+      type: 'unknown',
+      rawType: 'session-bound',
+    });
     expect(normalizeSchedulerEvent({ type: 'future-event', scheduleId: 's1' })).toEqual({
       type: 'unknown',
       rawType: 'future-event',
     });
+  });
+
+  it('keeps manual fire timing and refreshes the schedule list when a start is reverted', () => {
+    expect(projectScheduleEvent({
+      type: 'fired', scheduleId: 's1', runId: 'r1', lastFiredAt: 20,
+    })).toMatchObject({
+      event: { type: 'fired', scheduleId: 's1', runId: 'r1', lastFiredAt: 20 },
+      refresh: { scheduleList: true },
+    });
+    expect(normalizeSchedulerEvent({
+      type: 'fired', scheduleId: 's1', runId: 'r1', lastFiredAt: Number.NaN,
+    })).toEqual({ type: 'fired', scheduleId: 's1', runId: 'r1' });
+    expect(projectScheduleEvent({
+      type: 'deferred', scheduleId: 's1', runId: 'r1', revertedFire: { firedAt: 20, lastFiredAt: 10 },
+    })).toMatchObject({
+      event: { type: 'deferred', scheduleId: 's1', runId: 'r1', revertedFire: { firedAt: 20, lastFiredAt: 10 } },
+      refresh: { scheduleList: true },
+    });
+    expect(projectScheduleEvent({
+      type: 'deferred', scheduleId: 's1', runId: 'r1', revertedFire: { firedAt: 20 },
+    })).toMatchObject({
+      event: { type: 'deferred', scheduleId: 's1', runId: 'r1', revertedFire: { firedAt: 20 } },
+      refresh: { scheduleList: true },
+    });
+    expect(normalizeSchedulerEvent({
+      type: 'deferred', scheduleId: 's1', runId: 'r1', revertedFire: { firedAt: 20, lastFiredAt: Number.NaN },
+    })).toEqual({ type: 'deferred', scheduleId: 's1', runId: 'r1' });
   });
 
   it('routes changed and ready events to schedule-list refreshes', () => {
@@ -62,7 +93,6 @@ describe('shared scheduler event projection', () => {
       refresh: {
         runRefresh: { mode: 'schedule', scheduleId: 'sched-1' },
         scheduleList: false,
-        // 认领清空了 nextFireAt 并插入 running run,远端侧栏索引要立刻重拉。
         sessionIndex: true,
         unreadSummary: false,
       },
@@ -149,6 +179,13 @@ describe('shared scheduler event projection', () => {
     });
   });
 
+  it('recognises the completion of a script-only run that has no session', () => {
+    const projected = projectScheduleEvent({ type: 'completed', scheduleId: 's1', runId: 'r1', sessionId: '' });
+    expect(projected.event).toEqual({ type: 'completed', scheduleId: 's1', runId: 'r1', sessionId: '' });
+    expect(projected.refresh).toMatchObject({ scheduleList: false, sessionIndex: true });
+    expect(projected.runPatch).toEqual({ scheduleId: 's1', runId: 'r1', sessionId: null, status: 'terminal' });
+  });
+
   it('routes skipped (pre-run hook) events without touching unread badges', () => {
     expect(normalizeSchedulerEvent({ type: 'skipped', scheduleId: 's1', runId: 'r1', sessionId: 'trace-1' })).toEqual({
       type: 'skipped',
@@ -156,7 +193,6 @@ describe('shared scheduler event projection', () => {
       runId: 'r1',
       sessionId: 'trace-1',
     });
-    // 留痕失败时 desktop emit sessionId='':仍是合法 skipped 事件,不得降级 unknown 全量刷新
     expect(normalizeSchedulerEvent({ type: 'skipped', scheduleId: 's1', runId: 'r1', sessionId: '' })).toEqual({
       type: 'skipped',
       scheduleId: 's1',
@@ -178,12 +214,6 @@ describe('shared scheduler event projection', () => {
       runPatch: { scheduleId: 'sched-1', runId: 'run-1', sessionId: 'trace-1', status: 'terminal' },
       unreadImpact: 'none',
     });
-    // 测试价值
-    // - 生产入口与可观察结果：normalizeSchedulerEvent / projectScheduleEvent 对新旧主机 skipped 事件的兼容投影。
-    // - 规则依据：docs/dev-rules/protocol-compatibility.md 与 docs/dev-rules/remote-and-mobile-adaptation.md —— 新主机携带排期时间戳与 preRunCheckSucceeded，旧主机缺省仍合法；fired 置 running 后 skipped 必须保持 sessionIndex=true 收口运行态与下次时间。
-    // - 现有覆盖缺口：既有测试未校验 skipped 的时间戳字段保留、preRunCheckSucceeded 对 unreadSummary 的驱动及旧主机缺省兼容。
-    // - 最小失败输入：新主机带时间戳 + preRunCheckSucceeded 的 skipped 与旧主机仅含 sessionId='' 的 skipped。
-    // - tier：unit。
     expect(projectScheduleEvent({
       type: 'skipped',
       scheduleId: 'sched-1',
@@ -278,7 +308,6 @@ describe('shared scheduler event projection', () => {
       },
     };
     expect(normalizeSchedulerEvent(payload)).toEqual({ type: 'runtime-state' });
-    // snapshot 形状不参与投影:缺失或畸形都不能退回 unknown 的全量刷新。
     expect(normalizeSchedulerEvent({ type: 'runtime-state' })).toEqual({ type: 'runtime-state' });
     expect(projectScheduleEvent(payload)).toEqual({
       event: { type: 'runtime-state' },

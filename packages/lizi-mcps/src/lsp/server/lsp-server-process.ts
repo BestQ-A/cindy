@@ -87,9 +87,6 @@ export interface LspServerProcessOptions {
   logger: LiziMcpLogger;
 }
 
-/**
- * Typed facade over a single TypeScript language-server process.
- */
 export class LspServerProcess {
   private readonly rpc: LspJsonRpcClient;
   private readonly openUris = new Set<string>();
@@ -114,6 +111,14 @@ export class LspServerProcess {
 
   spawn(): void {
     this.rpc.spawnProcess();
+  }
+
+  isUsable(): boolean {
+    return this.rpc.isUsable();
+  }
+
+  describeFailure(fallback: string): string {
+    return this.rpc.describeFailure(fallback);
   }
 
   async initialize(rootUri: string): Promise<void> {
@@ -151,9 +156,6 @@ export class LspServerProcess {
     const uri = pathToFileURL(normalized).toString();
     if (this.openUris.has(uri)) return uri;
 
-    // Mirror Anthropic: refuse files past the 10MB ceiling before didOpen.
-    // Beyond this size tsserver burns memory indexing and may never recover —
-    // the FILE_TOO_LARGE error keeps the project graph healthy for other files.
     const stat = await fs.stat(normalized);
     if (stat.size > FILE_SIZE_LIMIT_BYTES) {
       throw new LspMcpError(

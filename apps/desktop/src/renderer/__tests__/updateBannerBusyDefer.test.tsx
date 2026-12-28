@@ -1,12 +1,5 @@
 // @vitest-environment jsdom
 
-/**
- * 更新就绪后完整 banner 的自动弹出时机:有任务在跑(与「立即重启」二次确认同一条
- * 探针)就不占侧栏,只留最小化入口;全部停下后再弹出。用户点 X 关掉的不自动恢复。
- *
- * 本文件覆盖这条自动路径。点入口之后「拦不拦重启」仍由 updateBannerRelaunchEntry 负责。
- */
-
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -16,16 +9,20 @@ import {
   UPDATE_BANNER_BUSY_POLL_MS,
 } from '@/hooks/useDeferUpdateBannerWhileBusy';
 import {
+  clearUpdateBannerReveal,
   deferUpdateBannerBecauseBusy,
   dismissUpdateBanner,
   getUpdateBannerDismissState,
   isUpdateBannerPinnedFor,
   markUpdateBannerAutoShown,
+  requestUpdateBannerReveal,
   resetUpdateBannerDismissStoreForTests,
   restoreUpdateBanner,
 } from '@/hooks/useUpdateBannerDismiss';
 
-vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }));
+vi.mock('@/lib/toast', () => ({
+  toast: { info: vi.fn(), success: vi.fn(), warning: vi.fn(), error: vi.fn() },
+}));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -37,11 +34,25 @@ vi.mock('@/hooks/useLocale', () => ({
   useLocale: () => ({ locale: 'en', effectiveLocale: 'en', setLocale: vi.fn() }),
 }));
 
+type BannerDownload = {
+  phase: string;
+  loaded: number;
+  total: number | null;
+  percent: number | null;
+  speedBps: number;
+  etaSeconds: number | null;
+  attempt?: number;
+  retryReason?: string;
+};
+
 const updateStatus = vi.hoisted(() => ({
   current: { status: 'ready', version: '1.2.3', errorCode: null } as {
     status: string;
     version?: string;
+    downloadingVersion?: string;
+    download?: BannerDownload;
     errorCode: string | null;
+    hydrated?: boolean;
   },
 }));
 
@@ -129,6 +140,23 @@ describe('update banner dismiss store', () => {
     expect(getUpdateBannerDismissState().reason).toBe('busy');
     expect(getUpdateBannerDismissState().dismissedVersion).toBe('2.0.0');
     expect(getUpdateBannerDismissState().pinnedByUser).toBe(false);
+  });
+
+  it('clears a downloading dismissal on clearUpdateBannerReveal and re-pins a dismissed ready version on restore', () => {
+    dismissUpdateBanner('downloading', '1.2.4');
+    clearUpdateBannerReveal();
+    expect(getUpdateBannerDismissState().dismissed).toBe(false);
+    expect(getUpdateBannerDismissState().dismissedStatus).toBeNull();
+    expect(getUpdateBannerDismissState().dismissedVersion).toBeNull();
+
+    dismissUpdateBanner('ready', '1.2.3');
+    clearUpdateBannerReveal();
+    expect(getUpdateBannerDismissState().dismissed).toBe(true);
+    expect(getUpdateBannerDismissState().decidedVersion).toBeNull();
+
+    restoreUpdateBanner();
+    expect(getUpdateBannerDismissState().dismissed).toBe(false);
+    expect(isUpdateBannerPinnedFor('1.2.3')).toBe(true);
   });
 });
 
@@ -341,8 +369,6 @@ describe('UpdateBanner busy defer', () => {
   });
 });
 
-// 手动检查必须重新展开已关闭/忙碌隐藏的提醒；既有用例只覆盖自动展示及火焰入口。
-// 最小失败输入：ready + 已关闭。unit，通过真实手动检查入口观察真实横幅。
 describe('manual update check reveals banner', () => {
   it.each([
     ['ready', false], ['downloading', false], ['ready', true], ['downloading', true],
@@ -362,7 +388,6 @@ describe('manual update check reveals banner', () => {
     act(() => dismissUpdateBanner('ready', '1.2.3'));
     expect(screen.queryByRole('button', { name: EXPANDED })).toBeNull();
   });
-  // 评审回归：同一次下载期间用户关闭提醒后再次点击检查，要重新展开（每次明确检查都生效）。
   it('reveals again on a second manual check after dismissing during superseding', async () => {
     anyActivityBlockingRelaunch.mockResolvedValue(true);
     updateStatus.current = { status: 'superseding', version: '1.2.3', errorCode: null };
@@ -377,7 +402,6 @@ describe('manual update check reveals banner', () => {
     expect(getUpdateBannerDismissState().pinnedByUser).toBe(true);
   });
 
-  // 评审回归：关闭后切页面导致横幅重新挂载（如进出设置页），同一请求不得再次展开。
   it('does not reopen a dismissed banner when the banner remounts', async () => {
     anyActivityBlockingRelaunch.mockResolvedValue(true);
     updateStatus.current = { status: 'superseding', version: '1.2.3', errorCode: null };
@@ -392,8 +416,6 @@ describe('manual update check reveals banner', () => {
     expect(getUpdateBannerDismissState().dismissed).toBe(true);
   });
 
-  // 评审回归：superseding 期间手动检查（主进程回 downloading），旧补丁版本不能吞掉请求；
-  // 新版 ready 且任务忙碌时仍要展开，且之后用户关闭不会被重新弹出。
   it('keeps the request through superseding and reveals the new version while busy', async () => {
     anyActivityBlockingRelaunch.mockResolvedValue(true);
     updateStatus.current = { status: 'superseding', version: '1.2.3', errorCode: null };
@@ -407,5 +429,345 @@ describe('manual update check reveals banner', () => {
     expect(await screen.findByRole('button', { name: EXPANDED })).toBeTruthy();
     expect(getUpdateBannerDismissState().revealRequested).toBe(false);
     expect(isUpdateBannerPinnedFor('1.2.4')).toBe(true);
+  });
+});
+
+describe('downloading update banner', () => {
+  const download = (overrides: Partial<BannerDownload> = {}): BannerDownload => ({
+    phase: 'downloading',
+    loaded: 42,
+    total: 100,
+    percent: 42,
+    speedBps: 10,
+    etaSeconds: 8,
+    ...overrides,
+  });
+
+  it.each(['expanded', 'collapsed', 'floating'])('uses neutral copy for a same-version native download in the %s banner', (mode) => {
+    Object.assign(window.electronAPI, { appVersion: '1.2.4' });
+    updateStatus.current = {
+      status: 'downloading',
+      version: '1.2.4',
+      downloadingVersion: '1.2.4',
+      download: download(),
+      errorCode: null,
+    };
+    requestUpdateBannerReveal();
+    render(mode === 'floating' ? <FloatingUpdateBanner enabled /> : <UpdateBanner isCollapsed={mode === 'collapsed'} />);
+
+    expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('42');
+    expect(isUpdateBannerPinnedFor('1.2.4')).toBe(true);
+    if (mode === 'collapsed') {
+      expect(screen.getByRole('progressbar').getAttribute('aria-label')).toBe('update.banner.downloadingTooltip');
+    } else {
+      expect(screen.getByText('update.banner.downloadingTooltip')).toBeTruthy();
+    }
+  });
+
+  it('keeps a background download quiet and shows live progress when a manual check reveals it', async () => {
+    anyActivityBlockingRelaunch.mockResolvedValue(true);
+    updateStatus.current = {
+      status: 'downloading',
+      version: '1.2.4',
+      downloadingVersion: '1.2.4',
+      download: download(),
+      errorCode: null,
+    };
+    window.electronAPI.checkForUpdate = vi.fn().mockResolvedValue({ result: 'downloading' });
+    const { rerender } = render(<UpdateBanner isCollapsed={false} />);
+
+    expect(screen.queryByRole('progressbar')).toBeNull();
+
+    await act(async () => { await checkForUpdateWithToast((key) => key); });
+    const bar = await screen.findByRole('progressbar');
+    expect(bar.getAttribute('aria-valuenow')).toBe('42');
+    expect(screen.getByText('update.banner.downloadingTitle')).toBeTruthy();
+    expect(screen.getByText('downloadProgress.bytes')).toBeTruthy();
+    expect(screen.getByText(/downloadProgress.eta/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: EXPANDED })).toBeNull();
+
+    updateStatus.current = {
+      ...updateStatus.current,
+      download: download({
+        phase: 'retrying',
+        speedBps: 0,
+        etaSeconds: null,
+        attempt: 2,
+        retryReason: 'network',
+      }),
+    };
+    rerender(<UpdateBanner isCollapsed={false} />);
+    expect(screen.getByText('downloadProgress.retry.network')).toBeTruthy();
+    expect(screen.getByText('downloadProgress.attempt')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'update.banner.dismissAria' }));
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(getUpdateBannerDismissState().reason).toBe('user');
+  });
+
+  it('shows downloading progress in the collapsed banner after a manual check reveal', async () => {
+    anyActivityBlockingRelaunch.mockResolvedValue(true);
+    updateStatus.current = {
+      status: 'downloading',
+      version: '1.2.4',
+      downloadingVersion: '1.2.4',
+      download: download(),
+      errorCode: null,
+    };
+    window.electronAPI.checkForUpdate = vi.fn().mockResolvedValue({ result: 'downloading' });
+    render(<UpdateBanner isCollapsed />);
+
+    expect(screen.queryByRole('progressbar')).toBeNull();
+
+    await act(async () => { await checkForUpdateWithToast((key) => key); });
+    const bar = await screen.findByRole('progressbar');
+    expect(bar.getAttribute('aria-valuenow')).toBe('42');
+    expect(screen.getByText('42%')).toBeTruthy();
+    expect(bar.getAttribute('aria-valuetext')).toContain('downloadProgress.bytes');
+  });
+
+  it('keeps a later background download quiet after a pinned ready banner is cleared to idle', async () => {
+    anyActivityBlockingRelaunch.mockResolvedValue(true);
+    const { rerender } = render(<UpdateBanner isCollapsed={false} />);
+    await waitFor(() => expect(getUpdateBannerDismissState().reason).toBe('busy'));
+    act(() => { restoreUpdateBanner(); });
+    rerender(<UpdateBanner isCollapsed={false} />);
+    expect(await screen.findByRole('button', { name: EXPANDED })).toBeTruthy();
+    expect(getUpdateBannerDismissState().pinnedByUser).toBe(true);
+
+    updateStatus.current = { status: 'idle', errorCode: null };
+    rerender(<UpdateBanner isCollapsed={false} />);
+    updateStatus.current = {
+      status: 'downloading',
+      version: '2.0.0',
+      downloadingVersion: '2.0.0',
+      download: download({ loaded: 10, percent: 10 }),
+      errorCode: null,
+    };
+    rerender(<UpdateBanner isCollapsed={false} />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(screen.queryByText('update.banner.downloadingTitle')).toBeNull();
+    expect(getUpdateBannerDismissState().pinnedByUser).toBe(false);
+  });
+
+  it('keeps a later background download quiet after a manual check pinned an earlier ready version', async () => {
+    anyActivityBlockingRelaunch.mockResolvedValue(true);
+    updateStatus.current = { status: 'ready', version: '1.2.3', errorCode: null };
+    window.electronAPI.checkForUpdate = vi.fn().mockResolvedValue({ result: 'ready' });
+    const { rerender } = render(<UpdateBanner isCollapsed={false} />);
+    await act(async () => { await checkForUpdateWithToast((key) => key); });
+    await waitFor(() => expect(getUpdateBannerDismissState().pinnedByUser).toBe(true));
+    expect(getUpdateBannerDismissState().revealRequested).toBe(false);
+
+    updateStatus.current = { status: 'idle', errorCode: null };
+    rerender(<UpdateBanner isCollapsed={false} />);
+    updateStatus.current = {
+      status: 'downloading',
+      version: '2.0.0',
+      downloadingVersion: '2.0.0',
+      download: download(),
+      errorCode: null,
+    };
+    rerender(<UpdateBanner isCollapsed={false} />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(screen.queryByText('update.banner.downloadingTitle')).toBeNull();
+  });
+
+  it('does not reveal a background download for a different version than the pinned ready update', async () => {
+    anyActivityBlockingRelaunch.mockResolvedValue(true);
+    const { rerender } = render(<UpdateBanner isCollapsed={false} />);
+    await waitFor(() => expect(getUpdateBannerDismissState().reason).toBe('busy'));
+    act(() => { restoreUpdateBanner(); });
+    rerender(<UpdateBanner isCollapsed={false} />);
+    expect(await screen.findByRole('button', { name: EXPANDED })).toBeTruthy();
+
+    updateStatus.current = {
+      status: 'downloading',
+      version: '2.0.0',
+      downloadingVersion: '2.0.0',
+      download: download(),
+      errorCode: null,
+    };
+    rerender(<UpdateBanner isCollapsed={false} />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(screen.queryByText('update.banner.downloadingTitle')).toBeNull();
+  });
+
+  it('does not reveal a later background download after a manual-check download fails', async () => {
+    anyActivityBlockingRelaunch.mockResolvedValue(true);
+    updateStatus.current = {
+      status: 'downloading',
+      version: '1.2.4',
+      downloadingVersion: '1.2.4',
+      download: download(),
+      errorCode: null,
+    };
+    window.electronAPI.checkForUpdate = vi.fn().mockResolvedValue({ result: 'downloading' });
+    const { rerender } = render(<UpdateBanner isCollapsed={false} />);
+    await act(async () => { await checkForUpdateWithToast((key) => key); });
+    expect(await screen.findByRole('progressbar')).toBeTruthy();
+    expect(getUpdateBannerDismissState().pinnedByUser).toBe(true);
+
+    updateStatus.current = { status: 'error', errorCode: 'download_failed' };
+    rerender(<UpdateBanner isCollapsed={false} />);
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByRole('progressbar')).toBeNull();
+
+    updateStatus.current = {
+      status: 'downloading',
+      version: '1.2.5',
+      downloadingVersion: '1.2.5',
+      download: download({ loaded: 5, percent: 5 }),
+      errorCode: null,
+    };
+    rerender(<UpdateBanner isCollapsed={false} />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(screen.queryByText('update.banner.downloadingTitle')).toBeNull();
+    expect(getUpdateBannerDismissState().revealRequested).toBe(false);
+  });
+
+  it('pins the new download on a second manual check before idle or error cleanup', async () => {
+    window.electronAPI.checkForUpdate = vi.fn().mockResolvedValue({ result: 'downloading' });
+    const { rerender } = render(<UpdateBanner isCollapsed={false} />);
+    for (const version of ['1.2.4', '1.2.5']) {
+      updateStatus.current = {
+        status: 'downloading',
+        version,
+        downloadingVersion: version,
+        download: download(),
+        errorCode: null,
+      };
+      await act(async () => {
+        await checkForUpdateWithToast((key) => key);
+        rerender(<UpdateBanner isCollapsed={false} />);
+      });
+      expect(getUpdateBannerDismissState()).toMatchObject({ pinnedByUser: true, decidedVersion: version });
+      expect(screen.getByRole('progressbar')).toBeTruthy();
+    }
+  });
+
+  it('does not carry a manual reveal to a different downloading version', async () => {
+    anyActivityBlockingRelaunch.mockResolvedValue(true);
+    updateStatus.current = {
+      status: 'downloading',
+      version: '1.2.4',
+      downloadingVersion: '1.2.4',
+      download: download(),
+      errorCode: null,
+    };
+    window.electronAPI.checkForUpdate = vi.fn().mockResolvedValue({ result: 'downloading' });
+    const { rerender } = render(<UpdateBanner isCollapsed={false} />);
+    await act(async () => { await checkForUpdateWithToast((key) => key); });
+    expect(await screen.findByRole('progressbar')).toBeTruthy();
+
+    updateStatus.current = {
+      status: 'downloading',
+      version: '1.2.5',
+      downloadingVersion: '1.2.5',
+      download: download({ loaded: 12, percent: 12 }),
+      errorCode: null,
+    };
+    rerender(<UpdateBanner isCollapsed={false} />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(screen.queryByText('update.banner.downloadingTitle')).toBeNull();
+  });
+
+  it('does not render the floating banner for a background download after a pin on an older ready version', async () => {
+    anyActivityBlockingRelaunch.mockResolvedValue(true);
+    const { container, rerender } = render(<FloatingUpdateBanner enabled />);
+    await act(async () => { await Promise.resolve(); });
+    act(() => { deferUpdateBannerBecauseBusy('ready', '1.2.3'); });
+    act(() => { restoreUpdateBanner(); });
+    updateStatus.current = {
+      status: 'downloading',
+      version: '2.0.0',
+      downloadingVersion: '2.0.0',
+      download: download(),
+      errorCode: null,
+    };
+    rerender(<FloatingUpdateBanner enabled />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    expect(container.firstChild).toBeNull();
+    expect(screen.queryByRole('progressbar')).toBeNull();
+  });
+
+  it('keeps a reveal request made while status is still idle until downloading arrives', async () => {
+    anyActivityBlockingRelaunch.mockResolvedValue(true);
+    updateStatus.current = { status: 'idle', errorCode: null };
+    window.electronAPI.checkForUpdate = vi.fn().mockResolvedValue({ result: 'downloading' });
+    const { rerender } = render(<UpdateBanner isCollapsed={false} />);
+    await act(async () => { await Promise.resolve(); });
+
+    await act(async () => { await checkForUpdateWithToast((key) => key); });
+    await act(async () => { await Promise.resolve(); });
+    expect(getUpdateBannerDismissState().revealRequested).toBe(true);
+
+    updateStatus.current = {
+      status: 'downloading',
+      version: '1.2.4',
+      downloadingVersion: '1.2.4',
+      download: download(),
+      errorCode: null,
+    };
+    rerender(<UpdateBanner isCollapsed={false} />);
+    expect(await screen.findByRole('progressbar')).toBeTruthy();
+  });
+
+  it('does not clear a pending reveal when UpdateBanner mounts unhydrated inside FloatingUpdateBanner', async () => {
+    anyActivityBlockingRelaunch.mockResolvedValue(true);
+    updateStatus.current = { status: 'idle', hydrated: false, errorCode: null };
+    requestUpdateBannerReveal();
+    const { rerender } = render(<FloatingUpdateBanner enabled />);
+    await act(async () => { await Promise.resolve(); });
+    expect(getUpdateBannerDismissState().revealRequested).toBe(true);
+
+    updateStatus.current = {
+      status: 'downloading',
+      version: '1.2.4',
+      downloadingVersion: '1.2.4',
+      download: download(),
+      hydrated: true,
+      errorCode: null,
+    };
+    rerender(<FloatingUpdateBanner enabled />);
+    expect(await screen.findByRole('progressbar')).toBeTruthy();
+  });
+
+  it('clears a dismissed downloading banner when status errors while FloatingUpdateBanner has unmounted the inner banner', async () => {
+    anyActivityBlockingRelaunch.mockResolvedValue(true);
+    updateStatus.current = {
+      status: 'downloading',
+      version: '1.2.4',
+      downloadingVersion: '1.2.4',
+      download: download(),
+      hydrated: true,
+      errorCode: null,
+    };
+    window.electronAPI.checkForUpdate = vi.fn().mockResolvedValue({ result: 'downloading' });
+    const { rerender } = render(<FloatingUpdateBanner enabled />);
+    await act(async () => { await checkForUpdateWithToast((key) => key); });
+    expect(await screen.findByRole('progressbar')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'update.banner.dismissAria' }));
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(getUpdateBannerDismissState().dismissedStatus).toBe('downloading');
+
+    updateStatus.current = { status: 'error', hydrated: true, errorCode: 'download_failed' };
+    rerender(<FloatingUpdateBanner enabled />);
+    await act(async () => { await Promise.resolve(); });
+
+    expect(getUpdateBannerDismissState().dismissed).toBe(false);
+    expect(getUpdateBannerDismissState().dismissedStatus).toBeNull();
   });
 });

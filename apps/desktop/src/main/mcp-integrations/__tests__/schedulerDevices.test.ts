@@ -30,8 +30,6 @@ function setup(invoke = vi.fn<Invoke>(async () => ({ ok: true, result: [] }))) {
 }
 
 describe('desktop scheduler cross-device transport', () => {
-  // Unit, #9801: account-only preSend allowed a plugin revoked while connecting
-  // to send a destructive operation. Preserve the real caller frame and final fence.
   it('refuses a remote write revoked while the connection is pending', async () => {
     let enabled = true, connect!: () => void;
     const waiting = new Promise<void>(resolve => { connect = resolve; });
@@ -49,10 +47,6 @@ describe('desktop scheduler cross-device transport', () => {
     expect(sent).not.toHaveBeenCalled();
   });
 
-  // PR #8470 / discussion_r4488542876, unit: remote get skipped the local
-  // webhook-status callback. Existing get coverage only used plain schedules.
-  // The adapter must return the receiver URL, report failed reads, and reject
-  // replies from a previous account when ownership changes between the reads.
   it.each([
     { receiver: 'cloud', url: 'https://webhook.example/hooks/whk_test', hasSecret: true },
     null,
@@ -80,9 +74,6 @@ describe('desktop scheduler cross-device transport', () => {
     expect(s.invoke).toHaveBeenCalledTimes(1);
   });
 
-  // PR #13682: remote schedule_get bypasses the local runtime callback. A
-  // bound schedule must receive the target's transient deferral without a new
-  // channel; older peers still return the persisted schedule. tier: unit.
   it('enriches a bound remote schedule with target deferral and tolerates older peers', async () => {
     const s = setup();
     const schedule = { id: 's1', targetSessionId: 'session-1' };
@@ -137,8 +128,6 @@ describe('desktop scheduler cross-device transport', () => {
     },
   );
 
-  // PR #8470, unit: old peers drop webhookTrigger; unavailable receivers cannot
-  // receive. Existing capability tests only cover directory/model selection.
   it.each([
     { op: 'create' as const, supported: true, receiver: 'cloud', trigger: {}, ok: true },
     { op: 'update' as const, supported: true, receiver: 'cloud', trigger: {}, ok: true },
@@ -184,8 +173,6 @@ describe('desktop scheduler cross-device transport', () => {
     else expect(result).toMatchObject({ code: 'REMOTE_UNSUPPORTED' });
   });
 
-  // docs/product-rules/plugin-event-triggers.md, unit: plugin events need no account on the
-  // target, but a target that predates them would reject the unknown source after the write.
   it.each([
     { pluginEvents: true, ok: true },
     { pluginEvents: false, ok: false },
@@ -201,9 +188,76 @@ describe('desktop scheduler cross-device transport', () => {
       .toEqual(['maker:get-capabilities', ...(ok ? ['maker:schedule:update'] : [])]);
   });
 
-  // PR #14096 review r4736488963 (unit): older remote peers ignore unknown webhookTrigger.maxRuns
-  // in normalizeWebhookTrigger and silently create an unbounded schedule. Require
-  // supportsScheduleWebhookMaxRuns for non-null maxRuns; clearing (null) needs no capability.
+  it('allows plugin event triggers on a target that supports plugin events without generic webhooks', async () => {
+    const s = setup();
+    s.invoke.mockImplementation(async (_device, channel) => ({ ok: true, result:
+      channel === 'maker:get-capabilities' ? {
+        supportsRemoteScheduleDirectoryCheck: true,
+        supportsSchedulePluginEventTrigger: true,
+        supportsScheduleWebhookMaxRuns: true,
+      } : { id: 's1' },
+    }));
+    const patch = {
+      webhookTrigger: {
+        source: { preset: 'plugin', sources: [{ plugin: 'public/chat' }] },
+        maxRuns: 5,
+      },
+    };
+    expect((await s.remote.invoke('mac', 'create', [patch])).ok).toBe(true);
+    expect((await s.remote.invoke('mac', 'update', ['s1', patch])).ok).toBe(true);
+    expect(s.invoke.mock.calls.map(([, channel]) => channel)).toEqual([
+      'maker:get-capabilities', 'maker:schedule:create',
+      'maker:get-capabilities', 'maker:schedule:update',
+    ]);
+  });
+
+  it.each([
+    { op: 'create' as const, patch: { webhookTrigger: null }, ok: true },
+    { op: 'update' as const, patch: { webhookTrigger: { maxRuns: 10 } }, ok: true },
+    { op: 'update' as const, patch: { webhookTrigger: { maxRuns: null } }, ok: true },
+    { op: 'update' as const, patch: { webhookTrigger: null }, ok: true },
+    { op: 'create' as const, patch: { webhookTrigger: {} }, ok: false },
+    { op: 'create' as const, patch: { webhookTrigger: { maxRuns: 10 } }, ok: false },
+    { op: 'update' as const, patch: { webhookTrigger: { source: { preset: 'github-app', repositories: ['acme/app'] } } }, ok: false },
+  ])('negotiates plugin event trigger updates without a source on a plugin-only target: $op $patch', async ({ op, patch, ok }) => {
+    const s = setup();
+    s.invoke.mockImplementation(async (_device, channel) => ({ ok: true, result:
+      channel === 'maker:get-capabilities' ? {
+        supportsRemoteScheduleDirectoryCheck: true,
+        supportsSchedulePluginEventTrigger: true,
+        supportsScheduleWebhookMaxRuns: true,
+      } : { id: 's1' },
+    }));
+    const args = op === 'create' ? [patch] : ['s1', patch];
+    const result = await s.remote.invoke('mac', op, args);
+    expect(result.ok).toBe(ok);
+    if (!ok) expect(result).toMatchObject({ code: 'REMOTE_UNSUPPORTED' });
+    expect(s.invoke.mock.calls.map(([, channel]) => channel))
+      .toEqual(['maker:get-capabilities', ...(ok ? [`maker:schedule:${op}`] : [])]);
+  });
+
+  it.each([
+    { op: 'update' as const, patch: { webhookTrigger: { maxRuns: 10 } } },
+    { op: 'update' as const, patch: { webhookTrigger: null } },
+  ])('refuses event trigger updates when the target supports neither webhooks nor plugin events: $op $patch', async ({ op, patch }) => {
+    const s = setup();
+    s.invoke.mockResolvedValue({ ok: true, result: { supportsRemoteScheduleDirectoryCheck: true } });
+    const result = await s.remote.invoke('mac', op, ['s1', patch]);
+    expect(result).toMatchObject({ ok: false, code: 'REMOTE_UNSUPPORTED' });
+    expect(s.invoke.mock.calls.map(([, channel]) => channel)).toEqual(['maker:get-capabilities']);
+  });
+
+  it('refuses a partial maxRuns update when the plugin-only target does not support maxRuns', async () => {
+    const s = setup();
+    s.invoke.mockResolvedValueOnce({ ok: true, result: {
+      supportsRemoteScheduleDirectoryCheck: true,
+      supportsSchedulePluginEventTrigger: true,
+    } });
+    const result = await s.remote.invoke('mac', 'update', ['s1', { webhookTrigger: { maxRuns: 10 } }]);
+    expect(result).toMatchObject({ ok: false, code: 'REMOTE_UNSUPPORTED' });
+    expect(s.invoke.mock.calls.map(([, channel]) => channel)).toEqual(['maker:get-capabilities']);
+  });
+
   it.each([
     { op: 'create' as const, maxRuns: 5, supported: true, ok: true },
     { op: 'create' as const, maxRuns: 5, supported: false, ok: false },
@@ -232,9 +286,6 @@ describe('desktop scheduler cross-device transport', () => {
     expect(channels).toEqual(['maker:get-capabilities', ...(ok ? [`maker:schedule:${op}`] : [])]);
   });
 
-  // PR #11881 review r4661510132: an older desktop drops the unknown modelGroup and still reports success, so the
-  // task silently runs the concrete model. Minimal input: create/update carrying a mode against a target with and
-  // without the capability; clearing the mode needs no capability.
   it.each([
     { op: 'create' as const, modelGroup: 'daily', supported: true, ok: true },
     { op: 'create' as const, modelGroup: 'daily', supported: false, ok: false },
@@ -273,9 +324,6 @@ describe('desktop scheduler cross-device transport', () => {
       .toMatchObject({ ok: false, code: 'REMOTE_UNAVAILABLE' });
     expect(s.invoke.mock.calls.map(([, channel]) => channel)).toEqual(['maker:get-capabilities', 'maker:schedule:webhook-receiver']);
   });
-  // PR #6830 / discussion_r4385260097, unit: the existing route/null tests omit
-  // explicit engine updates with inherited location. An old host silently drops
-  // modelAgentKind; the public adapter must reject before issuing that write.
   it.each([
     { capabilities: {}, patch: { modelAgentKind: 'codex', model: 'gpt-5' }, supported: false },
     { capabilities: { supportsScheduleModelSelection: false }, patch: { modelAgentKind: 'codex', model: 'gpt-5' }, supported: false },
@@ -307,7 +355,6 @@ describe('desktop scheduler cross-device transport', () => {
     expect(s.invoke.mock.calls.map(([, channel]) => channel)).toEqual(['maker:get-capabilities']);
   });
 
-  // Unit: an old host ignores the new route field; reject before a write can run locally instead.
   it.each([
     ['modelAgentDeviceId', false],
     ['modelAgentDeviceId', true],
@@ -337,7 +384,6 @@ describe('desktop scheduler cross-device transport', () => {
     expect(result).toMatchObject({ ok: false, code: 'REMOTE_UNSUPPORTED', message: 'LOCAL_REMOTE_AGENT_UNSUPPORTED' });
     expect(s.invoke.mock.calls.map(([, channel]) => channel)).toEqual(['maker:get-capabilities']);
   });
-  // Unit replay of the receipts checked through actual Host Device Link CRUD.
   it.each([
     ['desktop-notifications', { notify: { desktop: true } }, '这台设备暂不支持桌面通知'],
     ['agent-location', { agentDeviceId: 'other-device' }, '这台设备暂不支持在其他设备上运行定时任务的 Agent'],
@@ -348,8 +394,6 @@ describe('desktop scheduler cross-device transport', () => {
       invoke: s.invoke, captureAccess: () => () => {}, listDevices: async () => [],
       translate: createMainI18n(() => ['zh-CN']).t,
     });
-    // Even if the capability check permits sending, the executing device
-    // can definitively reject the write and supply the canonical reason.
     s.invoke.mockResolvedValueOnce({ ok: true, result: {
       supportsScheduleDesktopNotification: true, supportsScheduleAgentDeviceSelection: true,
       supportsScheduleModelSelection: true, supportsScheduleLocalModelSelection: true,
@@ -381,8 +425,6 @@ describe('desktop scheduler cross-device transport', () => {
       .toMatchObject({ ok: false });
     expect(s.invoke.mock.calls.map(([, channel]) => channel)).toEqual(['maker:get-capabilities']);
   });
-  // PR #6830, unit: route clearing needs the same new-host capability as setting
-  // a location, including partial clears that omit the location field entirely.
   it.each([
     { capabilities: { supportsScheduleAgentDeviceSelection: false }, supported: false },
     { capabilities: { supportsScheduleAgentDeviceSelection: true }, supported: true },
@@ -466,7 +508,6 @@ describe('desktop scheduler cross-device transport', () => {
 
   it('reports a write as possibly applied whenever the request left without a trustworthy result', async () => {
     const lost = Object.assign(new DeviceLinkError('NOT_CONNECTED', 'dropped'), { inFlight: true });
-    // 被控端 handler 完成后的可见性 / 账号复核失败：写入已经发生。
     const postHandler = {
       ok: false as const,
       error: { code: 'IPC_ERROR' as const, message: '[NOT_FOUND] Session does not exist' },
@@ -483,7 +524,6 @@ describe('desktop scheduler cross-device transport', () => {
         expect(result).toMatchObject({ ok: false, code: 'REMOTE_RESULT_UNKNOWN' });
         expect(result.ok === false && result.message).toContain('可能已生效');
       }
-      // 读操作没有副作用：只是这次没读到。
       const read = setup(
         vi.fn<Invoke>(async () => {
           if (outcome instanceof Error) throw outcome;
@@ -495,7 +535,6 @@ describe('desktop scheduler cross-device transport', () => {
         code: 'REMOTE_UNAVAILABLE',
       });
     }
-    // handler 进入后的内部错误或未编码错误可能发生在写入之后。
     for (const message of ['[INTERNAL] emit failed after save', 'Error: boom']) {
       const internal = setup(
         vi.fn<Invoke>(async () => ({ ok: false, error: { code: 'IPC_ERROR', message } })),
@@ -504,13 +543,11 @@ describe('desktop scheduler cross-device transport', () => {
         ok: false,
         code: 'REMOTE_RESULT_UNKNOWN',
       });
-      // 读操作没有副作用，照常归类。
       expect(await internal.remote.invoke('mac', 'get', ['s1'])).toMatchObject({ ok: false });
       expect(await internal.remote.invoke('mac', 'get', ['s1'])).not.toMatchObject({
         code: 'REMOTE_RESULT_UNKNOWN',
       });
     }
-    // 写入前的拒绝仍是确定结果：参数错误、scheduler 尚未就绪。
     for (const [message, code] of [
       ['[INVALID_PARAMS] invalid cron', 'INVALID_PARAMS'],
       ['[INTERNAL] scheduler not ready: timeout', 'INTERNAL'],
@@ -520,7 +557,6 @@ describe('desktop scheduler cross-device transport', () => {
       );
       expect(await early.remote.invoke('mac', 'pause', ['s1'])).toMatchObject({ ok: false, code });
     }
-    // 定时任务自己的「不存在」仍是确定结果。
     const notFound = setup(
       vi.fn<Invoke>(async () => ({
         ok: false,

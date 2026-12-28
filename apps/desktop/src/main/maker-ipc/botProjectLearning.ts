@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import matter from 'gray-matter';
-import { parseFilename } from '@cindy/maker-core';
+import { findCoreHeading, parseFilename } from '@cindy/maker-core';
 import type { BotLearningReceipt } from '@cindy/maker-shared/bot-learning';
 import { readTeammateMemories, teammateProjectMemoryDir } from './botProjectMemory.js';
 
@@ -22,13 +22,11 @@ function titleForMemoryFile(filename: string, raw: string): string | null {
       body = trimmed;
     }
   }
-  const heading = /^#\s+(.+?)\s*$/m.exec(body)?.[1]?.trim();
+  const heading = findCoreHeading(body)?.title;
   if (heading) return heading.slice(0, 100);
   return filename.replace(/\.md$/i, '').replace(/[_-]+/g, ' ').trim().slice(0, 100) || filename;
 }
 
-/** Host-only feedback: one async baseline at hydration, one scan per tool-using turn's seal.
- * Native files stay the source of truth; no polling, model context or application write tool. */
 export async function createProjectMemoryReceipts(workspace: string) {
   async function snapshot() {
     const directory = teammateProjectMemoryDir(workspace);
@@ -43,7 +41,6 @@ export async function createProjectMemoryReceipts(workspace: string) {
     const result = new Map<string, { hash: string; title: string }>();
     for (const record of records) {
       const parsed = parseFilename(record.filename);
-      // Match the settings page: Pi's automatic compaction digests are not curated saves.
       if (parsed?.type === 'digest') continue;
       const title = titleForMemoryFile(record.filename, record.content);
       if (!title) continue;

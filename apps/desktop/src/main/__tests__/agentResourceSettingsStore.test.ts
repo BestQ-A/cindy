@@ -54,6 +54,34 @@ describe('agent resource settings store', () => {
     expect(__testing.normalize({ processPriority: 19 }).processPriority).toBe('normal');
   });
 
+  it('defaults delegation depth limit to 4 and falls back on missing or invalid values', () => {
+    expect(__testing.normalize(undefined).maxDelegationDepth).toBe(4);
+    expect(__testing.normalize({}).maxDelegationDepth).toBe(4);
+    expect(__testing.normalize(null).maxDelegationDepth).toBe(4);
+    expect(__testing.normalize({ maxDelegationDepth: 0 }).maxDelegationDepth).toBe(0);
+    expect(__testing.normalize({ maxDelegationDepth: 7 }).maxDelegationDepth).toBe(7);
+    expect(__testing.normalize({ maxDelegationDepth: 0.5 }).maxDelegationDepth).toBe(4);
+    expect(__testing.normalize({ maxDelegationDepth: 3.5 }).maxDelegationDepth).toBe(4);
+    expect(__testing.normalize({ maxDelegationDepth: 7.9 }).maxDelegationDepth).toBe(4);
+    expect(__testing.normalize({ maxDelegationDepth: 999 }).maxDelegationDepth).toBe(16);
+    expect(__testing.normalize({ maxDelegationDepth: -1 }).maxDelegationDepth).toBe(4);
+    expect(__testing.normalize({ maxDelegationDepth: '8' }).maxDelegationDepth).toBe(4);
+    expect(__testing.normalize({ maxDelegationDepth: Number.NaN }).maxDelegationDepth).toBe(4);
+    expect(__testing.normalize({ maxDelegationDepth: Number.POSITIVE_INFINITY }).maxDelegationDepth).toBe(4);
+  });
+
+  it('falls back to 4 when the settings file stores a fractional delegation depth limit', () => {
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-resource-depth-'));
+    configureUserDataDir(userDataDir);
+    const file = path.join(userDataDir, 'agent-resource-settings.json');
+    try {
+      fs.writeFileSync(file, JSON.stringify({ maxDelegationDepth: 0.5 }), 'utf-8');
+      expect(readAgentResourceSettings().maxDelegationDepth).toBe(4);
+    } finally {
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
+
   it('defaults toolchain thread cap to off and only accepts literal true', () => {
     expect(__testing.normalize({}).capToolchainThreads).toBe(false);
     expect(__testing.normalize({ capToolchainThreads: true }).capToolchainThreads).toBe(true);
@@ -62,14 +90,11 @@ describe('agent resource settings store', () => {
   });
 
   it('does not clobber out-of-process file edits when writing another key', () => {
-    // 隐藏配置约定:直接改文件也是正式入口。写路径必须先按 mtime 失效缓存,
-    // 否则 writePatch 基于旧 overrides 计算,把手改的其它 key 静默覆盖回去。
     const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-resource-store-'));
     configureUserDataDir(userDataDir);
     const file = path.join(userDataDir, 'agent-resource-settings.json');
     try {
-      writeAgentResourceSetting('maxConcurrentCommands', 5); // 建立缓存
-      // 进程外手改:补一个 processPriority override,并保证 mtime 前进
+      writeAgentResourceSetting('maxConcurrentCommands', 5);
       const onDisk = JSON.parse(fs.readFileSync(file, 'utf-8')) as Record<string, unknown>;
       fs.writeFileSync(file, JSON.stringify({ ...onDisk, processPriority: 'low' }, null, 2));
       const bumped = new Date(Date.now() + 5_000);
@@ -78,13 +103,14 @@ describe('agent resource settings store', () => {
       writeAgentResourceSetting('capToolchainThreads', true);
 
       const finalOnDisk = JSON.parse(fs.readFileSync(file, 'utf-8')) as Record<string, unknown>;
-      expect(finalOnDisk.processPriority).toBe('low'); // 手改不被覆盖
+      expect(finalOnDisk.processPriority).toBe('low');
       expect(finalOnDisk.maxConcurrentCommands).toBe(5);
       expect(finalOnDisk.capToolchainThreads).toBe(true);
       expect(readAgentResourceSettings()).toEqual({
         maxConcurrentCommands: 5,
         processPriority: 'low',
         capToolchainThreads: true,
+        maxDelegationDepth: 4,
       });
     } finally {
       fs.rmSync(userDataDir, { recursive: true, force: true });

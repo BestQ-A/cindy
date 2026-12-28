@@ -1,14 +1,17 @@
-import { memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Animated, Easing, StyleSheet, View, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
 import type { WorkTimelineNode } from '@cindy/maker-shared/work-activity-projection';
 import { Text } from '@/components/AppText';
+import { LoopClock, LoopMotion } from '@/components/LoopMotion';
+import { SPIN_TRACKS, type LoopTrack } from '@/components/loopMotionTracks';
 import { useLoopingAnimation } from '@/hooks/useLoopingAnimation';
 import { fontWeight, iconSize, lineHeight, motionDuration, motionEasing, radius, spacing, typeScale, useTheme } from '@/theme';
 import { MessageListItemViewableContext } from './messageListVisibility';
 
 const styles = StyleSheet.create({
   glyph: { width: iconSize.md, height: iconSize.md, alignItems: 'center', justifyContent: 'center' },
-  ring: { position: 'absolute', width: 12, height: 12, borderRadius: radius.pill, borderWidth: 1.5 },
+  ringFrame: { position: 'absolute', width: 12, height: 12 },
+  ring: { width: 12, height: 12, borderRadius: radius.pill, borderWidth: 1.5 },
   dot: { width: 6, height: 6, borderRadius: radius.pill },
   titleBox: { minWidth: 0, flexShrink: 1 },
   title: { fontSize: typeScale.bodySmall, lineHeight: lineHeight.bodySmall, fontWeight: fontWeight.regular },
@@ -16,7 +19,6 @@ const styles = StyleSheet.create({
   rail: { width: 1 },
   railTop: { height: 8 },
   railBottom: { flex: 1 },
-  // Center the 5pt marker on the 28pt row's first line, leaving a gap on either side.
   junction: { height: 12, alignItems: 'center', justifyContent: 'center' },
   node: { width: 5, height: 5 },
   round: { borderRadius: radius.pill },
@@ -33,35 +35,14 @@ function useWorkMotion() {
   return useLoopingAnimation(useContext(MessageListItemViewableContext) !== false);
 }
 
-/** The whole cycle, including its resting interval, stays on the UI thread. */
-function useNativeCycle(enabled: boolean, duration: number) {
-  const [progress] = useState(() => new Animated.Value(0));
-  useEffect(() => {
-    if (!enabled) return;
-    const loop = Animated.loop(Animated.timing(progress, {
-      toValue: 1, duration, easing: Easing.linear, useNativeDriver: true, isInteraction: false,
-    }));
-    loop.start();
-    return () => { loop.stop(); progress.setValue(0); };
-  }, [enabled, duration, progress]);
-  return progress;
+const SWEEP_BANDS = [{ share: 0.42, opacity: 0.4 }, { share: 0.28, opacity: 0.5 }, { share: 0.14, opacity: 1 }] as const;
+const SWEEP_TIMES = [0, 0.6, 1];
+
+function SweepTrack({ from, to, style, children }: { from: number; to: number; style: StyleProp<ViewStyle>; children: ReactNode }) {
+  const tracks = useMemo<LoopTrack[]>(() => [{ property: 'translateX', values: [from, to, to], times: SWEEP_TIMES }], [from, to]);
+  return <LoopMotion playing duration={motionDuration.workStepSweep} tracks={tracks} style={style}>{children}</LoopMotion>;
 }
 
-/**
- * Without a mask, three windows of decreasing width share one moving centre; their stacked
- * opacity (0.4, 0.7, 1) gives the beam soft edges. Each window shows a brighter copy of the
- * text and slides right while the copy slides left by the same distance, so the letters hold
- * still and only native transforms run.
- */
-const SWEEP_BANDS = [{ share: 0.42, opacity: 0.4 }, { share: 0.28, opacity: 0.5 }, { share: 0.14, opacity: 1 }] as const;
-/** The beam crosses in the first 60% of the cycle, then rests. */
-const SWEEP_INPUT = [0, 0.6, 1];
-
-/**
- * The live step's text. One beam crosses it, then rests, while unlit text sits at the soft
- * secondary tone. Without motion (reduced motion, off screen, background) the text stays one
- * notch brighter instead. Other steps render plain text.
- */
 export function WorkStepText({ live, style, numberOfLines, boxStyle, children }: {
   live: boolean;
   style: StyleProp<TextStyle>;
@@ -74,40 +55,34 @@ export function WorkStepText({ live, style, numberOfLines, boxStyle, children }:
   const [width, setWidth] = useState(0);
   const tone = live && motion;
   const animate = live && motion && width > 0;
-  const progress = useNativeCycle(animate, motionDuration.workStepSweep);
   const color = live ? (tone ? colors.textSecondary : colors.textPrimary) : undefined;
   const lead = width * SWEEP_BANDS[0].share / 2;
   return (
-    // Measured on every step: a step that becomes live may not lay out again.
     <View style={boxStyle} onLayout={(event) => setWidth(Math.round(event.nativeEvent.layout.width))}>
       <Text numberOfLines={numberOfLines} style={[style, color !== undefined && { color }]}>{children}</Text>
       {animate && (
         <View pointerEvents="none" accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
           style={StyleSheet.absoluteFill}>
-          {SWEEP_BANDS.map(({ share, opacity }) => {
-            const band = width * share;
-            const from = -lead - band / 2;
-            const to = width + lead - band / 2;
-            return (
-              <Animated.View key={share} style={[styles.sweepWindow, { width: band, opacity, transform: [
-                { translateX: progress.interpolate({ inputRange: SWEEP_INPUT, outputRange: [from, to, to] }) },
-              ] }]}>
-                <Animated.View style={{ width, transform: [
-                  { translateX: progress.interpolate({ inputRange: SWEEP_INPUT, outputRange: [-from, -to, -to] }) },
-                ] }}>
-                  <Text numberOfLines={numberOfLines} style={[style, { color: colors.textPrimary }]}>{children}</Text>
-                </Animated.View>
-              </Animated.View>
-            );
-          })}
+          <LoopClock playing duration={motionDuration.workStepSweep}>
+            {SWEEP_BANDS.map(({ share, opacity }) => {
+              const band = width * share;
+              const from = -lead - band / 2;
+              const to = width + lead - band / 2;
+              return (
+                <SweepTrack key={share} from={from} to={to} style={[styles.sweepWindow, { width: band, opacity }]}>
+                  <SweepTrack from={-from} to={-to} style={{ width }}>
+                    <Text numberOfLines={numberOfLines} style={[style, { color: colors.textPrimary }]}>{children}</Text>
+                  </SweepTrack>
+                </SweepTrack>
+              );
+            })}
+          </LoopClock>
         </View>
       )}
     </View>
   );
 }
 
-/** This overlay includes the expanded detail height and leaves the whole row pressable.
- * The live dot is a still anchor; the motion is the beam on the step's text. */
 export function WorkTimelineTrack({ node }: { node: WorkTimelineNode }) {
   const { colors, colorBlindFriendly } = useTheme();
   const color = node.state === 'error' ? colors.statusError
@@ -135,7 +110,6 @@ export const workStepStatusKey = {
   error: 'message.renderer.statusFailed',
 } as const;
 
-/** Mount animated values only for a run this header witnessed; historic summaries are static. */
 export function WorkTimelineHeading({ title, running, elapsed }: { title: string; running: boolean; elapsed?: ReactNode }) {
   const { colors } = useTheme();
   const [wasRunning, setWasRunning] = useState(running);
@@ -156,7 +130,6 @@ export function WorkTimelineHeading({ title, running, elapsed }: { title: string
 function MovingHeading({ running, onRest, label }: { running: boolean; onRest(): void; label: ReactNode }) {
   const { colors } = useTheme();
   const animate = useWorkMotion();
-  const spin = useNativeCycle(animate && running, motionDuration.workGroupOrbit);
   const [settle] = useState(() => new Animated.Value(0));
   const sawOrbit = useRef(false);
   useLayoutEffect(() => {
@@ -174,15 +147,15 @@ function MovingHeading({ running, onRest, label }: { running: boolean; onRest():
   const range = [0, 1];
   return <>
     <View style={styles.glyph}>
-      <Animated.View style={[styles.ring, {
-        borderColor: running ? colors.chatCodeBorder : colors.textTertiary,
-        borderTopColor: colors.textTertiary,
+      <Animated.View style={[styles.ringFrame, {
         opacity: settle.interpolate({ inputRange: range, outputRange: [1, 0] }),
-        transform: [
-          { rotate: spin.interpolate({ inputRange: range, outputRange: ['0deg', '360deg'] }) },
-          { scale: settle.interpolate({ inputRange: range, outputRange: [1, 1.6] }) },
-        ],
-      }]} />
+        transform: [{ scale: settle.interpolate({ inputRange: range, outputRange: [1, 1.6] }) }],
+      }]}>
+        <LoopMotion duration={motionDuration.workGroupOrbit} playing={animate && running} tracks={SPIN_TRACKS} style={[styles.ring, {
+          borderColor: running ? colors.chatCodeBorder : colors.textTertiary,
+          borderTopColor: colors.textTertiary,
+        }]} />
+      </Animated.View>
       <Animated.View style={[styles.dot, {
         backgroundColor: colors.textTertiary, opacity: settle,
         transform: [{ scale: settle.interpolate({ inputRange: range, outputRange: [0.6, 1] }) }],
@@ -194,7 +167,6 @@ function MovingHeading({ running, onRest, label }: { running: boolean; onRest():
 
 type RhythmLevel = 1 | 2 | 3 | 4;
 
-/** Tick height by kind: thinking, looking, acting, editing. Shared with the desktop strip. */
 const RHYTHM_BEAT_HEIGHT = { 1: 2, 2: 5, 3: 9, 4: 13 } as const;
 
 const rhythmStyles = StyleSheet.create({
@@ -206,7 +178,6 @@ const rhythmStyles = StyleSheet.create({
   countText: { fontSize: typeScale.caption, lineHeight: lineHeight.caption, fontWeight: fontWeight.regular },
 });
 
-/** A tick as the strip draws it: height by kind, ink by weight, error color for a failed step. */
 function RhythmBeat({ level, error, testID }: { level: RhythmLevel; error: boolean; testID?: string }) {
   const { colors } = useTheme();
   const ink = level === 4 ? colors.textPrimary : level === 3 ? colors.textSecondary : colors.textTertiary;
@@ -216,13 +187,6 @@ function RhythmBeat({ level, error, testID }: { level: RhythmLevel; error: boole
   }]} />;
 }
 
-/**
- * Rhythm bar after a work summary header (P4-2): one tick per step, one cluster per phase. Height
- * and ink grow with the weight of the step — thinking, looking, acting, editing — and a failed
- * step takes the error color at its own height. Decorative here: the header toggles the fold and
- * the overview line of the opened fold names the ticks.
- * `rhythm` is serialised (`2341|13e2`) so the strip re-renders only when a tick changes.
- */
 export const WorkRhythmBar = memo(function WorkRhythmBar({ rhythm }: { rhythm: string }) {
   const clusters = rhythm.split('|').map((cluster) => [...cluster.matchAll(/([1-4])(e?)/g)].map((tick) => ({
     level: Number(tick[1]) as RhythmLevel,
@@ -244,11 +208,6 @@ export const WorkRhythmBar = memo(function WorkRhythmBar({ rhythm }: { rhythm: s
   );
 });
 
-/**
- * First line of an opened work summary: how many steps the turn took and how many of each kind,
- * each beside the tick that stands for it — the legend of the rhythm bar. `counts` lists
- * thinking, looking, acting, editing and failed steps; `labels` name them in the same order.
- */
 export const WorkOverviewLine = memo(function WorkOverviewLine({ counts, total, labels }: {
   counts: readonly number[];
   total: string;

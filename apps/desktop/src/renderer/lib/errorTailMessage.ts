@@ -1,6 +1,7 @@
+import type { Session } from './ccAgent.types';
+import { UPSTREAM_STREAM_INTERRUPTED_REASON } from '@/utils/streamInterruptError';
 import type { ChatMessage } from './makerChatStore';
 
-/** Location/model/history boundaries record a change, not progress on the failed input. */
 export function findErrorTailMessage(
   messages: readonly ChatMessage[],
   disposedErrorPersistId: string | null = null,
@@ -13,10 +14,6 @@ export function findErrorTailMessage(
     : null;
 }
 
-/**
- * The failure that still ends the task after the user closed its banner. Its history
- * card keeps a retry entry until a new input, reply or run supersedes it.
- */
 export function findDismissedErrorTailMessage(
   messages: readonly ChatMessage[],
   disposedErrorPersistId: string | null = null,
@@ -28,9 +25,6 @@ export function findDismissedErrorTailMessage(
 function findLastErrorBoundary(messages: readonly ChatMessage[]): ChatMessage | null {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]!;
-    // Persisted agent_switch rows are projected as assistant system cards. Do not
-    // skip ordinary assistant replies, user inputs (including accepted retries),
-    // tools, or interactive cards: any of those supersedes the old recovery UI.
     if (message.role === 'assistant' && (
       message.systemCardType === 'agent-switch' ||
       message.systemCardType === 'context-rebuild' ||
@@ -38,9 +32,58 @@ function findLastErrorBoundary(messages: readonly ChatMessage[]): ChatMessage | 
       message.systemCardType === 'task-move' ||
       message.systemCardType === 'compact'
     )) continue;
-    // A dismissed/disposed error is itself a terminal boundary. Never scan past
-    // it and resurrect an earlier failure.
-    return message.role === 'error' ? message : null;
+    return message.role === 'error' && !message.diagnosticOnly ? message : null;
   }
   return null;
+}
+
+export function isLocalPiExecution(
+  session: Pick<Session, 'agentKind' | 'remoteHostId' | 'agentDeviceId'> | undefined,
+  deviceLinkDeviceId: string | null | undefined,
+): boolean {
+  return session?.agentKind === 'pi'
+    && deviceLinkDeviceId === null && !session.remoteHostId && !session.agentDeviceId;
+}
+
+export function hasSavedPiInterruptedReply(
+  messages: readonly ChatMessage[],
+  error: ChatMessage | undefined,
+): boolean {
+  if (!error?.id || error.role !== 'error' || error.persistedAgentKind !== 'pi') return false;
+  const interrupted = error.errorReason === UPSTREAM_STREAM_INTERRUPTED_REASON
+    || (!error.errorReason && error.content.trim() === 'Stream ended without finish_reason');
+  if (!interrupted) return false;
+
+  if (!error.replyToClientId) {
+    const errorIndex = messages.findIndex(message => message === error
+      || (message.id && message.id === error.id) || message.clientId === error.clientId);
+    if (errorIndex >= 0) {
+      for (let i = errorIndex + 1; i < messages.length; i += 1) {
+        const message = messages[i]!;
+        if (message.systemCardType === 'agent-switch' || message.systemCardType === 'task-move') return false;
+      }
+    }
+    for (let i = errorIndex >= 0 ? errorIndex - 1 : messages.length - 1; i >= 0; i -= 1) {
+      const message = messages[i]!;
+      if (message.systemCardType === 'agent-switch' || message.systemCardType === 'task-move'
+        || message.systemCardType === 'context-rebuild' || message.systemCardType === 'session-import'
+        || message.systemCardType === 'compact' || message.role === 'user' || message.role === 'error') return false;
+      if (message.role !== 'assistant' || message.systemCardType || message.parentToolUseId) continue;
+      if (!message.id || !message.content.trim()) continue;
+      if (message.persistedAgentKind !== 'pi') return false;
+      return Boolean(message.turnCompleted === false
+        && (message.rowid === undefined || error.rowid === undefined || message.rowid < error.rowid));
+    }
+    return false;
+  }
+
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i]!;
+    if (message.systemCardType === 'agent-switch' || message.systemCardType === 'task-move') return false;
+    if (message.role !== 'assistant' || message.systemCardType || message.replyToClientId !== error.replyToClientId) continue;
+    if (message.persistedAgentKind !== 'pi') return false;
+    if (message.id && message.turnCompleted === false && message.content.trim()
+      && (message.rowid === undefined || error.rowid === undefined || message.rowid < error.rowid)) return true;
+  }
+  return false;
 }

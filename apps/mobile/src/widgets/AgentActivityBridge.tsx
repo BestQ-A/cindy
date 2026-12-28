@@ -1,35 +1,24 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { AppState } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AppState, Platform } from "react-native";
 import * as Linking from "expo-linking";
 import { useTranslation } from "react-i18next";
-import { taskSnoozeUntil } from "@cindy/maker-shared/live-task-priority";
+import { taskInboxWakeAt } from "@cindy/maker-shared/live-task-priority";
 import { useAuth } from "@/auth/AuthContext";
-import { getActiveMobileSessionRealm } from "@/config/env";
 import { useDeviceLink } from "@/device-link/DeviceLinkContext";
-import {
-  peekCachedCloudHome,
-  subscribeRemoteResourceCache,
-} from "@/device-link/remoteResourceCache";
-import {
-  defaultHomeViewPreferences,
-  readHomeViewPreferences,
-  subscribeHomeViewPreferences,
-  type HomeViewPreferences,
-} from "@/session/homeViewPreferenceStore";
-import { readHomeTaskFilterMetadata, subscribeHomeTaskFilterMetadata } from "@/session/homeTaskFilterMetadata";
+import { readHomeTaskFilterMetadata, subscribeHomeTaskFilterMetadata, type HomeTaskFilterMetadata } from "@/session/homeTaskFilterMetadata";
+import { collectOrcaLeadsWithRunningWorkers, createOrcaWorkerRunningReader } from "@/session/orcaLeadRunning";
 import { projectOrcaQuestionRows } from "@/session/orcaQuestionRows";
-import { useRemoteProjectAliases } from "@/session/remoteProjectAliases";
 import { remoteSessionStore } from "@/session/remoteSessionStore";
 import type { RemoteSession } from "@/session/types";
 import { homeNavigationOwner } from "@/session/useHomeMode";
-import { startForegroundTaskActivity } from "./foregroundTaskActivity";
+import { forgetForegroundTaskActivity, startForegroundTaskActivity } from "./foregroundTaskActivity";
 import {
   createMobileLiveActivityScopeMatcher,
-  hasActiveMobileLiveActivityFilters,
   projectAgentActivity,
-  resolveMobileLiveActivityFilterScope,
 } from "./agentActivity";
+import { useMobileHomeFilterContext } from "./useMobileHomeFilterContext";
 import { createAgentActivitySync } from "./agentActivitySync";
+import { loadLiveActivityPreference, useLiveActivityPreference } from "./liveActivityPreference";
 import {
   agentActivityNative as native,
   activityAccountScope,
@@ -37,7 +26,8 @@ import {
   type ActivityRecoveryState,
 } from "./agentActivityPush";
 
-/** Local mirroring remains the fallback for old services, self-hosted relays, and active Home filters. */
+const RESUME_SYNC_DELAY_MS = 1_500;
+
 export function AgentActivityBridge() {
   const {
     initialized,
@@ -45,6 +35,7 @@ export function AgentActivityBridge() {
     user,
     accountGeneration,
     getAccessToken,
+    refreshAccessToken,
   } = useAuth();
   const link = useDeviceLink();
   const linkRef = useRef(link);
@@ -57,113 +48,30 @@ export function AgentActivityBridge() {
     presenceVersion,
   } = link;
   const { t } = useTranslation();
+  const isAndroid = Platform.OS === "android";
   const accountId = user?.id;
+  const liveActivity = useLiveActivityPreference();
+  const liveActivityReady = liveActivity.ready;
+  const liveActivityOff = liveActivityReady && !liveActivity.enabled;
   const preferenceOwner = homeNavigationOwner(user ?? null);
   const scope =
     initialized && isAuthenticated && accountId && native?.configureAccount
       ? activityAccountScope(accountId)
       : accountId;
-  const [prefState, setPrefState] = useState<{
-    owner: string;
-    generation: number;
-    hydrated: boolean;
-    preferences: HomeViewPreferences;
-  }>(() => ({
-    owner: preferenceOwner,
-    generation: accountGeneration,
-    hydrated: false,
-    preferences: defaultHomeViewPreferences(),
-  }));
-  useEffect(() => {
-    if (!native || !initialized || !isAuthenticated || !accountId) {
-      setPrefState({
-        owner: preferenceOwner,
-        generation: accountGeneration,
-        hydrated: false,
-        preferences: defaultHomeViewPreferences(),
-      });
-      return;
-    }
-    let cancelled = false;
-    let requestSeq = 0;
-    let retryOnActive = false;
-    const apply = (preferences: HomeViewPreferences) => {
-      if (cancelled) return;
-      retryOnActive = false;
-      setPrefState({
-        owner: preferenceOwner,
-        generation: accountGeneration,
-        hydrated: true,
-        preferences,
-      });
-    };
-    const load = () => {
-      const seq = ++requestSeq;
-      retryOnActive = false;
-      void readHomeViewPreferences(preferenceOwner).then(
-        (preferences) => {
-          if (seq === requestSeq) apply(preferences);
-        },
-        () => {
-          if (cancelled || seq !== requestSeq) return;
-          // A storage failure is not a filter reset. Keep the confirmed scope,
-          // or stay unhydrated for this account until a read succeeds.
-          retryOnActive = true;
-        },
-      );
-    };
-    load();
-    const unsubscribe = subscribeHomeViewPreferences(preferenceOwner, (preferences) => {
-      // A confirmed save is newer than any startup read still in flight.
-      requestSeq++;
-      apply(preferences);
-    });
-    const appStateListener = AppState.addEventListener("change", (state) => {
-      if (state === "active" && retryOnActive) load();
-    });
-    return () => {
-      cancelled = true;
-      unsubscribe();
-      appStateListener.remove();
-    };
-  }, [initialized, isAuthenticated, accountId, preferenceOwner, accountGeneration]);
-  const preferencesHydrated =
-    prefState.hydrated &&
-    prefState.owner === preferenceOwner &&
-    prefState.generation === accountGeneration;
-  const preferences = preferencesHydrated
-    ? prefState.preferences
-    : defaultHomeViewPreferences();
-  const projectAliases = useRemoteProjectAliases();
-  const realm = getActiveMobileSessionRealm();
-  const getCloudHome = useCallback(
-    () => (accountId ? peekCachedCloudHome(accountId, realm) : undefined),
-    [accountId, realm],
-  );
-  const cloudHome = useSyncExternalStore(
-    subscribeRemoteResourceCache,
-    getCloudHome,
-    getCloudHome,
-  );
-  const cloudTeammateIds = useMemo(
-    () =>
-      new Set(
-        (cloudHome?.actors ?? [])
-          .filter((actor) => actor.kind === "bot")
-          .map((actor) => actor.externalId),
-      ),
-    [cloudHome],
-  );
-  const cindyTeammateIds = useMemo(
-    () => new Set(cloudHome?.cindyIds ?? []),
-    [cloudHome],
-  );
-  const filterScope = useMemo(
-    () => resolveMobileLiveActivityFilterScope(preferences),
-    [preferences],
-  );
-  const filtersActive = hasActiveMobileLiveActivityFilters(filterScope);
-  const filterScopeKey = useMemo(() => JSON.stringify(filterScope), [filterScope]);
+  const {
+    preferencesHydrated,
+    filterScope,
+    filtersActive,
+    filterScopeKey,
+    projectAliases,
+    cloudTeammateIds,
+    cindyTeammateIds,
+  } = useMobileHomeFilterContext({
+    enabled: Boolean(native && initialized && isAuthenticated && accountId),
+    accountId,
+    preferenceOwner,
+    accountGeneration,
+  });
   const filterContextRef = useRef({
     filterScope,
     filterScopeKey,
@@ -188,35 +96,61 @@ export function AgentActivityBridge() {
   } | null>(null);
   const registrationKey = `${scope}:${accountGeneration}`;
   const recovery = useMemo<ActivityRecoveryState>(() => ({}), [registrationKey]);
-  // A reconnect rebuilds the syncer; it must inherit a confirmed server takeover.
   const registeredRef = useRef(registered);
   registeredRef.current = registered;
   useEffect(() => {
     if (!native || !initialized) return;
     if (native.configureAccount) {
-      void native
-        .configureAccount(isAuthenticated ? (scope ?? null) : null)
-        .catch(() => {});
+      const nextScope = isAuthenticated ? (scope ?? null) : null;
+      const call = isAndroid
+        ? native.configureAccount(
+            nextScope,
+            isAuthenticated ? (accountId ?? null) : null,
+            t("settings.notifications.liveUpdates"),
+          )
+        : native.configureAccount(nextScope);
+      void call.catch(() => {});
       return;
     }
-    // End any previous account's activity before accepting this account's list.
     native.setState(null);
     return () => native?.setState(null);
-  }, [initialized, isAuthenticated, accountId, accountGeneration, scope]);
+  }, [initialized, isAuthenticated, accountId, accountGeneration, scope, isAndroid, t]);
+  useEffect(() => {
+    if (!native?.setPreferenceEnabled || !liveActivityReady) return;
+    void native.setPreferenceEnabled(!liveActivityOff).catch(() => {});
+  }, [liveActivityReady, liveActivityOff]);
+  useEffect(() => {
+    if (!native || liveActivityReady) return;
+    const listener = AppState.addEventListener("change", (state) => {
+      if (state === "active") void loadLiveActivityPreference();
+    });
+    return () => listener.remove();
+  }, [liveActivityReady]);
+  useEffect(() => {
+    if (!native || !initialized || !liveActivityOff) return;
+    native.setState(null);
+    const listener = AppState.addEventListener("change", (state) => {
+      if (state === "active") native?.setState(null);
+    });
+    return () => listener.remove();
+  }, [initialized, liveActivityOff, scope]);
   useEffect(() => {
     if (
       !native?.configureAccount ||
       !initialized ||
       !isAuthenticated ||
       !scope ||
-      !preferencesHydrated
+      !preferencesHydrated ||
+      !liveActivityReady
     )
       return;
+    const paused = filtersActive || liveActivityOff;
     const sync = startActivityPushSync({
       recovery,
       accountScope: scope,
-      paused: filtersActive,
+      paused,
       getAccessToken,
+      refreshAccessToken,
       urlScheme: Linking.createURL("/").split(":")[0],
       labels: {
         attention: t("devices.companions.avatarStatus.awaiting"),
@@ -226,7 +160,7 @@ export function AgentActivityBridge() {
         stale: t("devices.liveActivity.waitingForUpdate"),
       },
       initiallyRegistered:
-        !filtersActive &&
+        !paused &&
         registeredRef.current?.key === registrationKey &&
         registeredRef.current.hasActivity,
       onRegistered: (hasActivity) =>
@@ -240,7 +174,31 @@ export function AgentActivityBridge() {
     const listener = AppState.addEventListener("change", (state) => {
       if (state === "active") sync.sync(true);
     });
+    let disposed = false;
+    const cleanups: Array<() => void> = [];
+    if (isAndroid) {
+      void Promise.all([
+        import("@/notifications/androidPushAvailability"),
+        import("@/notifications/chatBackground"),
+        import("@/notifications/pushNotifications"),
+        import("@/notifications/nativeNotifications"),
+      ]).then(([availability, chatBg, pushNotif, nativeNotif]) => {
+        if (disposed) return;
+        cleanups.push(availability.subscribeAndroidPushAvailability(() => { void sync.sync(); }));
+        cleanups.push(chatBg.subscribeChatBackground(() => { void sync.sync(); }));
+        cleanups.push(pushNotif.subscribePushPreferences(() => { void sync.sync(); }));
+        let lastToken: unknown;
+        const tokenSub = nativeNotif.default.addPushTokenListener((deviceToken) => {
+          if (deviceToken.data === lastToken) return;
+          lastToken = deviceToken.data;
+          void sync.sync();
+        });
+        cleanups.push(() => tokenSub.remove());
+      }).catch(() => {});
+    }
     return () => {
+      disposed = true;
+      for (const cleanup of cleanups) cleanup();
       listener.remove();
       sync.dispose();
     };
@@ -250,6 +208,8 @@ export function AgentActivityBridge() {
     scope,
     preferencesHydrated,
     filtersActive,
+    liveActivityReady,
+    liveActivityOff,
     registrationKey,
     recovery,
     getAccessToken,
@@ -259,11 +219,14 @@ export function AgentActivityBridge() {
   const refreshRoster = useRef<() => void>(() => {});
   useEffect(() => {
     const write = native?.updateForeground?.bind(native);
+    if (!isAuthenticated) forgetForegroundTaskActivity();
     if (
       !write ||
       !scope ||
       !isAuthenticated ||
       !preferencesHydrated ||
+      !liveActivityReady ||
+      liveActivityOff ||
       filtersActive ||
       registered?.key !== registrationKey ||
       !registered.hasActivity ||
@@ -285,6 +248,9 @@ export function AgentActivityBridge() {
         },
         staleDetail: t("devices.liveActivity.waitingForUpdate"),
         url: (deviceId, sessionId) => Linking.createURL(`/sessions/${encodeURIComponent(sessionId)}`, { queryParams: { deviceId } }),
+        rootUrl: Linking.createURL("/"),
+        ongoingOnly: isAndroid,
+        memoryKey: registrationKey,
         write: (state, observedAt) => write(scope, state ? JSON.stringify(state) : null, observedAt),
       });
     };
@@ -304,17 +270,22 @@ export function AgentActivityBridge() {
       current?.dispose();
       refreshRoster.current = () => {};
     };
-  }, [registered, scope, preferencesHydrated, filtersActive, registrationKey, status, link.connectionEpoch, link.rosterVersion, isAuthenticated, t]);
+  }, [registered, scope, preferencesHydrated, liveActivityReady, liveActivityOff, filtersActive, registrationKey, status, link.connectionEpoch, link.rosterVersion, isAuthenticated, t]);
   useEffect(() => refreshRoster.current(), [link.lastPresenceBatch, link.lastPresenceSnapshot]);
   const refreshLocal = useRef<(force?: boolean) => void>(() => {});
-  const localEnabled = filtersActive || !native?.getPushRegistration ||
-    (registered?.key === registrationKey && !registered.hasActivity);
+  const localEnabled = liveActivityReady && !liveActivityOff && (filtersActive || !native?.getPushRegistration ||
+    (registered?.key === registrationKey && !registered.hasActivity));
   useEffect(() => {
     if (!native || !initialized || !isAuthenticated || !accountId ||
         !preferencesHydrated || !localEnabled) return;
     const readRegistration = native.getPushRegistration?.bind(native);
+    let resumeTimer: ReturnType<typeof setTimeout> | undefined;
     let snoozeTimer: ReturnType<typeof setTimeout> | undefined;
-    const scheduleSnoozeWake = (sessions: ReturnType<typeof remoteSessionStore.getHomeSessions>, nowMs: number) => {
+    const scheduleSnoozeWake = (
+      sessions: ReturnType<typeof remoteSessionStore.getHomeSessions>,
+      nowMs: number,
+      autoRuns: HomeTaskFilterMetadata["autoRuns"],
+    ) => {
       if (snoozeTimer !== undefined) {
         clearTimeout(snoozeTimer);
         snoozeTimer = undefined;
@@ -327,8 +298,7 @@ export function AgentActivityBridge() {
       let earliest = Number.POSITIVE_INFINITY;
       for (const session of sessions) {
         if (session.status !== "active") continue;
-        const until = taskSnoozeUntil(session);
-        if (until > nowMs && until < earliest) earliest = until;
+        earliest = Math.min(earliest, taskInboxWakeAt(session, autoRuns?.(session), nowMs));
       }
       if (!Number.isFinite(earliest)) return;
       snoozeTimer = setTimeout(() => {
@@ -337,9 +307,6 @@ export function AgentActivityBridge() {
       }, Math.min(2_147_483_647, Math.max(50, earliest - nowMs + 50)));
     };
     const controller = createAgentActivitySync((lastSent) => {
-      // DeviceLinkProvider clears this store and its subscription ACKs on account
-      // changes. Desktop rows carry userId: '' because their database is scoped
-      // to the account already; that compatibility field is not an owner ID.
       const { status, getConnectionState, getPresenceAvailability, getSubscriptionIdentity } = linkRef.current;
       const {
         filterScope: currentScope, filterScopeKey: scopeKey, filtersActive: narrowed,
@@ -350,24 +317,29 @@ export function AgentActivityBridge() {
       const homeMetadata = readHomeTaskFilterMetadata(accountId);
       const filterInputs = { nowMs, cloudTeammateIds: cloudIds, cindyTeammateIds: cindyIds, homeMetadata };
       const sessions = remoteSessionStore.getHomeSessions();
-      scheduleSnoozeWake(sessions, nowMs);
+      scheduleSnoozeWake(sessions, nowMs, homeMetadata?.autoRuns);
+      const deviceOnline = new Map<string, boolean>();
+      const isDeviceOnline = (deviceId: string) => {
+        const known = deviceOnline.get(deviceId);
+        if (known !== undefined) return known;
+        const reachable =
+          (getConnectionState?.(deviceId).status ?? status) === "online" &&
+          getPresenceAvailability(deviceId) !== false &&
+          (!getSubscriptionIdentity || getSubscriptionIdentity(deviceId, ["sessions"]) !== null);
+        deviceOnline.set(deviceId, reachable);
+        return reachable;
+      };
       const online = sessions.filter(
-        (session) =>
-          !!session.deviceLinkDeviceId &&
-          (getConnectionState?.(session.deviceLinkDeviceId).status ??
-            status) === "online" &&
-          getPresenceAvailability(session.deviceLinkDeviceId) !== false &&
-          (!getSubscriptionIdentity ||
-            getSubscriptionIdentity(session.deviceLinkDeviceId, [
-              "sessions",
-            ]) !== null),
+        (session) => !!session.deviceLinkDeviceId && isDeviceOnline(session.deviceLinkDeviceId),
       );
       const onlineRows = new Set(online);
-      // Connection state limits fresh question signals, not Home's Lead/Worker ownership.
+      const canReadSignals = (session: RemoteSession) =>
+        onlineRows.has(session) && !session.cacheSeeded && !session.pendingLocalCreation;
+      const leadsWithRunningWorkers = collectOrcaLeadsWithRunningWorkers(sessions.filter(canReadSignals), createOrcaWorkerRunningReader(remoteSessionStore, () => false));
       const { pendingCounts, visibleWorkers, workerTargets } = projectOrcaQuestionRows(
         sessions,
         remoteSessionStore,
-        (session) => onlineRows.has(session) && !session.cacheSeeded && !session.pendingLocalCreation,
+        canReadSignals,
       );
       const projected = projectAgentActivity(
         online,
@@ -392,21 +364,20 @@ export function AgentActivityBridge() {
         {
           ...filterInputs,
           scope: currentScope,
+          ongoingOnly: isAndroid,
           isRunning: (session) => remoteSessionStore.isSessionRunning(session.id, session.deviceLinkDeviceId),
+          hasRunningWorker: (session) => leadsWithRunningWorkers.has(session.id),
           pendingInteractionCount: (session) => pendingCounts.get(session.id) ?? 0,
           visibleWorkerIds: visibleWorkers,
           projectAliases: aliases,
           inboxCompletePreviewIds: remoteSessionStore.getInboxCompletePreviewIds(),
         },
       );
-      // Only an online projection can confirm the displayed title and counts
-      // for a scope. Cached rows can keep that content stale, never republish it
-      // or prove that it belongs to a newly selected scope.
       if (projected) {
         const { row, state } = projected;
         return {
           json: JSON.stringify({ accountId: scope, state }),
-          // Keep the displayed Lead's identity, even when a tap opens its Worker.
+          status: state.status,
           identity: {
             scopeKey,
             row: { id: row.id, deviceLinkDeviceId: row.deviceLinkDeviceId },
@@ -421,9 +392,6 @@ export function AgentActivityBridge() {
           lastLiveInScope?.row.id === session.id &&
           lastLiveInScope.row.deviceLinkDeviceId === session.deviceLinkDeviceId;
         const readCachedVisibleWorkers = () => {
-          // Older hosts supply a question only in live state, which is cleared
-          // at disconnect. Reuse the last displayed question only to check its
-          // visibility below. A known resolved question or cached lead still wins.
           const rows = lastLiveInScope?.workerQuestion
             ? sessions.map((session) =>
                 !onlineRows.has(session) && session.orcaRole === "worker" &&
@@ -436,18 +404,23 @@ export function AgentActivityBridge() {
           return projectOrcaQuestionRows(rows, remoteSessionStore).visibleWorkers;
         };
         let cachedVisibleWorkers: ReadonlySet<string> | undefined;
-        const matchesScope = createMobileLiveActivityScopeMatcher(currentScope, filterInputs);
+        const matchesScope = createMobileLiveActivityScopeMatcher(currentScope, {
+          ...filterInputs,
+          readActivity: (session) =>
+            remoteSessionStore.getSessionLiveActivity(session.id, session.deviceLinkDeviceId),
+          pendingInteractionCount: (session) =>
+            remoteSessionStore.getPendingInteractions(session.id, session.deviceLinkDeviceId).length,
+        });
         if (sessions.some((session) => {
           if (onlineRows.has(session) || (narrowed && !isLastLiveRow(session))) return false;
           if (session.orcaRole === "worker") {
-            // Cached signals can only retain content, never publish or renew it.
             cachedVisibleWorkers ??= readCachedVisibleWorkers();
           }
           return matchesScope(session, cachedVisibleWorkers);
         })) return undefined;
       }
       return null;
-    }, native, () => AppState.currentState === "active",
+    }, native, () => AppState.currentState === "active" && resumeTimer === undefined,
     readRegistration
       ? async () => (await readRegistration()).isStale === true
       : undefined);
@@ -468,8 +441,13 @@ export function AgentActivityBridge() {
     refreshLocal.current = (force = false) => controller.sync(force);
     resume();
     const listener = AppState.addEventListener("change", (state) => {
-      if (state === "active") resume();
-      else {
+      const resumePending = resumeTimer !== undefined;
+      clearTimeout(resumeTimer);
+      resumeTimer = undefined;
+      if (state === "active") {
+        resumeTimer = setTimeout(() => { resumeTimer = undefined; resume(); }, RESUME_SYNC_DELAY_MS);
+      } else {
+        if (resumePending) controller.flush();
         clearInterval(heartbeat);
         heartbeat = undefined;
         if (snoozeTimer !== undefined) {
@@ -481,6 +459,7 @@ export function AgentActivityBridge() {
     return () => {
       refreshLocal.current = () => {};
       controller.dispose();
+      clearTimeout(resumeTimer);
       clearInterval(heartbeat);
       if (snoozeTimer !== undefined) clearTimeout(snoozeTimer);
       unsubscribe();
@@ -499,7 +478,6 @@ export function AgentActivityBridge() {
   useEffect(() => refreshLocal.current(), [
     status, getConnectionState, getPresenceAvailability, getSubscriptionIdentity, presenceVersion,
   ]);
-  // Roster metadata and labels refresh the projection without changing saved scope identity.
   useEffect(() => refreshLocal.current(true), [
     filterScope, projectAliases, cloudTeammateIds, cindyTeammateIds, t,
   ]);

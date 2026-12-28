@@ -12,9 +12,12 @@ import {
   setRemoteSessionStoreSizeSource,
   setRuntimeHealthSource,
   takeJankMetrics,
+  takeLoopWork,
+  timedHomeBuild,
+  recordHomeRowRender,
   takeSyncWorkMetrics,
 } from "./jankMetrics";
-import { readJsHeapSnapshot, readRuntimeHealthMetrics } from "./runtimeHealth";
+import { readGcTotals, readJsHeapSnapshot, readRuntimeHealthMetrics } from "./runtimeHealth";
 import { serializeMobileDebugRecord } from "./mobileDebugRecord";
 
 const store = {
@@ -32,9 +35,6 @@ describe("jank metrics", () => {
     setRuntimeHealthSource(null);
   });
 
-  // Unit, PR #6325: the single-channel case misses the writer's 120-value budget.
-  // Exercise the real serializer with full push/invoke lists and a large transfer
-  // inserted last; important bytes and all emitted rows must survive on disk.
   it("keeps the largest relay channels within the actual log writer budget", () => {
     setJankMetricsEnabled(true);
     setRemoteSessionStoreSizeSource(() => store);
@@ -143,7 +143,6 @@ describe("jank metrics", () => {
       .toBe('maker:remote-resources:invoke#teammates/management:settings/channels.im.listLanes');
     expect(label({ collectionId: 'plugins', actionId: 'settings:open' }))
       .toBe('maker:remote-resources:invoke#plugins/settings:open');
-    // Harmless-looking but unknown values, including ones a host or plugin chooses, are not logged.
     expect(label({
       collectionId: 'acme-private',
       actionId: 'opaque-token',
@@ -158,7 +157,6 @@ describe("jank metrics", () => {
   it("keeps every number through the debug log redaction", () => {
     setJankMetricsEnabled(true);
     setRemoteSessionStoreSizeSource(() => store);
-    // Channel names that look sensitive must not take their counts with them.
     recordPushHandled("auth:token-refreshed", 3);
     recordInvokeSent("local-db:messages:view");
     recordInvokeTransfer({ channel: 'local-db:messages:view', phase: 'sent' });
@@ -179,9 +177,40 @@ describe("jank metrics", () => {
         { channel: 'local-db:sessions:list', results: 1, payloadBytes: 40, delta: 1 },
       ],
     });
-    // Rows without a delta response keep their old shape inside the log's value budget.
     expect(JSON.parse(line).args[1].relayTransfers[0]).not.toHaveProperty('delta');
     expect(takeJankMetrics().relayTransfers).toEqual([]);
+  });
+
+  it("describes only the work done since the previous loop sample", () => {
+    setJankMetricsEnabled(true);
+    const gc = (count: number, time: number, allocatedMb: number) => ({ count, time, allocatedMb });
+    recordPushHandled("early", 90);
+    expect(takeLoopWork(gc(3, 10, 50), 100)).toEqual({ pushCount: 1, pushMs: 90, topPush: "early", topPushMs: 90, replies: 0, parseMs: 0,
+      homeBuilds: 0, homeBuildMs: 0, homeRows: 0 });
+    recordPushHandled("small", 4);
+    recordPushHandled("large", 30);
+    recordInvokeTransfer({ channel: "a", phase: "decoded", inflateMs: 5, parseMs: 12 });
+    const build = timedHomeBuild((value: number) => value + 1);
+    expect([build(1), build(2)]).toEqual([2, 3]);
+    recordHomeRowRender();
+    const work = takeLoopWork(gc(5, 10.25, 58.5), 140);
+    expect(work).toEqual({
+      pushCount: 2, pushMs: 34, topPush: "large", topPushMs: 30, replies: 1, parseMs: 12,
+      rowRenders: 40, gcCount: 2, gcTime: 0.25, allocatedMb: 8.5,
+      homeBuilds: 2, homeBuildMs: expect.any(Number), homeRows: 1,
+    });
+    const line = serializeMobileDebugRecord("warn", "performance", ["loop stall", { lagMs: 900, ...work }]);
+    expect(JSON.parse(line).args[1]).toEqual({ lagMs: 900, ...work });
+    expect(takeLoopWork(null, 140)).toEqual({ pushCount: 0, pushMs: 0, replies: 0, parseMs: 0, rowRenders: 0,
+      homeBuilds: 0, homeBuildMs: 0, homeRows: 0 });
+  });
+
+  it("reads garbage collection totals only when the runtime reports all of them", () => {
+    const stats = (value: object) => ({ HermesInternal: { getInstrumentedStats: () => value } });
+    expect(readGcTotals(stats({ js_numGCs: 4, js_gcTime: 1.5, js_totalAllocatedBytes: 2 * 1024 * 1024 })))
+      .toEqual({ count: 4, time: 1.5, allocatedMb: 2 });
+    expect(readGcTotals(stats({ js_numGCs: 4 }))).toBeNull();
+    expect(readGcTotals({})).toBeNull();
   });
 
   it("includes thermalState and JS heap snapshot in sync work metrics within the writer budget", () => {
@@ -216,6 +245,16 @@ describe("jank metrics", () => {
     expect(readJsHeapSnapshot({
       performance: { memory: { usedJSHeapSize: 12 * 1024 * 1024, totalJSHeapSize: 32 * 1024 * 1024 } },
     })).toEqual({ usedMb: 12, heapMb: 32 });
+    expect(readJsHeapSnapshot({
+      HermesInternal: {
+        getInstrumentedStats: () => ({
+          js_allocatedBytes: 20 * 1024 * 1024,
+          js_heapSize: 64 * 1024 * 1024,
+          js_numGCs: 5,
+          js_externalBytes: 12.5 * 1024 * 1024,
+        }),
+      },
+    })).toEqual({ usedMb: 20, heapMb: 64, gcCount: 5, externalMb: 12.5 });
     setRuntimeHealthSource(() => { throw new Error('sampler boom'); });
     expect(takeSyncWorkMetrics()).not.toHaveProperty('thermalState');
     expect(takeSyncWorkMetrics()).not.toHaveProperty('heap');

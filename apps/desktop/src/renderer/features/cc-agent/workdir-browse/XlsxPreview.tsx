@@ -1,14 +1,3 @@
-/**
- * XlsxPreview — read-only `.xlsx` preview inside FileBodyView / FileLightbox.
- *
- * Delegates parsing to main process (`readSpreadsheetPreview` IPC) where ZIP-bomb
- * checks and `exceljs` execute inside a resource-bounded worker thread. Caches
- * already-loaded sheets per `(absPath, size, mtimeMs)` so switching back and forth
- * between worksheets is instant. Falls back to `UnrenderablePlaceholder` if the
- * file is corrupt, encrypted, or exceeds safety limits so the user always retains
- * system-open access.
- */
-
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -18,6 +7,7 @@ import type { SpreadsheetPreviewData } from '../../../../shared/spreadsheetPrevi
 
 import { useDelayedFlag } from './hooks/useDelayedFlag';
 import { joinPath } from './lib/fileMeta';
+import { OpenInSystemActions } from './OpenInSystemActions';
 import { SpreadsheetTable } from './SpreadsheetTable';
 import { UnrenderablePlaceholder } from './UnrenderablePlaceholder';
 
@@ -26,7 +16,6 @@ const MAX_CACHED_SHEETS = 4;
 
 export interface XlsxPreviewProps {
   workdir: string;
-  /** workdir-relative POSIX path */
   relPath: string;
   size: number;
   mtimeMs: number;
@@ -37,7 +26,7 @@ export interface XlsxPreviewProps {
 
 type LoadState =
   | { kind: 'loading' }
-  | { kind: 'ready'; data: SpreadsheetPreviewData; switchingSheet: boolean }
+  | { kind: 'ready'; data: SpreadsheetPreviewData; switchingSheet: boolean; failed?: boolean }
   | { kind: 'error' };
 
 export function XlsxPreview({
@@ -54,7 +43,12 @@ export function XlsxPreview({
   const fileKey = `${absPath}\0${size}\0${mtimeMs}`;
 
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
-  const sheetCacheRef = useRef<{ key: string; selectedSheet: number; sheets: Map<number, SpreadsheetPreviewData> }>({
+  const sheetCacheRef = useRef<{
+    key: string;
+    selectedSheet: number;
+    failed?: boolean;
+    sheets: Map<number, SpreadsheetPreviewData>;
+  }>({
     key: fileKey,
     selectedSheet: 0,
     sheets: new Map(),
@@ -63,7 +57,6 @@ export function XlsxPreview({
   const readingRef = useRef(false);
   const pendingReadRef = useRef<(() => Promise<void>) | null>(null);
 
-  // A preview owns at most one in-flight read and one replaceable selection.
   const drainReads = useCallback(async () => {
     if (readingRef.current) return;
     readingRef.current = true;
@@ -87,8 +80,8 @@ export function XlsxPreview({
         sheetCacheRef.current = { key: fileKey, selectedSheet: 0, sheets: new Map() };
       }
       sheetCacheRef.current.selectedSheet = sheetIndex;
+      sheetCacheRef.current.failed = false;
 
-      // Cached selections also supersede any worksheet request still in flight.
       const reqId = ++requestIdRef.current;
       pendingReadRef.current = null;
       const cached = sheetCacheRef.current.sheets.get(sheetIndex);
@@ -124,12 +117,32 @@ export function XlsxPreview({
           setState({ kind: 'ready', data, switchingSheet: false });
         } catch (err: unknown) {
           if (requestIdRef.current !== reqId) return;
-          log.warn('readSpreadsheetPreview failed, falling back to placeholder', {
+          log.warn('readSpreadsheetPreview failed', {
             relPath,
             sheetIndex,
             error: err instanceof Error ? err.message : String(err),
           });
-          setState({ kind: 'error' });
+          const hasLoadedSheet = sheetCacheRef.current.sheets.size > 0;
+          sheetCacheRef.current.failed = hasLoadedSheet;
+          setState((prev) => {
+            if (!hasLoadedSheet || prev.kind !== 'ready') return { kind: 'error' };
+            const { sheetNames } = prev.data;
+            return {
+              kind: 'ready',
+              data: {
+                sheetNames,
+                sheetIndex,
+                sheetName: sheetNames[sheetIndex] ?? '',
+                rows: [],
+                totalRows: 0,
+                totalColumns: 0,
+                truncatedRows: false,
+                truncatedColumns: false,
+              },
+              switchingSheet: false,
+              failed: true,
+            };
+          });
         }
       };
       void drainReads();
@@ -137,12 +150,12 @@ export function XlsxPreview({
     [absPath, drainReads, fileKey, relPath, visible],
   );
 
-  // Invalidate at the visibility commit, before an in-flight promise can
-  // settle and dispatch the pending read for a now-hidden tab.
   useLayoutEffect(() => {
     if (!visible) return;
     const sameFile = sheetCacheRef.current.key === fileKey;
-    loadSheet(sameFile ? sheetCacheRef.current.selectedSheet : 0, !sameFile);
+    if (!sameFile || !sheetCacheRef.current.failed) {
+      loadSheet(sameFile ? sheetCacheRef.current.selectedSheet : 0, !sameFile);
+    }
     return () => {
       requestIdRef.current += 1;
       pendingReadRef.current = null;
@@ -182,6 +195,12 @@ export function XlsxPreview({
     );
   }
 
+  const failedActions = !state.failed || state.switchingSheet ? null : localCopyPath ? (
+    <OpenInSystemActions absPath={localCopyPath} fileName={relPath} systemPreview={false} />
+  ) : !remote ? (
+    <OpenInSystemActions absPath={absPath} fileName={relPath} />
+  ) : null;
+
   return (
     <SpreadsheetTable
       rows={state.data.rows}
@@ -191,10 +210,12 @@ export function XlsxPreview({
       truncatedColumns={state.data.truncatedColumns}
       headerMode="letters"
       visible={visible}
+      toolbarLeft={failedActions}
       sheetNames={state.data.sheetNames}
       activeSheetIndex={state.data.sheetIndex}
       onSelectSheet={handleSelectSheet}
       sheetLoading={state.switchingSheet}
+      emptyMessage={state.failed ? t('rightSidebar.review.richPreview.loadFailed') : undefined}
     />
   );
 }

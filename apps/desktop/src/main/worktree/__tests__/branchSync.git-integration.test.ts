@@ -1,14 +1,10 @@
-/** Test value: real branchSync entry points must fetch one ref and only fast-forward.
- * No previous suite covers this manual action. Minimal inputs: one bare remote,
- * two diverging commits / an overlapping dirty file / a branch in another checkout.
- * Tier: git-integration (real Git ref/index/worktree semantics, no network).
- */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import {
+  parseMergeTreeConflictFiles,
   readBranchSyncStatus,
   readOriginDefaultBranch,
   syncBranch,
@@ -50,8 +46,6 @@ function commit(cwd: string, file: string, content: string) {
 }
 beforeAll(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-branch-sync-'));
-  // Git for Windows does not accept Node's \\.\nul as a config file. An empty
-  // fixture also isolates production syncBranch calls from the user's config.
   fs.writeFileSync(path.join(root, 'gitconfig'), '');
   vi.stubEnv('GIT_CONFIG_GLOBAL', path.join(root, 'gitconfig'));
   vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
@@ -71,7 +65,6 @@ function fixture() {
   const branch = `case-${++sequence}`;
   const repo = path.join(root, branch);
   git(root, 'clone', remote, repo);
-  // Production rebase invokes Git without the helper's per-command identity.
   git(repo, 'config', 'user.name', 'Cindy Test');
   git(repo, 'config', 'user.email', 'test@example.invalid');
   git(repo, 'checkout', '-b', branch);
@@ -99,9 +92,6 @@ it('fetches and fast-forwards the checked-out branch while preserving unrelated 
   expect(fs.readFileSync(path.join(f.repo, 'keep'), 'utf8')).toBe('uncommitted');
   expect(result.status.dirtyFiles).toBe(1);
 });
-// Regression: unpack-objects is silent while receiving a single large blob.
-// The real sync entry must select a receiver that emits byte progress even for
-// fewer than 100 objects; fake progress tests cannot detect the wrong Git mode.
 it('reports receiving progress for a small object count instead of silently unpacking it', async () => {
   const f = fixture();
   f.advance();
@@ -264,9 +254,6 @@ it('disables a branch with no upstream when only a non-origin remote is configur
   expect((await readBranchSyncStatus(f.req)).blocked).toBe('no-remote');
 });
 
-// PR #7059 regressions, git-integration tier: preflight checks alone cannot
-// protect duplicate checkouts, ignored local files, or a checkout before writing.
-// Existing clean/dirty fast-forward cases do not exercise these Git behaviors.
 it('refuses a branch forced into multiple worktrees without changing either checkout', async () => {
   const f = fixture();
   const checkout = path.join(root, 'duplicate-checkout');
@@ -347,10 +334,8 @@ it('detects conflict-free divergence with merge-tree and rebases cleanly when st
     divergedConflict: false,
   });
 
-  // Default strategy still preserves ff-only fail-closed behavior.
   expect(await syncBranch(f.req)).toMatchObject({ updated: 0, status: { blocked: 'diverged' } });
 
-  // Explicit rebase strategy cleanly replays local commit onto remote.
   const synced = await syncBranch({ ...f.req, strategy: 'rebase' });
   expect(synced).toMatchObject({
     updated: 1,
@@ -416,12 +401,10 @@ it('auto fast-forwards clean default branch after merge and skips dirty or ahead
   git(root, 'clone', remote, repo);
   git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
 
-  // Advance remote main directly from the shared seed repository.
   git(seed, 'checkout', 'main');
   const nextSha = commit(seed, 'merged-pr.txt', 'merged PR commit');
   git(seed, 'push', 'origin', 'main');
 
-  // Dirty checkout must be skipped silently without moving HEAD.
   const dirtyBefore = git(repo, 'rev-parse', 'HEAD');
   fs.writeFileSync(path.join(repo, 'scratch.txt'), 'uncommitted');
   expect(await tryFastForwardDefaultBranchAfterMerge(repo)).toEqual({
@@ -430,7 +413,6 @@ it('auto fast-forwards clean default branch after merge and skips dirty or ahead
   });
   expect(git(repo, 'rev-parse', 'HEAD')).toBe(dirtyBefore);
 
-  // Clean checkout fast-forwards automatically.
   fs.unlinkSync(path.join(repo, 'scratch.txt'));
   expect(await tryFastForwardDefaultBranchAfterMerge(repo, async () => true)).toEqual({
     status: 'skipped', reason: 'busy',
@@ -443,11 +425,40 @@ it('auto fast-forwards clean default branch after merge and skips dirty or ahead
   });
   expect(git(repo, 'rev-parse', 'HEAD')).toBe(nextSha);
 
-  // Local unpushed commit must be skipped silently.
   const aheadSha = commit(repo, 'local-unpushed.txt', 'unpushed');
   expect(await tryFastForwardDefaultBranchAfterMerge(repo)).toEqual({
     status: 'skipped',
     reason: 'ahead',
   });
   expect(git(repo, 'rev-parse', 'HEAD')).toBe(aheadSha);
+});
+
+it('returns original conflict names with Unicode and spaces on diverged branches', async () => {
+  const repo = path.join(root, 'conflict-names');
+  fs.mkdirSync(repo);
+  const names = ['说明.txt', ' a b.txt'];
+  const addBoth = (text: string) => {
+    for (const name of names) fs.writeFileSync(path.join(repo, name), text + '\n');
+    git(repo, 'add', '--', ...names);
+    git(repo, 'commit', '-m', text);
+  };
+  git(repo, 'init', '-b', 'main');
+  git(repo, 'config', 'core.quotePath', 'true');
+  git(repo, 'remote', 'add', 'origin', '.');
+  addBoth('common');
+  git(repo, 'checkout', '-b', 'other');
+  addBoth('remote');
+  git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  git(repo, 'checkout', 'main');
+  addBoth('local');
+  const status = await readBranchSyncStatus({ baseRepo: repo, branch: 'main' });
+  expect(status).toMatchObject({ blocked: 'diverged', divergedConflict: true, ahead: 1, behind: 1 });
+  expect(status.divergedConflictFiles).toEqual([' a b.txt', '说明.txt']);
+}, 60_000);
+
+it('preserves quotes and newlines, drops duplicates and limits the conflict preview', () => {
+  const paths = ['a"b', 'line\nbreak', 'trailing ', 'a"b', '4', '5', '6', '7'];
+  expect(parseMergeTreeConflictFiles(['a'.repeat(40), ...paths, ''].join('\0')))
+    .toEqual(['a"b', 'line\nbreak', 'trailing ', '4', '5', '6']);
+  expect(parseMergeTreeConflictFiles('a'.repeat(64) + '\0')).toEqual([]);
 });

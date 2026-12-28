@@ -1,26 +1,8 @@
-/**
- * ACP `session/update` → Cindy `AgentEvent`, one instance per session.
- *
- * The instance outlives turns so a tool call that starts during autonomous
- * background work and finishes inside a later prompt keeps a single card.
- * `finish()` closes the current turn; whether events belong to a turn or to
- * background work is decided by the session when it emits them.
- *
- * Event payloads follow the shapes the other engines already emit (see
- * `agents/pi/translator.ts`), so the renderer, persistence and IM channels need
- * no ACP-specific branch:
- *  - text:      `{ text, isFinal: false }` deltas, then `{ text, isFinal: true, isFullText: true }` per segment
- *  - thinking:  `stage: 'start' | 'delta' | 'final'` with a stable `blockId`
- *  - tools:     `tool_use` (including input patches), then paired results when the call settles
- *  - turn end:  `done` with `result` = last non-empty assistant segment, and the
- *               turn's tokens in `usage` when the agent reported them
- *
- * Usage, configuration and session-info updates are session state and are
- * handled by `AcpSession`, not here.
- */
-
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { createTwoFilesPatch } from 'diff';
+import { isClaudeSubagentToolName } from '@cindy/maker-shared/agent-task';
+import { isAntigravityProviderId } from '@cindy/maker-shared/branding';
 import {
   extractProviderSafetyRefusalCategory,
   isProviderSafetyRefusalError,
@@ -31,14 +13,16 @@ import {
   collectNativeToolMedia,
   type NativeToolMedia,
 } from '@cindy/maker-shared/tool-process-media';
-import type { AgentEvent } from '../../types/events.js';
+import type { MessageSourcePlugin } from '@cindy/maker-shared/message-source';
+import type { AgentEvent, UsageSnapshot, UserMessageEventData } from '../../types/events.js';
 import type { TakeMcpToolResult } from '../base-agent.js';
+import { AntigravityTaskNoticeFilter } from './antigravity-task-notice.js';
 import {
   clipMcpToolResultText,
   isPortableAcpToolMedia,
   parseAcpMcpToolName,
+  resolveHostMcpReceipt,
   shouldAttachHostMcpProcessMedia,
-  shouldUseHostMcpReceipt,
 } from './mcp-tool-result.js';
 import {
   asNonEmptyString,
@@ -66,19 +50,16 @@ interface ThinkingBlock {
 }
 
 export interface AcpUpdateTranslatorOptions {
-  /** Unique per session; keeps thinking block ids distinct. */
   blockIdPrefix: string;
   now?: () => number;
-  /** Host MCP result fallback for engines that omit MCP tool outputs on `tool_call_update`. */
   takeMcpToolResult?: TakeMcpToolResult;
-  /** Accepted Host MCP server names for disambiguating server names that contain underscores. */
   mcpServerNames?: readonly string[];
+  userMessageSource?: MessageSourcePlugin;
 }
 
 export type AcpTurnOutcome =
-  | { stopReason: AcpStopReason; denialSummary?: string }
-  /** `signals`: structured failure fields (usage limit, sign-in, overload) the agent classified. */
-  | { error: string; reason?: string; signals?: Record<string, unknown> };
+  | { stopReason: AcpStopReason; denialSummary?: string; contextSnapshot?: Pick<UsageSnapshot, 'contextTokens' | 'contextWindow'> }
+  | { error: string; reason?: string; signals?: Record<string, unknown>; contextSnapshot?: Pick<UsageSnapshot, 'contextTokens' | 'contextWindow'> };
 
 function clip(text: string): string {
   return clipMcpToolResultText(text, MAX_TOOL_OUTPUT_CHARS);
@@ -114,7 +95,32 @@ function contentBlockMediaPlaceholder(block: AcpRecord): string {
   return '';
 }
 
-/** Extracts native image/video attachments from ACP `tool_call_update` content or `rawOutput`. */
+function userBlockText(value: unknown): string {
+  const block = asRecord(value);
+  return contentBlockText(block) || contentBlockMediaPlaceholder(block);
+}
+
+interface PendingEcho {
+  blocks: string[];
+  turnsLeft: number;
+}
+
+function takeEchoedBlocks(pending: string[], text: string): boolean {
+  for (let start = 0; start < pending.length; start += 1) {
+    let rest = text;
+    for (let end = start; end < pending.length; end += 1) {
+      const block = pending[end]!;
+      if (end > start && !rest.startsWith(block)) rest = rest.replace(/^\n+/, '');
+      if (!rest.startsWith(block)) break;
+      rest = rest.slice(block.length);
+      if (rest) continue;
+      pending.splice(start, end - start + 1);
+      return true;
+    }
+  }
+  return false;
+}
+
 export function collectAcpToolProcessMedia(
   content: readonly unknown[] | undefined,
   rawOutput: unknown,
@@ -134,7 +140,6 @@ export function collectAcpToolProcessMedia(
   return collectNativeToolMedia(rawBlocks).filter(isPortableAcpToolMedia);
 }
 
-/** Renders ACP tool call content (text, diffs, terminal refs) as the detail-panel text. */
 export function renderAcpToolContent(content: readonly unknown[] | undefined, rawOutput: unknown): string {
   const parts: string[] = [];
   const mediaPlaceholders: string[] = [];
@@ -168,12 +173,10 @@ export function renderAcpToolContent(content: readonly unknown[] | undefined, ra
   return clip(parts.join('\n'));
 }
 
-/** Display name for a tool card / permission prompt: the agent's human title first. */
 export function acpToolDisplayName(fields: Pick<AcpToolCallFields, 'title' | 'name' | 'kind'>): string {
   return fields.title ?? fields.name ?? fields.kind ?? 'tool';
 }
 
-/** Maps ACP plan entry statuses to Cindy's `update_plan` status enum. */
 function toCindyPlanStatus(status: string): 'pending' | 'in_progress' | 'completed' {
   switch (status.toLowerCase()) {
     case 'completed':
@@ -191,18 +194,33 @@ function toCindyPlanStatus(status: string): 'pending' | 'in_progress' | 'complet
   }
 }
 
+const ANTIGRAVITY_SERVICE_NOTICE = [
+  '⚠ This service has been disabled in this account for violation of Terms of Service.',
+  'Please submit an appeal to continue using this product.',
+  'Submit Appeal: https://antigravity.google.com/appeal',
+].join('\n');
+
+function normalizeServiceNotice(text: string): string {
+  return text.trim().replace(/^⚠\uFE0F/, '⚠').replaceAll('\r\n', '\n');
+}
+
 export class AcpUpdateTranslator {
   private segmentText = '';
   private segmentMessageId: string | undefined;
   private idleFlushedText = '';
   private lastText = '';
   private flushedAnswerSegments = 0;
+  private checkingServiceNotice = false;
+  private taskNotices?: AntigravityTaskNoticeFilter;
+  private releasedAfterDenial = false;
   private thinking: ThinkingBlock | null = null;
   private thinkingSeq = 0;
-  private planTurnSeq = 1;
+  private planTurnId: string | undefined;
   private readonly tools = new Map<string, ToolState>();
-  // A peer may acknowledge a host denial after finish() or settleOpenTools() discards its tool state.
   private readonly recentPermissionRejections = new Set<string>();
+  private readonly settledToolCalls = new Set<string>();
+  private userMessage: { id?: string; text: string; receivedAt: number } | null = null;
+  private pendingEchoes: PendingEcho[] = [];
   private plan: AcpPlanEntry[] | null = null;
   private readonly now: () => number;
 
@@ -210,18 +228,45 @@ export class AcpUpdateTranslator {
     this.now = options.now ?? Date.now;
   }
 
-  beginPrompt(): void {
+  beginPrompt(providerId?: string | null, prompt: readonly unknown[] = []): void {
+    this.pendingEchoes.push({ blocks: prompt.map(userBlockText), turnsLeft: 1 });
     this.flushedAnswerSegments = 0;
+    const antigravity = isAntigravityProviderId(providerId);
+    this.checkingServiceNotice = antigravity;
+    this.releasedAfterDenial = false;
+    this.taskNotices = antigravity ? new AntigravityTaskNoticeFilter() : undefined;
+  }
+
+  noteSteer(prompt: readonly unknown[]): PendingEcho {
+    const echo = { blocks: prompt.map(userBlockText), turnsLeft: 2 };
+    this.pendingEchoes.push(echo);
+    return echo;
+  }
+
+  watchReleasedReply(): void {
+    this.releasedAfterDenial = false;
+  }
+
+  private get pendingSegment(): string {
+    return this.segmentText + (this.taskNotices?.unconfirmedText ?? '');
+  }
+
+  takeServiceUnavailableNotice(): boolean {
+    if (!this.checkingServiceNotice || normalizeServiceNotice(this.pendingSegment) !== ANTIGRAVITY_SERVICE_NOTICE) return false;
+    this.taskNotices?.finish();
+    this.checkingServiceNotice = false;
+    this.segmentText = '';
+    this.segmentMessageId = undefined;
+    return true;
   }
 
   verificationWarning(): boolean {
-    const replyText = this.idleFlushedText + this.segmentText;
+    const replyText = this.idleFlushedText + this.pendingSegment;
     return /^⚠\uFE0F?\s+Verification Required$/.test((replyText || this.lastText).trim());
   }
 
-  /** Antigravity answers a Google account without a product license with this lone warning (Google #3501). */
   licenseWarning(): boolean {
-    const pendingText = (this.idleFlushedText + this.segmentText).trim();
+    const pendingText = (this.idleFlushedText + this.pendingSegment).trim();
     if (this.flushedAnswerSegments + Number(pendingText.length > 0) !== 1) return false;
     const text = pendingText || this.lastText.trim();
     return text.length <= 1000 && /^⚠\uFE0F?\s+You do not have a valid license\b[\s\S]*\(#3501\)$/.test(text);
@@ -233,12 +278,10 @@ export class AcpUpdateTranslator {
     return events;
   }
 
-  /** Latest plan published in this turn. */
   getPlan(): AcpPlanEntry[] | null {
     return this.plan;
   }
 
-  /** Returns the merged fields of a tracked tool call in the current session, if any. */
   getToolCall(toolCallId: string): AcpToolCallFields | undefined {
     return this.tools.get(toolCallId);
   }
@@ -246,21 +289,35 @@ export class AcpUpdateTranslator {
   isRejectedToolUpdate(update: AcpRecord): boolean {
     if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return false;
     const id = asNonEmptyString(update.toolCallId);
-    return id !== undefined && this.recentPermissionRejections.has(id);
+    return id !== undefined && (this.recentPermissionRejections.has(id) || this.settledToolCalls.has(id));
   }
 
-  handleUpdate(update: AcpRecord): AgentEvent[] {
+  handleUpdate(update: AcpRecord, ownsTurnPlan = true): AgentEvent[] {
     const events: AgentEvent[] = [];
+    if (update.sessionUpdate === 'user_message_chunk') {
+      const id = asNonEmptyString(update.messageId);
+      if (this.userMessage?.id !== id) this.flushUserMessage(events);
+      this.userMessage ??= { id, text: '', receivedAt: this.now() };
+      this.userMessage.text += userBlockText(update.content);
+      return events;
+    }
+    this.flushUserMessage(events);
     switch (update.sessionUpdate) {
       case 'agent_message_chunk': {
         const block = asRecord(update.content);
         if (block.type !== 'text' || typeof block.text !== 'string' || block.text.length === 0) return events;
         this.closeThinking(events);
         const messageId = asNonEmptyString(update.messageId);
-        if (messageId && this.segmentMessageId && messageId !== this.segmentMessageId) this.flushText(events);
+        if (messageId && this.segmentMessageId && messageId !== this.segmentMessageId) this.flushText(events, true);
         if (messageId) this.segmentMessageId = messageId;
-        this.segmentText += block.text;
-        events.push({ type: 'text', data: { text: block.text, isFinal: false } });
+        const visible = this.taskNotices?.push(block.text) ?? block.text;
+        if (!visible) return events;
+        this.segmentText += visible;
+        if (this.checkingServiceNotice && this.segmentText.length <= 256 &&
+          ANTIGRAVITY_SERVICE_NOTICE.startsWith(normalizeServiceNotice(this.segmentText))) return events;
+        const text = this.checkingServiceNotice ? this.segmentText : visible;
+        this.checkingServiceNotice = false;
+        events.push({ type: 'text', data: { text, isFinal: false } });
         return events;
       }
       case 'agent_thought_chunk': {
@@ -277,8 +334,6 @@ export class AcpUpdateTranslator {
       }
       case 'tool_call':
       case 'tool_call_update': {
-        // Agents use the two interchangeably (ACP v2 RFD "tool-call-updates"):
-        // treat both as an upsert keyed by toolCallId.
         if (this.isRejectedToolUpdate(update)) return events;
         const fields = normalizeToolCallFields(update);
         if (fields) this.upsertTool(fields, events);
@@ -300,8 +355,11 @@ export class AcpUpdateTranslator {
             ? [{ content, priority: String(record.priority ?? 'medium'), status: String(record.status ?? 'pending') }]
             : [];
         });
-        this.plan = parsed;
-        const planKey = asNonEmptyString(planRecord.planId) ?? `${this.options.blockIdPrefix}-plan-${this.planTurnSeq}`;
+        const planKey = ownsTurnPlan ? this.planTurnId ?? randomUUID() : randomUUID();
+        if (ownsTurnPlan) {
+          this.plan = parsed;
+          this.planTurnId = planKey;
+        }
         this.flushText(events);
         this.closeThinking(events);
         events.push({
@@ -325,26 +383,19 @@ export class AcpUpdateTranslator {
     }
   }
 
-  /**
-   * Registers a tool call seen outside `session/update` (the permission request
-   * carries one) so its card exists before the user is asked about it.
-   */
   noteToolCall(fields: AcpToolCallFields): { events: AgentEvent[]; toolCall: AcpToolCallFields } {
     const events: AgentEvent[] = [];
+    this.flushUserMessage(events);
     const tool = this.upsertTool(fields, events);
     return { events, toolCall: { ...tool, ...fields } };
   }
 
-  /**
-   * Settles a tracked tool call as failed when Cindy rejects its permission request,
-   * preserving an explainable failure even when the ACP agent ends the turn without
-   * emitting a `tool_call_update(failed)` or flattens `reject_once` into "user denied".
-   */
   rejectToolCall(toolCallId: string, message: string): AgentEvent[] {
     const tool = this.tools.get(toolCallId);
     if (!tool || tool.settled) return [];
     tool.settled = true;
     tool.status = 'failed';
+    releaseOutput(tool);
     this.recentPermissionRejections.add(toolCallId);
     if (this.recentPermissionRejections.size > MAX_RECENT_PERMISSION_REJECTIONS) {
       this.recentPermissionRejections.delete(this.recentPermissionRejections.values().next().value!);
@@ -365,39 +416,39 @@ export class AcpUpdateTranslator {
     ];
   }
 
-  /** Closes open text / thinking segments without ending the turn (used before a new turn starts). */
   flushPending(): AgentEvent[] {
     const events: AgentEvent[] = [];
-    this.flushText(events);
+    this.flushUserMessage(events);
+    this.flushText(events, true);
     this.closeThinking(events);
     return events;
   }
 
-  /** Closes only the open assistant text segment without disturbing an active thinking block or turn. */
+  flushPendingUserMessage(): AgentEvent[] {
+    const events: AgentEvent[] = [];
+    if (!this.checkingServiceNotice || !this.pendingSegment) this.flushUserMessage(events);
+    return events;
+  }
+
   flushPendingText(): AgentEvent[] {
+    if (this.checkingServiceNotice) return [];
     const events: AgentEvent[] = [];
     this.idleFlushedText += this.emitTextSegment(events);
     return events;
   }
 
-  /**
-   * Ends the current turn: closes segments, emits `done` or a terminal `error`.
-   *
-   * A normal end (`end_turn`) keeps tool calls the agent has not finished open:
-   * some agents answer the prompt and keep working, then report the result
-   * outside any turn. Marking those calls done here would show work as finished
-   * while it still runs. The session settles whatever stays open
-   * (`settleOpenTools`) when the agent goes quiet or its process ends. A cancelled
-   * or failed turn marks unfinished calls as interrupted; other stop reasons keep
-   * the earlier rule and treat them as done.
-   */
   finish(
     outcome: AcpTurnOutcome,
     receipt?: AcpPromptUsageReceipt & { usageParts?: AcpPromptUsageReceipt[] },
     timing?: AcpTurnTiming,
   ): AgentEvent[] {
     const events = this.flushPending();
-    this.planTurnSeq += 1;
+    for (const echo of this.pendingEchoes) echo.turnsLeft -= 1;
+    this.pendingEchoes = this.pendingEchoes.filter((echo) => echo.turnsLeft > 0);
+    this.checkingServiceNotice = false;
+    const planOwner = this.planTurnId ? { acpPlanTurnId: this.planTurnId } : {};
+    this.planTurnId = undefined;
+    this.plan = null;
     const isRefusalStop = !('error' in outcome) && outcome.stopReason === 'refusal';
     const interrupted = 'error' in outcome || outcome.stopReason === 'cancelled' || isRefusalStop;
     const carryOpen = !interrupted && outcome.stopReason === 'end_turn';
@@ -405,6 +456,7 @@ export class AcpUpdateTranslator {
       if (!tool.settled && carryOpen) continue;
       if (!tool.settled) this.settleTool(tool, events, interrupted ? 'interrupted' : 'done');
       this.tools.delete(toolCallId);
+      this.rememberSettledToolCall(toolCallId);
     }
     const result = this.lastText;
     this.lastText = '';
@@ -420,10 +472,12 @@ export class AcpUpdateTranslator {
         data: {
           ...(outcome.signals ?? {}),
           ...(receipt && { type: 'acp/prompt_end', ...receipt, ...timing }),
+          ...planOwner,
           message: outcome.error,
           isTerminal: true,
           ...(reason ? { reason } : {}),
           ...(refusalCategory ? { refusalCategory } : {}),
+          ...(outcome.contextSnapshot && { contextSnapshot: outcome.contextSnapshot }),
         },
       });
       return events;
@@ -436,12 +490,15 @@ export class AcpUpdateTranslator {
           message: 'The model provider blocked this response under its safety policy.',
           isTerminal: true,
           reason: PROVIDER_SAFETY_REFUSAL_REASON,
+          ...planOwner,
           stopReason: outcome.stopReason,
         },
       });
       return events;
     }
-    const denialSummary = result ? undefined : outcome.denialSummary;
+    const pendingDenial = this.releasedAfterDenial ? undefined : outcome.denialSummary;
+    const autoReviewBlocked = Boolean(pendingDenial);
+    const denialSummary = result ? undefined : pendingDenial;
     if (denialSummary) {
       events.push({ type: 'text', data: { text: denialSummary, isFinal: true, isFullText: true } });
     }
@@ -452,32 +509,44 @@ export class AcpUpdateTranslator {
         status: outcome.stopReason === 'cancelled' ? 'cancelled' : 'completed',
         result: denialSummary ?? (outcome.stopReason === 'cancelled' ? '' : result),
         stopReason: outcome.stopReason,
+        ...(autoReviewBlocked ? { is_error: true, reason: 'MCP_APPROVAL_AUTO_BLOCKED' } : {}),
         ...receipt,
         ...timing,
+        ...(outcome.contextSnapshot && { contextSnapshot: outcome.contextSnapshot }),
+        ...planOwner,
       },
     });
     return events;
   }
 
-  /** Tool calls the agent started and has not reported finished. */
   openToolCount(): number {
     let count = 0;
     for (const tool of this.tools.values()) if (!tool.settled) count += 1;
     return count;
   }
 
-  /** Settles every open tool call (the agent went quiet or its process ended) and forgets settled ones. */
+  openTools(): AcpToolCallFields[] {
+    const open: AcpToolCallFields[] = [];
+    for (const tool of this.tools.values()) if (!tool.settled) open.push(tool);
+    return open;
+  }
+
   settleOpenTools(result: 'done' | 'interrupted'): AgentEvent[] {
     const events: AgentEvent[] = [];
     for (const tool of this.tools.values()) {
       if (!tool.settled) this.settleTool(tool, events, result);
+      this.rememberSettledToolCall(tool.toolCallId);
     }
     this.tools.clear();
     return events;
   }
 
   private upsertTool(fields: AcpToolCallFields, events: AgentEvent[]): ToolState {
+    if (!this.tools.has(fields.toolCallId) && this.settledToolCalls.has(fields.toolCallId)) {
+      return { ...fields, settled: true };
+    }
     this.flushText(events);
+    this.checkingServiceNotice = false;
     this.closeThinking(events);
     let tool = this.tools.get(fields.toolCallId);
     if (!tool) {
@@ -485,7 +554,6 @@ export class AcpUpdateTranslator {
       this.tools.set(fields.toolCallId, tool);
       this.emitToolUse(tool, events);
     } else {
-      // Later updates replace only the fields they carry.
       const namingChanged = !tool.settled && (
         (fields.name !== undefined && fields.name !== tool.name)
         || (fields.title !== undefined && fields.title !== tool.title)
@@ -497,9 +565,9 @@ export class AcpUpdateTranslator {
       if (fields.name !== undefined) tool.name = fields.name;
       if (fields.kind !== undefined) tool.kind = fields.kind;
       if (fields.status !== undefined) tool.status = fields.status;
-      if (fields.content !== undefined) tool.content = fields.content;
+      if (fields.content !== undefined) tool.content = tool.settled ? diffTargetsOnly(fields.content) : fields.content;
       if (fields.locations !== undefined) tool.locations = fields.locations;
-      if (fields.rawOutput !== undefined) tool.rawOutput = fields.rawOutput;
+      if (!tool.settled && fields.rawOutput !== undefined) tool.rawOutput = fields.rawOutput;
       const inputChanged = fields.rawInput !== undefined && !isDeepStrictEqual(fields.rawInput, tool.rawInput);
       if (!tool.settled && (inputChanged || metadataChanged || (namingChanged && (wasMountedMcp || this.mountedMcpTool(tool))))) {
         if (inputChanged) tool.rawInput = fields.rawInput;
@@ -510,6 +578,10 @@ export class AcpUpdateTranslator {
       this.settleTool(tool, events, tool.status === 'failed' ? 'failed' : 'done');
     }
     return tool;
+  }
+
+  private rememberSettledToolCall(toolCallId: string): void {
+    this.settledToolCalls.add(toolCallId);
   }
 
   private mountedMcpTool(tool: ToolState): ReturnType<typeof parseAcpMcpToolName> {
@@ -529,6 +601,9 @@ export class AcpUpdateTranslator {
       : tool.rawInput === undefined ? {} : { value: tool.rawInput };
     const mcp = this.mountedMcpTool(tool);
     const toolName = acpToolDisplayName(tool);
+    const acpKind = tool.kind ?? (
+      !mcp && tool.locations === undefined && isClaudeSubagentToolName(toolName) ? 'other' : undefined
+    );
     events.push({
       type: 'tool_use',
       data: {
@@ -539,7 +614,7 @@ export class AcpUpdateTranslator {
         }),
         toolUseId: tool.toolCallId,
         ...(mcp ? { mcpToolName: `mcp:${mcp.serverName}:${mcp.toolName}` } : {}),
-        ...(tool.kind ? { acpKind: tool.kind } : {}),
+        ...(acpKind ? { acpKind } : {}),
         ...(tool.locations !== undefined ? { acpLocations: tool.locations } : {}),
         ...(inputPatch ? { acpInputPatch: true } : {}),
       },
@@ -555,8 +630,6 @@ export class AcpUpdateTranslator {
       const parsed = (tool.name ? parseAcpMcpToolName(tool.name, this.options.mcpServerNames) : null)
         ?? (tool.title ? parseAcpMcpToolName(tool.title, this.options.mcpServerNames) : null);
       if (parsed) {
-        // Always retire the matching Host receipt when an MCP call settles so a native-output
-        // or interrupted call cannot leave a stale receipt for a later identical call.
         const receipt = this.options.takeMcpToolResult({
           serverName: parsed.serverName,
           toolName: parsed.toolName,
@@ -564,10 +637,9 @@ export class AcpUpdateTranslator {
           requireExactInput: result !== 'done' || rendered.length > 0,
         });
         if (receipt) {
-          if (shouldUseHostMcpReceipt(rendered, receipt, result)) {
-            rendered = clip(receipt.fullText);
-            if (receipt.isError) isError = true;
-          }
+          const { useText, recoveredFailure } = resolveHostMcpReceipt(rendered, receipt, result);
+          if (recoveredFailure) isError = true;
+          if (useText) rendered = clip(receipt.fullText);
           if (shouldAttachHostMcpProcessMedia(processMedia.length, receipt, result)) {
             processMedia = receipt.processMedia!;
           }
@@ -585,12 +657,34 @@ export class AcpUpdateTranslator {
       },
     });
     events.push({ type: 'tool_result', data: { summary: isError ? 'failed' : 'done', toolUseIds: [tool.toolCallId] } });
+    releaseOutput(tool);
   }
 
-  private flushText(events: AgentEvent[]): void {
+  private flushUserMessage(events: AgentEvent[]): void {
+    if (!this.userMessage) return;
+    const { text, receivedAt } = this.userMessage;
+    this.userMessage = null;
+    const sourcePlugin = this.options.userMessageSource;
+    if (!text.trim() || !sourcePlugin || this.pendingEchoes.some((echo) => echo.turnsLeft > 0 && takeEchoedBlocks(echo.blocks, text))) return;
+    this.flushText(events, true);
+    this.closeThinking(events);
+    events.push({ type: 'user_message', data: { text: clip(text), receivedAt, sourcePlugin } satisfies UserMessageEventData });
+  }
+
+  private flushText(events: AgentEvent[], endsMessage = false): void {
+    const tail = endsMessage ? this.taskNotices?.finish() : this.taskNotices?.release();
+    if (tail) {
+      if (tail.trim()) this.releasedAfterDenial = true;
+      this.segmentText += tail;
+      if (!this.checkingServiceNotice) events.push({ type: 'text', data: { text: tail, isFinal: false } });
+    }
+    if (this.checkingServiceNotice && this.segmentText) {
+      events.push({ type: 'text', data: { text: this.segmentText, isFinal: false } });
+      this.checkingServiceNotice = false;
+    }
     const replyText = this.idleFlushedText + this.emitTextSegment(events);
     this.idleFlushedText = '';
-    this.segmentMessageId = undefined;
+    if (!this.taskNotices?.isHiding) this.segmentMessageId = undefined;
     if (replyText.trim().length > 0) {
       this.lastText = replyText;
       this.flushedAnswerSegments += 1;
@@ -613,4 +707,17 @@ export class AcpUpdateTranslator {
       data: { stage: 'final', blockId: block.blockId, text: block.text, durationMs: Math.max(0, this.now() - block.startedAt) },
     });
   }
+}
+
+function diffTargetsOnly(content: unknown[]): unknown[] | undefined {
+  const diffs = content.flatMap((entry) => {
+    const item = asRecord(entry);
+    return item.type === 'diff' ? [{ type: 'diff', path: item.path, oldText: item.oldText === null ? null : '' }] : [];
+  });
+  return diffs.length ? diffs : undefined;
+}
+
+function releaseOutput(tool: { content?: unknown[]; rawOutput?: unknown }): void {
+  if (tool.content) tool.content = diffTargetsOnly(tool.content);
+  delete tool.rawOutput;
 }

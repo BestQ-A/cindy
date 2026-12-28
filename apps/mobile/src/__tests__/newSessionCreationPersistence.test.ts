@@ -1,4 +1,11 @@
-import type { Dispatch, SetStateAction } from 'react';
+import { createElement, type Dispatch, type SetStateAction } from 'react';
+import { Alert } from 'react-native';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { DeviceLinkError } from '@cindy/device-link';
+import { isAutoRecoveringRemoteError } from '../device-link/remoteStatus';
+import { EMPTY_INPUT_PROJECTION } from '../session/inputProjection';
+import { usePendingOutboxActions } from '../session/usePendingSendActions';
+import { i18n } from '../i18n';
 import { reserveNewSessionCreation, prepareNewSessionCreation, newSessionCreationPreparationServices } from '@/session/prepareNewSessionCreation';
 import type { NewSessionDraft } from '@/session/newSession';
 import type { WorktreeCreateRequest } from '@/session/newSessionWorktree';
@@ -6,10 +13,10 @@ import { newSessionAttachment, newSessionDraft } from './fixtures/newSession';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { getMobileAuthOwner, setMobileAuthOwner } from '../auth/authOwnerGeneration';
 import type { MobileMakerTransport, MobileWorktreeCreateResult } from '../device-link/mobileMakerTransport';
-import { needsHostCreation, type DurableOutboxRecord } from '../session/durableOutbox';
+import { isDurableCreationDraft, isInterruptedCreationDraft, needsHostCreation, type DurableOutboxRecord } from '../session/durableOutbox';
 import type { MobileLocalAttachmentUploadCandidate } from '../session/mobileLocalAttachmentUpload';
 import { retainOutboxFile, durableOutboxUploadUri, removeRetainedOutboxFiles } from '../session/durableOutboxFiles';
-import { cancelledCreationDraft, outboxCreationRetryIdentity } from '../session/cancelledCreationDraft';
+import { cancelledCreationDraft, deletedSessionCreationDraft, outboxCreationRetryIdentity } from '../session/cancelledCreationDraft';
 import { buildOutboxItem } from '../session/sessionOutbox';
 import { persistNewSessionCreationDraft, persistNewSessionDraftEdit } from '../session/persistNewSessionCreationDraft';
 import { returnNewSessionToEdit } from '../session/returnNewSessionToEdit';
@@ -17,9 +24,16 @@ import { mergeNewSessionEditFollowUps } from '../session/mergeNewSessionEditFoll
 import { MOBILE_MAX_ATTACHMENTS } from '../session/attachments';
 import { discardMobileUploadedAttachment } from '../session/mobileAttachmentUpload';
 import { createDurableOutboxDelivery } from '../session/durableOutboxDelivery';
-import type { InputProjection, QueuedRemoteMessage } from '../session/types';
+import type { InputProjection, QueuedRemoteMessage, RemoteSession } from '../session/types';
+import { closeMobileSideChat } from '../session/sideChatClose';
 
-const disk = vi.hoisted(() => ({ data: new Map<string, string>(), fail: false, failRemove: false }));
+vi.mock('react-native', () => ({ Alert: { alert: vi.fn() } }));
+const disk = vi.hoisted(() => ({
+  data: new Map<string, string>(),
+  fail: false,
+  failRemove: false,
+  onSetItem: undefined as undefined | ((key: string, value: string) => Promise<void>),
+}));
 vi.mock('@react-native-async-storage/async-storage', () => ({ default: {
   getAllKeys: async () => [...disk.data.keys()],
   getItem: async (key: string) => disk.data.get(key) ?? null,
@@ -28,6 +42,7 @@ vi.mock('@react-native-async-storage/async-storage', () => ({ default: {
     for (const [key, value] of entries) disk.data.set(key, value);
   },
   setItem: async (key: string, value: string) => {
+    if (disk.onSetItem) await disk.onSetItem(key, value);
     if (disk.fail) throw new Error('disk unavailable');
     disk.data.set(key, value);
   },
@@ -56,6 +71,7 @@ vi.mock('../session/durableOutboxFiles', () => {
 vi.mock('../session/mobileAttachmentUpload', () => ({ discardMobileUploadedAttachment: vi.fn() }));
 vi.mock('expo-crypto', () => ({ getRandomBytes: (n: number) => new Uint8Array(n).fill(7) }));
 import {
+  cancelSideChatOutboxRecords,
   getCurrentMobileOutboxRecords,
   isDurableOutboxCreationHeld,
   mobileDurableOutbox,
@@ -63,20 +79,64 @@ import {
   retractSubmittedDialogueCreation,
 } from '../session/mobileDurableOutbox';
 import { createOutboxMessageLeases, createOutboxSessionAccess } from '../session/mobileOutboxSessionAdapter';
-import { completeNewSessionDurableEdit, getNewSessionCreationTask, hasLiveNewSessionCreation, holdNewSessionCreationDraft, prepareNewSessionCreationForEdit, restoreNewSessionDurableEdit, startNewSessionCreation } from '../session/newSessionCreation';
+import { completeNewSessionDurableEdit, dismissRecoveredPrecreatedSession, getNewSessionCreationTask, hasLiveNewSessionCreation, holdNewSessionCreationDraft, prepareNewSessionCreationForEdit, restoreNewSessionDurableEdit, startNewSessionCreation } from '../session/newSessionCreation';
 import { remoteSessionStore } from '../session/remoteSessionStore';
 import { listPendingPrecreatedWorktrees, recoverPendingPrecreatedWorktrees, registerPendingPrecreatedWorktree } from '../session/precreatedWorktreeRecovery';
 import { completePrecreatedWorktreeRecovery } from '../session/completePrecreatedWorktreeRecovery';
 import { __testing as composerKeys } from '../session/composerDraftStore';
 import { appendNewSessionEditComposer, findNewSessionEditDraft, recoverSavedCreationComposer, withNewSessionCreationRemoval } from '../session/newSessionCreation';
 
-// Unit: call the production submission boundary with real durable storage and file retention.
-// Creation-recovery rules require bytes to survive reservation failures, lost replies,
-// deletion and resubmission; source fragments previously hid parser and type mismatches.
 function worktreeCreatedResult(request: WorktreeCreateRequest): MobileWorktreeCreateResult {
   return { ok: true, meta: { ...request, path: '/repo/.cindy-worktrees/new', branch: 'cindy/new',
     createdAt: '2026-10-23T00:00:00.000Z' } };
 }
+
+it('reclaims a preview reseeded during host cancellation only after confirmation settles', async () => {
+  const { run } = harness();
+  await run();
+  let record = mobileDurableOutbox.getSnapshot()[0];
+  record = await mobileDurableOutbox.update(record, { state: 'confirming', cancelRequested: true,
+    creation: { ...record.creation!, needsHostCreation: undefined } });
+  const manager = createOutboxMessageLeases({
+    isCurrent: () => true, getRecords: () => mobileDurableOutbox.getSnapshot(),
+    hidden: () => false, needsReconciliation: () => false, restoreEditable: () => false,
+    dismissCancelled: dismissRecoveredPrecreatedSession, store: remoteSessionStore,
+  });
+  try {
+    manager.refresh();
+    expect(remoteSessionStore.getSessions()).toEqual([expect.objectContaining({
+      id: record.item.sessionId, creationPreviewOnly: true,
+    })]);
+    remoteSessionStore.applySessionPatch(record.deviceId, record.item.sessionId, { status: 'deleted' });
+    manager.refresh();
+    expect(remoteSessionStore.getSessions()).toHaveLength(1);
+    await mobileDurableOutbox.update(record, { cleanupOutcome: 'cancelled', state: 'host-owned' });
+    manager.refresh();
+    expect(remoteSessionStore.getSessions()).toEqual([]);
+    manager.refresh();
+    expect(remoteSessionStore.getSessions()).toEqual([]);
+  } finally {
+    manager.dispose();
+  }
+});
+
+it.each(['host-created', 'accepted', 'other-owner'] as const)('does not reclaim confirmed or unrelated previews: %s', async scenario => {
+  await harness().run();
+  const initial = mobileDurableOutbox.getSnapshot()[0];
+  const record = await mobileDurableOutbox.update(initial, {
+    state: 'host-owned', cancelRequested: true, cleanupOutcome: scenario === 'accepted' ? 'accepted' : 'cancelled',
+    creation: { ...initial.creation!, ...(scenario === 'host-created' ? { hostCreated: true } : {}) },
+  });
+  const dismissCancelled = vi.fn();
+  const manager = createOutboxMessageLeases({
+    isCurrent: () => scenario !== 'other-owner', getRecords: () => [record],
+    hidden: () => false, needsReconciliation: () => false, restoreEditable: () => false,
+    dismissCancelled, store: remoteSessionStore,
+  });
+  manager.refresh();
+  expect(dismissCancelled).not.toHaveBeenCalled();
+  manager.dispose();
+});
 
 beforeEach(async () => {
   setMobileAuthOwner(null);
@@ -84,6 +144,7 @@ beforeEach(async () => {
   await mobileDurableOutbox.activate('');
   disk.data.clear();
   disk.fail = false;
+  disk.onSetItem = undefined;
   vi.mocked(discardMobileUploadedAttachment).mockClear();
   disk.failRemove = false;
   files.retained.clear();
@@ -138,8 +199,6 @@ function harness(previous: DurableOutboxRecord | null = null) {
   return { bindings, run };
 }
 
-// Unit: only a submitted plain dialogue may create its missing host task after
-// restart. Earlier tests persist worktree drafts before submission.
 it('persists the validated dialogue and its original IDs before the live creation starts', async () => {
   const { bindings } = harness();
   const releases: Array<() => void> = [];
@@ -165,8 +224,52 @@ it('persists the validated dialogue and its original IDs before the live creatio
   }
 });
 
-// Unit: switching target device during dialogue persistence must retract
-// the unhanded-off needsHostCreation record so MobileOutboxBridge never launches it.
+it.each([true, false])('reserves deferred route input as a draft (custom route: %s)', async explicit => {
+  const { bindings } = harness();
+  const draft = { ...bindings.effectiveDraft, workspaceKind: 'dialogue' as const,
+    ...(explicit ? { modelGroup: { id: 'daily' } } : {}) };
+  const releases: Array<() => void> = [];
+  try {
+    const prepared = await reserveNewSessionCreation({
+      ...bindings, effectiveDraft: draft, requiresModelRouteResolution: !explicit,
+      creatingWorktree: false, allowDialogueRecovery: true, sendAttachments: [],
+      onHoldDurableCreation: done => releases.push(done), onHoldPrecreatedRegistration: vi.fn(),
+    }, { ...newSessionCreationPreparationServices, ...bindings });
+    expect(prepared?.sessionId).toBe('session-1');
+    expect(prepared?.persistSubmittedDialogue).toBeUndefined();
+    await mobileDurableOutbox.activate('');
+    await mobileDurableOutbox.activate(getMobileAuthOwner().accountKey);
+    const [saved] = getCurrentMobileOutboxRecords();
+    expect(isDurableCreationDraft(saved)).toBe(true);
+    expect(needsHostCreation(saved)).toBe(false);
+    expect(isInterruptedCreationDraft(saved)).toBe(false);
+    expect(saved.creation?.draft).toEqual(draft);
+  } finally {
+    for (const release of releases) release();
+  }
+});
+
+it.each([true, false])('persists the voice dictation marker only for a dictated first message (%s)', async (dictated) => {
+  const { bindings } = harness();
+  const releases: Array<() => void> = [];
+  try {
+    const prepared = await prepareNewSessionCreation({
+      ...bindings, effectiveDraft: {
+        ...bindings.effectiveDraft, workspaceKind: 'dialogue', ...(dictated ? { voiceDictation: true as const } : {}),
+      },
+      creatingWorktree: false, allowDialogueRecovery: true, sendAttachments: [],
+      worktreeIntent: { ...bindings.worktreeIntent, applicable: false },
+      onHoldDurableCreation: release => releases.push(release), onHoldPrecreatedRegistration: vi.fn(),
+    }, { ...newSessionCreationPreparationServices, ...bindings });
+    expect(await prepared!.persistSubmittedDialogue!(prepared!.effectiveDraft)).toBe(true);
+    const item = getCurrentMobileOutboxRecords()[0]!.item;
+    if (dictated) expect(item.voiceDictation).toBe(true);
+    else expect('voiceDictation' in item).toBe(false);
+  } finally {
+    for (const release of releases) release();
+  }
+});
+
 it('retracts a persisted needsHostCreation record when the target device changes before handoff', async () => {
   const { bindings } = harness();
   let deviceChecks = 0;
@@ -187,9 +290,6 @@ it('retracts a persisted needsHostCreation record when the target device changes
   }
 });
 
-// Unit regression (PR #13654 Greptile P1): when physical removal fails during retraction,
-// fall back to durably settling the record as cancelled so neither live delivery nor
-// cold-restart recovery can create or send the cancelled dialogue.
 it('durably settles a retracted needsHostCreation record as cancelled when removeItem fails', async () => {
   const { bindings } = harness();
   let deviceChecks = 0;
@@ -221,7 +321,6 @@ it('durably settles a retracted needsHostCreation record as cancelled when remov
   }
   expect(isDurableOutboxCreationHeld(sessionId)).toBe(false);
 
-  // Survives cold reload and only runs cleanup/removal once removeItem recovers.
   await mobileDurableOutbox.activate('');
   await mobileDurableOutbox.activate(getMobileAuthOwner().accountKey);
   expect(getCurrentMobileOutboxRecords()).toEqual([]);
@@ -260,10 +359,6 @@ it('durably settles a retracted needsHostCreation record as cancelled when remov
   expect(mobileDurableOutbox.getSnapshot()).toEqual([]);
 });
 
-// Unit regression (PR #13654 Greptile P1): when both removeItem and setItem fail during
-// retraction (in prepareNewSessionCreation or new.tsx finally), keep the creation hold
-// active even after the caller releases its lease, blocking MobileOutboxBridge delivery
-// and lease hydration, and retry until storage recovers.
 it.each(['prepare', 'finally'] as const)(
   'keeps creation held and retries retraction when storage fails completely (%s)',
   async (stage) => {
@@ -284,7 +379,6 @@ it.each(['prepare', 'finally'] as const)(
       const sessionId = prepared!.sessionId;
 
       if (stage === 'prepare') {
-        // Persist succeeds first, then storage fails before the post-save retraction runs.
         const origSetItem = disk.data.set.bind(disk.data);
         const setSpy = vi.spyOn(disk.data, 'set').mockImplementation((k, v) => {
           const out = origSetItem(k, v);
@@ -309,7 +403,6 @@ it.each(['prepare', 'finally'] as const)(
         })).toBe(false);
       }
 
-      // Caller releases its own creation lease in finally; hold must stay active.
       for (const release of releases) release();
       expect(isDurableOutboxCreationHeld(sessionId)).toBe(true);
       const pending = getCurrentMobileOutboxRecords()[0]!;
@@ -344,7 +437,6 @@ it.each(['prepare', 'finally'] as const)(
       expect(remoteSessionStore.getSessions()).toEqual([]);
       leaseManager.dispose();
 
-      // Once storage recovers, the scheduled retry removes the record and releases the hold.
       disk.fail = false;
       disk.failRemove = false;
       await vi.advanceTimersByTimeAsync(500);
@@ -358,8 +450,6 @@ it.each(['prepare', 'finally'] as const)(
   },
 );
 
-// Unit regression: if logout races submission/retraction, keep the hold across account
-// switch and retract the aborted record as soon as the original account reactivates.
 it('holds and retracts an aborted dialogue after the original account logs back in', async () => {
   const { bindings } = harness();
   const releases: Array<() => void> = [];
@@ -373,7 +463,6 @@ it('holds and retracts an aborted dialogue after the original account logs back 
   const aliceKey = getMobileAuthOwner().accountKey;
   expect(await prepared!.persistSubmittedDialogue!(prepared!.effectiveDraft)).toBe(true);
 
-  // Switch away before retraction can touch Alice's ledger.
   setMobileAuthOwner('bob', 'global');
   await mobileDurableOutbox.activate(getMobileAuthOwner().accountKey);
   expect(await retractSubmittedDialogueCreation({
@@ -385,7 +474,6 @@ it('holds and retracts an aborted dialogue after the original account logs back 
   for (const release of releases) release();
   expect(isDurableOutboxCreationHeld(sessionId)).toBe(true);
 
-  // Switching back to Alice triggers automatic retraction once her ledger finishes loading.
   setMobileAuthOwner('alice', 'global');
   await mobileDurableOutbox.activate(aliceKey);
   await vi.waitFor(() => expect(isDurableOutboxCreationHeld(sessionId)).toBe(false));
@@ -419,7 +507,6 @@ it.each(['reservation-fails', 'create-rejected', 'reply-lost', 'leaves-during-cr
     }
     await h.run();
     if (scenario !== 'leaves-during-create') {
-      // The claim follows record replacement, so an open editor keeps exclusivity.
       expect(getNewSessionCreationTask('replacement-session')).toBeNull();
       expect(remoteSessionStore.getSessions()).toEqual([]);
       leaveForm();
@@ -442,7 +529,6 @@ it.each(['reservation-fails', 'create-rejected', 'reply-lost', 'leaves-during-cr
       expect(await listPendingPrecreatedWorktrees(getMobileAuthOwner().accountId)).toEqual([]);
     }
 
-    // Only the replacement is persisted; a cold process can still restore its latest text and attachments.
     await mobileDurableOutbox.activate('');
     await mobileDurableOutbox.activate(getMobileAuthOwner().accountKey);
     const saved = getCurrentMobileOutboxRecords()[0];
@@ -508,7 +594,6 @@ it.each(['switch-during-cleanup', 'suspend-fails'] as const)('persists the send 
   expect(disk.data).toEqual(diskBeforeReply);
   expect(await listPendingPrecreatedWorktrees(owner.accountId)).toEqual([ledger]);
 
-  // A cold reload after switching back must not make the old path sendable.
   setMobileAuthOwner('alice', 'global');
   await mobileDurableOutbox.activate('');
   await mobileDurableOutbox.activate(getMobileAuthOwner().accountKey);
@@ -582,6 +667,25 @@ it('does not reserve or dispatch a worktree if saving its draft fails', async ()
   expect(h.bindings.registerPendingPrecreatedWorktree).not.toHaveBeenCalled();
   expect(h.bindings.maker.worktree.create).not.toHaveBeenCalled();
   expect(h.bindings.removeRetainedOutboxFiles).toHaveBeenCalledOnce();
+});
+
+it.each(['kept a receipt', 'settled'] as const)('forgets the worktree reservation only when the Host failure %s', async (host) => {
+  const h = harness();
+  h.bindings.maker.worktree.create.mockImplementationOnce(async (request) => {
+    const error = { kind: 'unknown', message: '源分支 "topic" 不存在' };
+    if (host === 'settled') return { ok: false, error };
+    const { meta } = worktreeCreatedResult(request) as Extract<MobileWorktreeCreateResult, { ok: true }>;
+    return { ok: false, error, recoverable: true,
+      meta: { ...meta, generation: 'kept', backgroundCheckoutPending: true } } as unknown as MobileWorktreeCreateResult;
+  });
+  await h.run();
+  if (host === 'settled') {
+    expect(h.bindings.forgetPendingPrecreatedWorktree).toHaveBeenCalledOnce();
+    expect(h.bindings.setError).toHaveBeenCalledWith('源分支 "topic" 不存在');
+  } else {
+    expect(h.bindings.forgetPendingPrecreatedWorktree).not.toHaveBeenCalled();
+    expect(h.bindings.setError).toHaveBeenCalledWith('session.new.worktreeCleanupPending');
+  }
 });
 
 it('keeps the original durable input when patching the successful worktree path fails', async () => {
@@ -689,8 +793,6 @@ it('preserves a directory explicitly selected by the user while cancellation com
   expect(getCurrentMobileOutboxRecords()[0].creation?.originalWorkingDir).toBe('/other-repo');
 });
 
-// Regression: deleting only the mirror let the durable bridge recreate an
-// undeletable task. Exercise the production removal with real persisted bytes.
 async function saveDraftFixture() {
   const draft = { agentKind: 'codex' as const, workspaceKind: 'project' as const,
     workingDir: '/repo', model: 'model', providerId: null, effort: 'high',
@@ -708,7 +810,54 @@ async function saveDraftFixture() {
   }))!;
 }
 
-// Unit regression: a pre-upgrade unsent failure had no editor entry without opening its synthetic task.
+it('keeps collaboration edits through a dropped creation and clears them before a late host confirmation', async () => {
+  const { bindings } = harness();
+  const collabDraft = { role: 'reviewer', agent: 'codex', model: null, permissionMode: 'auto', initialTask: 'review' } as const;
+  const releases: Array<() => void> = [];
+  try {
+    await prepareNewSessionCreation({
+      ...bindings, collabDraft, creatingWorktree: false,
+      worktreeIntent: { ...bindings.worktreeIntent, applicable: false },
+      onHoldDurableCreation: release => releases.push(release), onHoldPrecreatedRegistration: vi.fn(),
+    }, { ...newSessionCreationPreparationServices, ...bindings });
+  } finally {
+    for (const release of releases) release();
+  }
+  const [first] = getCurrentMobileOutboxRecords();
+  expect(first.creation?.collabDraft).toEqual(collabDraft);
+  await mobileDurableOutbox.update(first, { state: 'failed', error: '[NOT_CONNECTED] offline' });
+  const reload = async () => {
+    await mobileDurableOutbox.activate('');
+    await mobileDurableOutbox.activate(getMobileAuthOwner().accountKey);
+    return findNewSessionEditDraft('pc', '/repo')!;
+  };
+  const selected = await reload();
+  const recovered = (await mergeNewSessionEditFollowUps(selected.item.sessionId, 'pc'))!;
+  expect(recovered.creation?.collabDraft).toEqual(collabDraft);
+  const changed = { ...collabDraft, initialTask: 'review again' };
+  await persistNewSessionDraftEdit(recovered, { collabDraft: changed });
+  const edited = await reload();
+  expect(edited.creation?.collabDraft).toEqual(changed);
+  const pending = await mobileDurableOutbox.update(edited, { creation: { ...edited.creation!,
+    orcaEnable: { workerAgent: 'codex', role: 'reviewer', label: 'reviewer' } } });
+  await persistNewSessionDraftEdit(pending, { collabDraft: { ...changed, role: 'editor' } });
+  const revised = await reload();
+  expect(revised.creation?.orcaEnable?.role).toBe('editor');
+  await persistNewSessionDraftEdit(revised, { firstMessage: 'updated message' });
+  const latest = await reload();
+  expect(latest.creation?.orcaEnable?.delegateTask).toContain('updated message');
+  await persistNewSessionDraftEdit(latest, { collabDraft: null });
+  const cleared = await reload();
+  expect(cleared.creation?.collabDraft).toBeNull();
+  expect(cleared.creation?.orcaEnable).toBeUndefined();
+  expect(cleared.item.text).toBe('updated message');
+  const retry = harness(cleared).bindings;
+  retry.maker.getSession.mockResolvedValueOnce({ id: cleared.item.sessionId, status: 'active' } as never);
+  await expect(reserveNewSessionCreation({ ...retry, onHoldDurableCreation: vi.fn(),
+    onHoldPrecreatedRegistration: vi.fn() })).rejects.toThrow('session.outbox.taskAlreadyCreated');
+  expect(getCurrentMobileOutboxRecords().map(r => r.item.sessionId)).toEqual([first.item.sessionId]);
+});
+
 it('reopens an unconfirmed creation from the blank editor with its original message and attachment', async () => {
   const saved = await saveDraftFixture();
   await mobileDurableOutbox.update(saved, { state: 'failed', creation: { ...saved.creation!, originalWorkingDir: undefined } });
@@ -719,8 +868,6 @@ it('reopens an unconfirmed creation from the blank editor with its original mess
   expect(draft).toMatchObject({ suspended: true, creation: { editReady: true }, item: saved.item, uploads: saved.uploads });
 });
 
-// Unit: a lost create reply may still name an archived task. Resubmitting
-// its editor copy must leave the original durable input suspended.
 it.each(['active', 'archived'] as const)('resumes the restored draft only when the original host task is active: %s', async status => {
   const first = await saveDraftFixture();
   const saved = await mobileDurableOutbox.update(first, { state: 'failed', suspended: true,
@@ -736,8 +883,47 @@ it.each(['active', 'archived'] as const)('resumes the restored draft only when t
     creation: { editReady: undefined }, item: saved.item });
 });
 
-// Unit: archiving before the runner starts must retire automatic delivery,
-// while keeping the input attached to the real task for manual recovery.
+it('resubmits or removes a deleted-session draft without leaving stale worktree ownership', async () => {
+  const first = await saveDraftFixture();
+  const started = await mobileDurableOutbox.update(first, {
+    state: 'failed',
+    creation: {
+      ...first.creation!,
+      needsHostCreation: true,
+      hostCreateStarted: true,
+      failureKind: 'worktree',
+      draft: { ...first.creation!.draft, workingDir: '/repo/.cindy-worktrees/wt-1' },
+      worktree: {
+        workingDir: '/repo',
+        recoveryKey: 'rk-deleted-2',
+        worktreeAccountId: getMobileAuthOwner().accountKey,
+        createStarted: true,
+        createdPath: '/repo/.cindy-worktrees/wt-1',
+      },
+    },
+  });
+  const retired = await mobileDurableOutbox.update(started, deletedSessionCreationDraft(started));
+  const { bindings } = harness(retired);
+  vi.mocked(bindings.maker.getSession).mockResolvedValueOnce({ id: retired.item.sessionId, status: 'deleted' } as never);
+  const reserved = await reserveNewSessionCreation({
+    ...bindings,
+    onHoldDurableCreation: vi.fn(),
+    onHoldPrecreatedRegistration: vi.fn(),
+  });
+  expect(reserved?.sessionId).toBeTruthy();
+  expect(reserved?.sessionId).not.toBe(retired.item.sessionId);
+  const [resubmitted] = getCurrentMobileOutboxRecords();
+  expect(resubmitted?.item.sessionId).toBe(reserved?.sessionId);
+  expect(resubmitted?.storageSessionId).toBe(retired.item.sessionId);
+  expect(resubmitted?.uploads).toHaveLength(1);
+
+  const second = await mobileDurableOutbox.update(resubmitted!, deletedSessionCreationDraft(resubmitted!));
+  const remove = vi.fn(async () => undefined);
+  await withNewSessionCreationRemoval(second.item.sessionId, 'pc', 'deleted', remove);
+  expect(remove).not.toHaveBeenCalled();
+  expect(getCurrentMobileOutboxRecords()).toHaveLength(0);
+});
+
 it('stops a queued first message after archive without discarding it', async () => {
   const saved = await saveDraftFixture();
   await mobileDurableOutbox.update(saved, { creation: { ...saved.creation!, hostCreated: true } });
@@ -752,8 +938,6 @@ it('stops a queued first message after archive without discarding it', async () 
   expect(getCurrentMobileOutboxRecords()[1]).toMatchObject({ item: followUp.item, state: 'queued' });
 });
 
-// Unit: the hidden preview can have text that was never added to the outbox.
-// Use the real persisted draft and receipt and reopen twice.
 it('moves saved composer text into the recovered draft once before its old task is retired', async () => {
   const first = await saveDraftFixture();
   await mobileDurableOutbox.update(first, cancelledCreationDraft(first));
@@ -767,10 +951,6 @@ it('moves saved composer text into the recovered draft once before its old task 
   expect(disk.data.get(key)).toBe('');
 });
 
-// Unit regression for manual edits after recovery (2026-10-17): the old form
-// changed only React state, so reopening restored deleted text and attachments.
-// Real store + production edit entry cover persistence and ordered writes here;
-// the React hook suite covers the form handoff, which prior removal tests miss.
 it('persists rapid partial deletion and attachment removal before resubmit and cold recovery', async () => {
   const original = await saveDraftFixture();
   const saved = await mobileDurableOutbox.update(original, cancelledCreationDraft(original));
@@ -885,8 +1065,6 @@ it.each(['deleted', 'archived'])('retires saved recovery on %s, including editor
   expect(remoteSessionStore.getSessions()).toEqual([]);
 });
 
-// Unit regression: a restart before the create reply leaves a queued first
-// input. The failed-state cases below missed its resurrection after archive.
 it('retires a cold queued creation after its host confirms archive', async () => {
   const original = await saveDraftFixture();
   await mobileDurableOutbox.update(original, { creation: { ...original.creation!, originalWorkingDir: undefined } });
@@ -919,7 +1097,7 @@ it.each([false, true])('preserves the current composer in the durable recovery b
   if (fails) {
     await expect(transfer).rejects.toThrow('disk unavailable');
     expect(getCurrentMobileOutboxRecords()[0]).toEqual(saved);
-    expect(files.retained.size).toBe(1); // Only the pre-existing first attachment survives rollback.
+    expect(files.retained.size).toBe(1);
     disk.fail = false;
     return;
   }
@@ -936,7 +1114,7 @@ it.each([false, true])('preserves the current composer in the durable recovery b
   const resubmitted = await persistNewSessionCreationDraft({
     record: { ...restored, item: { ...restored.item, sessionId: 'resubmitted' }, storageSessionId: restored.item.sessionId },
     recovering: restored, isCurrent: () => true,
-    getUploadedSource: () => undefined, // Old chat has unmounted; only durable bytes remain.
+    getUploadedSource: () => undefined,
   });
   expect(getCurrentMobileOutboxRecords()).toEqual([resubmitted]);
   expect(resubmitted?.uploads).toHaveLength(2);
@@ -946,8 +1124,6 @@ it.each([false, true])('preserves the current composer in the durable recovery b
   }));
 });
 
-// Regression: incomplete/late attachment transfers must not replace recovery or
-// leak newly retained copies. The original draft and its bytes stay intact.
 it.each(['copy-fails', 'missing-source', 'deleted', 'account-change'] as const)(
   'rolls back only new attachment copies when composer transfer cannot finish: %s', async outcome => {
     const original = await saveDraftFixture();
@@ -1012,8 +1188,6 @@ it.each(['success', 'not-found', 'hidden', 'network-error', 'superseded', 'accou
 
 it('persists the real creation error through return to edit and cold recovery', async () => {
   const record = await saveDraftFixture();
-  // P1 #6281: a second send used a separate ledger row which recovery ignored.
-  // Unit: actual return-to-edit must preserve that message before navigation.
   await mobileDurableOutbox.add({ ...record, creation: undefined, uploads: [], createdAt: 2,
     item: { ...record.item, clientId: 'follow-up', text: 'second message', attachmentSlots: [], slotMeta: [] } });
   startNewSessionCreation({
@@ -1038,9 +1212,6 @@ it('persists the real creation error through return to edit and cold recovery', 
   expect(findNewSessionEditDraft('pc')?.error).toBe('Provider setup required');
 });
 
-// P1 #6281: previous tests covered only unsent composer input, not independently
-// queued messages. Unit production consolidation checks order, byte ownership,
-// interrupted writes and deletion/account races with the real durable store.
 async function saveFollowUpFixture(first: DurableOutboxRecord, pendingUpload = false) {
   const record: DurableOutboxRecord = { ...first, createdAt: 2, creation: undefined,
     item: { ...first.item, clientId: 'follow-up', text: 'second message',
@@ -1050,9 +1221,6 @@ async function saveFollowUpFixture(first: DurableOutboxRecord, pendingUpload = f
   return record;
 }
 
-// #6281 unit: retry-opened background failures lack editReady/cancelled.
-// Existing recovery cases start with cancelledCreationDraft and miss this input.
-// Exercise the shared production recovery + editing + cold reload, not a route copy.
 it.each([false, true])('persists edits to a retry-opened creation (follow-up: %s)', async followUp => {
   const original = await saveDraftFixture();
   const first = await mobileDurableOutbox.update(original, { state: 'failed', suspended: true });
@@ -1113,8 +1281,6 @@ it.each([false, true])('recovers sent follow-ups before composer input, retainin
     item: { ...restored.item, sessionId: 'replacement' } }, recovering: restored, isCurrent: () => true,
     getUploadedSource: () => undefined });
   expect(resent?.uploads).toHaveLength(2);
-  // Exercise delivery, not just the copied files: local-only recovered slots
-  // must be uploaded before the new task receives its message.
   await mobileDurableOutbox.update(resent!, { state: 'queued', suspended: false, error: undefined,
     creation: { ...resent!.creation!, cancelled: undefined, editReady: undefined } });
   const projection = { sessionId: 'replacement', pendingQueue: [] } as unknown as InputProjection;
@@ -1223,8 +1389,6 @@ it.each(['copy-fails', 'save-fails', 'source-edited', 'deleted', 'account-change
   },
 );
 
-// P1-3 (unit). Two local images, interrupted second PUT. Exercise the real draft
-// reservation, slot replacement and editor writes before any host worktree exists.
 it('restores both images for editing and retries only the missing slot', async () => {
   const { completeCreationAttachments, creationEditorAttachments } = await import('../session/newSessionAttachmentUploads');
   const { bindings } = harness();
@@ -1271,8 +1435,6 @@ it('restores both images for editing and retries only the missing slot', async (
   }
 });
 
-// P1-3 / unit. A completed PUT can still lose its slot write. Reclaim both the superseded
-// reference and the uncommitted result, leaving the retained bytes available to retry.
 it('discards remote images whose replacement slot cannot be saved', async () => {
   const { completeCreationAttachments } = await import('../session/newSessionAttachmentUploads');
   const saved = await saveDraftFixture();
@@ -1292,15 +1454,6 @@ it('discards remote images whose replacement slot cannot be saved', async () => 
   expect(files.retained.has(durableOutboxUploadUri(retained, retained.uploads[0]!))).toBe(true);
 });
 
-// 测试价值
-// - 生产入口与可观察结果：经 reserveNewSessionCreation + completeCreationAttachments 验证多附件
-//   建会话上传受限于最大 3 并发、并发落盘推进 record 引用后同批其它 slot 的 isCurrent 仍为 true、
-//   并发部分失败时不抹掉 failedUploadSlot 且重试仅补传未落盘 slot、取消/切主时丢弃迟到上传产物。
-// - Bug／规则依据：原实现串行上传在多图发新任务时倍增等待；并发化若直接复用旧 record 引用做
-//   isCurrent 或不串行写盘会误中断同批上传或丢槽位。
-// - 现有覆盖缺口：原有单测仅测 2 附件串行失败，未验证并发上限、record 推进期间 isCurrent 与部分失败保留。
-// - 最小失败输入：5 附件同时进入 completeCreationAttachments；3 附件里 slot 1 先于 slot 0 失败；2 附件上传途中被删。
-// - tier：unit（确定性门控 Promise，毫秒级）。
 it('uploads creation attachments with bounded concurrency of 3 while keeping sibling isCurrent valid', async () => {
   const { completeCreationAttachments } = await import('../session/newSessionAttachmentUploads');
   const { bindings } = harness();
@@ -1342,7 +1495,6 @@ it('uploads creation attachments with bounded concurrency of 3 while keeping sib
     expect(startedSlots).toEqual([0, 1, 2]);
     expect(maxInFlight).toBe(3);
 
-    // Finish slot 1 first (out of order) so outbox record advances while slots 0 and 2 are still in flight.
     gates.get(1)!();
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(startedSlots).toEqual([0, 1, 2, 3]);
@@ -1403,7 +1555,6 @@ it('preserves failedUploadSlot when a concurrent sibling commits and retries onl
       },
     };
     const firstAttempt = completeCreationAttachments(first(), deps);
-    // Let slot 1 fail and persist failedUploadSlot = 1 before slots 0 and 2 finish.
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(first().failedUploadSlot).toBe(1);
     releaseSlot0();
@@ -1486,8 +1637,6 @@ it('keeps sibling isCurrent true across the durableOutbox record-swap microtask 
     let releaseSlot1!: () => void;
     let checkSlot1Current!: () => boolean;
     const midSwapChecks: boolean[] = [];
-    // Observe the exact moment durableOutbox replaces R0 -> R1 and emits, before
-    // the outer async update wrapper resolves back into completeCreationAttachments.
     const unsub = mobileDurableOutbox.subscribe(() => {
       if (checkSlot1Current) midSwapChecks.push(checkSlot1Current());
     });
@@ -1561,8 +1710,6 @@ it('propagates upload owner-change errors as OUTBOX_OWNER_CHANGED without persis
   }
 });
 
-// P1-3 / unit. Every first-message upload occupies a slot before there is a remote reference.
-// Returning from chat with one extra image must keep the original selection within the editor limit.
 it('counts pending first-message images when carrying a follow-up back to the editor', async () => {
   const { bindings } = harness();
   const releases: Array<() => void> = [];
@@ -1583,8 +1730,6 @@ it('counts pending first-message images when carrying a follow-up back to the ed
   } finally { for (const release of releases) release(); }
 });
 
-// P1-3 / unit. The creation pipeline's account/route guards alone cannot prove that a picker
-// source blocked in native preparation is released, or that a late URI is reclaimed.
 it.each(['account', 'leave'] as const)('releases a retained picker source on %s before the native reply', async outcome => {
   const { handoffNewSessionAttachments } = await import('../session/newSessionAttachmentUploads');
   const { createMobileLocalAttachmentUploadController } = await import('../session/mobileLocalAttachmentUpload');
@@ -1636,4 +1781,811 @@ it.each(['account', 'leave'] as const)('releases a retained picker source on %s 
     expect(upload).not.toHaveBeenCalled();
     expect(create).not.toHaveBeenCalled();
   } finally { picker.dispose(); }
+});
+
+it.each([[false, false], [true, false], [false, true], [true, true]])(
+  'checks side chat cancellation (pending: %s, disk failure: %s)', async (pendingLocalCreation, fail) => {
+    await mobileDurableOutbox.add({
+      version: 1, accountId: getMobileAuthOwner().accountKey, deviceId: 'pc', createdAt: 1,
+      state: 'queued', uploads: [],
+      item: buildOutboxItem({ clientId: 'message', sessionId: 'child', text: 'original',
+        permissionModeAtSend: 'ask', readyAttachments: [], claimedUploads: [] }),
+    });
+    const [record] = getCurrentMobileOutboxRecords();
+    const row = { id: 'child', parentSessionId: 'parent', status: 'active', source: 'side-chat',
+      pendingLocalCreation } as RemoteSession;
+    const applyClosedStatus = vi.fn();
+    const close = () => closeMobileSideChat({
+      row, parentId: 'parent', shardId: 'pc', maker: { getSession: async () => row },
+      readLocalSession: () => row, invokePatchMeta: async () => {}, confirm: async () => true,
+      isCurrent: () => true, cancelOutbox: cancelSideChatOutboxRecords, discardPending: async () => {},
+      removePendingId: async () => {}, clearDraft: vi.fn(), applyClosedStatus,
+    });
+    if (fail) {
+      disk.fail = true;
+      await expect(close()).rejects.toThrow('disk unavailable');
+      expect(applyClosedStatus).not.toHaveBeenCalled();
+      return;
+    }
+
+    let release!: () => void;
+    disk.onSetItem = () => new Promise<void>(resolve => { release = resolve; });
+    const refinement = mobileDurableOutbox.update(record, { item: { ...record.item, text: 'refined' } });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    disk.onSetItem = undefined;
+    const closing = close();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    release();
+    await refinement;
+    await expect(closing).resolves.toBe('closed');
+    await mobileDurableOutbox.activate('');
+    await mobileDurableOutbox.activate(getMobileAuthOwner().accountKey);
+    expect(getCurrentMobileOutboxRecords()).toEqual([]);
+    expect(mobileDurableOutbox.getSnapshot()[0]).toMatchObject({ cleanupOutcome: 'cancelled', item: { text: 'refined' } });
+  },
+);
+
+it.each(['not-found', 'deleted'] as const)(
+  'cancels a failed cancel-requested side chat record on close and leaves nothing after delivery (%s)',
+  async hostOutcome => {
+    const accountId = getMobileAuthOwner().accountKey;
+    const item = buildOutboxItem({
+      clientId: 'failed-cancel-msg',
+      sessionId: 'child',
+      text: 'hello',
+      permissionModeAtSend: 'ask',
+      readyAttachments: [],
+      claimedUploads: [],
+    });
+    const prepared = { clientId: item.clientId } as QueuedRemoteMessage;
+    await mobileDurableOutbox.add({
+      version: 1,
+      accountId,
+      deviceId: 'pc',
+      createdAt: 1,
+      state: 'failed',
+      cancelRequested: true,
+      enqueueStarted: true,
+      prepared,
+      error: 'cancel failed',
+      uploads: [],
+      item,
+    });
+    const row = {
+      id: 'child',
+      parentSessionId: 'parent',
+      status: 'active',
+      source: 'side-chat',
+    } as RemoteSession;
+    const applyClosedStatus = vi.fn();
+    await expect(closeMobileSideChat({
+      row,
+      parentId: 'parent',
+      shardId: 'pc',
+      maker: {
+        getSession: async () => {
+          if (hostOutcome === 'not-found') throw new Error('[NOT_FOUND] Session 不存在');
+          return { ...row, status: 'deleted' };
+        },
+      },
+      readLocalSession: () => row,
+      invokePatchMeta: async () => {},
+      confirm: async () => true,
+      isCurrent: () => true,
+      cancelOutbox: cancelSideChatOutboxRecords,
+      discardPending: async () => {},
+      removePendingId: async () => {},
+      clearDraft: vi.fn(),
+      applyClosedStatus,
+    })).resolves.toBe('closed');
+    expect(applyClosedStatus).toHaveBeenCalledWith('pc', 'child', 'deleted');
+    expect(mobileDurableOutbox.getSnapshot()[0]).toMatchObject({
+      state: 'host-owned',
+      cleanupOutcome: 'cancelled',
+    });
+
+    await createDurableOutboxDelivery({
+      store: mobileDurableOutbox,
+      isCurrent: () => true,
+      canRun: r => r.deviceId === 'pc',
+      projection: async () => { throw new Error('[NOT_FOUND] Session 不存在'); },
+      session: async () => {
+        if (hostOutcome === 'not-found') throw new Error('[NOT_FOUND] Session 不存在');
+        return { id: 'child', status: 'deleted' };
+      },
+      prepare: async () => { throw new Error('unexpected prepare'); },
+      upload: async () => { throw new Error('unexpected upload'); },
+      enqueue: async () => { throw new Error('unexpected enqueue'); },
+      cancel: async () => { throw new Error('unexpected cancel'); },
+      history: async () => false,
+      bindProjection: () => () => {},
+      cleanup: async () => {},
+      discardUploads: () => {},
+      retryable: () => false,
+      describe: String,
+      confirmationMessage: 'confirm',
+      clearedMessage: 'cleared',
+    }).run();
+
+    expect(mobileDurableOutbox.getSnapshot()).toEqual([]);
+    await mobileDurableOutbox.activate('');
+    await mobileDurableOutbox.activate(accountId);
+    expect(getCurrentMobileOutboxRecords()).toEqual([]);
+    expect(mobileDurableOutbox.getSnapshot()).toEqual([]);
+  },
+);
+
+it('cleans up a queued side chat cancellation after retry times out and the account is reactivated', async () => {
+  const accountId = getMobileAuthOwner().accountKey;
+  const item = buildOutboxItem({ clientId: 'retry-cancel', sessionId: 'child', text: 'hello',
+    permissionModeAtSend: 'ask', readyAttachments: [], claimedUploads: [] });
+  await mobileDurableOutbox.add({
+    version: 1, accountId, deviceId: 'pc', createdAt: 1, item, uploads: [],
+    state: 'confirming', cancelRequested: true, enqueueStarted: true,
+    prepared: { clientId: item.clientId } as QueuedRemoteMessage,
+  });
+  const row = { id: 'child', parentSessionId: 'parent', status: 'active', source: 'side-chat' } as RemoteSession;
+  const missing = new Error('[NOT_FOUND] Session 不存在');
+  const cancel = vi.fn<() => Promise<boolean>>()
+    .mockRejectedValueOnce(new Error('cancel failed'))
+    .mockRejectedValueOnce(new DeviceLinkError('INVOKE_TIMEOUT', 'timed out'));
+  const enqueue = vi.fn(async () => EMPTY_INPUT_PROJECTION);
+  const deliver = (deleted = false) => createDurableOutboxDelivery({
+    store: mobileDurableOutbox, isCurrent: () => true, canRun: () => true,
+    projection: async () => {
+      if (deleted) throw missing;
+      return { ...EMPTY_INPUT_PROJECTION, sessionId: item.sessionId, inputDeliveryVersion: 1 };
+    },
+    session: async () => { throw missing; },
+    prepare: async () => { throw new Error('unexpected prepare'); },
+    upload: async () => { throw new Error('unexpected upload'); },
+    enqueue, cancel, history: async () => false, bindProjection: () => () => {},
+    cleanup: async () => {}, discardUploads: () => {}, retryable: isAutoRecoveringRemoteError,
+    describe: String, confirmationMessage: 'confirm', clearedMessage: 'cleared',
+  }).run();
+  await deliver();
+  expect(getCurrentMobileOutboxRecords()[0]).toMatchObject({ state: 'failed', cancelRequested: true });
+  let actions!: ReturnType<typeof usePendingOutboxActions>;
+  function Screen() {
+    actions = usePendingOutboxActions({
+      deviceId: 'pc', deviceName: 'Computer', sessionId: item.sessionId, router: { push: vi.fn() },
+      outboxSessionAliveRef: { current: item.sessionId }, setError: vi.fn(), setQueueSelectedClientId: vi.fn(), t: i18n.t,
+    });
+    return null;
+  }
+  renderToStaticMarkup(createElement(Screen));
+  actions.retryOutboxItem(item.clientId);
+  await vi.waitFor(() => expect(getCurrentMobileOutboxRecords()[0].state).toBe('queued'));
+  await deliver();
+  expect(cancel).toHaveBeenCalledTimes(2);
+  expect(getCurrentMobileOutboxRecords()[0]).toMatchObject({ state: 'queued', cancelRequested: true });
+  await expect(closeMobileSideChat({
+    row, parentId: 'parent', shardId: 'pc', maker: { getSession: async () => row },
+    readLocalSession: () => row, invokePatchMeta: async () => {}, confirm: async () => true,
+    isCurrent: () => true, cancelOutbox: cancelSideChatOutboxRecords, discardPending: async () => {},
+    removePendingId: async () => {}, clearDraft: vi.fn(), applyClosedStatus: vi.fn(),
+  })).resolves.toBe('closed');
+  expect.soft(mobileDurableOutbox.getSnapshot()[0]).toMatchObject({ state: 'host-owned', cleanupOutcome: 'cancelled' });
+  await deliver(true);
+  await mobileDurableOutbox.activate('');
+  await mobileDurableOutbox.activate(accountId);
+  expect(mobileDurableOutbox.getSnapshot()).toEqual([]);
+  expect(enqueue).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['initial cancel timeout', 'failed'],
+  ['concurrent cancel', 'failed'],
+  ['concurrent cancel', 'confirming'],
+  ['concurrent cancel', 'sending'],
+] as const)(
+  'cleans up a confirming side chat cancellation after %s from %s and account reactivation', async (timing, state) => {
+  const accountId = getMobileAuthOwner().accountKey;
+  const item = buildOutboxItem({ clientId: 'timeout-cancel', sessionId: 'child', text: 'hello',
+    permissionModeAtSend: 'ask', readyAttachments: [], claimedUploads: [] });
+  await mobileDurableOutbox.add({
+    version: 1, accountId, deviceId: 'pc', createdAt: 1, item, uploads: [],
+    state, enqueueStarted: true,
+    prepared: { clientId: item.clientId } as QueuedRemoteMessage,
+  });
+  const row = { id: 'child', parentSessionId: 'parent', status: 'active', source: 'side-chat' } as RemoteSession;
+  const missing = new Error('[NOT_FOUND] Session 不存在');
+  const cancel = vi.fn<() => Promise<boolean>>()
+    .mockRejectedValueOnce(new DeviceLinkError('INVOKE_TIMEOUT', 'timed out'));
+  const enqueue = vi.fn(async () => EMPTY_INPUT_PROJECTION);
+  const deliver = (deleted = false) => createDurableOutboxDelivery({
+    store: mobileDurableOutbox, isCurrent: () => true, canRun: () => true,
+    projection: async () => {
+      if (deleted) throw missing;
+      return { ...EMPTY_INPUT_PROJECTION, sessionId: item.sessionId, inputDeliveryVersion: 1 };
+    },
+    session: async () => { throw missing; },
+    prepare: async () => { throw new Error('unexpected prepare'); },
+    upload: async () => { throw new Error('unexpected upload'); },
+    enqueue, cancel, history: async () => false, bindProjection: () => () => {},
+    cleanup: async () => {}, discardUploads: () => {}, retryable: isAutoRecoveringRemoteError,
+    describe: String, confirmationMessage: 'confirm', clearedMessage: 'cleared',
+  }).run();
+  let actions!: ReturnType<typeof usePendingOutboxActions>;
+  function Screen() {
+    actions = usePendingOutboxActions({
+      deviceId: 'pc', deviceName: 'Computer', sessionId: item.sessionId, router: { push: vi.fn() },
+      outboxSessionAliveRef: { current: item.sessionId }, setError: vi.fn(), setQueueSelectedClientId: vi.fn(), t: i18n.t,
+    });
+    return null;
+  }
+  renderToStaticMarkup(createElement(Screen));
+  let release!: () => void;
+  disk.onSetItem = () => new Promise<void>(resolve => { release = resolve; });
+  actions.removeOutboxItem(item.clientId);
+  vi.mocked(Alert.alert).mock.calls.at(-1)![2]!.find(button => button.style === 'destructive')!.onPress!();
+  await vi.waitFor(() => expect(release).toBeDefined());
+  disk.onSetItem = undefined;
+  if (timing === 'initial cancel timeout') {
+    release();
+    await vi.waitFor(() => expect(getCurrentMobileOutboxRecords()[0].cancelRequested).toBe(true));
+    await deliver();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(getCurrentMobileOutboxRecords()[0]).toMatchObject({ state: 'confirming', cancelRequested: true });
+  }
+  const closing = closeMobileSideChat({
+    row, parentId: 'parent', shardId: 'pc', maker: { getSession: async () => row },
+    readLocalSession: () => row, invokePatchMeta: async () => {}, confirm: async () => true,
+    isCurrent: () => true, cancelOutbox: cancelSideChatOutboxRecords, discardPending: async () => {},
+    removePendingId: async () => {}, clearDraft: vi.fn(), applyClosedStatus: vi.fn(),
+  });
+  if (timing === 'concurrent cancel') {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    release();
+  }
+  await expect(closing).resolves.toBe('closed');
+  expect.soft(mobileDurableOutbox.getSnapshot()[0]).toMatchObject({ state: 'host-owned', cleanupOutcome: 'cancelled' });
+  await deliver(true);
+  await mobileDurableOutbox.activate('');
+  await mobileDurableOutbox.activate(accountId);
+  await deliver(true);
+  expect(getCurrentMobileOutboxRecords()).toEqual([]);
+  expect(mobileDurableOutbox.getSnapshot()).toEqual([]);
+  expect(enqueue).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['failed', 'failed'],
+  ['failed', 'queued'],
+  ['failed', 'confirming'],
+  ['queued', 'failed'],
+  ['queued', 'queued'],
+  ['queued', 'confirming'],
+  ['confirming', 'confirming'],
+  ['confirming', 'failed'],
+  ['confirming', 'queued'],
+] as const)(
+  'keeps retrying a %s cancel-requested side chat record across concurrent error updates to %s', async (state, nextState) => {
+  const accountId = getMobileAuthOwner().accountKey;
+  const item = buildOutboxItem({
+    clientId: 'failed-cancel-race',
+    sessionId: 'child',
+    text: 'hello',
+    permissionModeAtSend: 'ask',
+    readyAttachments: [],
+    claimedUploads: [],
+  });
+  await mobileDurableOutbox.add({
+    version: 1,
+    accountId,
+    deviceId: 'pc',
+    createdAt: 1,
+    state,
+    cancelRequested: true,
+    enqueueStarted: true,
+    prepared: { clientId: item.clientId } as QueuedRemoteMessage,
+    error: 'first error',
+    uploads: [],
+    item,
+  });
+  const [record] = getCurrentMobileOutboxRecords();
+  const row = {
+    id: 'child',
+    parentSessionId: 'parent',
+    status: 'active',
+    source: 'side-chat',
+  } as RemoteSession;
+  let release!: () => void;
+  let entered!: () => void;
+  const writeEntered = new Promise<void>(resolve => { entered = resolve; });
+  disk.onSetItem = async (_key, value) => {
+    const parsed = JSON.parse(value) as DurableOutboxRecord;
+    if (parsed.error === 'second error') {
+      entered();
+      await new Promise<void>(resolve => { release = resolve; });
+    }
+  };
+  const concurrentUpdate = mobileDurableOutbox.update(record, { state: nextState, error: 'second error' });
+  await writeEntered;
+  disk.onSetItem = undefined;
+  const closing = closeMobileSideChat({
+    row,
+    parentId: 'parent',
+    shardId: 'pc',
+    maker: { getSession: async () => row },
+    readLocalSession: () => row,
+    invokePatchMeta: async () => {},
+    confirm: async () => true,
+    isCurrent: () => true,
+    cancelOutbox: cancelSideChatOutboxRecords,
+    discardPending: async () => {},
+    removePendingId: async () => {},
+    clearDraft: vi.fn(),
+    applyClosedStatus: vi.fn(),
+  });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  release();
+  await concurrentUpdate;
+  await expect(closing).resolves.toBe('closed');
+  await mobileDurableOutbox.activate('');
+  await mobileDurableOutbox.activate(accountId);
+  expect(getCurrentMobileOutboxRecords()).toEqual([]);
+  expect(mobileDurableOutbox.getSnapshot()[0]).toMatchObject({
+    state: 'host-owned',
+    cleanupOutcome: 'cancelled',
+  });
+});
+
+it.each(['queued', 'failed', 'confirming'] as const)(
+  'does not overwrite a side chat record that concurrently becomes cancelRequested (%s)',
+  async nextState => {
+    const accountId = getMobileAuthOwner().accountKey;
+    const item = buildOutboxItem({
+      clientId: 'concurrent-cancel-msg',
+      sessionId: 'child',
+      text: 'hello',
+      permissionModeAtSend: 'ask',
+      readyAttachments: [],
+      claimedUploads: [],
+    });
+    await mobileDurableOutbox.add({
+      version: 1,
+      accountId,
+      deviceId: 'pc',
+      createdAt: 1,
+      state: 'queued',
+      uploads: [],
+      item,
+    });
+    const [record] = getCurrentMobileOutboxRecords();
+    const row = {
+      id: 'child',
+      parentSessionId: 'parent',
+      status: 'active',
+      source: 'side-chat',
+    } as RemoteSession;
+    let release!: () => void;
+    let entered!: () => void;
+    const writeEntered = new Promise<void>(resolve => { entered = resolve; });
+    disk.onSetItem = async (_key, value) => {
+      const parsed = JSON.parse(value) as DurableOutboxRecord;
+      if (parsed.cancelRequested === true) {
+        entered();
+        await new Promise<void>(resolve => { release = resolve; });
+      }
+    };
+    const concurrentCancel = mobileDurableOutbox.update(record, {
+      state: nextState,
+      cancelRequested: true,
+    });
+    await writeEntered;
+    disk.onSetItem = undefined;
+    const closing = closeMobileSideChat({
+      row,
+      parentId: 'parent',
+      shardId: 'pc',
+      maker: { getSession: async () => row },
+      readLocalSession: () => row,
+      invokePatchMeta: async () => {},
+      confirm: async () => true,
+      isCurrent: () => true,
+      cancelOutbox: cancelSideChatOutboxRecords,
+      discardPending: async () => {},
+      removePendingId: async () => {},
+      clearDraft: vi.fn(),
+      applyClosedStatus: vi.fn(),
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    release();
+    await concurrentCancel;
+    await expect(closing).resolves.toBe('closed');
+    expect(mobileDurableOutbox.getSnapshot()[0]).toMatchObject({
+      state: nextState,
+      cancelRequested: true,
+    });
+    expect(mobileDurableOutbox.getSnapshot()[0].cleanupOutcome).toBeUndefined();
+  },
+);
+
+it('does not cancel an uncancelled confirming side chat record on close', async () => {
+  const accountId = getMobileAuthOwner().accountKey;
+  const item = buildOutboxItem({
+    clientId: 'sent-confirming-msg',
+    sessionId: 'child',
+    text: 'hello',
+    permissionModeAtSend: 'ask',
+    readyAttachments: [],
+    claimedUploads: [],
+  });
+  await mobileDurableOutbox.add({
+    version: 1,
+    accountId,
+    deviceId: 'pc',
+    createdAt: 1,
+    state: 'confirming',
+    enqueueStarted: true,
+    prepared: { clientId: item.clientId } as QueuedRemoteMessage,
+    uploads: [],
+    item,
+  });
+  const row = {
+    id: 'child',
+    parentSessionId: 'parent',
+    status: 'active',
+    source: 'side-chat',
+  } as RemoteSession;
+  await expect(closeMobileSideChat({
+    row,
+    parentId: 'parent',
+    shardId: 'pc',
+    maker: { getSession: async () => row },
+    readLocalSession: () => row,
+    invokePatchMeta: async () => {},
+    confirm: async () => true,
+    isCurrent: () => true,
+    cancelOutbox: cancelSideChatOutboxRecords,
+    discardPending: async () => {},
+    removePendingId: async () => {},
+    clearDraft: vi.fn(),
+    applyClosedStatus: vi.fn(),
+  })).resolves.toBe('closed');
+  expect(mobileDurableOutbox.getSnapshot()[0]).toMatchObject({ state: 'confirming' });
+  expect(mobileDurableOutbox.getSnapshot()[0].cancelRequested).toBeUndefined();
+  expect(mobileDurableOutbox.getSnapshot()[0].cleanupOutcome).toBeUndefined();
+});
+
+it.each([
+  { name: 'confirming without cancelRequested', patch: { state: 'confirming' as const, cancelRequested: false } },
+  { name: 'host-owned accepted', patch: { state: 'host-owned' as const, retrySafe: true, cancelRequested: false } },
+  { name: 'historyConfirmed', patch: { state: 'confirming' as const, historyConfirmed: true } },
+  { name: 'sending', patch: { state: 'sending' as const } },
+])('does not overwrite a confirming cancel-requested side chat record that concurrently becomes $name', async ({ patch }) => {
+  const accountId = getMobileAuthOwner().accountKey;
+  const item = buildOutboxItem({
+    clientId: 'confirming-cancel-concurrent-guard',
+    sessionId: 'child',
+    text: 'hello',
+    permissionModeAtSend: 'ask',
+    readyAttachments: [],
+    claimedUploads: [],
+  });
+  await mobileDurableOutbox.add({
+    version: 1,
+    accountId,
+    deviceId: 'pc',
+    createdAt: 1,
+    state: 'confirming',
+    cancelRequested: true,
+    enqueueStarted: true,
+    prepared: { clientId: item.clientId } as QueuedRemoteMessage,
+    error: 'first timeout',
+    uploads: [],
+    item,
+  });
+  const [record] = getCurrentMobileOutboxRecords();
+  const row = {
+    id: 'child',
+    parentSessionId: 'parent',
+    status: 'active',
+    source: 'side-chat',
+  } as RemoteSession;
+  let release!: () => void;
+  let entered!: () => void;
+  const writeEntered = new Promise<void>(resolve => { entered = resolve; });
+  disk.onSetItem = async (_key, value) => {
+    const parsed = JSON.parse(value) as DurableOutboxRecord;
+    if (parsed.error === 'guard-update') {
+      entered();
+      await new Promise<void>(resolve => { release = resolve; });
+    }
+  };
+  const concurrentUpdate = mobileDurableOutbox.update(record, { ...patch, error: 'guard-update' });
+  await writeEntered;
+  disk.onSetItem = undefined;
+  const closing = closeMobileSideChat({
+    row,
+    parentId: 'parent',
+    shardId: 'pc',
+    maker: { getSession: async () => row },
+    readLocalSession: () => row,
+    invokePatchMeta: async () => {},
+    confirm: async () => true,
+    isCurrent: () => true,
+    cancelOutbox: cancelSideChatOutboxRecords,
+    discardPending: async () => {},
+    removePendingId: async () => {},
+    clearDraft: vi.fn(),
+    applyClosedStatus: vi.fn(),
+  });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  release();
+  await concurrentUpdate;
+  await expect(closing).resolves.toBe('closed');
+  expect(mobileDurableOutbox.getSnapshot()[0]).toMatchObject({ ...patch, error: 'guard-update' });
+  expect(mobileDurableOutbox.getSnapshot()[0].cleanupOutcome).toBeUndefined();
+});
+
+async function saveUploadingCreationFixture() {
+  const original = await saveDraftFixture();
+  return mobileDurableOutbox.update(original, {
+    state: 'queued',
+    creation: { ...original.creation!, needsHostCreation: true },
+    item: {
+      ...original.item,
+      attachmentSlots: [null],
+    },
+  });
+}
+
+it.each(['not-found', 'success'] as const)(
+  'retires a queued new task deleted during an upload write without recreating it: %s',
+  async outcome => {
+    const first = await saveUploadingCreationFixture();
+    await mobileDurableOutbox.add({
+      ...first,
+      creation: undefined,
+      uploads: [],
+      createdAt: 2,
+      item: { ...first.item, clientId: 'follow-up', text: 'second', attachmentSlots: [], slotMeta: [] },
+    });
+    const followUp = getCurrentMobileOutboxRecords().find(r => r.item.clientId === 'follow-up')!;
+    remoteSessionStore.upsertDeviceSession('pc', 'PC', {
+      id: first.item.sessionId,
+      title: 'New task',
+      status: 'active',
+      updatedAt: '2026-12-26T00:00:00.000Z',
+      creationPreviewOnly: true,
+    } as never);
+
+    let pauseResolve!: () => void;
+    let enteredUploadWrite!: () => void;
+    const writeEntered = new Promise<void>(resolve => { enteredUploadWrite = resolve; });
+    const releaseWrite = new Promise<void>(resolve => { pauseResolve = resolve; });
+    let holdActive = false;
+
+    const createSessionAndEnqueue = vi.fn(async () => ({ kind: 'accepted' as const }));
+    const projection: InputProjection = {
+      sessionId: first.item.sessionId,
+      pendingQueue: [],
+      steeringQueueClientIds: [],
+      queuePaused: false,
+      queueExpanded: false,
+      queueInteractionLocks: [],
+      queueEditLocks: [],
+      queueAbortPending: false,
+      error: null,
+      errorRetryText: null,
+      credentialSwitchWait: null,
+    };
+    const delivery = createDurableOutboxDelivery({
+      store: mobileDurableOutbox,
+      isCurrent: () => true,
+      canRun: r => !holdActive && r.deviceId === 'pc' && !isDurableOutboxCreationHeld(r.item.sessionId),
+      projection: async () => projection,
+      session: async () => null,
+      prepare: async r => ({ clientId: r.item.clientId } as QueuedRemoteMessage),
+      upload: async () => ({
+        id: 'photo',
+        path: 'cindy-oss-attach://uploaded',
+        name: 'photo.png',
+        ext: 'png',
+        size: 3,
+        category: 'image',
+        mimeType: 'image/png',
+      }),
+      enqueue: async () => projection,
+      createSessionAndEnqueue,
+      cancel: async () => true,
+      history: async () => false,
+      bindProjection: () => () => {},
+      cleanup: async () => {},
+      discardUploads: () => {},
+      retryable: () => false,
+      describe: String,
+      confirmationMessage: 'confirm',
+      clearedMessage: 'cleared',
+    });
+
+    let pausedOnce = false;
+    disk.onSetItem = async (_key, value) => {
+      if (pausedOnce) return;
+      const parsed = JSON.parse(value) as DurableOutboxRecord;
+      if (parsed.item.clientId === first.item.clientId && parsed.item.attachmentSlots[0]?.path === 'cindy-oss-attach://uploaded') {
+        pausedOnce = true;
+        enteredUploadWrite();
+        await releaseWrite;
+      }
+    };
+
+    expect(followUp.item.clientId).toBe('follow-up');
+    const firstRun = delivery.run();
+    await writeEntered;
+    holdActive = true;
+
+    const remove = vi.fn(async () => {
+      if (outcome === 'not-found') throw new Error('[NOT_FOUND] Session 不存在');
+      return { id: first.item.sessionId };
+    });
+    const removal = withNewSessionCreationRemoval(first.item.sessionId, 'pc', 'deleted', remove);
+    await Promise.resolve();
+    pauseResolve();
+
+    if (outcome === 'not-found') await expect(removal).rejects.toThrow('[NOT_FOUND] Session 不存在');
+    else await removal;
+    await firstRun;
+
+    expect(remove).toHaveBeenCalledOnce();
+    expect(isDurableOutboxCreationHeld(first.item.sessionId)).toBe(false);
+    expect(getCurrentMobileOutboxRecords()).toEqual([]);
+    expect(mobileDurableOutbox.getSnapshot().every(r => r.cleanupOutcome === 'cancelled' && r.cancelRequested)).toBe(true);
+    expect(remoteSessionStore.getSessions()).toEqual([]);
+
+    holdActive = false;
+    await delivery.run();
+    expect(createSessionAndEnqueue).not.toHaveBeenCalled();
+  },
+);
+
+it('does not silently cancel a deletion when hostCreateStarted races with retire', async () => {
+  const first = await saveUploadingCreationFixture();
+  let enteredUpdate!: () => void;
+  let releaseWrite!: () => void;
+  const writeEntered = new Promise<void>(resolve => { enteredUpdate = resolve; });
+  const gate = new Promise<void>(resolve => { releaseWrite = resolve; });
+  let paused = false;
+  disk.onSetItem = async (_key, value) => {
+    if (paused) return;
+    const parsed = JSON.parse(value) as DurableOutboxRecord;
+    if (parsed.creation?.hostCreateStarted) {
+      paused = true;
+      enteredUpdate();
+      await gate;
+    }
+  };
+
+  const hostStartWrite = mobileDurableOutbox.update(first, {
+    creation: { ...first.creation!, hostCreateStarted: true },
+  });
+  await writeEntered;
+
+  const removal = withNewSessionCreationRemoval(
+    first.item.sessionId,
+    'pc',
+    'deleted',
+    async () => { throw new Error('[NOT_FOUND] Session 不存在'); },
+  );
+  await Promise.resolve();
+  releaseWrite();
+
+  await hostStartWrite;
+  await expect(removal).rejects.toThrow('OUTBOX_STALE_WRITE');
+  expect(isDurableOutboxCreationHeld(first.item.sessionId)).toBe(false);
+  const [live] = getCurrentMobileOutboxRecords();
+  expect(live.creation?.hostCreateStarted).toBe(true);
+  expect(live.cleanupOutcome).toBeUndefined();
+  expect(live.cancelRequested).toBeUndefined();
+});
+
+it('preserves a creation record and follow-up when archive retire races with hostCreated commit', async () => {
+  const first = await saveUploadingCreationFixture();
+  await mobileDurableOutbox.add({
+    ...first,
+    creation: undefined,
+    uploads: [],
+    createdAt: 2,
+    item: { ...first.item, clientId: 'follow-up', text: 'second', attachmentSlots: [], slotMeta: [] },
+  });
+  const followUp = getCurrentMobileOutboxRecords().find(r => r.item.clientId === 'follow-up')!;
+  let enteredUpdate!: () => void;
+  let releaseWrite!: () => void;
+  const writeEntered = new Promise<void>(resolve => { enteredUpdate = resolve; });
+  const gate = new Promise<void>(resolve => { releaseWrite = resolve; });
+  let paused = false;
+  disk.onSetItem = async (_key, value) => {
+    if (paused) return;
+    const parsed = JSON.parse(value) as DurableOutboxRecord;
+    if (parsed.creation?.hostCreated) {
+      paused = true;
+      enteredUpdate();
+      await gate;
+    }
+  };
+
+  const hostCreatedWrite = mobileDurableOutbox.update(first, {
+    creation: { ...first.creation!, needsHostCreation: undefined, hostCreated: true },
+  });
+  await writeEntered;
+
+  const archive = withNewSessionCreationRemoval(
+    first.item.sessionId,
+    'pc',
+    'archived',
+    async () => ({ id: first.item.sessionId, status: 'archived' }),
+  );
+  await Promise.resolve();
+  releaseWrite();
+
+  await hostCreatedWrite;
+  await archive;
+  expect(isDurableOutboxCreationHeld(first.item.sessionId)).toBe(false);
+  const records = getCurrentMobileOutboxRecords();
+  expect(records).toHaveLength(2);
+  expect(records.find(r => r.item.clientId === first.item.clientId)).toMatchObject({
+    state: 'failed',
+    creation: { hostCreated: true },
+  });
+  expect(records.find(r => r.item.clientId === first.item.clientId)?.cleanupOutcome).toBeUndefined();
+  expect(records.find(r => r.item.clientId === followUp.item.clientId)).toMatchObject({
+    state: 'queued',
+  });
+});
+
+it('stops retiring on conflict when the session removal becomes superseded or changes account', async () => {
+  for (const mode of ['superseded', 'account'] as const) {
+    setMobileAuthOwner(null);
+    remoteSessionStore.clear();
+    await mobileDurableOutbox.activate('');
+    disk.data.clear();
+    disk.onSetItem = undefined;
+    setMobileAuthOwner('alice', 'global');
+    await mobileDurableOutbox.activate(getMobileAuthOwner().accountKey);
+
+    const first = await saveUploadingCreationFixture();
+    let enteredUpdate!: () => void;
+    let releaseWrite!: () => void;
+    const writeEntered = new Promise<void>(resolve => { enteredUpdate = resolve; });
+    const gate = new Promise<void>(resolve => { releaseWrite = resolve; });
+    let paused = false;
+    disk.onSetItem = async (_key, value) => {
+      if (paused) return;
+      const parsed = JSON.parse(value) as DurableOutboxRecord;
+      if (parsed.item.text === 'updated') {
+        paused = true;
+        enteredUpdate();
+        await gate;
+      }
+    };
+
+    const uploadWrite = mobileDurableOutbox.update(first, { item: { ...first.item, text: 'updated' } });
+    await writeEntered;
+
+    let current = true;
+    const removal = withNewSessionCreationRemoval(
+      first.item.sessionId,
+      'pc',
+      'deleted',
+      async () => ({ id: first.item.sessionId }),
+      () => current,
+    );
+    await Promise.resolve();
+    if (mode === 'superseded') current = false;
+    else setMobileAuthOwner('bob', 'global');
+    releaseWrite();
+
+    await uploadWrite;
+    if (mode === 'account') {
+      await expect(removal).rejects.toThrow('STALE_AUTH_OWNER');
+      setMobileAuthOwner('alice', 'global');
+      await mobileDurableOutbox.activate(getMobileAuthOwner().accountKey);
+    } else {
+      await removal;
+    }
+    expect(isDurableOutboxCreationHeld(first.item.sessionId)).toBe(false);
+    expect(mobileDurableOutbox.getSnapshot()[0].cleanupOutcome).toBeUndefined();
+  }
 });

@@ -1,9 +1,5 @@
 import assert from 'node:assert/strict';
 
-// Issue #8954: real FileBodyView geometry in Chromium; jsdom selection tests do
-// not exercise wrapping or scrolling. A continuous path in a 180px pane used
-// to overflow horizontally. Short height also protects access to both ends.
-// Tier: opt-in UI integration, outside the unit suite.
 export default {
   name: 'file-body-error',
   entry: './fixture.tsx',
@@ -11,11 +7,14 @@ export default {
   real: 'useFileContent reloads, FileBodyView load/save error branches, product typography, themes and translations',
   notCovered: 'Filesystem/IPC, full sidebar interaction and OS clipboard; these require full mock-client acceptance',
   cases: {
-    // #10882: the save error used to suggest an overwrite that the host rejects.
-    // Real editor/save flow; verify localized advice wraps in a narrow pane.
     'target-changed': {
       about: 'Retargeting to a large remote file retains the dirty editor; rejected save explains how to reopen safely',
       viewport: { width: 360, height: 320 },
+    },
+    'not-utf8': {
+      about: 'Text in another encoding opens read-only with the reason above it',
+      viewport: { width: 520, height: 260 },
+      data: { content: 'name = example\ntitle = \uFFFD\uFFFD\uFFFD\uFFFD\n' },
     },
     default: {
       about: 'Continuous Windows path wraps in a narrow pane and scrolls from start to end',
@@ -44,6 +43,11 @@ export default {
         message: await ui.t('ccAgent.workdirBrowse.fileBody.targetChanged'),
       }));
       assert.equal(await editor.textContent(), 'Unsaved draft');
+      return;
+    }
+    if (ui.case === 'not-utf8') {
+      await page.getByText(await ui.t('ccAgent.workdirBrowse.fileBody.notUtf8Notice')).waitFor({ state: 'visible' });
+      assert.equal(await page.locator('.cm-content').getAttribute('contenteditable'), 'false');
       return;
     }
     const viewport = page.locator('[data-error-viewport]');
@@ -89,8 +93,6 @@ export default {
       await ui.capture('scrolled-to-end');
       await error.evaluate(el => { el.scrollTop = 0; });
     }
-    // Use a real pointer gesture, not Range.addRange(), to catch inherited
-    // user-select:none. Triple click selects the whole error paragraph.
     const point = await error.evaluate(el => {
       const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       const node = walker.nextNode();

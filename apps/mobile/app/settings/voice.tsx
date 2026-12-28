@@ -1,13 +1,11 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ActivityIndicator,
   Pressable,
-  ScrollView,
   StyleSheet,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
 import { Check, ChevronDown, ChevronUp, RefreshCw } from 'lucide-react-native';
 import { useTranslation } from 'react-i18next';
 import {
@@ -31,14 +29,7 @@ import {
 import { useAuth } from '@/auth/AuthContext';
 import { getActiveMobileSessionRealm } from '@/config/env';
 import { Text, TextInput } from '@/components/AppText';
-import { WallpaperBackdrop } from '@/theme/WallpaperBackdrop';
-import { useAppWallpaper, wallpaperRaisedFill } from '@/theme/wallpaper';
-import { useDeviceLink } from '@/device-link/DeviceLinkContext';
-import {
-  SimpleStackHeader,
-  simpleScrollInsetProps,
-  simpleScrollScreenSafeAreaEdges,
-} from '@/platform/chrome';
+import { useDeviceLinkActions } from '@/device-link/useDeviceLinkActions';
 import {
   getMobileSpeakerFilterSnapshot,
   hydrateMobileSpeakerFilter,
@@ -49,11 +40,17 @@ import {
   readCachedMobileVoiceDictionarySnapshot,
   subscribeMobileVoiceDictionaryCache,
 } from '@/session/mobileVoiceDictionaryCache';
+import {
+  beginMobileVoiceInteractionSoundRead,
+  getMobileVoiceInteractionSoundScopeEpoch,
+  hydrateMobileVoiceInteractionSounds,
+  readCachedMobileVoiceInteractionSound,
+  setMobileVoiceInteractionSound,
+} from '@/session/mobileVoiceInteractionSoundStore';
 import { buildMobileVoiceDictionaryEntryViews } from '@/session/mobileVoiceDictionaryView';
 import { useSettingsDeviceDirectory } from '@/session/settingsDeviceDirectory';
 import {
   ActionInfoRow,
-  SettingsCardFill,
   SettingsGroup,
   SettingsSwitchRow,
 } from '@/session/SettingsGroupRows';
@@ -68,7 +65,7 @@ import {
   useThemedStyles,
   type ThemeColors,
 } from '@/theme';
-import { goBackGuarded } from '@/utils/backGuard';
+import { SettingsSubpage } from '@/settings/SettingsSubpage';
 import {
   buildSelectionForModel,
   buildSpeechSelectionForModel,
@@ -93,7 +90,6 @@ import {
   visibleRemoteVoiceModels,
   VOICE_SPEED_PRESETS,
 } from '@/voice-call/mobileVoiceSettingsModel';
-import { useMobileVoiceFloatingTopInset } from '@/voice-call/mobileVoiceCallStore';
 
 function readParamString(value: string | string[] | undefined): string {
   return Array.isArray(value) ? (value[0] ?? '') : (value ?? '');
@@ -124,14 +120,12 @@ export default function VoiceSettingsScreen() {
   const requestedDeviceId = readParamString(params.deviceId);
   const { t } = useTranslation();
   const { accountGeneration } = useAuth();
-  const { colors, mode } = useTheme();
-  const { selected: wallpaper } = useAppWallpaper();
+  const { colors } = useTheme();
   const styles = useThemedStyles(makeStyles);
-  const { invoke, openLink } = useDeviceLink();
+  const { invoke, openLink } = useDeviceLinkActions();
   const billingCurrency: CindyRealtimeCurrency =
     accountGeneration >= 0 && getActiveMobileSessionRealm() === 'cn' ? 'CNY' : 'USD';
-  const { desktopDevices } = useSettingsDeviceDirectory();
-  const floatingTopInset = useMobileVoiceFloatingTopInset();
+  const { desktopDevices, loadFailure, retry } = useSettingsDeviceDirectory();
   const speakerFilter = useSyncExternalStore(
     subscribeMobileSpeakerFilter,
     getMobileSpeakerFilterSnapshot,
@@ -165,12 +159,13 @@ export default function VoiceSettingsScreen() {
   const [dictionaryRevision, setDictionaryRevision] = useState(0);
   const [cachedHostIds, setCachedHostIds] = useState<string[]>([]);
 
-  const epochRef = useRef(0);
+  const pageEpochRef = useRef(0);
+  const loadEpochRef = useRef(0);
   const savingRef = useRef(false);
 
-  // Hydrate shared local voice capabilities (speaker filter + dictionary cache count).
   useEffect(() => {
     void hydrateMobileSpeakerFilter();
+    void hydrateMobileVoiceInteractionSounds().catch(() => undefined);
     let cancelled = false;
     void hydrateAllCachedMobileVoiceDictionaries()
       .then((hosts) => {
@@ -207,7 +202,6 @@ export default function VoiceSettingsScreen() {
     [allDictionaryHostIds, dictionaryRevision],
   );
 
-  // Resolve target desktop host: explicit param → existing selection → first online → first known.
   const activeDevice = useMemo(() => {
     if (selectedDeviceId) {
       const matched = desktopDevices.find((d) => d.deviceId === selectedDeviceId);
@@ -226,9 +220,17 @@ export default function VoiceSettingsScreen() {
     }
   }, [activeDevice, selectedDeviceId]);
 
+  const directoryFailure = activeDevice ? null : loadFailure;
   const deviceId = activeDevice?.deviceId;
   const data = loadedSettings?.deviceId === deviceId ? loadedSettings?.data : undefined;
   const draftSpeechSelection = speechDraft?.deviceId === deviceId ? speechDraft?.selection : undefined;
+
+  useLayoutEffect(() => {
+    savingRef.current = false;
+    setSaving(false);
+    setSaveError(false);
+    return () => { ++pageEpochRef.current; };
+  }, [accountGeneration, deviceId, activeDevice?.online]);
 
   const loadSettings = useCallback(async () => {
     if (!activeDevice) {
@@ -240,28 +242,45 @@ export default function VoiceSettingsScreen() {
       setErrorKind('offline');
       return;
     }
-    const epoch = ++epochRef.current;
+    const pageEpoch = pageEpochRef.current;
+    const loadEpoch = ++loadEpochRef.current;
+    const soundScopeEpoch = getMobileVoiceInteractionSoundScopeEpoch();
+    const isCurrentScope = () => soundScopeEpoch === getMobileVoiceInteractionSoundScopeEpoch();
+    const isCurrentLoad = () => isCurrentScope() &&
+      pageEpochRef.current === pageEpoch && loadEpochRef.current === loadEpoch;
+    const acceptSound = beginMobileVoiceInteractionSoundRead(activeDevice.deviceId);
     setLoading(true);
     setErrorKind(null);
     setSaveError(false);
     try {
       await openLink(activeDevice.deviceId);
+      if (!isCurrentLoad()) return;
       const raw = await invoke(activeDevice.deviceId, DL_VOICE_CALL_CHANNEL, [
         { op: 'get-settings' },
       ]);
-      if (epochRef.current !== epoch) return;
+      if (!isCurrentScope()) return;
       const parsed = parseRemoteVoiceSettingsResult(raw);
+      if (parsed && typeof parsed.playInteractionSound === 'boolean') {
+        acceptSound(parsed.playInteractionSound);
+      }
+      if (!isCurrentLoad()) return;
       if (!parsed || !isRemoteVoiceSettingsV2(parsed)) {
         setLoadedSettings(null);
         setErrorKind('unsupported_host');
         return;
       }
-      setLoadedSettings({ deviceId: activeDevice.deviceId, data: parsed });
+      const cachedSound = readCachedMobileVoiceInteractionSound(activeDevice.deviceId);
+      setLoadedSettings({
+        deviceId: activeDevice.deviceId,
+        data: typeof parsed.playInteractionSound === 'boolean' && cachedSound !== undefined
+          ? { ...parsed, playInteractionSound: cachedSound }
+          : parsed,
+      });
     } catch (cause) {
-      if (epochRef.current !== epoch) return;
+      if (!isCurrentLoad()) return;
       setErrorKind(classifyRemoteVoiceSettingsError(cause));
     } finally {
-      if (epochRef.current === epoch) setLoading(false);
+      if (isCurrentLoad()) setLoading(false);
     }
   }, [activeDevice, invoke, openLink]);
 
@@ -277,8 +296,7 @@ export default function VoiceSettingsScreen() {
       setLoading(false);
       setErrorKind('offline');
     }
-    return () => { ++epochRef.current; };
-  }, [activeDevice?.deviceId, activeDevice?.online, loadSettings]);
+  }, [accountGeneration, activeDevice?.deviceId, activeDevice?.online, loadSettings]);
 
   const persistGlobal = useCallback(
     async (patch: {
@@ -295,14 +313,22 @@ export default function VoiceSettingsScreen() {
       savingRef.current = true;
       setSaving(true);
       setSaveError(false);
-      const epoch = epochRef.current;
+      const pageEpoch = pageEpochRef.current;
+      const soundScopeEpoch = getMobileVoiceInteractionSoundScopeEpoch();
+      const isCurrentScope = () => soundScopeEpoch === getMobileVoiceInteractionSoundScopeEpoch();
+      const isCurrentPage = () => isCurrentScope() && pageEpochRef.current === pageEpoch;
       try {
         await openLink(activeDevice.deviceId);
+        if (!isCurrentScope()) return;
         const raw = await invoke(activeDevice.deviceId, DL_VOICE_CALL_CHANNEL, [
           { op: 'set-settings', scope: 'global', ...patch },
         ]);
-        if (epochRef.current !== epoch) return;
+        if (!isCurrentScope()) return;
         const parsed = parseRemoteVoiceSettingsResult(raw);
+        if (parsed && typeof parsed.playInteractionSound === 'boolean') {
+          void setMobileVoiceInteractionSound(activeDevice.deviceId, parsed.playInteractionSound);
+        }
+        if (!isCurrentPage()) return;
         if (parsed && isRemoteVoiceSettingsV2(parsed)) {
           setLoadedSettings({ deviceId: activeDevice.deviceId, data: parsed });
           setCustomTierOpen(false);
@@ -317,13 +343,15 @@ export default function VoiceSettingsScreen() {
           setSaveError(true);
         }
       } catch (cause) {
-        if (epochRef.current !== epoch) return;
+        if (!isCurrentPage()) return;
         const kind = classifyRemoteVoiceSettingsError(cause);
         if (kind === 'unsupported_host') setErrorKind('unsupported_host');
         else setSaveError(true);
       } finally {
-        savingRef.current = false;
-        setSaving(false);
+        if (isCurrentPage()) {
+          savingRef.current = false;
+          setSaving(false);
+        }
       }
     },
     [activeDevice, invoke, openLink],
@@ -1262,344 +1290,310 @@ export default function VoiceSettingsScreen() {
   };
 
   return (
-    <SafeAreaView
-      edges={simpleScrollScreenSafeAreaEdges()}
-      style={styles.safeArea}
-      testID="settings.voice.screen"
+    <SettingsSubpage
+      headerRight={
+        activeDevice?.online ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t('message.voiceCall.settings.refresh')}
+            disabled={loading || saving}
+            hitSlop={spacing.sm}
+            onPress={() => void loadSettings()}
+            style={({ pressed }) => [
+              styles.headerAction,
+              (loading || saving) && styles.disabled,
+              pressed && styles.pressed,
+            ]}
+            testID="settings.voice.refreshButton"
+          >
+            <RefreshCw
+              size={iconSize.sm}
+              strokeWidth={iconStroke.regular}
+              color={colors.textSecondary}
+            />
+          </Pressable>
+        ) : undefined
+      }
+      keyboardShouldPersistTaps="handled"
+      testID="settings.voice"
+      title={t('settings.voice.screenTitle')}
     >
-      <WallpaperBackdrop scope="app" />
-      <SimpleStackHeader
-        scrollEdge
-        backTestID="settings.voice.backButton"
-        onBack={() => goBackGuarded(router)}
-        right={
-          activeDevice?.online ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t('message.voiceCall.settings.refresh')}
-              disabled={loading || saving}
-              hitSlop={spacing.sm}
-              onPress={() => void loadSettings()}
-              style={({ pressed }) => [
-                styles.headerAction,
-                (loading || saving) && styles.disabled,
-                pressed && styles.pressed,
-              ]}
-              testID="settings.voice.refreshButton"
-            >
-              <RefreshCw
-                size={iconSize.sm}
-                strokeWidth={iconStroke.regular}
-                color={colors.textSecondary}
-              />
-            </Pressable>
-          ) : undefined
-        }
-        title={t('settings.voice.screenTitle')}
-        titleTestID="settings.voice.title"
-      />
-
-      <SettingsCardFill.Provider
-        value={
-          wallpaper === 'none' ? undefined : wallpaperRaisedFill(colors.surfaceElevated, mode)
-        }
-      >
-        <ScrollView
-          {...simpleScrollInsetProps}
-          contentContainerStyle={[
-            styles.content,
-            floatingTopInset > 0 && { paddingTop: spacing.lg + floatingTopInset },
-          ]}
-          keyboardShouldPersistTaps="handled"
-          testID="settings.voice.scroll"
+      {desktopDevices.length > 1 ? (
+        <SettingsGroup
+          title={t('settings.voice.hostSection')}
+          footer={t('settings.voice.hostHint')}
         >
-          {desktopDevices.length > 1 ? (
-            <SettingsGroup
-              title={t('settings.voice.hostSection')}
-              footer={t('settings.voice.hostHint')}
+          {desktopDevices.map((host) => {
+            const selected = activeDevice?.deviceId === host.deviceId;
+            return (
+              <Pressable
+                key={`host-${host.deviceId}`}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: selected }}
+                onPress={() => setSelectedDeviceId(host.deviceId)}
+                style={({ pressed }) => [styles.radioRow, pressed && styles.pressed]}
+                testID={`settings.voice.host.${host.deviceId}`}
+              >
+                <View style={styles.rowTextGroup}>
+                  <Text style={styles.rowTitle} numberOfLines={1}>
+                    {host.name}
+                  </Text>
+                  <Text style={styles.rowSubtitle}>
+                    {host.online
+                      ? t('settings.voice.hostOnline')
+                      : t('settings.voice.hostOffline')}
+                  </Text>
+                </View>
+                {selected ? (
+                  <Check
+                    size={iconSize.md}
+                    strokeWidth={iconStroke.medium}
+                    color={colors.textPrimary}
+                  />
+                ) : null}
+              </Pressable>
+            );
+          })}
+        </SettingsGroup>
+      ) : null}
+
+      {errorKind === 'offline' && !directoryFailure ? (
+        <View style={styles.banner}>
+          <Text style={styles.bannerText}>
+            {activeDevice
+              ? t('message.voiceCall.settings.offline', { device: activeDevice.name })
+              : t('settings.voice.noOnlineHost')}
+          </Text>
+        </View>
+      ) : errorKind === 'unsupported_host' ? (
+        <View style={styles.banner}>
+          <Text style={styles.bannerText}>
+            {t('message.voiceCall.settings.hostUpgrade', {
+              device: activeDevice?.name ?? '',
+            })}
+          </Text>
+        </View>
+      ) : errorKind === 'failed' || directoryFailure ? (
+        <View style={styles.banner} accessibilityRole="alert">
+          <Text style={styles.errorText}>{t('message.voiceCall.settings.loadFailed')}</Text>
+          <Pressable
+            accessibilityRole="button"
+            disabled={directoryFailure?.retrying}
+            onPress={directoryFailure ? retry : () => void loadSettings()}
+            style={({ pressed }) => [styles.retryButton, (pressed || directoryFailure?.retrying) && styles.pressed]}
+          >
+            <Text style={styles.retryButtonLabel}>
+              {t('message.voiceCall.settings.retry')}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {saveError ? (
+        <View style={styles.banner} accessibilityRole="alert">
+          <Text style={styles.errorText}>{t('message.voiceCall.settings.saveFailed')}</Text>
+        </View>
+      ) : null}
+
+      {loading && !data ? (
+        <View style={styles.loadingBox}>
+          <ActivityIndicator color={colors.textSecondary} />
+        </View>
+      ) : data ? (
+        <>
+          <SettingsGroup
+            title={t('settings.voice.conversationModeTitle')}
+            footer={t('settings.voice.conversationModeHint')}
+            titleAccessory={
+              saving ? <ActivityIndicator size="small" color={colors.textSecondary} /> : null
+            }
+          >
+            {(
+              [
+                {
+                  id: 'realtime' as const,
+                  title: t('message.voiceCall.settings.modeRealtime'),
+                  subtitle: t('message.voiceCall.settings.modeRealtimeShort'),
+                },
+                {
+                  id: 'speech' as const,
+                  title: t('message.voiceCall.settings.modeSpeech'),
+                  subtitle: t('message.voiceCall.settings.modeSpeechShort'),
+                },
+              ] as const
+            ).filter(option => hasRealtime || option.id === 'speech').map((option) => {
+              const selected = globalMode === option.id;
+              return (
+                <Pressable
+                  key={`mode-${option.id}`}
+                  accessibilityRole="radio"
+                  accessibilityState={{ checked: selected, disabled: controlsDisabled }}
+                  disabled={controlsDisabled}
+                  onPress={() => void persistGlobal({ mode: option.id })}
+                  style={({ pressed }) => [styles.radioRow, pressed && styles.pressed]}
+                  testID={`settings.voice.mode.${option.id}`}
+                >
+                  <View style={styles.rowTextGroup}>
+                    <Text style={styles.rowTitle}>{option.title}</Text>
+                    <Text style={styles.rowSubtitle} numberOfLines={2}>
+                      {option.subtitle}
+                    </Text>
+                  </View>
+                  {selected ? (
+                    <Check
+                      size={iconSize.md}
+                      strokeWidth={iconStroke.medium}
+                      color={colors.textPrimary}
+                    />
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </SettingsGroup>
+
+          {globalMode === 'realtime' ? renderRealtimeConfig() : renderSpeechConfig()}
+
+          {hasRealtime ? <SettingsGroup footer={t('settings.voice.secondaryModeHint')}>
+            <Pressable
+              key="secondary-toggle"
+              accessibilityRole="button"
+              accessibilityState={{ expanded: secondaryExpanded }}
+              onPress={() => setSecondaryExpanded((prev) => !prev)}
+              style={({ pressed }) => [styles.radioRow, pressed && styles.pressed]}
+              testID="settings.voice.secondaryToggle"
             >
-              {desktopDevices.map((host) => {
-                const selected = activeDevice?.deviceId === host.deviceId;
-                return (
-                  <Pressable
-                    key={`host-${host.deviceId}`}
-                    accessibilityRole="radio"
-                    accessibilityState={{ checked: selected }}
-                    onPress={() => setSelectedDeviceId(host.deviceId)}
-                    style={({ pressed }) => [styles.radioRow, pressed && styles.pressed]}
-                    testID={`settings.voice.host.${host.deviceId}`}
-                  >
-                    <View style={styles.rowTextGroup}>
-                      <Text style={styles.rowTitle} numberOfLines={1}>
-                        {host.name}
-                      </Text>
-                      <Text style={styles.rowSubtitle}>
-                        {host.online
-                          ? t('settings.voice.hostOnline')
-                          : t('settings.voice.hostOffline')}
-                      </Text>
-                    </View>
-                    {selected ? (
-                      <Check
-                        size={iconSize.md}
-                        strokeWidth={iconStroke.medium}
-                        color={colors.textPrimary}
-                      />
-                    ) : null}
-                  </Pressable>
-                );
-              })}
+              <Text style={styles.rowTitle}>
+                {secondaryMode === 'speech'
+                  ? t('settings.voice.configureSpeechFallback')
+                  : t('settings.voice.configureRealtimeFallback')}
+              </Text>
+              {secondaryExpanded ? (
+                <ChevronUp
+                  size={iconSize.sm}
+                  strokeWidth={iconStroke.regular}
+                  color={colors.textTertiary}
+                />
+              ) : (
+                <ChevronDown
+                  size={iconSize.sm}
+                  strokeWidth={iconStroke.regular}
+                  color={colors.textTertiary}
+                />
+              )}
+            </Pressable>
+          </SettingsGroup> : null}
+
+          {hasRealtime && secondaryExpanded
+            ? secondaryMode === 'speech'
+              ? renderSpeechConfig()
+              : renderRealtimeConfig()
+            : null}
+
+          {typeof data.playInteractionSound === 'boolean' ||
+          typeof data.openingGreeting === 'boolean' ? (
+            <SettingsGroup
+              title={t('settings.voice.callPromptsTitle')}
+              footer={t('settings.voice.callPromptsHint')}
+              testID="settings.voice.callPromptsGroup"
+            >
+              {typeof data.playInteractionSound === 'boolean' ? (
+                <SettingsSwitchRow
+                  key="call-interaction-sound"
+                  accessibilityLabel={t('settings.voice.interactionSound')}
+                  disabled={controlsDisabled}
+                  label={t('settings.voice.interactionSound')}
+                  onValueChange={(next) => void persistGlobal({ playInteractionSound: next })}
+                  switchTestID="settings.voice.interactionSoundSwitch"
+                  testID="settings.voice.interactionSoundRow"
+                  value={data.playInteractionSound}
+                />
+              ) : null}
+              {typeof data.openingGreeting === 'boolean' ? (
+                <SettingsSwitchRow
+                  key="call-opening-greeting"
+                  accessibilityLabel={t('settings.voice.openingGreeting')}
+                  disabled={controlsDisabled}
+                  label={t('settings.voice.openingGreeting')}
+                  onValueChange={(next) => void persistGlobal({ openingGreeting: next })}
+                  switchTestID="settings.voice.openingGreetingSwitch"
+                  testID="settings.voice.openingGreetingRow"
+                  value={data.openingGreeting}
+                />
+              ) : null}
             </SettingsGroup>
           ) : null}
 
-          {errorKind === 'offline' ? (
-            <View style={styles.banner}>
-              <Text style={styles.bannerText}>
-                {activeDevice
-                  ? t('message.voiceCall.settings.offline', { device: activeDevice.name })
-                  : t('settings.voice.noOnlineHost')}
-              </Text>
-            </View>
-          ) : errorKind === 'unsupported_host' ? (
-            <View style={styles.banner}>
-              <Text style={styles.bannerText}>
-                {t('message.voiceCall.settings.hostUpgrade', {
-                  device: activeDevice?.name ?? '',
-                })}
-              </Text>
-            </View>
-          ) : errorKind === 'failed' ? (
-            <View style={styles.banner} accessibilityRole="alert">
-              <Text style={styles.errorText}>{t('message.voiceCall.settings.loadFailed')}</Text>
+          {hasAnyGlobalOverride ? (
+            <SettingsGroup>
               <Pressable
+                key="restore-defaults"
                 accessibilityRole="button"
-                onPress={() => void loadSettings()}
-                style={({ pressed }) => [styles.retryButton, pressed && styles.pressed]}
+                disabled={controlsDisabled}
+                onPress={() =>
+                  void persistGlobal({
+                    mode: null,
+                    realtimeSelection: null,
+                    speechSelection: null,
+                    sentencePlayback: null,
+                    ...(typeof data.openingGreeting === 'boolean'
+                      ? { openingGreeting: null }
+                      : {}),
+                  })
+                }
+                style={({ pressed }) => [styles.radioRow, pressed && styles.pressed]}
+                testID="settings.voice.restoreDefaults"
               >
-                <Text style={styles.retryButtonLabel}>
-                  {t('message.voiceCall.settings.retry')}
+                <Text style={styles.secondaryAction}>
+                  {t('settings.voice.restoreDefaults')}
                 </Text>
               </Pressable>
-            </View>
+            </SettingsGroup>
           ) : null}
+        </>
+      ) : null}
 
-          {saveError ? (
-            <View style={styles.banner} accessibilityRole="alert">
-              <Text style={styles.errorText}>{t('message.voiceCall.settings.saveFailed')}</Text>
-            </View>
-          ) : null}
-
-          {loading && !data ? (
-            <View style={styles.loadingBox}>
-              <ActivityIndicator color={colors.textSecondary} />
-            </View>
-          ) : data ? (
-            <>
-              <SettingsGroup
-                title={t('settings.voice.conversationModeTitle')}
-                footer={t('settings.voice.conversationModeHint')}
-                titleAccessory={
-                  saving ? <ActivityIndicator size="small" color={colors.textSecondary} /> : null
-                }
-              >
-                {(
-                  [
-                    {
-                      id: 'realtime' as const,
-                      title: t('message.voiceCall.settings.modeRealtime'),
-                      subtitle: t('message.voiceCall.settings.modeRealtimeShort'),
-                    },
-                    {
-                      id: 'speech' as const,
-                      title: t('message.voiceCall.settings.modeSpeech'),
-                      subtitle: t('message.voiceCall.settings.modeSpeechShort'),
-                    },
-                  ] as const
-                ).filter(option => hasRealtime || option.id === 'speech').map((option) => {
-                  const selected = globalMode === option.id;
-                  return (
-                    <Pressable
-                      key={`mode-${option.id}`}
-                      accessibilityRole="radio"
-                      accessibilityState={{ checked: selected, disabled: controlsDisabled }}
-                      disabled={controlsDisabled}
-                      onPress={() => void persistGlobal({ mode: option.id })}
-                      style={({ pressed }) => [styles.radioRow, pressed && styles.pressed]}
-                      testID={`settings.voice.mode.${option.id}`}
-                    >
-                      <View style={styles.rowTextGroup}>
-                        <Text style={styles.rowTitle}>{option.title}</Text>
-                        <Text style={styles.rowSubtitle} numberOfLines={2}>
-                          {option.subtitle}
-                        </Text>
-                      </View>
-                      {selected ? (
-                        <Check
-                          size={iconSize.md}
-                          strokeWidth={iconStroke.medium}
-                          color={colors.textPrimary}
-                        />
-                      ) : null}
-                    </Pressable>
-                  );
-                })}
-              </SettingsGroup>
-
-              {globalMode === 'realtime' ? renderRealtimeConfig() : renderSpeechConfig()}
-
-              {hasRealtime ? <SettingsGroup footer={t('settings.voice.secondaryModeHint')}>
-                <Pressable
-                  key="secondary-toggle"
-                  accessibilityRole="button"
-                  accessibilityState={{ expanded: secondaryExpanded }}
-                  onPress={() => setSecondaryExpanded((prev) => !prev)}
-                  style={({ pressed }) => [styles.radioRow, pressed && styles.pressed]}
-                  testID="settings.voice.secondaryToggle"
-                >
-                  <Text style={styles.rowTitle}>
-                    {secondaryMode === 'speech'
-                      ? t('settings.voice.configureSpeechFallback')
-                      : t('settings.voice.configureRealtimeFallback')}
-                  </Text>
-                  {secondaryExpanded ? (
-                    <ChevronUp
-                      size={iconSize.sm}
-                      strokeWidth={iconStroke.regular}
-                      color={colors.textTertiary}
-                    />
-                  ) : (
-                    <ChevronDown
-                      size={iconSize.sm}
-                      strokeWidth={iconStroke.regular}
-                      color={colors.textTertiary}
-                    />
-                  )}
-                </Pressable>
-              </SettingsGroup> : null}
-
-              {hasRealtime && secondaryExpanded
-                ? secondaryMode === 'speech'
-                  ? renderSpeechConfig()
-                  : renderRealtimeConfig()
-                : null}
-
-              {typeof data.playInteractionSound === 'boolean' ||
-              typeof data.openingGreeting === 'boolean' ? (
-                <SettingsGroup
-                  title={t('settings.voice.callPromptsTitle')}
-                  footer={t('settings.voice.callPromptsHint')}
-                  testID="settings.voice.callPromptsGroup"
-                >
-                  {typeof data.playInteractionSound === 'boolean' ? (
-                    <SettingsSwitchRow
-                      key="call-interaction-sound"
-                      accessibilityLabel={t('settings.voice.interactionSound')}
-                      disabled={controlsDisabled}
-                      label={t('settings.voice.interactionSound')}
-                      onValueChange={(next) => void persistGlobal({ playInteractionSound: next })}
-                      switchTestID="settings.voice.interactionSoundSwitch"
-                      testID="settings.voice.interactionSoundRow"
-                      value={data.playInteractionSound}
-                    />
-                  ) : null}
-                  {typeof data.openingGreeting === 'boolean' ? (
-                    <SettingsSwitchRow
-                      key="call-opening-greeting"
-                      accessibilityLabel={t('settings.voice.openingGreeting')}
-                      disabled={controlsDisabled}
-                      label={t('settings.voice.openingGreeting')}
-                      onValueChange={(next) => void persistGlobal({ openingGreeting: next })}
-                      switchTestID="settings.voice.openingGreetingSwitch"
-                      testID="settings.voice.openingGreetingRow"
-                      value={data.openingGreeting}
-                    />
-                  ) : null}
-                </SettingsGroup>
-              ) : null}
-
-              {hasAnyGlobalOverride ? (
-                <SettingsGroup>
-                  <Pressable
-                    key="restore-defaults"
-                    accessibilityRole="button"
-                    disabled={controlsDisabled}
-                    onPress={() =>
-                      void persistGlobal({
-                        mode: null,
-                        realtimeSelection: null,
-                        speechSelection: null,
-                        sentencePlayback: null,
-                        ...(typeof data.openingGreeting === 'boolean'
-                          ? { openingGreeting: null }
-                          : {}),
-                      })
-                    }
-                    style={({ pressed }) => [styles.radioRow, pressed && styles.pressed]}
-                    testID="settings.voice.restoreDefaults"
-                  >
-                    <Text style={styles.secondaryAction}>
-                      {t('settings.voice.restoreDefaults')}
-                    </Text>
-                  </Pressable>
-                </SettingsGroup>
-              ) : null}
-            </>
-          ) : null}
-
-          <SettingsGroup
-            title={t('settings.voice.sharedSectionTitle')}
-            footer={t('settings.voice.sharedSectionHint')}
-            testID="settings.voice.sharedGroup"
-          >
-            <ActionInfoRow
-              key="voice-dictionary"
-              accessibilityLabel={t('settings.voiceDictionary.openAccessibility')}
-              label={t('settings.voiceDictionary.label')}
-              onPress={() => router.push('/settings/voice-dictionary')}
-              testID="settings.voice.dictionaryRow"
-              value={t('settings.voiceDictionary.entryCount', {
-                count: dictionaryEntries.length,
-              })}
-            />
-            {speakerFilter.supported ? (
-              <ActionInfoRow
-                key="voice-speaker-filter"
-                accessibilityLabel={t('settings.voiceSpeakerFilter.openAccessibility')}
-                label={t('settings.voiceSpeakerFilter.label')}
-                onPress={() => router.push('/settings/voice-speaker-filter')}
-                testID="settings.voice.speakerFilterRow"
-                value={t(
-                  speakerFilter.enabled
-                    ? 'settings.voiceSpeakerFilter.on'
-                    : 'settings.voiceSpeakerFilter.off',
-                )}
-              />
-            ) : null}
-          </SettingsGroup>
-        </ScrollView>
-      </SettingsCardFill.Provider>
-    </SafeAreaView>
+      <SettingsGroup
+        title={t('settings.voice.sharedSectionTitle')}
+        footer={t('settings.voice.sharedSectionHint')}
+        testID="settings.voice.sharedGroup"
+      >
+        <ActionInfoRow
+          key="voice-dictionary"
+          accessibilityLabel={t('settings.voiceDictionary.openAccessibility')}
+          label={t('settings.voiceDictionary.label')}
+          onPress={() => router.push('/settings/voice-dictionary')}
+          testID="settings.voice.dictionaryRow"
+          value={t('settings.voiceDictionary.entryCount', {
+            count: dictionaryEntries.length,
+          })}
+        />
+        {speakerFilter.supported ? (
+          <ActionInfoRow
+            key="voice-speaker-filter"
+            accessibilityLabel={t('settings.voiceSpeakerFilter.openAccessibility')}
+            label={t('settings.voiceSpeakerFilter.label')}
+            onPress={() => router.push('/settings/voice-speaker-filter')}
+            testID="settings.voice.speakerFilterRow"
+            value={t(
+              speakerFilter.enabled
+                ? 'settings.voiceSpeakerFilter.on'
+                : 'settings.voiceSpeakerFilter.off',
+            )}
+          />
+        ) : null}
+      </SettingsGroup>
+    </SettingsSubpage>
   );
 }
 
 const makeStyles = (colors: ThemeColors) =>
   StyleSheet.create({
-    safeArea: {
-      backgroundColor: colors.surface,
-      flex: 1,
-    },
     headerAction: {
       alignItems: 'center',
       borderRadius: radius.pill,
       height: 36,
       justifyContent: 'center',
       width: 36,
-    },
-    content: {
-      gap: spacing.xl,
-      paddingBottom: spacing.xxl,
-      paddingHorizontal: spacing.lg,
-      paddingTop: spacing.lg,
     },
     configStack: {
       gap: spacing.xl,

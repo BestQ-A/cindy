@@ -1,17 +1,11 @@
-/**
- * Stage / unstage / discard operations for git-review.
- *
- * All exported functions expect the caller to hold gitRepoWriteQueue for the
- * repo root. This module keeps each git mutation deterministic and avoids
- * fallback merge strategies such as `git apply --3way`.
- */
-
-import { promises as fs } from 'node:fs';
+import { isUtf8 } from 'node:buffer';
+import { spawn } from 'node:child_process';
+import { constants, promises as fs, lstatSync, statSync } from 'node:fs';
 import path from 'node:path';
 
-import { GitRunError, runGit } from './gitRunner.js';
-import { readFileDiff } from './diffReader.js';
-import { RepoContainedPathError, isPathInside, resolveRepoContainedRealPath } from './fsPathGuard.js';
+import { checkGitReviewDispatch, GitRunError, runGit, runGitBuffer } from './gitRunner.js';
+import { parseGitDiff } from './diffParser.js';
+import { LARGE_TEXT_THRESHOLD_BYTES, readFileDiff } from './diffReader.js';
 import { formatPatchForSelection, PatchFormatError } from './patchFormatter.js';
 import { readStatus } from './statusReader.js';
 import type {
@@ -110,33 +104,167 @@ function toRepoFsPath(repoRoot: string, gitPath: string): string {
   return abs;
 }
 
-async function resolveUntrackedDiscardPath(repoRoot: string, gitPath: string): Promise<string> {
-  const fsPath = toRepoFsPath(repoRoot, gitPath);
-  try {
-    const linkStat = await fs.lstat(fsPath);
-    if (linkStat.isSymbolicLink()) {
-      const [repoRootReal, parentReal] = await Promise.all([
-        fs.realpath(repoRoot),
-        fs.realpath(path.dirname(fsPath)),
-      ]);
-      if (!isPathInside(repoRootReal, parentReal)) {
-        throw new GitReviewStageError(`refusing to discard path outside repository: ${gitPath}`);
-      }
-      return fsPath;
-    }
-  } catch (err) {
-    if (err instanceof GitReviewStageError) throw err;
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new GitReviewStageError(`untracked path is missing: ${gitPath}`);
-    throw err;
+const discardFromPinnedParent = String.raw`
+use strict;
+use warnings;
+use Fcntl qw(O_RDONLY O_DIRECTORY O_NOFOLLOW);
+my ($root_dev, $root_ino, $parent_dev, $parent_ino, @parts) = @ARGV;
+my $leaf = pop @parts;
+sub same_dir {
+  my ($dev, $ino) = @_;
+  my @st = stat('.');
+  return @st && "$st[0]" eq $dev && "$st[1]" eq $ino;
+}
+same_dir($root_dev, $root_ino) or exit 1;
+for my $part (@parts) {
+  sysopen(my $dir, $part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or exit 1;
+  chdir($dir) or exit 1;
+}
+same_dir($parent_dev, $parent_ino) or exit 1;
+$| = 1;
+print "ready\n";
+my $grant = <STDIN>;
+exit 1 unless defined($grant) && $grant eq "discard\n";
+lstat($leaf) && (-f _ || -l _) or exit 1;
+unlink($leaf) == 1 or exit 1;
+`;
+
+const pinWindowsDiscardParent = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class GitReviewDirectory {
+  public const uint FILE_SHARE_READ = 0x00000001;
+  public const uint FILE_SHARE_WRITE = 0x00000002;
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  public static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
+    IntPtr security, uint creation, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", SetLastError=true)]
+  public static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass,
+    ref byte deleteFile, uint size);
+  [DllImport("kernel32.dll", SetLastError=true)]
+  public static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass,
+    ref uint flags, uint size);
+}
+'@
+$pins = @()
+$ancestorShare = [GitReviewDirectory]::FILE_SHARE_READ -bor [GitReviewDirectory]::FILE_SHARE_WRITE
+try {
+  $path = $env:CINDY_GIT_REVIEW_PARENT
+  $prefix = [IO.Path]::GetPathRoot($path)
+  $parts = $path.Substring($prefix.Length).Split('\', [StringSplitOptions]::RemoveEmptyEntries)
+  foreach ($name in (@('') + $parts)) {
+    if ($name) { $prefix = [IO.Path]::Combine($prefix, $name) }
+    $pin = [GitReviewDirectory]::CreateFileW($prefix, 128, $ancestorShare, [IntPtr]::Zero, 3, 0x02200000, [IntPtr]::Zero)
+    if ($pin.IsInvalid) { throw 'directory unavailable' }
+    $pins += $pin
+    $attr = [IO.File]::GetAttributes($prefix)
+    if (($attr -band 0x400) -or -not ($attr -band 0x10)) { throw 'unexpected directory' }
   }
-  try {
-    const { targetReal } = await resolveRepoContainedRealPath(repoRoot, gitPath);
-    return targetReal;
-  } catch (err) {
-    if (err instanceof RepoContainedPathError) {
-      throw new GitReviewStageError(`refusing to discard path outside repository: ${gitPath}`);
+  [Console]::WriteLine('ready')
+  [Console]::Out.Flush()
+  if ([Console]::ReadLine() -ne 'discard') { exit 1 }
+  $target = [IO.Path]::Combine($path, $env:CINDY_GIT_REVIEW_LEAF)
+  $leaf = [GitReviewDirectory]::CreateFileW($target, 0x10080, 1, [IntPtr]::Zero, 3, 0x02200000, [IntPtr]::Zero)
+  if ($leaf.IsInvalid) {
+    $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if ($err -in 5, 32, 33) { exit 2 }
+    throw 'file unavailable'
+  }
+  $pins += $leaf
+  $attrs = [IO.File]::GetAttributes($target)
+  if (($attrs -band 0x10) -and -not ($attrs -band 0x400)) { throw 'refusing to discard a directory' }
+  [uint32]$flags = 0x13
+  if (-not [GitReviewDirectory]::SetFileInformationByHandle($leaf, 21, [ref]$flags, 4)) {
+    $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if ($err -in 1, 50, 87) {
+      [byte]$delete = 1
+      if ([GitReviewDirectory]::SetFileInformationByHandle($leaf, 4, [ref]$delete, 1)) { exit 0 }
+      $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
     }
-    throw err;
+    if ($err -in 5, 32, 33) { exit 2 }
+    throw 'unlink failed'
+  }
+} finally { foreach ($pin in $pins) { $pin.Dispose() } }
+`;
+
+async function discardUntracked(repoRoot: string, gitPath: string): Promise<void> {
+  const root = await fs.realpath(repoRoot);
+  const parts = gitPath.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..' || (process.platform === 'win32' && /[\\:]/.test(part))))
+    throw new GitReviewStageError('invalid untracked path');
+  const target = toRepoFsPath(root, gitPath);
+  const parent = path.dirname(target);
+  const rootId = await fs.stat(root, { bigint: true });
+  const parentId = await fs.lstat(parent, { bigint: true });
+  if (!parentId.isDirectory() || !rootId.ino || !parentId.ino)
+    throw new GitReviewStageError('refusing to discard path outside repository');
+  const authorize = () => {
+    checkGitReviewDispatch(repoRoot, ['discard-untracked', gitPath]);
+    const currentRoot = statSync(root, { bigint: true });
+    const currentParent = statSync(parent, { bigint: true });
+    if (currentRoot.dev !== rootId.dev || currentRoot.ino !== rootId.ino
+      || currentParent.dev !== parentId.dev || currentParent.ino !== parentId.ino)
+      throw new GitReviewStageError('discard parent changed');
+  };
+  if (process.platform === 'linux') {
+    const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+    const handles = [await fs.open(root, flags)];
+    try {
+      const openedRoot = await handles[0]!.stat({ bigint: true });
+      if (openedRoot.dev !== rootId.dev || openedRoot.ino !== rootId.ino) throw new GitReviewStageError('discard root changed');
+      for (const part of parts.slice(0, -1))
+        handles.push(await fs.open('/proc/self/fd/' + handles.at(-1)!.fd + '/' + part, flags));
+      const directory = handles.at(-1)!;
+      const pinned = await directory.stat({ bigint: true });
+      if (pinned.dev !== parentId.dev || pinned.ino !== parentId.ino) throw new GitReviewStageError('discard parent changed');
+      const leaf = '/proc/self/fd/' + directory.fd + '/' + parts.at(-1)!;
+      const entry = lstatSync(leaf, { bigint: true });
+      if (!entry.isFile() && !entry.isSymbolicLink()) throw new GitReviewStageError('refusing to discard a non-file');
+      authorize();
+      await fs.unlink(leaf);
+    } finally {
+      await Promise.all(handles.map(handle => handle.close()));
+    }
+    return;
+  }
+  const windows = process.platform === 'win32';
+  const program = windows
+    ? path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe')
+    : '/usr/bin/perl';
+  const args = windows
+    ? ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(pinWindowsDiscardParent, 'utf16le').toString('base64')]
+    : ['-e', discardFromPinnedParent, '--', String(rootId.dev), String(rootId.ino), String(parentId.dev), String(parentId.ino), ...parts];
+  const child = spawn(program, args, { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+    env: windows ? { SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP,
+      PATH: process.env.PATH, CINDY_GIT_REVIEW_PARENT: parent, CINDY_GIT_REVIEW_LEAF: parts.at(-1) } : { PATH: '/usr/bin:/bin' } });
+  const closed = new Promise<void>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', code => code === 0 ? resolve() : reject(new GitReviewStageError(
+      windows && code === 2
+        ? 'cannot discard file: it is in use, read-only, or you do not have permission to delete it'
+        : 'refusing to discard path outside repository or changed parent',
+    )));
+  });
+  child.stdin.on('error', () => {});
+  try {
+    const ready = async () => {
+      let message = '';
+      for await (const chunk of child.stdout) {
+        message += String(chunk);
+        if (message.trimEnd() === 'ready' && message.endsWith('\n')) return;
+      }
+      throw new GitReviewStageError('refusing to discard path outside repository or changed parent');
+    };
+    await Promise.race([ready(), closed]);
+    authorize();
+    child.stdin.end('discard\n');
+    await closed;
+  } finally {
+    child.stdin.destroy();
+    await closed.catch(() => {});
   }
 }
 
@@ -173,7 +301,7 @@ export async function discardFile(scope: ReviewScope, status: ReviewStatus, targ
   const file = assertFreshFileTarget(status, 'unstaged', target);
 
   if (file.isUntracked) {
-    await fs.rm(await resolveUntrackedDiscardPath(repoRoot, file.path), { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    await discardUntracked(repoRoot, file.path);
     return;
   }
 
@@ -219,6 +347,23 @@ function selectionCoversAllSelectable(diff: FileDiff, selection: DiffSelection):
   return sawSelectable;
 }
 
+function sameHunkLayout(preview: FileDiff, patch: FileDiff): boolean {
+  return preview.hunks.length === patch.hunks.length && preview.hunks.every((hunk, i) => {
+    const other = patch.hunks[i];
+    return hunk.index === other.index &&
+      hunk.oldStart === other.oldStart && hunk.newStart === other.newStart &&
+      hunk.oldLines === other.oldLines && hunk.newLines === other.newLines &&
+      hunk.selectableLines.length === other.selectableLines.length &&
+      hunk.selectableLines.every((index, j) => index === other.selectableLines[j]) &&
+      hunk.lines.length === other.lines.length && hunk.lines.every((line, j) => {
+        const target = other.lines[j];
+        return line.index === target.index && line.type === target.type &&
+          line.oldLineNumber === target.oldLineNumber && line.newLineNumber === target.newLineNumber &&
+          line.selectable === target.selectable && line.noTrailingNewLine === target.noTrailingNewLine;
+      });
+  });
+}
+
 function assertFreshDiff(expected: FileDiff, current: FileDiff): void {
   if (
     expected.rawPatch !== current.rawPatch ||
@@ -235,96 +380,160 @@ async function readCurrentDiff(
   source: 'staged' | 'unstaged',
   expected: FileDiff,
   options: ReviewDiffReadOptions = {},
-): Promise<FileDiff> {
+): Promise<{ diff: FileDiff; bytes?: Buffer }> {
   if (!scope.repoRoot) throw new GitReviewStageError('No git repository');
   const status = await readStatus(scope);
   const file = findStatusForTarget(status, source, expected);
   if (!file) throw new GitReviewStageError('diff is stale; refresh and retry', undefined, 'stale');
-  return readFileDiff(status.scope, source, file, options);
+  let bytes: Buffer | undefined;
+  const diff = await readFileDiff(status.scope, source, file, options, (raw) => { bytes = raw; });
+  return { diff, bytes };
 }
 
 function normalizedContent(content: string): string {
   return content.replace(/\s+/g, '');
 }
 
-function selectedLineKeys(diff: FileDiff, selection: DiffSelection): Array<{
-  type: DiffLine['type'];
-  lineNumber: number | null;
-  normalized: string;
-}> {
-  const keys: Array<{ type: DiffLine['type']; lineNumber: number | null; normalized: string }> = [];
-  for (const item of selection.lines) {
-    const hunk = diff.hunks.find((candidate) => candidate.index === item.hunkIndex);
-    if (!hunk) continue;
-    const selected = new Set(item.lineIndices);
-    for (const line of hunk.lines) {
-      if (!line.selectable || !selected.has(line.index)) continue;
-      keys.push({
-        type: line.type,
-        lineNumber: line.type === 'add' ? line.newLineNumber : line.oldLineNumber,
-        normalized: normalizedContent(line.content),
-      });
-    }
-  }
-  return keys;
+function splitLinesPreserveEol(text: string): { lines: string[]; hasTrailingNewline: boolean } {
+  if (!text) return { lines: [], hasTrailingNewline: false };
+  const hasTrailingNewline = text.endsWith('\n');
+  return { lines: (hasTrailingNewline ? text.slice(0, -1) : text).split('\n'), hasTrailingNewline };
 }
 
-function mapWhitespaceHiddenStageSelection(filteredDiff: FileDiff, fullDiff: FileDiff, selection: DiffSelection): DiffSelection {
-  const keys = selectedLineKeys(filteredDiff, selection);
-  if (keys.length === 0) return selection;
+function rejectHiddenWhitespaceMapping(stderr?: string): never {
+  throw new GitReviewStageError('cannot map hidden-whitespace hunk to the current diff; refresh and retry', stderr, 'stale');
+}
 
-  const matchedByHunk = new Map<number, number[]>();
-  const used = new Set<string>();
-  for (const key of keys) {
-    let matched: { hunkIndex: number; lineIndex: number } | null = null;
-    for (const hunk of fullDiff.hunks) {
-      for (const line of hunk.lines) {
-        const id = `${hunk.index}:${line.index}`;
-        if (used.has(id) || !line.selectable || line.type !== key.type) continue;
-        const lineNumber = line.type === 'add' ? line.newLineNumber : line.oldLineNumber;
-        if (lineNumber !== key.lineNumber) continue;
-        if (normalizedContent(line.content) !== key.normalized) continue;
-        matched = { hunkIndex: hunk.index, lineIndex: line.index };
-        used.add(id);
-        break;
+type PushHunkLine = (line: Omit<DiffLine, 'index'>, pick: boolean) => void;
+
+function pushSynthesizedNewlinePair(
+  pushLine: PushHunkLine,
+  line: DiffLine,
+  base: string,
+  useCr: boolean,
+  reverse: boolean,
+): void {
+  const withEol = !base.endsWith('\r') && useCr ? `${base}\r` : base;
+  const delContent = reverse ? withEol : base;
+  const addContent = reverse ? base : withEol;
+  pushLine({ ...line, type: 'delete', raw: `-${delContent}`, content: delContent, newLineNumber: null, selectable: true, noTrailingNewLine: !reverse }, true);
+  pushLine({ ...line, type: 'add', raw: `+${addContent}`, content: addContent, oldLineNumber: null, selectable: true, noTrailingNewLine: reverse }, true);
+}
+
+function remapSelectedHunks(
+  diff: FileDiff,
+  selection: DiffSelection,
+  visit: (hunk: FileDiff['hunks'][number], selected: ReadonlySet<number>, pushLine: PushHunkLine) => void,
+): { diff: FileDiff; selection: DiffSelection } {
+  const selectedByHunk = new Map(selection.lines.map((item) => [item.hunkIndex, new Set(item.lineIndices)]));
+  const nextSelectionLines: DiffSelection['lines'] = [];
+  const nextHunks = diff.hunks.map((hunk) => {
+    const selected = selectedByHunk.get(hunk.index);
+    if (!selected || selected.size === 0) return hunk;
+    const nextLines: DiffLine[] = [];
+    const nextSelectable: number[] = [];
+    const nextSelected: number[] = [];
+    const pushLine: PushHunkLine = (line, pick) => {
+      const index = nextLines.length;
+      nextLines.push({ ...line, index });
+      if (line.selectable) nextSelectable.push(index);
+      if (pick) nextSelected.push(index);
+    };
+    visit(hunk, selected, pushLine);
+    nextSelectionLines.push({ hunkIndex: hunk.index, lineIndices: nextSelected });
+    return { ...hunk, lines: nextLines, selectableLines: nextSelectable };
+  });
+  return { diff: { ...diff, hunks: nextHunks }, selection: { lines: nextSelectionLines } };
+}
+
+function hydrateWhitespaceHiddenStageDiff(
+  diff: FileDiff,
+  selection: DiffSelection,
+  oldText: string,
+): { diff: FileDiff; selection: DiffSelection } {
+  const { lines: oldLines, hasTrailingNewline } = splitLinesPreserveEol(oldText);
+  return remapSelectedHunks(diff, selection, (hunk, selected, pushLine) => {
+    for (let i = 0; i < hunk.lines.length; i += 1) {
+      const line = hunk.lines[i]!;
+      if (line.type === 'add') {
+        pushLine(line, line.selectable && selected.has(line.index));
+        continue;
       }
-      if (matched) break;
+      if (line.oldLineNumber === null || line.oldLineNumber < 1 || line.oldLineNumber > oldLines.length) {
+        rejectHiddenWhitespaceMapping();
+      }
+      const oldContent = oldLines[line.oldLineNumber - 1]!;
+      if (line.type === 'delete' ? oldContent !== line.content : normalizedContent(oldContent) !== normalizedContent(line.content)) {
+        rejectHiddenWhitespaceMapping();
+      }
+      const isOldEofNoNl = !hasTrailingNewline && line.oldLineNumber === oldLines.length;
+      if (line.type === 'delete' && line.selectable && selected.has(line.index)) {
+        pushLine({ ...line, noTrailingNewLine: isOldEofNoNl }, true);
+        continue;
+      }
+      if (isOldEofNoNl && hunk.lines.slice(i + 1).some((later) => later.type === 'add' && selected.has(later.index))) {
+        const useCr = oldLines.length > 1
+          ? oldLines[oldLines.length - 2]!.endsWith('\r')
+          : hunk.lines.some((l) => (l.type === 'context' || (l.type === 'add' && selected.has(l.index))) && l.content.endsWith('\r'));
+        pushSynthesizedNewlinePair(pushLine, line, oldContent, useCr, false);
+        continue;
+      }
+      pushLine({ ...line, raw: line.type === 'context' ? ` ${oldContent}` : line.raw, content: oldContent, noTrailingNewLine: isOldEofNoNl }, false);
     }
-    if (!matched) {
-      throw new GitReviewStageError('cannot map hidden-whitespace hunk to the current diff; refresh and retry', undefined, 'stale');
-    }
-    const lines = matchedByHunk.get(matched.hunkIndex) ?? [];
-    lines.push(matched.lineIndex);
-    matchedByHunk.set(matched.hunkIndex, lines);
-  }
+  });
+}
 
-  return {
-    lines: Array.from(matchedByHunk.entries()).map(([hunkIndex, lineIndices]) => ({
-      hunkIndex,
-      lineIndices,
-    })),
-  };
+function hydrateWhitespaceHiddenReverseDiff(
+  diff: FileDiff,
+  selection: DiffSelection,
+): { diff: FileDiff; selection: DiffSelection } {
+  return remapSelectedHunks(diff, selection, (hunk, selected, pushLine) => {
+    for (let i = 0; i < hunk.lines.length; i += 1) {
+      const line = hunk.lines[i]!;
+      if (line.type === 'context' && line.noTrailingNewLine && hunk.lines.slice(i + 1).some((later) => later.type === 'delete' && selected.has(later.index))) {
+        const prev = hunk.lines.slice(0, i).filter((l) => l.type !== 'delete').at(-1);
+        const useCr = prev ? prev.content.endsWith('\r') : hunk.lines.some((l) => l.content.endsWith('\r'));
+        pushSynthesizedNewlinePair(pushLine, line, line.content, useCr, true);
+        continue;
+      }
+      pushLine(line, line.selectable && selected.has(line.index));
+    }
+  });
 }
 
 async function resolvePatchDiffAndSelection(
   scope: ReviewScope,
-  source: 'staged' | 'unstaged',
+  byteMode: boolean,
   action: ReviewStageAction,
   currentDiff: FileDiff,
   selection: DiffSelection,
   options: ReviewDiffReadOptions,
 ): Promise<{ diff: FileDiff; selection: DiffSelection }> {
-  if (!options.ignoreWhitespace || action !== 'stage') {
+  if (!options.ignoreWhitespace) return { diff: currentDiff, selection };
+  if (action !== 'stage') return hydrateWhitespaceHiddenReverseDiff(currentDiff, selection);
+  const selectedHunks = new Set(selection.lines.filter((item) => item.lineIndices.length > 0).map((item) => item.hunkIndex));
+  if (!currentDiff.hunks.some((hunk) => selectedHunks.has(hunk.index) && hunk.lines.some((line) => line.type !== 'add'))) {
     return { diff: currentDiff, selection };
   }
-
-  const fullDiff = await readCurrentDiff(scope, source, currentDiff, { ignoreWhitespace: false });
-  const forbidden = isPartialForbidden(fullDiff);
-  if (forbidden) throw new GitReviewStageError(`partial ${action} is not supported for ${forbidden} files`);
-  return {
-    diff: fullDiff,
-    selection: mapWhitespaceHiddenStageSelection(currentDiff, fullDiff, selection),
-  };
+  if (!scope.repoRoot) throw new GitReviewStageError('No git repository');
+  const oldObject = currentDiff.index.oldOid && !/^0+$/.test(currentDiff.index.oldOid)
+    ? currentDiff.index.oldOid
+    : `:0:${currentDiff.path}`;
+  try {
+    const readOptions = { cwd: scope.repoRoot, maxStdoutBytes: LARGE_TEXT_THRESHOLD_BYTES };
+    const { stdout: size } = await runGit(['cat-file', '-s', '--end-of-options', oldObject], readOptions);
+    if (!/^\d+$/.test(size.trim())) rejectHiddenWhitespaceMapping();
+    if (Number(size) > LARGE_TEXT_THRESHOLD_BYTES) {
+      throw new GitReviewStageError('partial stage is not supported for large-text files');
+    }
+    const read = byteMode ? runGitBuffer : runGit;
+    const { stdout } = await read(['cat-file', 'blob', '--end-of-options', oldObject], readOptions);
+    const oldText = typeof stdout === 'string' ? stdout : stdout.toString('latin1');
+    return hydrateWhitespaceHiddenStageDiff(currentDiff, selection, oldText);
+  } catch (err) {
+    if (err instanceof GitRunError) rejectHiddenWhitespaceMapping(err.stderr || err.message);
+    throw err;
+  }
 }
 
 export async function applyHunkSelection(
@@ -341,10 +550,23 @@ export async function applyHunkSelection(
     throw new GitReviewStageError(`cannot ${action} ${expectedDiff.source} diff`);
   }
 
-  const currentDiff = await readCurrentDiff(scope, source, expectedDiff, options);
+  const { diff: currentDiff, bytes } = await readCurrentDiff(scope, source, expectedDiff, options);
   assertFreshDiff(expectedDiff, currentDiff);
   const forbidden = isPartialForbidden(currentDiff);
   if (forbidden) throw new GitReviewStageError(`partial ${action} is not supported for ${forbidden} files`);
+  const start = bytes?.indexOf('\0\0') ?? -1;
+  if (!bytes || bytes.includes(0, start < 0 ? 0 : start + 2)) {
+    throw new GitReviewStageError(`partial ${action} is not supported for binary files`);
+  }
+
+  const raw = isUtf8(bytes) ? null : bytes.toString('latin1');
+  const diff = raw === null ? currentDiff : { ...currentDiff, hunks: parseGitDiff(raw, { source }).hunks };
+  if (raw !== null && !sameHunkLayout(currentDiff, diff)) {
+    throw new GitReviewStageError('diff is stale; refresh and retry', undefined, 'stale');
+  }
+  if (raw && diff.hunks[0]?.lines.some((line) =>
+    (line.oldLineNumber === 1 || line.newLineNumber === 1) && /^(?:\xff\xfe|\xfe\xff)/.test(line.content),
+  )) throw new GitReviewStageError(`partial ${action} is not supported for binary files`);
 
   if (
     action === 'unstage' &&
@@ -359,13 +581,12 @@ export async function applyHunkSelection(
     return;
   }
 
-  const patchInput = await resolvePatchDiffAndSelection(scope, source, action, currentDiff, selection, options);
-  const formatDiff = action === 'unstage' && patchInput.diff.status === 'added'
-    ? { ...patchInput.diff, status: 'modified' as const }
-    : patchInput.diff;
+  const patchInput = await resolvePatchDiffAndSelection(scope, raw !== null, action, diff, selection, options);
+  const reverse = action !== 'stage';
   let patch: string;
   try {
-    patch = formatPatchForSelection(formatDiff, patchInput.selection);
+    const patchDiff = raw !== null ? { ...patchInput.diff, path: Buffer.from(diff.path).toString('latin1') } : patchInput.diff;
+    patch = formatPatchForSelection(patchDiff, patchInput.selection, reverse);
   } catch (err) {
     if (err instanceof PatchFormatError) throw new GitReviewStageError(err.message);
     throw err;
@@ -373,10 +594,10 @@ export async function applyHunkSelection(
 
   const args = ['apply'];
   if (action !== 'discard') args.push('--cached');
-  if (action === 'unstage' || action === 'discard') args.push('-R');
+  if (reverse) args.push('-R');
   args.push('--unidiff-zero', '--whitespace=nowarn', '-');
   try {
-    await runGit(args, { cwd: repoRoot, stdin: patch });
+    await runGit(args, { cwd: repoRoot, stdin: raw !== null ? Buffer.from(patch, 'latin1') : patch });
   } catch (err) {
     if (err instanceof GitRunError) {
       throw new GitReviewStageError('diff is stale; refresh and retry', err.stderr || err.message, 'stale');

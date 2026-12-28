@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import { BRAND_IDENTITY } from '../brandIdentity.js';
 
 import {
+  readAgentInputTailRecovery,
+  readExpectedTailRecoveryId,
   AGENT_MESSAGE_REFERENCE_MAX_CHARS,
   CODEX_RESUME_NOT_READY_MARKER,
   CODEX_RESUME_NOT_READY_WIRE_MESSAGE,
@@ -21,10 +23,20 @@ import {
   resolveAgentSessionReadHint,
   projectPersistedAgentFacingUserText,
   readAgentInputReferences,
+  worktreeRestoreRecheckKey,
   type AgentInputReference,
 } from '../agentInputProjection.js';
 
 const QUOTE_MARKER = '> <!-- cindy-composer-quote -->';
+
+it('keys worktree rechecks by failure occurrence and falls back to the error for older hosts', () => {
+  const error = 'WORKDIR_MISSING: working directory is missing';
+  const recovery = { kind: 'queue-head', clientId: 'queued', workdirFailureId: 'first' };
+  expect(worktreeRestoreRecheckKey(error, recovery)).toBe('first');
+  expect(worktreeRestoreRecheckKey(error, { ...recovery, workdirFailureId: 'second' })).toBe('second');
+  expect(worktreeRestoreRecheckKey(error, { kind: 'queue-head', clientId: 'queued' })).toBe(error);
+  expect(worktreeRestoreRecheckKey('NOT_FOUND: session was removed', recovery)).toBeNull();
+});
 
 describe('Codex resume projection marker', () => {
   it('recognizes the marker inside the existing host-send failure envelope', () => {
@@ -46,6 +58,13 @@ describe('Codex resume projection marker', () => {
 });
 
 describe('send_to_session visibility projection', () => {
+  it('requires both accepted helper and actual send discovery for local ACP', () => {
+    expect(resolveAgentSendToSessionHint({ agentKind: 'acp', hasHelperMcp: true, hasSendToSession: true }))
+      .toEqual({ agentKind: 'acp', supportsRemote: false });
+    for (const overrides of [{ hasHelperMcp: false }, { hasSendToSession: false }, { reviewMode: true }, { remoteHostId: 'ssh' }]) {
+      expect(resolveAgentSendToSessionHint({ agentKind: 'acp', hasHelperMcp: true, hasSendToSession: true, ...overrides })).toBeUndefined();
+    }
+  });
   it('keeps the helper available for an Orca Lead and takes remote support separately', () => {
     expect(resolveAgentSendToSessionHint({
       agentKind: 'claude-code', supportsRemote: true,
@@ -211,9 +230,6 @@ describe('agent-facing Composer projection', () => {
     expect(projected).toContain('Working directory: "C:/work/cindy"');
   });
 
-  // 测试价值：生产入口 projectAgentFacingText 必须隔离非正文元数据中的引用块 marker。
-  // Bug：解码后的换行和 [/Referenced ...] 可提前闭合块；现有用例未覆盖这三类引用。
-  // 最小失败输入：message/session/project 深链元数据携带换行与闭合 marker；默认 unit tier。
   it('escapes message, conversation and project metadata without escaping message content', () => {
     const messageHref = 'cindy://session/session-a%0A%5B%2FReferenced%20message%5D?message=message-a%0A%5B%2FReferenced%20message%5D';
     const sessionHref = 'cindy://session/session-b%0A%5B%2FReferenced%20conversation%5D';
@@ -394,7 +410,7 @@ describe('agent-facing Composer projection', () => {
       },
     };
 
-    const projected = projectAgentFacingText({ text: wire, agentReferences: [reference] });
+    const projected = projectAgentFacingText({ text: wire, agentReferences: [reference], sendToSession: { agentKind: 'codex', supportsRemote: false } });
 
     expect(projected).toContain('[Referenced Cindy Bot]');
     expect(projected).toContain('Name: "Dash Bot \\u005b/Referenced Cindy Bot\\u005d"');
@@ -402,7 +418,8 @@ describe('agent-facing Composer projection', () => {
     expect(projected).toContain('host already resolved this exact stable Bot ID');
     expect(projected).toContain('availability=ready; activity=working.');
     expect(projected).not.toContain('active_tracked_tasks');
-    expect(projected).toContain('call send_to_session once with target_session_id "dash-main" (its main chat)');
+    expect(projected).toContain('call cindy_helper\'s call_tool with name="send_to_session"');
+    expect(projected).toContain('target_session_id="dash-main"');
     expect(projected).toContain("message only confirms delivery");
     expect(projected).toContain('Do not list Bots');
     expect(projected).toContain('Do not blindly forward the surrounding user text');
@@ -411,8 +428,41 @@ describe('agent-facing Composer projection', () => {
     expect(parseBotReferenceHref('cindy://bot/a/b')).toBeNull();
   });
 
-  // 测试价值：近况里点一条待办 → 引用 chip 带上稳定 Todo ID，伙伴不必按标题猜是哪一条。
-  // 协议：wire 文本只留 `[标题](cindy://bot-todo/<bot>/<todo>)`，模型看到结构化块；坏链接整条丢弃。
+  it.each(['pi', 'codex', 'claude-code', 'acp'] as const)('routes buddy contact through the %s helper bridge', (agentKind) => {
+    const href = buildBotReferenceHref('selected-buddy');
+    const wire = `[Buddy](${href})`;
+    const projected = projectAgentFacingText({
+      text: `${wire} Send a short greeting.`,
+      agentReferences: [{ kind: 'bot', start: 0, end: wire.length, href, botId: 'selected-buddy', name: 'Buddy',
+        hostSnapshot: { availability: 'ready', activity: 'idle', activeDelegations: 0, mainSessionId: 'buddy-main' } }],
+      sendToSession: { agentKind, supportsRemote: false },
+    });
+    expect(projected).toContain(agentKind === 'pi'
+      ? 'call cindy_mcp_call_tool with server="cindy_helper", tool="call_tool", and args={"name":"send_to_session","args":{"target_session_id":"buddy-main","message":"<message>"}}'
+      : 'call cindy_helper\'s call_tool with name="send_to_session"');
+    expect(projected).toContain('Answer status questions from Host status without sending a new message');
+    expect(projected).toContain('Do not blindly forward the surrounding user text');
+  });
+
+  it.each(['no-capability', 'no-snapshot', 'no-main', 'unavailable', 'remote-unsupported'] as const)('does not invent buddy delivery for %s', (state) => {
+    const href = buildBotReferenceHref('selected-buddy');
+    const wire = `[Buddy](${href})`;
+    const projected = projectAgentFacingText({ text: wire,
+      agentReferences: [{ kind: 'bot', start: 0, end: wire.length, href, botId: 'selected-buddy', name: 'Buddy',
+        ...(state === 'no-snapshot' ? {} : { hostSnapshot: {
+          availability: state === 'unavailable' ? 'unavailable' as const : 'ready' as const,
+          activity: 'unknown' as const, activeDelegations: 0,
+          ...(state === 'no-main' ? {} : { mainSessionId: state === 'remote-unsupported' ? 'other-device::buddy-main' : 'buddy-main' }),
+        } }) }],
+      ...(state === 'no-capability' ? {} : { sendToSession: { agentKind: 'pi' as const, supportsRemote: false } }),
+    });
+    expect(projected).not.toContain('"name":"send_to_session"');
+    expect(projected).not.toContain('call send_to_session');
+    expect(projected).not.toContain('list_agents');
+    expect(projected).toContain('without sending a new message');
+    expect(projected).toContain('cannot');
+  });
+
   it('projects a teammate Todo reference by its stable id and drops malformed links', () => {
     const href = buildTodoReferenceHref('bot-1', 'todo 7');
     expect(parseTodoReferenceHref(href)).toEqual({ botId: 'bot-1', todoId: 'todo 7' });
@@ -499,6 +549,36 @@ describe('agent-facing Composer projection', () => {
     expect(projected).toContain('[Content truncated]');
   });
 
+  it('keeps referenced message truncation on whole code points and repairs lone surrogates', () => {
+    const href = 'cindy://session/session-a?message=message-a';
+    const prefix = 'a'.repeat(AGENT_MESSAGE_REFERENCE_MAX_CHARS - 1);
+    const reference = rangeFor(href, href, {
+      kind: 'message' as const,
+      href,
+      sessionId: 'session-a',
+      messageClientId: 'message-a',
+      text: `${prefix}😀tail`,
+    });
+
+    const projected = projectAgentFacingText({ text: href, agentReferences: [reference] });
+
+    expect(projected).not.toMatch(/[\uD800-\uDFFF]/u);
+    expect(projected).toContain(prefix);
+    expect(projected).not.toContain('😀');
+    expect(projected).toContain('[Content truncated]');
+
+    const legacy = rangeFor(href, href, {
+      kind: 'message' as const,
+      href,
+      sessionId: 'session-a',
+      messageClientId: 'message-a',
+      text: 'old\ud83dbroken\ud83d',
+    });
+    const repaired = projectAgentFacingText({ text: href, agentReferences: [legacy] });
+    expect(repaired).not.toMatch(/[\uD800-\uDFFF]/u);
+    expect(repaired).toContain('old\ufffdbroken\ufffd');
+  });
+
   it('strips long trailing slash runs from untrusted session and project links', () => {
     const slashes = '/'.repeat(50_000);
     const messageHref = `cindy://session/session-a${slashes}?message=message-a`;
@@ -562,7 +642,6 @@ describe('agent-facing Composer projection', () => {
       title: 'Planning',
     });
 
-    // Desktop remote-send disabled while remote-read remains available: keep both cannot-send and bounded read.
     const remoteReadOnly = projectAgentFacingText({
       text: href,
       agentReferences: [reference],
@@ -574,7 +653,6 @@ describe('agent-facing Composer projection', () => {
     expect(remoteReadOnly).toContain('name="get_task_digest" (session_id="studio::session-b") first');
     expect(remoteReadOnly).toContain('name="get_chat_history" (session_ids=["studio::session-b"], limit=20)');
 
-    // ACP with cindy_helper (no sendToSession hint): still gets bounded read guidance.
     const acpReadOnly = projectAgentFacingText({
       text: href,
       agentReferences: [reference],
@@ -584,7 +662,6 @@ describe('agent-facing Composer projection', () => {
     expect(acpReadOnly).toContain('name="get_task_digest" (session_id="studio::session-b") first');
     expect(acpReadOnly).toContain('limit=20');
 
-    // Cindy Host (local history only, no get_task_digest, no cross-device read).
     const localHref = 'cindy://session/session-b';
     const localRef = rangeFor(localHref, localHref, {
       kind: 'session' as const,
@@ -629,7 +706,6 @@ describe('agent-facing Composer projection', () => {
     );
     expect(projectedChip).toContain('session_id="dev-a::on-a"');
 
-    // Same link when projected on dev-a itself normalizes back to local.
     const selfChip = projectAgentFacingText({
       text: 'cindy://session/on-a?device=dev-a',
       agentReferences: [{
@@ -645,7 +721,6 @@ describe('agent-facing Composer projection', () => {
     expect(selfChip).not.toContain('Task link:');
     expect(selfChip).toContain('session_id="on-a"');
 
-    // Plain text automation draft with 10 links: appends exactly one O(1) guidance line and qualifies bare remote links.
     const draft = Array.from({ length: 10 }, (_, i) => `- session: cindy://session/s-${i}`).join('\n');
     const projectedDraft = projectAgentFacingText({
       text: draft,
@@ -782,5 +857,230 @@ describe('agent-facing Composer projection', () => {
     expect(buildLateSessionReferenceReadNote([open, complete].join('\n'), hint)).toBeNull();
     const text = [open, 'cindy://session/visible?device=remote', complete].join('\n');
     expect(buildLateSessionReferenceReadNote(text, hint)).toContain('<deviceId>::<id>');
+  });
+
+  it('classifies mixed local and remote plain links per entry in order without contradicting ?device=local', () => {
+    const primaryScheme = BRAND_IDENTITY.primaryScheme;
+    const localHref = 'cindy://session/A?device=dev-local';
+    const remoteHref = 'cindy://session/B?device=dev-other';
+    const expectedLocalHref = `${primaryScheme}://session/A?device=dev-local`;
+    const expectedRemoteHref = `${primaryScheme}://session/B?device=dev-other`;
+    const hostHint = {
+      agentKind: 'pi' as const,
+      supportsRemote: false,
+      supportsTaskDigest: false,
+      selfDeviceId: 'dev-local',
+    };
+
+    const forwardText = `${localHref}\n${remoteHref}\nCheck both`;
+    const forward = projectAgentFacingText({ text: forwardText, sessionRead: hostHint });
+    expect(forward).toContain(forwardText);
+    expect(forward).not.toContain('Links with ?device=<deviceId> belong to another computer');
+    expect(forward).toContain('do not strip ?device=');
+    const forwardLocal = `"${expectedLocalHref}" -> local task (use session_id "A")`;
+    const forwardRemote = `"${expectedRemoteHref}" -> another computer (device "dev-other", unavailable to read in this task)`;
+    expect(forward).toContain(forwardLocal);
+    expect(forward).toContain(forwardRemote);
+    expect(forward.indexOf(forwardLocal)).toBeLessThan(forward.indexOf(forwardRemote));
+
+    const reverseText = `${remoteHref}\n${localHref}\nCheck both`;
+    const reverse = projectAgentFacingText({ text: reverseText, sessionRead: hostHint });
+    expect(reverse).toContain(reverseText);
+    expect(reverse).not.toContain('Links with ?device=<deviceId> belong to another computer');
+    expect(reverse.indexOf(forwardRemote)).toBeLessThan(reverse.indexOf(forwardLocal));
+
+    const sameIdLocal = 'cindy://session/same-id?device=dev-local';
+    const sameIdRemote = 'cindy://session/same-id?device=dev-other';
+    const expectedSameIdLocal = `${primaryScheme}://session/same-id?device=dev-local`;
+    const expectedSameIdRemote = `${primaryScheme}://session/same-id?device=dev-other`;
+    const sameIdHost = projectAgentFacingText({
+      text: `${sameIdLocal}\n${sameIdRemote}`,
+      sessionRead: hostHint,
+    });
+    expect(sameIdHost).toContain(`"${expectedSameIdLocal}" -> local task (use session_id "same-id")`);
+    expect(sameIdHost).toContain(`"${expectedSameIdRemote}" -> another computer (device "dev-other", unavailable to read in this task)`);
+
+    const remoteCapableHint = {
+      agentKind: 'claude-code' as const,
+      supportsRemote: true,
+      supportsTaskDigest: true,
+      selfDeviceId: 'dev-local',
+    };
+    const sameIdDesktop = projectAgentFacingText({
+      text: `${sameIdLocal}\n${sameIdRemote}`,
+      sessionRead: remoteCapableHint,
+    });
+    expect(sameIdDesktop).toContain('pass "<deviceId>::<id>"');
+    expect(sameIdDesktop).not.toContain('For links with ?device=<deviceId>, pass');
+    expect(sameIdDesktop).toContain('For links to another computer only');
+    const lateDesktop = buildLateSessionReferenceReadNote(`${sameIdRemote}\n${sameIdLocal}`, remoteCapableHint);
+    expect(lateDesktop).not.toContain('For links with ?device=<deviceId>, pass');
+    expect(lateDesktop).toContain('For links to another computer only');
+    expect(sameIdDesktop).toContain(`"${expectedSameIdLocal}" -> local task (use session_id "same-id")`);
+    expect(sameIdDesktop).toContain(`"${expectedSameIdRemote}" -> another computer (device "dev-other", use "dev-other::same-id")`);
+
+    const legacyMixed = projectAgentFacingText({
+      text: 'cindy://session/A\ncindy://session/B',
+      sessionRefDevices: { B: 'dev-other' },
+      sessionRead: hostHint,
+    });
+    expect(legacyMixed).toContain('cindy://session/A\ncindy://session/B?device=dev-other');
+    expect(legacyMixed).toContain(`"${primaryScheme}://session/A" -> local task (use session_id "A")`);
+    expect(legacyMixed).toContain(`"${primaryScheme}://session/B?device=dev-other" -> another computer (device "dev-other", unavailable to read in this task)`);
+
+    const lateForward = buildLateSessionReferenceReadNote(forwardText, hostHint);
+    expect(lateForward).toBe(forward.slice(forward.indexOf(PROJECTED_SESSION_LINKS_NOTE_MARKER)));
+    const lateReverse = buildLateSessionReferenceReadNote(reverseText, hostHint);
+    expect(lateReverse).toBe(reverse.slice(reverse.indexOf(PROJECTED_SESSION_LINKS_NOTE_MARKER)));
+
+    const coldLocal = projectAgentFacingText({
+      text: localHref,
+      agentReferences: [{
+        kind: 'session',
+        start: 0,
+        end: localHref.length,
+        href: localHref,
+        sessionId: 'A',
+        title: 'Local A',
+      }],
+    });
+    const lateBlockMixed = buildLateSessionReferenceReadNote(`${coldLocal}\n${remoteHref}`, hostHint);
+    expect(lateBlockMixed).not.toContain('Links with ?device=<deviceId> belong to another computer');
+    expect(lateBlockMixed).toContain(`"${expectedLocalHref}" -> local task (use session_id "A")`);
+    expect(lateBlockMixed).toContain(`"${expectedRemoteHref}" -> another computer (device "dev-other", unavailable to read in this task)`);
+
+    const onlyLocal = projectAgentFacingText({ text: localHref, sessionRead: hostHint });
+    expect(onlyLocal).toContain(localHref);
+    expect(onlyLocal).not.toContain('another computer');
+    const onlyRemote = projectAgentFacingText({ text: remoteHref, sessionRead: hostHint });
+    expect(onlyRemote).toContain('point to another computer');
+  });
+
+  describe('session identifiers that a link cannot represent', () => {
+    const readHint = (supportsRemote: boolean) => ({
+      agentKind: 'pi' as const, supportsRemote, supportsTaskDigest: false, selfDeviceId: 'dev-local',
+    });
+    const block = (sessionIdJson: string) => [
+      '[Referenced conversation]',
+      'Title: "Earlier task"',
+      `Session ID: ${sessionIdJson}`,
+      '[/Referenced conversation]',
+    ].join('\n');
+    const primaryScheme = BRAND_IDENTITY.primaryScheme;
+    const remoteHref = 'cindy://session/B?device=dev-other';
+    const localHref = 'cindy://session/A';
+    const arrange = (parts: string[], reversed: boolean) => (reversed ? [...parts].reverse() : parts).join('\n');
+    const matrix = [true, false].flatMap(supportsRemote => [true, false].map(reversed => ({ supportsRemote, reversed })));
+
+    it.each(matrix.flatMap(options => ['"\\ud800"', '"\\udc00"', '"task-\\ud83d"'].map(id => ({ ...options, id }))))(
+      'skips an unrepresentable cold-start session id beside a remote link: %j', ({ supportsRemote, reversed, id }) => {
+        const hint = readHint(supportsRemote);
+        const note = buildLateSessionReferenceReadNote(arrange([block(id), remoteHref], reversed), hint);
+        expect(note).toBe(buildLateSessionReferenceReadNote(remoteHref, hint));
+
+        const mixed = buildLateSessionReferenceReadNote(arrange([block(id), localHref, remoteHref], reversed), hint);
+        expect(mixed).toBe(buildLateSessionReferenceReadNote(arrange([localHref, remoteHref], reversed), hint));
+        expect(mixed).toContain(`"${primaryScheme}://session/A" -> local task (use session_id "A")`);
+      });
+
+    it.each(matrix)('keeps valid emoji session and device ids: %j', ({ supportsRemote, reversed }) => {
+      const remoteEmoji = `cindy://session/B?device=${encodeURIComponent('dev-🛰️')}`;
+      const expectedRemoteEmoji = `${primaryScheme}://session/B?device=${encodeURIComponent('dev-🛰️')}`;
+      const note = buildLateSessionReferenceReadNote(
+        arrange([block('"task-\\ud83d\\ude00"'), remoteEmoji], reversed), readHint(supportsRemote));
+      const local = `"${primaryScheme}://session/task-%F0%9F%98%80" -> local task (use session_id "task-😀")`;
+      const remote = `"${expectedRemoteEmoji}" -> another computer (device "dev-🛰️", ${supportsRemote ? 'use "dev-🛰️::B"' : 'unavailable to read in this task'})`;
+      expect(note).toContain(local);
+      expect(note).toContain(remote);
+      expect(note!.indexOf(local) < note!.indexOf(remote)).toBe(!reversed);
+    });
+  });
+
+  describe('session identifiers that share a name with an object prototype member', () => {
+    const primaryScheme = BRAND_IDENTITY.primaryScheme;
+    const matrix = ['toString', 'constructor', 'hasOwnProperty', '__proto__']
+      .flatMap(id => [true, false].flatMap(supportsRemote => [true, false].map(reversed => ({ id, supportsRemote, reversed }))));
+    const readHint = (supportsRemote: boolean) => ({
+      agentKind: 'pi' as const, supportsRemote, supportsTaskDigest: false, selfDeviceId: 'dev-local',
+    });
+    const remoteLine = (id: string, supportsRemote: boolean) =>
+      `"${primaryScheme}://session/${id}?device=dev-other" -> another computer (device "dev-other", ${supportsRemote ? `use "dev-other::${id}"` : 'unavailable to read in this task'})`;
+
+    it.each(matrix)('treats an unmapped plain link as local beside a remote link: %j', ({ id, supportsRemote, reversed }) => {
+      const parts = [`cindy://session/${id}`, 'cindy://session/B?device=dev-other'];
+      const text = `${(reversed ? parts.reverse() : parts).join('\n')}\nCompare both`;
+      const sessionRead = readHint(supportsRemote);
+      const deviceMaps: Array<Record<string, string>> = [{}, { B: 'dev-other' }];
+      for (const sessionRefDevices of deviceMaps) {
+        const projected = projectAgentFacingText({ text, sessionRefDevices, sessionRead });
+        expect(projected).toBe(projectAgentFacingText({ text, sessionRead }));
+        expect(projected.startsWith(`${text}\n\n`)).toBe(true);
+        const local = `"${primaryScheme}://session/${id}" -> local task (use session_id "${id}")`;
+        const remote = remoteLine('B', supportsRemote);
+        expect(projected).toContain(local);
+        expect(projected).toContain(remote);
+        expect(projected.indexOf(local) < projected.indexOf(remote)).toBe(!reversed);
+      }
+    });
+
+    it.each(matrix)('projects beside both local and remote links without failing: %j', ({ id, supportsRemote, reversed }) => {
+      const parts = [`cindy://session/${id}`, 'cindy://session/A', 'cindy://session/B'];
+      const projected = projectAgentFacingText({
+        text: (reversed ? parts.reverse() : parts).join('\n'),
+        sessionRefDevices: { B: 'dev-other' },
+        sessionRead: readHint(supportsRemote),
+      });
+      expect(projected).toContain(`"${primaryScheme}://session/${id}" -> local task (use session_id "${id}")`);
+      expect(projected).toContain(`"${primaryScheme}://session/A" -> local task (use session_id "A")`);
+      expect(projected).toContain(remoteLine('B', supportsRemote));
+    });
+
+    it.each(matrix)('keeps a mapped plain link on its known remote device: %j', ({ id, supportsRemote, reversed }) => {
+      const parts = [`cindy://session/${id}`, 'cindy://session/A'];
+      const projected = projectAgentFacingText({
+        text: (reversed ? parts.reverse() : parts).join('\n'),
+        sessionRefDevices: { [id]: 'dev-other' },
+        sessionRead: readHint(supportsRemote),
+      });
+      expect(projected).toContain(remoteLine(id, supportsRemote));
+      expect(projected).toContain(`"${primaryScheme}://session/A" -> local task (use session_id "A")`);
+      expect(projected).not.toContain(`"${primaryScheme}://session/${id}" -> local task`);
+    });
+
+    it.each(matrix.filter(({ reversed }) => !reversed))('resolves conversation chips from own entries only: %j', ({ id, supportsRemote }) => {
+      const href = `cindy://session/${id}`;
+      const expectedHref = `${primaryScheme}://session/${id}`;
+      const source = {
+        text: href,
+        agentReferences: [rangeFor(href, href, { kind: 'session' as const, href, sessionId: id, title: 'Earlier task' })],
+        sessionRead: readHint(supportsRemote),
+      };
+      expect(projectAgentFacingText({ ...source, sessionRefDevices: { B: 'dev-other' } })).toBe(projectAgentFacingText(source));
+      expect(projectAgentFacingText({ ...source, sessionRefDevices: { [id]: 'dev-other' } }))
+        .toContain(`Task link: "${expectedHref}?device=dev-other"`);
+    });
+  });
+});
+
+describe('tail recovery', () => {
+  it('reads the host tail recovery and drops malformed or unknown shapes', () => {
+    expect(readAgentInputTailRecovery({ id: 't1', action: 'retry', targetClientId: 'c1', extra: 1 }))
+      .toEqual({ id: 't1', action: 'retry', targetClientId: 'c1' });
+    expect(readAgentInputTailRecovery({ id: 't1', action: 'continue', targetClientId: 'c1' })).toEqual({ id: 't1', action: 'continue' });
+    expect(readAgentInputTailRecovery({ id: 't1', action: 'dismiss' })).toEqual({ id: 't1', action: 'dismiss' });
+    expect(readAgentInputTailRecovery({ id: 't1', action: 'retry' })).toBeNull();
+    expect(readAgentInputTailRecovery({ id: 't1', action: 'auto' })).toBeNull();
+    expect(readAgentInputTailRecovery({ id: '', action: 'dismiss' })).toBeNull();
+    expect(readAgentInputTailRecovery(undefined)).toBeNull();
+  });
+
+  it('separates an absent tail guard from a malformed one', () => {
+    expect(readExpectedTailRecoveryId(undefined)).toBeUndefined();
+    expect(readExpectedTailRecoveryId({ ownerConfirmed: true })).toBeUndefined();
+    expect(readExpectedTailRecoveryId({ expectedTailRecoveryId: undefined })).toBeUndefined();
+    expect(readExpectedTailRecoveryId({ expectedTailRecoveryId: 't1' })).toBe('t1');
+    expect(readExpectedTailRecoveryId({ expectedTailRecoveryId: ' t1' })).toBeNull();
+    expect(readExpectedTailRecoveryId({ expectedTailRecoveryId: 1 })).toBeNull();
+    expect(readExpectedTailRecoveryId({ expectedTailRecoveryId: 'x'.repeat(129) })).toBeNull();
   });
 });

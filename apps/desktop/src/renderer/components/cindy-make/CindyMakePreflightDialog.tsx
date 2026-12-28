@@ -22,16 +22,11 @@ export interface CindyMakePreflightProps {
   request: string;
   sessionId?: string;
   createOptions?: CindyMakeTaskOptions;
-  onOpenChange: (open: boolean) => void;
+  onOpenChange: (open: boolean, result?: 'created') => void;
 }
 
-/**
- * Continue is offered once the official lookup finished, also when it failed: not
- * knowing whether a similar official change exists never blocks making one.
- */
 const LOOKUP_FINISHED = ['found', 'notFound', 'failed'];
 
-/** Checks belong to this dialog; only Continue creates a persistent task. */
 export function CindyMakePreflightDialog({
   request,
   sessionId,
@@ -62,8 +57,6 @@ export function CindyMakePreflightDialog({
     mounted.current = true;
     const controller = new AbortController();
     let latest: MakeDoctorReport | undefined;
-    // StrictMode rehearses effect cleanup before the real mount. Do not dispatch
-    // a run from that discarded effect and immediately cancel the shared checks.
     queueMicrotask(() => {
       if (
         controller.signal.aborted ||
@@ -101,9 +94,10 @@ export function CindyMakePreflightDialog({
     submitting.current = true;
     setStarting(true);
     setFailed(false);
+    let createdId: string | undefined;
     try {
       const chars = Array.from(request.replace(/\s+/gu, ' ').trim());
-      const createdId = await window.electronAPI.startCindyMakeTask({
+      createdId = await window.electronAPI.startCindyMakeTask({
         originSessionId: sessionId,
         runId: report.runId,
         request,
@@ -124,15 +118,15 @@ export function CindyMakePreflightDialog({
       const session = await sessionService.get(createdId).catch(() => null);
       if (!isDataOwnerGenerationCurrent(owner.current)) return;
       if (session) sessionsStore.prependCreated(session);
-      if (current()) {
-        onOpenChange(false);
-        navigate('/cc-agent/' + createdId);
-      }
     } catch {
-      if (current()) setFailed(true);
+      if (!createdId && current()) setFailed(true);
     } finally {
       submitting.current = false;
       if (mounted.current) setStarting(false);
+      if (createdId && current()) {
+        onOpenChange(false, 'created');
+        navigate('/cc-agent/' + createdId);
+      }
     }
   };
 
@@ -140,8 +134,6 @@ export function CindyMakePreflightDialog({
     if (!submitting.current) setConfirmClose(true);
   };
   const closeLabel = t(starting ? 'cindyMake.preflight.creating' : 'common.dismiss');
-  // Read the live report while confirmation is open: preparation may finish
-  // before the user decides, changing what closing will actually stop.
   const closeStage =
     !report || report.status === 'running'
       ? report?.upstream?.status === 'searching'
@@ -162,8 +154,6 @@ export function CindyMakePreflightDialog({
           tabIndex={-1}
           className="modal-panel fixed left-1/2 top-1/2 z-modal-raised flex max-h-[85vh] w-[min(600px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 flex-col gap-4 overflow-hidden p-4 outline-none"
           onOpenAutoFocus={(event) => {
-            // The report and Continue action arrive asynchronously. Start at the
-            // readable content instead of making Close the initial action.
             event.preventDefault();
             contentRef.current?.focus({ preventScroll: true });
           }}

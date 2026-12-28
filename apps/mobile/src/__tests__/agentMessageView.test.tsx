@@ -1,21 +1,9 @@
 // @vitest-environment jsdom
-/**
- * 测试价值
- * - 生产入口与可观察结果：`AgentMessageView`（Mobile 渲染宿主盖章 Orca 行的组件，`MessageRenderer` 的 OrcaAgentMessage
- *   只给它传正文渲染与打开回调）。按正文实测高度决定折叠：超过 5 行显示折叠正文、渐隐与底部箭头，点发送方一行或箭头展开；
- *   短正文没有展开控件；自动回传 / 异常终止显示对应图标，异常终止的细线为 statusError；无发送任务时没有打开按钮。
- * - 规则依据：docs/product-rules/message-source.md「协同任务里 Agent 发来的消息（2026-12-04）」，与 Desktop AgentMessage 同形。
- * - 现有覆盖缺口：orcaCollab.test.ts 只测旧卡片的标题与正文抽取，没有任何折叠或发送方一行的用例。
- * - 最小失败输入：正文自然高 200、行高 22（5 行 = 110）→ 必须折叠；高 40 → 不得出现展开控件。替身按 Yoga 实机行为
- *   把 maxHeight 父层下普通子 View 的 onLayout 钳在 110（2026-12-04 iPhone Air 实机：按子 View 量高永远不折叠），
- *   只有 ScrollView 内容尺寸回报真实高度；列表回收换 blockKey 时须重新量高。
- * - tier：unit（jsdom，react-native 原语替身）。
- */
 import { act, createElement, useEffect, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const h = vi.hoisted(() => ({ contentHeight: 0, clamp: 110 }));
+const h = vi.hoisted(() => ({ contentHeight: 0, clamp: 110, oneLineWorkerReports: false }));
 
 vi.mock('react-native', async () => {
   const { createElement: el } = await import('react');
@@ -27,7 +15,6 @@ vi.mock('react-native', async () => {
   const flatten = (style: unknown): Record<string, unknown> => Array.isArray(style)
     ? Object.assign({}, ...style.map(flatten)) : typeof style === 'function' ? flatten(style({ pressed: false }))
       : (style as Record<string, unknown>) ?? {};
-  // Like Yoga on device: a View's own layout never exceeds the folded maxHeight above it.
   const View = ({ children, testID, onLayout, style, accessibilityLabel }: Props) => {
     useEffect(() => { onLayout?.({ nativeEvent: { layout: { width: 300, height: Math.min(h.contentHeight, h.clamp) } } }); });
     const flat = flatten(style);
@@ -37,7 +24,6 @@ vi.mock('react-native', async () => {
   const Pressable = ({ children, onPress, testID, accessibilityState, accessibilityLabel }: Props) =>
     el('button', { onClick: onPress, 'data-testid': testID, 'aria-expanded': accessibilityState?.expanded,
       'aria-label': accessibilityLabel }, children);
-  // A ScrollView's content container is unconstrained: it reports the natural height.
   const ScrollView = ({ children, testID, style, onContentSizeChange }: Props & {
     onContentSizeChange?: (width: number, height: number) => void;
   }) => {
@@ -50,11 +36,11 @@ vi.mock('react-native', async () => {
 vi.mock('@/components/AppText', async () => ({ Text: (await import('react-native')).Text }));
 vi.mock('lucide-react-native', () => ({
   ArrowUpRight: () => null, Bot: () => null, ChevronDown: () => null, Crown: () => null, Forward: () => null,
-  TriangleAlert: () => null, Zap: () => null,
+  TriangleAlert: ({ color }: { color: string }) => <span data-testid="warning" data-color={color} />, Zap: () => null,
 }));
 vi.mock('@/theme', async () => {
   const tokens = await import('@/theme/tokens');
-  return { ...tokens, useTheme: () => ({ colors: tokens.lightColors }),
+  return { ...tokens, useTheme: () => ({ colors: tokens.lightColors, oneLineWorkerReports: h.oneLineWorkerReports }),
     useThemedStyles: (make: (colors: typeof tokens.lightColors) => unknown) => make(tokens.lightColors) };
 });
 vi.mock('@/theme/wallpaper', () => ({ useWallpaper: () => ({ selected: null }) }));
@@ -71,6 +57,7 @@ let root: Root;
 let host: HTMLDivElement;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  h.oneLineWorkerReports = false;
   host = document.createElement('div');
   root = createRoot(host);
 });
@@ -97,6 +84,37 @@ describe('AgentMessageView', () => {
     expect(q('message.agentMessage.toggle')).toBeNull();
     expect(q('message.agentMessage.more')).toBeNull();
     expect(q('message.agentMessage.open')).toBeNull();
+  });
+
+  it('opens a short failed report from its sender in one-line mode and keeps Lead messages visible', () => {
+    h.oneLineWorkerReports = true;
+    h.contentHeight = 40;
+    show({ kind: 'worker', role: 'qa', auto: true }, { text: 'Quota exceeded.', autoReport: 'failed' });
+    expect(host.textContent).toBe('qa');
+    expect(q('message.agentMessage.auto.failed')).toBeTruthy();
+    expect(q('warning')?.dataset.color).toBe(lightColors.statusError);
+    expect(q('message.agentMessage.rail')).toBeNull();
+    act(() => q('message.agentMessage.toggle')!.click());
+    expect(host.textContent).toContain('Quota exceeded.');
+    expect(q('message.agentMessage.rail')?.dataset.bg).toBe(lightColors.statusError);
+    act(() => q('message.agentMessage.toggle')!.click());
+    expect(host.textContent).toBe('qa');
+    show({ kind: 'lead' }, { text: 'Go ahead.' });
+    expect(host.textContent).toContain('Go ahead.');
+    expect(q('message.agentMessage.toggle')).toBeNull();
+  });
+
+  it('expands a merged report without the five-line limit', () => {
+    h.oneLineWorkerReports = true;
+    h.contentHeight = 200;
+    show({ kind: 'workers', count: 2 }, { text: 'both reports' });
+    expect(host.textContent).toBe('interaction.collab.sender.workers:2');
+    act(() => q('message.agentMessage.toggle')!.click());
+    expect(host.textContent).toContain('both reports');
+    expect(q('message.agentMessage.body')?.dataset.maxHeight).toBeUndefined();
+    act(() => q('message.agentMessage.toggle')!.click());
+    expect(q('message.agentMessage.more')).toBeNull();
+    expect(q('message.agentMessage.body.folded')).toBeNull();
   });
 
   it('folds a report taller than five lines and expands it from the sender row or the arrow', () => {

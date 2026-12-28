@@ -1,6 +1,5 @@
 import { defineSettings, type SettingsSearchModule } from './settingsSearchTypes';
 
-/** Search entries owned by AgentResourceSection. */
 export const agentResourceSettings = defineSettings({
   preset: {
     id: 'settings.agentResource.preset',
@@ -23,6 +22,15 @@ export const agentResourceSettings = defineSettings({
     titleKey: 'settings.agentResource.maxConcurrent',
     sectionKey: 'settings.sections.agentResource',
     descriptionKey: 'settings.agentResource.maxConcurrentHint',
+  },
+  delegationDepth: {
+    id: 'settings.agentResource.delegationDepth',
+    fallbackTargetId: 'settings-agent-resource',
+    tab: 'general',
+    targetId: 'settings-search-settings-agentResource-delegationDepth',
+    titleKey: 'settings.agentResource.delegationDepth',
+    sectionKey: 'settings.sections.agentResource',
+    descriptionKey: 'settings.agentResource.delegationDepthHint',
   },
   priority: {
     id: 'settings.agentResource.priority',

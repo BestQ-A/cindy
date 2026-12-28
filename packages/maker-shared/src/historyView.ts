@@ -1,12 +1,11 @@
 import type { HistoryWorkLine } from './historyWorkLines.js';
+import type { ProcessMediaRef } from './toolProcessMedia.js';
 
-/** Reading projections never replace persisted messages or the agent transcript. */
 export const HISTORY_VIEW_VERSION = 1 as const;
 export const HISTORY_VIEW_PAGE_ITEMS = 20;
 export const HISTORY_VIEW_PAGE_BYTES = 1024 * 1024;
 export const HISTORY_DETAIL_PAGE_BYTES = 256 * 1024;
 
-/** Local ordering only: the run changes on restart, and order never uses the wall clock. */
 export interface HistoryCacheReceipt { run: string; order: number }
 const cacheReceiptRun = `${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 let cacheReceiptOrder = 0;
@@ -17,7 +16,6 @@ export function isHistoryCacheReceipt(value: unknown): value is HistoryCacheRece
   const receipt = value as HistoryCacheReceipt | null;
   return !!receipt && typeof receipt.run === 'string' && Number.isSafeInteger(receipt.order) && receipt.order > 0;
 }
-/** Only a current-run push can supersede a restored page from another run. */
 export function historyCacheReceiptFollows(receipt: unknown, read: unknown, restored = false): boolean {
   if (!isHistoryCacheReceipt(receipt)) return false;
   if (!isHistoryCacheReceipt(read)) return true;
@@ -28,18 +26,27 @@ export function isHistoryViewUnavailable(error: unknown): boolean {
   return /CHANNEL_NOT_ALLOWED|UNSUPPORTED_CAPABILITY|not registered|No handler/i.test(String(error));
 }
 
-/** Visible file candidates, independent of the folded tool body that produced them. */
+export const HISTORY_VIEW_LIMIT_MESSAGES = {
+  'scan-budget': 'History view scan budget exceeded',
+  'split-context': 'History page would split tool context',
+} as const;
+export type HistoryViewLimit = keyof typeof HISTORY_VIEW_LIMIT_MESSAGES;
+
+export function historyViewLimit(error: unknown): HistoryViewLimit | undefined {
+  const message = String(error);
+  return (Object.keys(HISTORY_VIEW_LIMIT_MESSAGES) as HistoryViewLimit[])
+    .find((limit) => message.includes(HISTORY_VIEW_LIMIT_MESSAGES[limit]));
+}
+
 export interface HistoryFileArtifact {
   path: string;
   source: 'tool' | 'command';
   createdAt: string;
   toolUseId?: string;
   ready?: boolean;
-  /** Preserve file-card suppression when the editing tool body is deferred. */
   exclude?: 'command' | 'all';
 }
 
-/** Plugin-call identity only; never tool arguments or result bodies. */
 export interface HistoryPluginCall {
   clientId: string;
   replyToClientId?: string;
@@ -57,70 +64,57 @@ export interface HistoryMessageSource {
   content: unknown;
   createdAt: string;
   rowid?: number;
-  /** Controller-local order of a durable push; never a Host revision. */
   cacheReceipt?: HistoryCacheReceipt;
   toolUseId?: string | null;
   agentMeta?: object | null;
-  /** Host outline only; transferred in work summaries, never as a replacement body. */
   historyArtifacts?: HistoryFileArtifact[];
-  /** Host outline only: changes when the hidden body is rewritten; hashed into revisions. */
   historyContentStamp?: string;
 }
 
-/** Both endpoints are real host message IDs, inclusive, in host database order. */
 export interface HistoryWorkReference {
   key: string;
   firstMessageId: string;
   lastMessageId: string;
-  /** Stored upper bound when the range ends in a recoverable in-flight block. */
   firstStoredMessageId?: string;
   lastStoredMessageId?: string;
   liveMessageIds?: string[];
-  /** Restricts a subagent detail range to this tool and its descendants. */
   parentToolUseId?: string;
 }
 
 export interface HistoryWorkSummary extends HistoryWorkReference {
-  /** Original activity anchor; stable when its body has not been read yet. */
   anchorClientId?: string;
   artifacts?: HistoryFileArtifact[];
-  /** Optional for older Hosts; preserves annotations while details stay folded. */
   pluginCalls?: HistoryPluginCall[];
-  /** Actual child model from persisted metadata; not the requested model. */
+  images?: ProcessMediaRef[];
   model?: string;
-  /** Existing detail endpoint can read just the visible desktop tail. */
   preview?: HistoryWorkSummary;
-  /**
-   * Latest single-line activities of a running range, already projected by the Host.
-   * Present only when the controller asked for `workLines`; old Hosts omit it.
-   */
   lines?: HistoryWorkLine[];
   startedAtMs: number;
   endedAtMs: number;
   isStreaming: boolean;
+  hasRunningTools?: boolean;
   messageCount: number;
   toolCount: number;
-  /** Changes when the source range or its persisted contents change. */
   revision: string;
+  contentRevision?: string;
 }
 
-/** Controller-local actions; never serialized into the host reading protocol. */
+export function historyDetailRevision(summary: Pick<HistoryWorkSummary, 'revision' | 'contentRevision'>): string {
+  return summary.contentRevision ?? summary.revision;
+}
+
 export interface DeferredHistoryWork {
   owner?: object;
   key?: string;
   revision?: string;
-  /**
-   * Holds detail interest for a mounted surface; call the returned release on unmount.
-   * `preview` says the surface can show a folded running tail; the Host's own range
-   * state decides whether one is read, never the regrouped render it would change.
-   */
+  timelineBoundaries?: readonly Pick<HistoryWorkSummary, 'lastMessageId' | 'endedAtMs' | 'isStreaming'>[];
   setVisible?(expanded: boolean, preview: boolean): () => void;
-  /** The Host range is running without projected lines, so a folded tail is read. */
   livePreview?: boolean;
+  hasRunningTools?: boolean;
   previewComplete?: boolean;
-  /** Host-projected running lines; when present a folded preview needs no detail read. */
   lines?: readonly HistoryWorkLine[];
-  /** No detail rows are in hand yet; an expanded group keeps showing `lines` until they arrive. */
+  images?: readonly ProcessMediaRef[];
+  imageCallIds?: ReadonlySet<string>;
   awaitingDetails?: boolean;
   expanded: boolean;
   loading: boolean;
@@ -129,11 +123,14 @@ export interface DeferredHistoryWork {
   retry(): void;
 }
 
+export function isFirstHistoryDetailLoad(deferred: Pick<DeferredHistoryWork, 'loading' | 'awaitingDetails'> | undefined): boolean {
+  return deferred?.loading === true && deferred.awaitingDetails === true;
+}
+
 export type HistoryViewItem<TMessage extends HistoryMessageSource> =
   | { type: 'messages'; key: string; messages: TMessage[]; deferred?: HistoryWorkSummary }
   | { type: 'work'; key: string; summary: HistoryWorkSummary; children?: HistoryViewItem<TMessage>[] };
 
-/** Outer summaries retain only prose and action references, never hidden bodies. */
 export function historyViewLeaves<T extends HistoryMessageSource>(items: readonly HistoryViewItem<T>[]): HistoryViewItem<T>[] {
   return items.flatMap((item) => item.type === 'work' && item.children ? historyViewLeaves(item.children) : [item]);
 }
@@ -150,9 +147,36 @@ export function mapHistoryViewMessages<T extends HistoryMessageSource, U extends
     : { ...item, children: item.children ? mapHistoryViewMessages(item.children, map) : undefined });
 }
 
+function settleHistoryWorkSummary(summary: HistoryWorkSummary): HistoryWorkSummary {
+  const { hasRunningTools: _dropRunning, ...rest } = summary;
+  return {
+    ...rest,
+    isStreaming: false,
+    ...(summary.preview ? { preview: settleHistoryWorkSummary(summary.preview) } : {}),
+  };
+}
+
+export function settleHistoryMessages<T extends HistoryMessageSource>(rows: readonly T[]): T[] {
+  return rows.map((row) => {
+    const meta = row.agentMeta as { isStreaming?: unknown; streaming?: unknown } | null | undefined;
+    if (meta?.isStreaming !== true && meta?.streaming !== true) return row;
+    return { ...row, agentMeta: { ...meta,
+      ...(meta.isStreaming === true ? { isStreaming: false } : {}),
+      ...(meta.streaming === true ? { streaming: false } : {}),
+    } };
+  });
+}
+
+export function settleHistoryViewItems<T extends HistoryMessageSource>(items: readonly HistoryViewItem<T>[]): HistoryViewItem<T>[] {
+  return items.map((item) => item.type === 'messages'
+    ? { ...item, messages: settleHistoryMessages(item.messages),
+      ...(item.deferred ? { deferred: settleHistoryWorkSummary(item.deferred) } : {}) }
+    : { ...item, summary: settleHistoryWorkSummary(item.summary),
+      ...(item.children ? { children: settleHistoryViewItems(item.children) } : {}) });
+}
+
 export interface HistoryViewPage<TMessage extends HistoryMessageSource> {
   version: typeof HISTORY_VIEW_VERSION;
-  /** Chronological; the cursor advances independently of the rendered item count. */
   items: HistoryViewItem<TMessage>[];
   nextCursor: string | null;
   hasMore: boolean;
@@ -169,25 +193,17 @@ function historyPrefixBoundary<T extends HistoryMessageSource>(
     || (sourceId !== undefined && firstSourceId(item) === sourceId));
 }
 
-/** Keep already read pages only when the latest page proves a continuous source boundary. */
 export function retainHistoryViewPrefix<T extends HistoryMessageSource>(
   page: HistoryViewPage<T>,
   previous: { items: readonly HistoryViewItem<T>[]; hasMore: boolean; nextCursor: string | null } | null | undefined,
 ): HistoryViewPage<T> {
   if (!page.hasMore || !previous?.items.length) return page;
   const boundary = historyPrefixBoundary(page, previous.items);
-  // Completed groups can replace a running key while keeping its exact source start.
-  // A later overlap cannot prove continuity; a full page/rewind replaces the old view.
   if (boundary <= 0) return page;
   return { ...page, items: [...previous.items.slice(0, boundary), ...page.items],
     hasMore: previous.hasMore, nextCursor: previous.nextCursor };
 }
 
-/**
- * Maximum backward pages to fetch while bridging a gap between the latest page and a cached
- * reading window on bounded mobile/prefetch clients. When a stale cache is further behind,
- * callers publish the contiguous window collected so far and let the user scroll up via `nextCursor`.
- */
 export const HISTORY_VIEW_GAP_MAX_PAGES = 4;
 
 export interface ReadContinuousHistoryDiagnostic {
@@ -199,15 +215,10 @@ export interface ReadContinuousHistoryDiagnostic {
 
 export interface ReadContinuousHistoryOptions {
   maxPages?: number;
-  /**
-   * When true (active view), if an older-page read fails mid-gap after `latest` already
-   * succeeded, return the contiguous window collected so far instead of discarding `latest`.
-   */
   fallbackOnError?: boolean;
   onDiagnostic?: (info: ReadContinuousHistoryDiagnostic) => void;
 }
 
-/** True when `page` sits strictly after a prior cached window without overlapping its boundary. */
 export function historyNeedsGapFill<T extends HistoryMessageSource>(
   page: HistoryViewPage<T>,
   previous: { items: readonly HistoryViewItem<T>[]; hasMore: boolean; nextCursor: string | null } | null | undefined,
@@ -216,11 +227,29 @@ export function historyNeedsGapFill<T extends HistoryMessageSource>(
   if (historyPrefixBoundary(page, previous.items) >= 0) return false;
   const startedAt = (item: HistoryViewItem<T> | undefined) => item?.type === 'work'
     ? item.summary.startedAtMs : Date.parse(item?.messages[0]?.createdAt ?? '');
-  // Equal timestamps can still contain later rows in the Host's rowid order.
   return startedAt(page.items[0]) >= startedAt(previous.items[0]);
 }
 
-/** Fill a missed-page gap before replacing a cached reading window. Never join on time alone. */
+export const HISTORY_EARLIER_WINDOW_LIMIT = 4;
+
+export interface HistoryEarlierWindow<T extends HistoryMessageSource> {
+  items: readonly HistoryViewItem<T>[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export function stitchHistoryWindows<T extends HistoryMessageSource>(
+  page: HistoryViewPage<T>,
+  windows: readonly HistoryEarlierWindow<T>[],
+): { page: HistoryViewPage<T>; windows: readonly HistoryEarlierWindow<T>[] } {
+  let stitched = page;
+  for (let index = windows.length - 1; index >= 0; index--) {
+    if (historyNeedsGapFill(stitched, windows[index])) return { page: stitched, windows: windows.slice(0, index + 1) };
+    stitched = retainHistoryViewPrefix(stitched, windows[index]);
+  }
+  return { page: stitched, windows: [] };
+}
+
 export async function readContinuousHistoryPage<T extends HistoryMessageSource>(
   latest: HistoryViewPage<T>,
   previous: { items: readonly HistoryViewItem<T>[]; hasMore: boolean; nextCursor: string | null } | null | undefined,
@@ -275,11 +304,6 @@ export async function readContinuousHistoryPage<T extends HistoryMessageSource>(
   return isCurrent() ? page : null;
 }
 
-/**
- * Host → controller replacement of one running top-level work item. The Host sends it
- * only when everything else on the latest page is unchanged since its last delivery to
- * that controller; `baseRevision` is the item revision that delivery carried.
- */
 export interface HistoryWorkPatch {
   version: typeof HISTORY_VIEW_VERSION;
   sessionId: string;
@@ -296,7 +320,6 @@ export interface HistoryDetailPage<TMessage extends HistoryMessageSource> {
   hasMore: boolean;
 }
 
-/** Shared by all controllers. A page boundary is never a user-facing "load more" step. */
 export async function readHistoryWorkDetails<TMessage extends HistoryMessageSource>(options: {
   readPage(cursor: string | null): Promise<HistoryDetailPage<TMessage>>;
   initialCursor?: string | null;

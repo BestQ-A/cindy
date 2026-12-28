@@ -1,14 +1,4 @@
-/**
- * Shared Host usage service consumed by BOTH the local Desktop client IPC route
- * (`apps/host/src/ipc-bindings/maker-usage.ts`) and Device Link remote invoke
- * (`apps/host/src/device-link-usage-plugins.ts`).
- *
- * Keeping one owner-scoped instance in `main.ts` ensures:
- * - local client mode works even when Device Link is disabled;
- * - Codex rate-limit reset idempotency offers and `usage:device-rows` task-delta
- *   caches are shared cleanly across local and remote callers without duplication.
- */
-
+import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import type {
   AgentKind,
@@ -30,6 +20,7 @@ import { SUBSCRIPTION_ACCOUNTS_CHANGED } from '../../../desktop/src/shared/subsc
 import { activeOwnerScopeKey, isAppSessionBoundaryPending } from '../../../desktop/src/main/appSessionState.js';
 import { getCurrentDbClientUserId } from '../../../desktop/src/main/localDb/client/current.js';
 import { getAllSpendDays, localDayKey } from '../../../desktop/src/main/localDb/dailySpend.js';
+import { currentProviderYears } from '../../../desktop/src/main/usage/providerPartyUsageStore.js';
 import { getModelUsageSince } from '../../../desktop/src/main/localDb/dailyModelUsage.js';
 import { getSessionUsageSince, getUsageTaskMeta } from '../../../desktop/src/main/localDb/dailySessionUsage.js';
 import { readRemoteBotSessionAccessBatch } from '../../../desktop/src/main/localDb/ipc/botRemoteSessionAccess.js';
@@ -82,14 +73,13 @@ import {
 import {
   readAgentTodayUsage,
   readClaudeSubscriptionUsageSnapshot,
-  readCodexAccountUsageSnapshot,
   readXaiSubscriptionUsageSnapshot,
-  recordCodexAccountUsageSnapshot,
   type AgentTodayUsage,
   type RateLimitSnapshot,
 } from '../../../desktop/src/main/usageBroadcasterCore.js';
 import { createLogger } from '../../../desktop/src/main/logger.js';
 import { requireString, throwIpcError } from '../../../desktop/src/main/utils/ipcValidate.js';
+import { captureHostCodexUsageLogin, readHostCodexAccountUsage, recordHostCodexAccountUsage } from './codexAccountUsageCore.js';
 
 const log = createLogger('host-usage-service');
 
@@ -97,10 +87,6 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-
 const CODEX_RESET_AUTO_USE_KEYS = new Set(['enabled', 'lowQuota', 'minimumDays', 'expiring', 'expiryMinutes']);
 export const CODEX_POOL_RESET_PREFIX = 'openai-account:';
 
-/**
- * Resolve `openai-account:<accountId>` strictly against the current owner's saved OpenAI
- * subscription pool. Never accepts caller-supplied paths and never falls back to default.
- */
 export function resolveHostPooledCodexResetAccount(
   providerId: string,
 ): { accountId: string; directory: string } | null {
@@ -127,11 +113,6 @@ export function resolveHostPooledCodexResetAccount(
   return { accountId, directory };
 }
 
-/**
- * Auth-adapter `getState` helper for `openai-account:<accountId>` (used by Host's
- * `createCodexLocalCliAuth` so Codex preflight checks resolve the exact same pool member
- * directory as `getAuthEnv` and `readHostCodexAccountIdentity`).
- */
 export async function resolveHostPooledCodexAuthState(providerId: string) {
   try {
     const resolved = resolveHostPooledCodexResetAccount(providerId);
@@ -142,7 +123,6 @@ export async function resolveHostPooledCodexAuthState(providerId: string) {
   }
 }
 
-/** Auth-adapter `getAuthEnv` helper for `openai-account:<accountId>`. */
 export function resolveHostPooledCodexAuthEnv(providerId: string): { CODEX_HOME: string } {
   const resolved = resolveHostPooledCodexResetAccount(providerId);
   if (!resolved) throwIpcError('PRECONDITION_FAILED', 'Subscription account unavailable');
@@ -206,6 +186,7 @@ export type HostUsageAccountResult =
   | null;
 
 export interface HostUsageService {
+  cachedEnterpriseQuota(): ClaudeAccountUsageSnapshot | ClaudeQuotaClear | null;
   readApiKeyPresent(): { present: boolean };
   readToday(agentKind: unknown): Promise<AgentTodayUsage>;
   readAccount(agentKind: unknown, providerId?: unknown): Promise<HostUsageAccountResult>;
@@ -375,7 +356,8 @@ export function createHostUsageService(args: HostUsageServiceArgs): HostUsageSer
         resolveHostPooledCodexResetAccount(providerId!);
       }
     };
-    const service = createCodexRateLimitResetService({
+    const reading = new AsyncLocalStorage<() => boolean>();
+    const resets = createCodexRateLimitResetService({
       readRateLimits: async () => {
         assertScope();
         const result = await codexPorts.readRateLimits(providerId);
@@ -395,13 +377,18 @@ export function createHostUsageService(args: HostUsageServiceArgs): HostUsageSer
         assertScope();
         return identity;
       },
-      // Coexistence plan A: never write shared SQLite while a desktop holds this profile
-      // (even if the hold began mid-flight). Pooled accounts keep their own table (Desktop parity).
-      recordRateLimitSnapshot: (snapshot) =>
-        !isPooledAccount && scope === activeOwnerScopeKey() && current() && !isProfileHeld()
-          ? recordCodexAccountUsageSnapshot(snapshot, providerId)
-          : Promise.resolve(),
+      recordRateLimitSnapshot: async (snapshot, identity) => {
+        const sameLogin = reading.getStore();
+        if (isPooledAccount || !identity || !sameLogin) return;
+        await recordHostCodexAccountUsage(snapshot, identity, providerId, () =>
+          sameLogin() && scope === activeOwnerScopeKey() && current() && !isProfileHeld());
+      },
     });
+    const withLogin = <T>(run: () => T) => reading.run(captureHostCodexUsageLogin(providerId), run);
+    const service: typeof resets = {
+      read: automatic => withLogin(() => resets.read(automatic)),
+      consume: (idempotencyKey, stillAuthorized) => withLogin(() => resets.consume(idempotencyKey, stillAuthorized)),
+    };
     resetServices.set(key, service);
     return service;
   };
@@ -448,8 +435,6 @@ export function createHostUsageService(args: HostUsageServiceArgs): HostUsageSer
   const readCodexRateLimitsImpl = async (providerId?: string): Promise<MobileCodexRateLimitsResult> => {
     const scope = activeOwnerScopeKey();
     const normalizedId = normalizeCodexProvider(providerId);
-    // Coexistence plan A: while held, answer strictly from read-only cache without issuing
-    // app-server RPCs or writing account_usage_snapshots to shared SQLite.
     if (isProfileHeld()) {
       const pooled = normalizedId?.startsWith(CODEX_POOL_RESET_PREFIX)
         ? resolveHostPooledCodexResetAccount(normalizedId)
@@ -457,7 +442,7 @@ export function createHostUsageService(args: HostUsageServiceArgs): HostUsageSer
       const pooledSnapshot = pooled
         ? await readStoredAccountUsage('openai', pooled.accountId).catch(() => null)
         : null;
-      const defaultSnapshot = pooled ? null : await readCodexAccountUsageSnapshot(normalizedId);
+      const defaultSnapshot = pooled ? null : await readHostCodexAccountUsage(normalizedId);
       if (!current() || scope !== activeOwnerScopeKey() || isAppSessionBoundaryPending()) {
         throwIpcError('PRECONDITION_FAILED', 'Account scope changed');
       }
@@ -498,6 +483,7 @@ export function createHostUsageService(args: HostUsageServiceArgs): HostUsageSer
 
   const cachedUsageHistory = createCachedUsageHistoryReader({
     historyDeps: {
+      getProviderYears: currentProviderYears,
       getUsageCatalog: () => usagePorts?.getUsageCatalog?.() ?? getActiveCatalog(),
       getAllSpendDays: () => (usagePorts?.readAllSpendDays ?? getAllSpendDays)(),
       getModelUsageSince: (sinceDayKey) => (usagePorts?.readModelUsageSince ?? getModelUsageSince)(sinceDayKey),
@@ -521,6 +507,10 @@ export function createHostUsageService(args: HostUsageServiceArgs): HostUsageSer
   });
 
   return {
+    cachedEnterpriseQuota() {
+      assertCurrent();
+      return usagePorts?.readClaudeAccountUsageSnapshot?.() ?? usagePorts?.readClaudeAccountQuotaClear?.() ?? null;
+    },
     readApiKeyPresent() {
       assertCurrent();
       return { present: Boolean(usagePorts?.readApiKey?.()) };
@@ -539,7 +529,7 @@ export function createHostUsageService(args: HostUsageServiceArgs): HostUsageSer
       const kind = requireString(agentKind, 'agentKind');
       if (kind === 'codex') {
         const id = providerId === undefined ? undefined : requireString(providerId, 'providerId');
-        const snapshot = await readCodexAccountUsageSnapshot(id);
+        const snapshot = await readHostCodexAccountUsage(id);
         assertCurrent();
         return snapshot && id && id !== 'openai' ? { ...snapshot, providerId: id } : snapshot;
       }
@@ -567,6 +557,7 @@ export function createHostUsageService(args: HostUsageServiceArgs): HostUsageSer
         {
           getAllSpendDays,
           getModelUsageSince,
+          getProviderYears: currentProviderYears,
           getSessionUsageSince,
           remoteVisibleTaskIds: async (ids) => {
             const access = await readRemoteBotSessionAccessBatch(ids, 'session');
@@ -617,8 +608,6 @@ export function createHostUsageService(args: HostUsageServiceArgs): HostUsageSer
         const scope = activeOwnerScopeKey();
         const accountKey = await accountKeyFor(id);
         assertResetAuthorized();
-        // Pre-dispatch guard ensures revocation or a mid-flight profile hold aborts BEFORE
-        // offer.attempted=true and BEFORE dispatching irreversible consumeResetCredit.
         const result = await getResetService(id).consume(key, () => {
           if (scope !== activeOwnerScopeKey() || isAppSessionBoundaryPending()) {
             throwIpcError('PRECONDITION_FAILED', 'Account scope changed');
@@ -688,8 +677,6 @@ export function createHostUsageService(args: HostUsageServiceArgs): HostUsageSer
       }
       requireString(accountKey, 'accountKey');
       if (providerId !== undefined) requireString(providerId, 'providerId');
-      // The Node Host does not run Desktop's CodexResetAutoUse background checker, so never persist
-      // rules or claim automatic redemption is enabled without an active executor.
       throwIpcError('UNSUPPORTED_CAPABILITY', 'Automatic reset settings unavailable');
     },
 

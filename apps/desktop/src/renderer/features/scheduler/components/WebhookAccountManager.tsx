@@ -16,7 +16,6 @@ export function WebhookAccountManager(props: Props) {
   return <AccountManager key={owner} {...props} />;
 }
 
-/** 只在打开/聚焦时刷新。释放确认留在原行，不叠第二个弹窗，也不丢当前表单。 */
 function AccountManager({ onChanged, allowOpenSchedule = true }: Props) {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
@@ -87,7 +86,7 @@ function AccountManager({ onChanged, allowOpenSchedule = true }: Props) {
       setPending(null);
       setNotice(t(`${K}.released`, { name: name(endpoint) }));
       onChanged?.();
-      await load();
+      void load();
     } catch {
       if (alive.current) setError('releaseFailed');
     } finally {

@@ -1,3 +1,4 @@
+import { remoteWorktreeProjectKey } from '@cindy/maker-shared/worktree-paths';
 import { captureNewSessionOwner } from '@/session/newSessionForm';
 import { accountVaultKey } from '@cindy/auth-client';
 import { getMobileAuthOwner, isMobileAuthOwnerCurrent, setMobileAuthOwner } from '@/auth/authOwnerGeneration';
@@ -25,6 +26,25 @@ describe('newSessionPreferenceStore', () => {
     await clearNewSessionPreferences();
     store.clear();
     setMobileAuthOwner('account-a');
+  });
+
+  it('remembers project modes per device and account and forgets them on reset', async () => {
+    const { readNewSessionPreferences, saveNewSessionPreferences, clearNewSessionPreferences } =
+      await import('@/session/newSessionPreferenceStore');
+    const a = remoteWorktreeProjectKey('device-1', '/project/a')!;
+    const b = remoteWorktreeProjectKey('device-1', '/project/b')!;
+    const c = remoteWorktreeProjectKey('device-2', '/project/a')!;
+    await saveNewSessionPreferences({ worktreeForProject: { key: a, mode: 'main' } });
+    await saveNewSessionPreferences({ worktreeForProject: { key: b, mode: 'on-demand' } });
+    await saveNewSessionPreferences({ worktreeForProject: { key: c, mode: 'immediate' } });
+    setMobileAuthOwner('account-b');
+    expect((await readNewSessionPreferences()).worktreeModeByProject?.[a]).toBeUndefined();
+    setMobileAuthOwner('account-a');
+    expect((await readNewSessionPreferences()).worktreeModeByProject).toEqual({
+      [a]: 'main', [b]: 'on-demand', [c]: 'immediate',
+    });
+    await clearNewSessionPreferences();
+    expect((await readNewSessionPreferences()).worktreeModeByProject?.[b]).toBeUndefined();
   });
 
   it('isolates directories on the same device across accounts and signed-out reads', async () => {
@@ -115,6 +135,8 @@ describe('newSessionPreferenceStore', () => {
       workspaceKindByDevice: {},
       remoteAgentByDevice: {},
       pluginEngineByDevice: {},
+      runtimeByDevice: {},
+      modelGroupByDevice: {},
     });
     expect(JSON.parse(store.get(__testing.storageKey) ?? '{}')).toEqual({
       agentKind: 'codex',
@@ -145,6 +167,8 @@ describe('newSessionPreferenceStore', () => {
       workspaceKindByDevice: {},
       remoteAgentByDevice: {},
       pluginEngineByDevice: {},
+      runtimeByDevice: {},
+      modelGroupByDevice: {},
     });
 
     store.set(__testing.storageKey, '{broken');
@@ -157,6 +181,8 @@ describe('newSessionPreferenceStore', () => {
       workspaceKindByDevice: {},
       remoteAgentByDevice: {},
       pluginEngineByDevice: {},
+      runtimeByDevice: {},
+      modelGroupByDevice: {},
     });
 
     await saveNewSessionPreferences({
@@ -171,6 +197,8 @@ describe('newSessionPreferenceStore', () => {
       workspaceKindByDevice: {},
       remoteAgentByDevice: {},
       pluginEngineByDevice: {},
+      runtimeByDevice: {},
+      modelGroupByDevice: {},
     });
   });
 
@@ -187,7 +215,6 @@ describe('newSessionPreferenceStore', () => {
     await saveNewSessionPreferences({
       permissionModeForAgent: { agentKind: 'codex', mode: 'ask' },
     });
-    // plan 是计划模式实现细节,不入 built-in per-agent 记忆(忽略而非报错)。
     await saveNewSessionPreferences({
       permissionModeForAgent: { agentKind: 'claude-code', mode: 'plan' },
     });
@@ -202,16 +229,16 @@ describe('newSessionPreferenceStore', () => {
       workspaceKindByDevice: {},
       remoteAgentByDevice: {},
       pluginEngineByDevice: {},
+      runtimeByDevice: {},
+      modelGroupByDevice: {},
     });
 
-    // 插件引擎写入 lastPermissionMode 时同步保留给内置与插件引擎沿用（default -> ask）。
     await saveNewSessionPreferences({ lastPermissionMode: 'bypassPermissions' });
     await expect(readNewSessionPreferences()).resolves.toMatchObject({
       lastPermissionMode: 'bypassPermissions',
       permissionModeByAgent: { 'claude-code': 'bypassPermissions', codex: 'bypassPermissions', pi: 'bypassPermissions' },
     });
 
-    // 落盘的 plan / 非法 agent 键在读取时被清洗。
     store.set(__testing.storageKey, JSON.stringify({
       permissionModeByAgent: { 'claude-code': 'plan', codex: 'auto', other: 'ask' },
     }));
@@ -224,7 +251,173 @@ describe('newSessionPreferenceStore', () => {
       workspaceKindByDevice: {},
       remoteAgentByDevice: {},
       pluginEngineByDevice: {},
+      runtimeByDevice: {},
+      modelGroupByDevice: {},
     });
+  });
+
+  it('keeps a fixed default permission per account without touching the last selection', async () => {
+    const { clearNewSessionPreferences, peekNewSessionPreferences, readNewSessionPreferences, saveNewSessionPreferences, saveNewTaskDefaultPermission } =
+      await import('@/session/newSessionPreferenceStore');
+    await saveNewSessionPreferences({ lastPermissionMode: 'ask' });
+    await saveNewTaskDefaultPermission('bypassPermissions');
+    expect(peekNewSessionPreferences()).toMatchObject({ defaultPermissionMode: 'bypassPermissions', lastPermissionMode: 'ask' });
+    await saveNewSessionPreferences({ lastPermissionMode: 'auto' });
+    expect(peekNewSessionPreferences()).toMatchObject({ defaultPermissionMode: 'bypassPermissions', lastPermissionMode: 'auto' });
+
+    setMobileAuthOwner('account-b');
+    expect((await readNewSessionPreferences()).defaultPermissionMode).toBeUndefined();
+    setMobileAuthOwner('account-a');
+    expect((await readNewSessionPreferences()).defaultPermissionMode).toBe('bypassPermissions');
+
+    await saveNewTaskDefaultPermission(null);
+    expect(peekNewSessionPreferences()?.defaultPermissionMode).toBeUndefined();
+    expect(await readNewSessionPreferences()).toMatchObject({ lastPermissionMode: 'auto' });
+
+    await saveNewTaskDefaultPermission('auto');
+    await clearNewSessionPreferences();
+    expect((await readNewSessionPreferences()).defaultPermissionMode).toBeUndefined();
+  });
+
+  it('never offers a superseded default permission while the new one is being saved', async () => {
+    const { default: AsyncStorage } = await import('@react-native-async-storage/async-storage');
+    const { peekNewSessionPreferences, readNewSessionPreferences, saveNewSessionPreferences, saveNewTaskDefaultPermission } =
+      await import('@/session/newSessionPreferenceStore');
+    await saveNewSessionPreferences({ lastPermissionMode: 'ask' });
+    await saveNewTaskDefaultPermission('bypassPermissions');
+
+    let finishWrite = () => {};
+    const earlierSave = saveNewSessionPreferences({ agentKind: 'codex' });
+    const saving = saveNewTaskDefaultPermission('auto');
+    expect(peekNewSessionPreferences()).toBeNull();
+    await earlierSave;
+    vi.mocked(AsyncStorage.setItem).mockImplementationOnce((key, value) => new Promise<void>((resolve) => {
+      finishWrite = () => { store.set(key, value); resolve(); };
+    }));
+    expect(peekNewSessionPreferences()).toBeNull();
+    const reading = readNewSessionPreferences();
+    await vi.waitFor(() => expect(AsyncStorage.setItem).toHaveBeenLastCalledWith(expect.any(String), 'auto'));
+    finishWrite();
+    await saving;
+    expect(peekNewSessionPreferences()).toMatchObject({ agentKind: 'codex', defaultPermissionMode: 'auto' });
+    expect((await reading).defaultPermissionMode).toBe('auto');
+
+    vi.mocked(AsyncStorage.setItem).mockRejectedValueOnce(new Error('disk full'));
+    await expect(saveNewTaskDefaultPermission('bypassPermissions')).rejects.toThrow('disk full');
+    expect(peekNewSessionPreferences()?.defaultPermissionMode).toBe('auto');
+  });
+
+  it('re-reads preferences when the default permission changes during a read', async () => {
+    const { default: AsyncStorage } = await import('@react-native-async-storage/async-storage');
+    const { peekNewSessionPreferences, readNewSessionPreferences, saveNewTaskDefaultPermission } =
+      await import('@/session/newSessionPreferenceStore');
+    await saveNewTaskDefaultPermission('bypassPermissions');
+    const permissionKey = [...store.keys()].find((key) => key.includes('.default-permission.'))!;
+    let finishRead = () => {};
+    vi.mocked(AsyncStorage.getItem).mockImplementation((key) => {
+      const value = store.get(key) ?? null;
+      if (key !== permissionKey || value !== 'bypassPermissions') return Promise.resolve(value);
+      return new Promise((resolve) => { finishRead = () => resolve(value); });
+    });
+    const reading = readNewSessionPreferences();
+    await vi.waitFor(() => expect(AsyncStorage.getItem).toHaveBeenCalledWith(permissionKey));
+    await saveNewTaskDefaultPermission('auto');
+    finishRead();
+    expect((await reading).defaultPermissionMode).toBe('auto');
+    expect(peekNewSessionPreferences()?.defaultPermissionMode).toBe('auto');
+    vi.mocked(AsyncStorage.getItem).mockImplementation(async (key) => store.get(key) ?? null);
+  });
+
+  it('waits for saves queued while the read was still waiting', async () => {
+    const { default: AsyncStorage } = await import('@react-native-async-storage/async-storage');
+    const { peekNewSessionPreferences, readNewSessionPreferences, saveNewSessionPreferences, saveNewTaskDefaultPermission } =
+      await import('@/session/newSessionPreferenceStore');
+    const older = saveNewSessionPreferences({ lastPermissionMode: 'ask' });
+    const reading = readNewSessionPreferences();
+    const first = saveNewTaskDefaultPermission('bypassPermissions');
+    const second = saveNewTaskDefaultPermission('auto');
+    let finishSecond: (() => void) | undefined;
+    vi.mocked(AsyncStorage.setItem).mockImplementation((key, value) => {
+      if (value === 'auto') return new Promise((resolve) => { finishSecond = () => { store.set(key, value); resolve(); }; });
+      store.set(key, value);
+      return Promise.resolve();
+    });
+    try {
+      await Promise.all([older, first]);
+      await vi.waitFor(() => expect(finishSecond).toBeDefined());
+      finishSecond?.();
+      await second;
+      expect((await reading).defaultPermissionMode).toBe('auto');
+      expect(peekNewSessionPreferences()?.defaultPermissionMode).toBe('auto');
+    } finally {
+      vi.mocked(AsyncStorage.setItem).mockImplementation(async (key, value) => { store.set(key, value); });
+    }
+  });
+
+  it.each([
+    { last: 'bypassPermissions', starts: 'auto' },
+    { last: 'auto', starts: 'auto' },
+    { last: 'ask', starts: 'ask' },
+  ])('never gains access when the default permission cannot be read: %j', async ({ last, starts }) => {
+    const { default: AsyncStorage } = await import('@react-native-async-storage/async-storage');
+    const { startNewTaskWithDefaultPermission } = await import('@/session/newSession');
+    const { readNewSessionPreferences, saveNewSessionPreferences, saveNewTaskDefaultPermission } =
+      await import('@/session/newSessionPreferenceStore');
+    await saveNewSessionPreferences({ lastPermissionMode: last });
+    await saveNewTaskDefaultPermission('auto');
+    const permissionKey = [...store.keys()].find((key) => key.includes('.default-permission.'))!;
+    const readable = async (key: string) => store.get(key) ?? null;
+    const startingPermission = async () => startNewTaskWithDefaultPermission(await readNewSessionPreferences()).lastPermissionMode;
+
+    vi.mocked(AsyncStorage.getItem).mockImplementation(async (key) => {
+      if (key === permissionKey) throw new Error('disk unreadable');
+      return readable(key);
+    });
+    expect(await startingPermission()).toBe(starts);
+    await saveNewSessionPreferences({ agentKind: 'codex' });
+    vi.mocked(AsyncStorage.getItem).mockImplementation(readable);
+
+    store.set(permissionKey, 'something-newer');
+    expect(await startingPermission()).toBe(starts);
+    await saveNewTaskDefaultPermission(null);
+    expect(await startingPermission()).toBe(last);
+  });
+
+  it.each([
+    { change: 'relay', starts: 'auto' },
+    { change: 'relay and default', starts: 'ask' },
+    { change: 'account', starts: 'auto' },
+  ])('keeps the fixed permission or lowers access when the $change changes during a read', async ({ change, starts }) => {
+    const { default: AsyncStorage } = await import('@react-native-async-storage/async-storage');
+    const relay = await import('@/device-link/selfHostedRelayRouting');
+    const { startNewTaskWithDefaultPermission } = await import('@/session/newSession');
+    const { readNewSessionPreferences, saveNewSessionPreferences, saveNewTaskDefaultPermission } =
+      await import('@/session/newSessionPreferenceStore');
+    await saveNewSessionPreferences({ lastPermissionMode: starts === 'ask' ? 'ask' : 'bypassPermissions' });
+    await saveNewTaskDefaultPermission('auto');
+    const generation = vi.spyOn(relay, 'getSelfHostedRelayRouteGeneration');
+    let release: (() => void) | undefined;
+    vi.mocked(AsyncStorage.getItem).mockImplementationOnce((key) => new Promise((resolve) => {
+      release = () => resolve(store.get(key) ?? null);
+    }));
+    const reading = readNewSessionPreferences();
+    await vi.waitFor(() => expect(release).toBeDefined());
+    if (change === 'account') setMobileAuthOwner('account-b');
+    else generation.mockReturnValue(relay.getSelfHostedRelayRouteGeneration() + 1);
+    if (change === 'relay and default') await saveNewTaskDefaultPermission(null);
+    release?.();
+    expect(startNewTaskWithDefaultPermission(await reading).lastPermissionMode).toBe(starts);
+    generation.mockRestore();
+  });
+
+  it('rejects a default permission save when signed out or when the account changes first', async () => {
+    const { readNewSessionPreferences, saveNewTaskDefaultPermission } = await import('@/session/newSessionPreferenceStore');
+    const saving = saveNewTaskDefaultPermission('bypassPermissions');
+    setMobileAuthOwner('account-b');
+    await expect(saving).rejects.toThrow('NEW_TASK_DEFAULT_PERMISSION_ACCOUNT_CHANGED');
+    expect((await readNewSessionPreferences()).defaultPermissionMode).toBeUndefined();
+    setMobileAuthOwner(null);
+    await expect(saveNewTaskDefaultPermission('auto')).rejects.toThrow('NEW_TASK_DEFAULT_PERMISSION_ACCOUNT_CHANGED');
   });
 
   it('remembers the last explicitly chosen project directory per device (#4103)', async () => {
@@ -235,10 +428,8 @@ describe('newSessionPreferenceStore', () => {
     } = await import('@/session/newSessionPreferenceStore');
 
     await saveNewSessionPreferences({ workingDirForDevice: { deviceId: 'devA', workingDir: '/repo/third' } });
-    // 路径原样保存:首尾空格可能是目录名的一部分(review:Greptile P1)
     await saveNewSessionPreferences({ workingDirForDevice: { deviceId: 'devB', workingDir: ' /other/app#1? ' } });
     await saveNewSessionPreferences({ workingDirForDevice: { deviceId: 'devC', workingDir: '\\\\Server\\Share\\repo' } });
-    // 同设备再次选择覆盖上次;空值 / 空设备被忽略,不清掉已有记忆。
     await saveNewSessionPreferences({ workingDirForDevice: { deviceId: 'devA', workingDir: '/repo/fourth' } });
     await saveNewSessionPreferences({ workingDirForDevice: { deviceId: 'devA', workingDir: '   ' } });
     await saveNewSessionPreferences({ workingDirForDevice: { deviceId: '', workingDir: '/nope' } });
@@ -253,6 +444,8 @@ describe('newSessionPreferenceStore', () => {
       workspaceKindByDevice: { devA: 'project', devB: 'project', devC: 'project' },
       remoteAgentByDevice: {},
       pluginEngineByDevice: {},
+      runtimeByDevice: {},
+      modelGroupByDevice: {},
     });
     expect(JSON.parse(store.get(__testing.storageKey) ?? '{}')).toEqual({
       workspaceKind: 'dialogue',
@@ -264,14 +457,12 @@ describe('newSessionPreferenceStore', () => {
       devA: 'project', devB: 'project', devC: 'project',
     });
 
-    // Switching one device explicitly to dialogue records that device without clearing another device's project.
     await saveNewSessionPreferences({ workspaceKindForDevice: { deviceId: 'devB', workspaceKind: 'dialogue' } });
     await expect(readNewSessionPreferences()).resolves.toMatchObject({
       workingDirByDevice: { devA: '/repo/fourth', devB: ' /other/app#1? ' },
       workspaceKindByDevice: { devA: 'project', devB: 'dialogue' },
     });
 
-    // 落盘里的非法条目(非字符串 / 空)在读取时被清洗,旧存储没有该字段也不报错。
     store.set(__testing.workingDirStorageKey(accountVaultKey('global', 'account-a')), JSON.stringify({ devA: '/repo/ok', devB: 42, ' ': '/x', devC: '', devD: ' /keep me ' }));
     store.set(__testing.workspaceKindStorageKey(accountVaultKey('global', 'account-a')), JSON.stringify({ devA: 'project', devB: 'dialogue', devC: 'invalid', ' ': 'project' }));
     await expect(readNewSessionPreferences()).resolves.toMatchObject({
@@ -284,8 +475,6 @@ describe('newSessionPreferenceStore', () => {
     await expect(readNewSessionPreferences()).resolves.toMatchObject({ workingDirByDevice: {}, workspaceKindByDevice: {} });
   });
 
-  // 回归:新建页选了其他电脑 / 分享来的模型，下次打开就回到被控电脑默认。按(账号, 被控电脑, agent)记,
-  // 选回被控电脑自己的模型即清掉。
   it('remembers the remote or shared model per controlled device and agent, per account', async () => {
     const { readNewSessionPreferences, saveNewSessionPreferences } =
       await import('@/session/newSessionPreferenceStore');
@@ -376,5 +565,209 @@ describe('newSessionPreferenceStore', () => {
     ]);
     expect(await readNewSessionPreferences()).toMatchObject({ workspaceKind: null });
     expect(store.size).toBe(0);
+  });
+
+  it('applies in-page remote model and plugin engine patches to the loaded snapshot without touching other devices', async () => {
+    const { applyNewSessionModelPreferencePatch, readNewSessionPreferences, saveNewSessionPreferences } =
+      await import('@/session/newSessionPreferenceStore');
+    const remotePickA = {
+      deviceId: 'studio',
+      agentKind: 'codex' as const,
+      model: 'gpt-5.4',
+      providerId: 'openai',
+      effort: 'high',
+      fastMode: false,
+    };
+    const pluginSelectionA = { providerId: 'acp-plugin:dsh:a', modelId: 'm-a', effort: 'high' as const };
+    const pluginSelectionB = { providerId: 'acp-plugin:dsh:b', modelId: 'm-b', effort: 'medium' as const };
+    await saveNewSessionPreferences({
+      remoteAgentForDevice: { deviceId: 'pc-a', agentKind: 'codex', pick: remotePickA },
+      pluginEngineForDevice: { deviceId: 'pc-a', selection: pluginSelectionA },
+    });
+    await saveNewSessionPreferences({
+      pluginEngineForDevice: { deviceId: 'pc-b', selection: pluginSelectionB },
+    });
+    const loaded = await readNewSessionPreferences();
+    expect(loaded.remoteAgentByDevice['pc-a']?.codex).toEqual(remotePickA);
+    expect(loaded.pluginEngineByDevice?.['pc-a']).toEqual(pluginSelectionA);
+    expect(loaded.pluginEngineByDevice?.['pc-b']).toEqual(pluginSelectionB);
+
+    const clearedA = applyNewSessionModelPreferencePatch(loaded, {
+      remoteAgentForDevice: { deviceId: 'pc-a', agentKind: 'codex', pick: null },
+      pluginEngineForDevice: { deviceId: 'pc-a', selection: null },
+    });
+    expect(clearedA.remoteAgentByDevice['pc-a']).toBeUndefined();
+    expect(clearedA.pluginEngineByDevice?.['pc-a']).toBeUndefined();
+    expect(clearedA.pluginEngineByDevice?.['pc-b']).toEqual(pluginSelectionB);
+
+    const nextPluginA = { providerId: 'acp-plugin:dsh:c', modelId: 'm-c', effort: 'medium' as const };
+    const updatedA = applyNewSessionModelPreferencePatch(clearedA, {
+      pluginEngineForDevice: { deviceId: 'pc-a', selection: nextPluginA },
+    });
+    expect(updatedA.pluginEngineByDevice?.['pc-a']).toEqual(nextPluginA);
+    expect(updatedA.pluginEngineByDevice?.['pc-b']).toEqual(pluginSelectionB);
+  });
+
+  it('persists custom model groups per controlled device and account, and clears all remote agents on selection', async () => {
+    const {
+      __testing,
+      applyNewSessionModelPreferencePatch,
+      readNewSessionPreferences,
+      saveNewSessionPreferences,
+    } = await import('@/session/newSessionPreferenceStore');
+
+    await saveNewSessionPreferences({
+      modelGroupForDevice: { deviceId: 'mac-a', selection: { id: 'route-fast', name: 'Fast Route' } },
+      remoteAgentForDevice: {
+        deviceId: 'mac-a',
+        agentKind: 'codex',
+        pick: { deviceId: 'studio', agentKind: 'codex', model: 'gpt-5.4', providerId: 'openai', effort: 'high', fastMode: false },
+      },
+    });
+    await saveNewSessionPreferences({
+      remoteAgentForDevice: {
+        deviceId: 'mac-a',
+        agentKind: 'pi',
+        pick: { deviceId: 'studio', agentKind: 'pi', model: 'kimi', providerId: 'inferx', effort: 'medium', fastMode: false },
+      },
+      modelGroupForDevice: { deviceId: 'mac-b', selection: { id: 'route-smart', name: 'Smart' } },
+    });
+
+    const loaded = await readNewSessionPreferences();
+    expect(loaded.modelGroupByDevice).toEqual({
+      'mac-a': { id: 'route-fast', name: 'Fast Route' },
+      'mac-b': { id: 'route-smart', name: 'Smart' },
+    });
+
+    setMobileAuthOwner('account-b');
+    expect((await readNewSessionPreferences()).modelGroupByDevice).toEqual({});
+    setMobileAuthOwner('account-a');
+
+    const patched = applyNewSessionModelPreferencePatch(loaded, {
+      remoteAgentForDevice: { deviceId: 'mac-a', agentKind: 'all', pick: null },
+      modelGroupForDevice: { deviceId: 'mac-a', selection: { id: 'route-updated', name: 'Updated' } },
+    });
+    expect(patched.remoteAgentByDevice['mac-a']).toBeUndefined();
+    expect(patched.modelGroupByDevice?.['mac-a']).toEqual({ id: 'route-updated', name: 'Updated' });
+    expect(patched.modelGroupByDevice?.['mac-b']).toEqual({ id: 'route-smart', name: 'Smart' });
+
+    await saveNewSessionPreferences({
+      remoteAgentForDevice: { deviceId: 'mac-a', agentKind: 'all', pick: null },
+      modelGroupForDevice: { deviceId: 'mac-a', selection: null },
+    });
+    const afterClear = await readNewSessionPreferences();
+    expect(afterClear.remoteAgentByDevice['mac-a']).toBeUndefined();
+    expect(afterClear.modelGroupByDevice).toEqual({
+      'mac-b': { id: 'route-smart', name: 'Smart' },
+    });
+
+    store.set(
+      __testing.modelGroupStorageKey(accountVaultKey('global', 'account-a')),
+      JSON.stringify({
+        'mac-a': { id: 'src:merged:opus', name: 'Bad Expanded' },
+        'mac-b': { id: 'auto:openai', name: 'Bad Auto' },
+        'mac-c': { id: 'route-ok', name: 'Valid Route' },
+      }),
+    );
+    expect((await readNewSessionPreferences()).modelGroupByDevice).toEqual({
+      'mac-c': { id: 'route-ok', name: 'Valid Route' },
+    });
+  });
+
+  it('keeps the synchronous snapshot current when only a project worktree mode is saved', async () => {
+    const { peekNewSessionPreferences, readNewSessionPreferences, saveNewSessionPreferences } =
+      await import('@/session/newSessionPreferenceStore');
+    const key = remoteWorktreeProjectKey('device-1', '/project/a')!;
+    await readNewSessionPreferences();
+    await saveNewSessionPreferences({ worktreeForProject: { key, mode: 'on-demand' } });
+    expect(peekNewSessionPreferences()?.worktreeModeByProject).toEqual({ [key]: 'on-demand' });
+    await saveNewSessionPreferences({ agentKind: 'codex', worktreeForProject: { key, mode: 'main' } });
+    expect(peekNewSessionPreferences()).toMatchObject({ agentKind: 'codex', worktreeModeByProject: { [key]: 'main' } });
+  });
+
+  it('hydrates peekNewSessionPreferences synchronously after read or save and clears on owner change or reset', async () => {
+    const {
+      clearNewSessionPreferences,
+      peekNewSessionPreferences,
+      readNewSessionPreferences,
+      saveNewSessionPreferences,
+    } = await import('@/session/newSessionPreferenceStore');
+
+    expect(peekNewSessionPreferences()).toBeNull();
+    await saveNewSessionPreferences({
+      device: { deviceId: 'mac-sync', name: 'Mac Sync' },
+      agentKind: 'codex',
+      workingDirForDevice: { deviceId: 'mac-sync', workingDir: '/account-a/repo' },
+    });
+    expect(peekNewSessionPreferences()).toMatchObject({
+      device: { deviceId: 'mac-sync', name: 'Mac Sync' },
+      agentKind: 'codex',
+      workingDirByDevice: { 'mac-sync': '/account-a/repo' },
+    });
+
+    setMobileAuthOwner('account-b');
+    expect(peekNewSessionPreferences()).toBeNull();
+    await readNewSessionPreferences();
+    expect(peekNewSessionPreferences()).toMatchObject({
+      workingDirByDevice: {},
+    });
+
+    await clearNewSessionPreferences();
+    expect(peekNewSessionPreferences()).toBeNull();
+  });
+
+  it('does not let a slow read overwrite a newer save in the synchronous cache', async () => {
+    const AsyncStorage = (await import('@react-native-async-storage/async-storage')).default;
+    const {
+      peekNewSessionPreferences,
+      readNewSessionPreferences,
+      saveNewSessionPreferences,
+    } = await import('@/session/newSessionPreferenceStore');
+
+    await saveNewSessionPreferences({ lastPermissionMode: 'default' });
+    let releaseSlowRead!: (value: string | null) => void;
+    const oldRaw = store.get('xdt-maker.mobile.new-session.preferences.v1') ?? null;
+    vi.mocked(AsyncStorage.getItem).mockImplementationOnce(
+      () => new Promise<string | null>((resolve) => { releaseSlowRead = resolve; }),
+    );
+
+    const slowRead = readNewSessionPreferences();
+    await vi.waitFor(() => {
+      expect(releaseSlowRead).toBeTypeOf('function');
+    });
+    const newerSave = saveNewSessionPreferences({ lastPermissionMode: 'plan' });
+    await newerSave;
+    releaseSlowRead(oldRaw);
+
+    await expect(slowRead).resolves.toMatchObject({ lastPermissionMode: 'plan' });
+    expect(peekNewSessionPreferences()?.lastPermissionMode).toBe('plan');
+  });
+
+  it('waits for a save queued while an earlier write is still draining before reading', async () => {
+    const AsyncStorage = (await import('@react-native-async-storage/async-storage')).default;
+    const {
+      peekNewSessionPreferences,
+      readNewSessionPreferences,
+      saveNewSessionPreferences,
+    } = await import('@/session/newSessionPreferenceStore');
+
+    let releaseFirstSet!: () => void;
+    vi.mocked(AsyncStorage.setItem).mockImplementationOnce(async (key, value) => {
+      await new Promise<void>((resolve) => { releaseFirstSet = resolve; });
+      store.set(key, value);
+    });
+
+    const firstSave = saveNewSessionPreferences({ lastPermissionMode: 'default' });
+    await vi.waitFor(() => {
+      expect(releaseFirstSet).toBeTypeOf('function');
+    });
+
+    const reading = readNewSessionPreferences();
+    const secondSave = saveNewSessionPreferences({ lastPermissionMode: 'plan' });
+    releaseFirstSet();
+
+    await Promise.all([firstSave, secondSave]);
+    await expect(reading).resolves.toMatchObject({ lastPermissionMode: 'plan' });
+    expect(peekNewSessionPreferences()?.lastPermissionMode).toBe('plan');
   });
 });

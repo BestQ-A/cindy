@@ -1,16 +1,25 @@
 // @vitest-environment jsdom
-// Unit: a shared URL used to disappear, and existing tasks had no receiving path.
-// Exercise the real mailbox/hook: wrong destination, draft hydration, full tray,
-// persistence failure and account changes must not consume or redirect content.
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
+import { Alert } from 'react-native';
 import { useIncomingShareComposer } from '@/session/useIncomingShareComposer';
-import { __resetIncomingShareForTest, currentIncomingShareBatch, discardIncomingShareBatch, receiveIncomingShare, stageIncomingShareBatch, selectIncomingShareDestination, incomingShareBatchId, incomingShareDestination } from '@/session/incomingShare';
+import {
+  __resetIncomingShareForTest,
+  currentIncomingShareBatch,
+  discardIncomingShareBatch,
+  receiveIncomingShare,
+  retargetIncomingShareDestination,
+  stageIncomingShareBatch,
+  selectIncomingShareDestination,
+  incomingShareBatchId,
+  incomingShareDestination,
+} from '@/session/incomingShare';
 import { setMobileAuthOwner, __testing as ownerTesting } from '@/auth/authOwnerGeneration';
 import type { ResolvedSharePayload } from 'expo-sharing';
 const h = vi.hoisted(() => ({ focused: true, auth: { isAuthenticated: true, user: { id: 'a' }, getAccessToken: async () => 'token' } }));
 vi.mock('expo-router', () => ({ useIsFocused: () => h.focused }));
+vi.mock('react-native', () => ({ Alert: { alert: vi.fn() } }));
 vi.mock('@/auth/AuthContext', () => ({ useAuth: () => h.auth }));
 vi.mock('react-i18next', async importOriginal => ({ ...await importOriginal<typeof import('react-i18next')>(), useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('@/session/pastedImageAttachment', () => ({ resolvePastedImageAsset: vi.fn() }));
@@ -86,16 +95,51 @@ it('retries a transient acknowledgement failure once automatically before report
   expect(appendText).toHaveBeenCalledExactlyOnceWith(link.value);
   expect(onError).toHaveBeenCalledWith(null);
 });
-it('does not expose unacknowledged content after repeated failure, and retries when the composer refocuses', () => {
-  const ack = share(vi.fn()
+it('offers an explicit discard action after repeated receive failure', () => {
+  const ack = vi.fn()
     .mockImplementationOnce(() => { throw new Error('disk'); })
-    .mockImplementationOnce(() => { throw new Error('disk'); }));
+    .mockImplementationOnce(() => { throw new Error('disk'); });
+  const discardNative = vi.fn();
+  const batch = stageIncomingShareBatch([link, file], ack, undefined, discardNative)!;
+  selectIncomingShareDestination(batch.id, 'chosen');
   act(() => root.render(<Composer />));
   expect(appendText).not.toHaveBeenCalled();
   expect(onError).toHaveBeenCalledWith('composer.upload.shareReceiveFailed');
-  h.focused = false; act(() => root.render(<Composer />));
-  h.focused = true; act(() => root.render(<Composer />));
-  expect(appendText).toHaveBeenCalledOnce(); expect(ack).toHaveBeenCalledTimes(3);
+  const alertCall = vi.mocked(Alert.alert).mock.calls[0];
+  expect(alertCall?.[0]).toBe('composer.upload.shareReceiveFailed');
+  const retry = alertCall?.[2]?.[0]?.onPress;
+  act(() => retry?.());
+  expect(currentIncomingShareBatch()?.id).toBe(batch.id);
+  const discardAction = alertCall?.[2]?.[1]?.onPress;
+  expect(discardAction).toBeTypeOf('function');
+  act(() => discardAction?.());
+  expect(currentIncomingShareBatch()).toBeNull();
+  expect(onError).toHaveBeenLastCalledWith(null);
+  expect(discardNative).toHaveBeenCalledOnce();
+  expect(ack).toHaveBeenCalledTimes(2);
+});
+it.each([
+  [new Error('INCOMING_SHARE_BUSY'), 'composer.upload.shareReceiveBusy'],
+  [new Error('INCOMING_SHARE_DATA_LOST'), 'composer.upload.shareReceiveDataLost'],
+  [new Error('INCOMING_SHARE_SYSTEM_CANCELLED'), 'composer.upload.shareReceiveSystemCancelled'],
+  [Object.assign(new Error('raw native text'), { code: 'EWOULDBLOCK' }), 'composer.upload.shareReceiveBusy'],
+])('reports the identifiable receive failure reason separately and keeps discard working', (failure, expectedKey) => {
+  const ack = vi.fn()
+    .mockImplementationOnce(() => { throw failure; })
+    .mockImplementationOnce(() => { throw failure; });
+  const discardNative = vi.fn();
+  const batch = stageIncomingShareBatch([link, file], ack, undefined, discardNative)!;
+  selectIncomingShareDestination(batch.id, 'chosen');
+  act(() => root.render(<Composer />));
+  expect(appendText).not.toHaveBeenCalled();
+  expect(onError).toHaveBeenCalledWith(expectedKey);
+  const alertCall = vi.mocked(Alert.alert).mock.calls[0];
+  expect(alertCall?.[0]).toBe(expectedKey);
+  expect(alertCall?.[2]).toMatchObject([{ style: 'cancel' }, { style: 'destructive' }]);
+  act(() => alertCall?.[2]?.[1]?.onPress?.());
+  expect(currentIncomingShareBatch()).toBeNull();
+  expect(onError).toHaveBeenLastCalledWith(null);
+  expect(discardNative).toHaveBeenCalledOnce();
 });
 it('never hands a previous account share to the current composer', () => {
   share(); setMobileAuthOwner('b');
@@ -124,8 +168,6 @@ it('cancels an unclaimed share so sharing the same text again can open a fresh c
   expect(nextAck).toHaveBeenCalledOnce(); expect(appendText).toHaveBeenCalledOnce();
 });
 
-// 入口/结果：真实 composer + mailbox 在任务 key 换代时保留文字、文件直到新编辑器可用。
-// #15369：原用例仅 rerender 同一组件。最小反例为旧任务未就绪，路由确认同一伙伴换代后重挂。tier: unit。
 it('retains a companion share across a keyed remount until the replacement task is ready', () => {
   const resource = { collectionId: 'companions', kind: 'bot', id: 'alice' };
   const oldResourceDestination = incomingShareDestination('host', 'old-task', resource);
@@ -144,8 +186,6 @@ it('retains a companion share across a keyed remount until the replacement task 
   expect(enqueueUploads).toHaveBeenCalledOnce();
 });
 
-// 入口/结果：真实 composer 卸载后 mailbox 按目标作废。#15369 负例：未确认换代或目标不同，
-// 不能误保留旧任务。已有离开测试不含已收到另一目标换代信号的情况。tier: unit。
 it.each([null, 'different-resource'])('still abandons an unclaimed share when the redirect is %s', (redirect) => {
   const destination = incomingShareDestination('host', 'old-task', { collectionId: 'teammates', kind: 'bot', id: 'alice' });
   const batch = stageIncomingShareBatch([link, file], vi.fn())!;
@@ -157,8 +197,6 @@ it.each([null, 'different-resource'])('still abandons an unclaimed share when th
   expect(enqueueUploads).not.toHaveBeenCalled();
 });
 
-// 入口/结果：真实 composer 和 mailbox，未聚焦的匹配页卸载不清掉目标分享。
-// #15369：旧测试只覆盖目标编辑器卸载；最小反例是未聚焦的旁观页先卸载、目标随后就绪。tier: unit。
 it('does not let an unfocused matching composer abandon a share for the destination', () => {
   const destination = incomingShareDestination('host', 'main', { collectionId: 'teammates', kind: 'bot', id: 'alice' });
   const batch = stageIncomingShareBatch([link, file], vi.fn())!;
@@ -180,8 +218,6 @@ it('also accepts a task-row selection when the mounted route retains companion i
   expect(appendText).toHaveBeenCalledOnce();
 });
 
-// 入口/结果：真实 useIncomingShareComposer 通过目标维度订阅；依据：头条目卡在另一目标时曾导致目标编辑器收不到后续分享；
-// 缺口：原测试仅存在单一批次；最小反例：batch-1 选定 'other-task' 未消费，batch-2 选定 'chosen' 时当前编辑器须正常消费 batch-2。
 it('consumes a batch assigned to this destination even when an earlier batch is stuck on another target', () => {
   const stuckAck = vi.fn();
   const stuck = stageIncomingShareBatch([link], stuckAck, 'stuck-other')!;
@@ -195,8 +231,6 @@ it('consumes a batch assigned to this destination even when an earlier batch is 
   expect(enqueueUploads).toHaveBeenCalledOnce();
 });
 
-// 入口/结果：真实 useIncomingShareComposer 稳定化数组 destination 依赖；依据：[sessionId].tsx 每次渲染新建数组会导致 effect 反复重跑；
-// 缺口：原测试未对等价数组重复渲染做断言；最小反例：满槽报错后以相同元素的新数组重渲染不得再次触发 onError。
 it('does not re-run the intake effect when re-rendered with an equivalent fresh destination array', () => {
   share();
   act(() => root.render(<Composer destination={['chosen', 'alias']} count={20} />));
@@ -222,9 +256,6 @@ it('retains file batches when a target composer does not support attachments, wh
   expect(appendText).toHaveBeenCalledExactlyOnceWith(link.value);
 });
 
-// 入口/结果：收件箱和真实 composer hook；依据 #15369 异步清槽可导致未交付分享冷启丢失。
-// 缺口：旧测试停在进程内；最小反例：同步清槽失败后进入编辑态，后台回收进程，
-// 冷启动仍应读到原分享。tier: unit。
 it('keeps the native share recoverable when clearing fails and the composer becomes unready', async () => {
   const raw = [{ shareType: 'url' as const, value: link.value }];
   let slot = raw;
@@ -235,7 +266,6 @@ it('keeps the native share recoverable when clearing fails and the composer beco
       if (locked) throw new Error('EWOULDBLOCK');
       slot = [];
     },
-    // Older code calls this while no composer can accept the share.
     clearSharedPayloadsAsync: async () => { await Promise.resolve(); slot = []; },
   };
   receiveIncomingShare(native);
@@ -246,7 +276,7 @@ it('keeps the native share recoverable when clearing fails and the composer beco
   expect(appendText).not.toHaveBeenCalled();
 
   act(() => {
-    __resetIncomingShareForTest(); // OS reclaimed the process without React unmount cleanup.
+    __resetIncomingShareForTest();
     receiveIncomingShare(native);
   });
   expect(currentIncomingShareBatch()?.payloads[0]?.value).toBe(link.value);
@@ -255,6 +285,17 @@ it('keeps the native share recoverable when clearing fails and the composer beco
   act(() => root.render(<Composer destination="task-a" />));
   expect(appendText).toHaveBeenCalledExactlyOnceWith(link.value);
   expect(slot).toEqual([]);
+});
+
+it('retains the same pending destination when another route alias is added or removed', () => {
+  const ack = share();
+  act(() => root.render(<Composer ready={false} />));
+  act(() => root.render(<Composer destination={['chosen', 'alias']} ready={false} />));
+  act(() => root.render(<Composer ready={false} />));
+  expect(ack).not.toHaveBeenCalled();
+  act(() => root.render(<Composer />));
+  expect(ack).toHaveBeenCalledOnce();
+  expect(enqueueUploads).toHaveBeenCalledOnce();
 });
 
 it('abandons an unclaimed share when switching tasks in place or unmounting', () => {
@@ -268,7 +309,6 @@ it('abandons an unclaimed share when switching tasks in place or unmounting', ()
   expect(discardSecond).toHaveBeenCalledOnce();
   expect(appendText).not.toHaveBeenCalled();
 
-  // Unmounting while unclaimed abandons the assigned batch so it never resurfaces on next cold start.
   const discardThird = vi.fn();
   act(() => {
     const third = stageIncomingShareBatch([link], vi.fn(), 'unmount-abandon', { discard: discardThird, hasNativeId: true })!;
@@ -278,4 +318,24 @@ it('abandons an unclaimed share when switching tasks in place or unmounting', ()
   act(() => root.unmount());
   expect(discardThird).toHaveBeenCalledOnce();
   root = createRoot(document.createElement('div'));
+});
+
+it('preserves a pending share retargeted to a migrated companion home across keyed remount', () => {
+  const resource = { collectionId: 'teammates', kind: 'bot', id: 'alice' };
+  const oldDest = incomingShareDestination('old-mac', 'old-main', resource);
+  const newDest = incomingShareDestination('new-mini', 'new-main', resource);
+  const ack = vi.fn();
+  const batch = stageIncomingShareBatch([link, file], ack, 'retargeted-home')!;
+  selectIncomingShareDestination(batch.id, oldDest);
+  act(() => root.render(<Composer key="old-mac:old-main" destination={oldDest} ready={false} />));
+  act(() => {
+    expect(retargetIncomingShareDestination([oldDest], newDest)).toBe(true);
+    root.render(<Composer key="new-mini:new-main" destination={newDest} ready={false} />);
+  });
+  expect(ack).not.toHaveBeenCalled();
+  expect(currentIncomingShareBatch()?.destination).toBe(newDest);
+  act(() => root.render(<Composer key="new-mini:new-main" destination={newDest} />));
+  expect(ack).toHaveBeenCalledOnce();
+  expect(appendText).toHaveBeenCalledExactlyOnceWith(link.value);
+  expect(enqueueUploads).toHaveBeenCalledOnce();
 });

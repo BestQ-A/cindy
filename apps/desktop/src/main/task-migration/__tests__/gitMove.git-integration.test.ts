@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { pinDirectory } from '../../utils/pinnedDirectory';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -32,6 +33,7 @@ vi.mock('../../worktree/gitExec', async (original) => {
 import {
   bundlePrerequisites,
   deleteMoveBranch,
+  estimateGitMove,
   findMoveRepository,
   portableRemoteUrl,
   remoteIdentity,
@@ -53,7 +55,6 @@ const git = async (cwd: string, ...args: string[]) =>
       },
     })
   ).stdout;
-/** A network address the tests' Git config rewrites to a local bare repository. */
 const URL = 'https://git.example.test/team/app.git';
 const write = async (file: string, text: string) => {
   await fs.mkdir(path.dirname(file), { recursive: true });
@@ -109,7 +110,6 @@ describe('moving only the changes of a repository', () => {
     await fs.rm(state.root, { recursive: true, force: true });
   });
 
-  /** Pushed history, then a local commit, staged and unstaged edits, new and ignored files. */
   const workInProgress = async () => {
     await git(source, 'switch', '-c', 'cindy/fix-login');
     await write(path.join(source, 'app.txt'), 'v2\n');
@@ -125,7 +125,6 @@ describe('moving only the changes of a repository', () => {
     await write(path.join(source, 'node_modules/dep/index.js'), 'dependency\n');
   };
 
-  /** What both restores must reproduce: content, HEAD, the staged set, untracked files. */
   const expectSameTask = async (checkout: string) => {
     expect(await files(checkout)).toEqual({
       '.gitignore': '.env\nnode_modules/\n',
@@ -156,17 +155,14 @@ describe('moving only the changes of a repository', () => {
       upstream: 'cindy/fix-login',
     });
     expect(await bundlePrerequisites(path.join(artifacts, 'repository.bundle'))).toEqual([pushed]);
-    // Dependencies stay behind; untracked files travel in the tree, not the archive.
     expect(Object.keys(snapshot!.archive.files)).toEqual(['.env']);
     expect(snapshot!.skipped).toEqual([]);
-    // The source keeps no migration refs and its checkout is untouched.
     expect(await git(source, 'for-each-ref', 'refs/cindy')).toBe('');
     expect(await git(source, 'status', '--porcelain', '--ignored')).toBe(before);
   });
 
-  it('restores into a new worktree of the existing repository, fetching what it lacks', async () => {
+  it('restores into a new worktree, deferring auto-maintenance only for the restore fetches', async () => {
     const existing = path.join(state.root, 'target-clone');
-    // Cloned before the branch was pushed: the pushed commit must be fetched.
     await git(state.root, 'clone', URL, existing);
     await workInProgress();
     const id = randomUUID();
@@ -177,9 +173,11 @@ describe('moving only the changes of a repository', () => {
       () => {},
     );
     expect(found).toEqual({ root: existing, remote: 'origin' });
+    await git(existing, 'config', 'maintenance.autoDetach', 'false');
+    await git(existing, 'config', 'maintenance.commit-graph.enabled', 'true');
+    await git(existing, 'config', 'maintenance.commit-graph.auto', '1');
     const worktree = await restoreIntoRepository(snapshot!, artifacts, found!, async (base, name, head) => {
       const dir = path.join(base, '.cindy-worktrees', name);
-      // As WorktreeManager does: the container stays out of the main checkout's status.
       await fs.appendFile(path.join(base, '.git', 'info', 'exclude'), '/.cindy-worktrees/\n');
       await git(base, 'worktree', 'add', '-b', `cindy/${name}`, dir, head);
       return { path: dir, branch: `cindy/${name}` };
@@ -190,8 +188,11 @@ describe('moving only the changes of a repository', () => {
       'origin/cindy/fix-login',
     );
     expect(await git(existing, 'for-each-ref', 'refs/cindy')).toBe('');
-    // The user's own checkout is left as it was.
     expect(await git(existing, 'status', '--porcelain')).toBe('');
+    const commitGraphChain = path.join(existing, '.git', 'objects', 'info', 'commit-graphs', 'commit-graph-chain');
+    await expect(fs.access(commitGraphChain)).rejects.toMatchObject({ code: 'ENOENT' });
+    await git(existing, 'fetch', '--no-tags', 'origin');
+    await expect(fs.access(commitGraphChain)).resolves.toBeUndefined();
   });
 
   it('clones the repository when this computer has none', async () => {
@@ -206,6 +207,20 @@ describe('moving only the changes of a repository', () => {
       'origin/cindy/fix-login',
     );
     expect(await git(target, 'for-each-ref', 'refs/cindy')).toBe('');
+  });
+
+  it('clones in a pinned project child without walking the physical anchor parent', async () => {
+    await workInProgress();
+    const snapshot = await snapshotGitMove(source, artifacts, randomUUID());
+    const child = path.join(state.root, 'existing-child');
+    await fs.mkdir(child);
+    const pinned = pinDirectory(state.root, child, { allowChildChanges: true });
+    try {
+      await restoreByCloning(snapshot!, artifacts, pinned.path, { projectDirectory: child });
+    } finally {
+      pinned.close();
+    }
+    await expectSameTask(child);
   });
 
   it('restores an ignored include removed from the index without undoing its staged deletion', async () => {
@@ -305,7 +320,6 @@ describe('moving only the changes of a repository', () => {
     await git(state.root, 'clone', URL, existing);
     await workInProgress();
     const snapshot = await snapshotGitMove(source, artifacts, randomUUID());
-    // The pushed branch is gone from the remote and was never fetched here.
     await git(source, 'push', 'origin', '--delete', 'cindy/fix-login');
     await git(remote, 'gc', '--prune=now');
     const create = vi.fn();
@@ -322,17 +336,51 @@ describe('moving only the changes of a repository', () => {
     await git(none, 'add', '.');
     await git(none, 'commit', '-m', 'a');
     expect(await snapshotGitMove(none, artifacts, randomUUID())).toBeNull();
-    // A remote on this computer's disk is not reachable from another one.
     await git(none, 'remote', 'add', 'origin', remote);
     await git(none, 'fetch', 'origin');
     expect(await snapshotGitMove(none, artifacts, randomUUID())).toBeNull();
-    // A nested repository Git would not look into.
     await git(source, 'init', 'vendor/lib');
     expect(await snapshotGitMove(source, artifacts, randomUUID())).toBeNull();
-    // A plain folder.
     const plain = path.join(state.root, 'plain');
     await fs.mkdir(plain);
     expect(await snapshotGitMove(plain, artifacts, randomUUID())).toBeNull();
+  });
+
+  it('leaves changed files Git stores through a filter, such as Git LFS, to the whole-folder copy', async () => {
+    await git(source, 'config', 'filter.lfs.clean', 'git hash-object --stdin');
+    await write(path.join(source, '.gitattributes'), '*.bin filter=lfs\n');
+    await write(path.join(source, 'model.bin'), 'v1');
+    await git(source, 'add', '.');
+    await git(source, 'commit', '-m', 'track model');
+    await git(source, 'push', 'origin', 'main');
+    await write(path.join(source, 'app.txt'), 'edited\n');
+    expect(await snapshotGitMove(source, artifacts, randomUUID())).not.toBeNull();
+
+    await write(path.join(source, 'model.bin'), 'staged, never pushed');
+    await git(source, 'add', 'model.bin');
+    await write(path.join(source, 'model.bin'), 'v1');
+    expect(await snapshotGitMove(source, artifacts, randomUUID())).toBeNull();
+    expect(await git(source, 'for-each-ref', 'refs/cindy')).toBe('');
+    await git(source, 'reset', '-q', '--', 'model.bin');
+    await write(path.join(source, 'weights', 'new.bin'), 'new, never pushed');
+    expect(await snapshotGitMove(source, artifacts, randomUUID())).toBeNull();
+    await fs.rm(path.join(source, 'weights'), { recursive: true });
+    await write(path.join(source, 'model.bin'), 'v2, never pushed');
+    expect(await snapshotGitMove(source, artifacts, randomUUID())).toBeNull();
+    expect(await estimateGitMove(source, () => {})).toBeNull();
+  });
+
+  it('never sends a remote address that carries a query or fragment', async () => {
+    await workInProgress();
+    const snapshot = (await snapshotGitMove(source, artifacts, randomUUID()))!;
+    for (const url of [`${URL}?access_token=secret`, `${URL}#secret`]) {
+      await git(source, 'remote', 'set-url', 'origin', url);
+      expect(await snapshotGitMove(source, artifacts, randomUUID())).toBeNull();
+      const target = await fs.mkdtemp(path.join(state.root, 'new-project-'));
+      await expect(
+        restoreByCloning({ ...snapshot, gitMove: { ...snapshot.gitMove, url } }, artifacts, target),
+      ).rejects.toThrow('MIGRATION_INVALID_MANIFEST');
+    }
   });
 
   it('deletes the branch of an unused move worktree only once no worktree has it', async () => {

@@ -1,8 +1,3 @@
-// Test fixture for the /learn capture: a temporary profile with the bundled built-in Skills
-// published, Cindy's Skill settings, the Host agents for Skill listing, and session objects.
-// HOME and CLAUDE_CONFIG_DIR point into the fixture. Claude and Pi are never spawned. Codex lists
-// Skills through an engine of its own when there is no Codex login (maker-core, since main
-// 3b6a7dd883); on POSIX the fixture's `codex` is a fake app-server for that (fakeCodexScript).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,14 +16,8 @@ import { setCurrentDbClient, clearCurrentDbClient } from '../../../desktop/src/m
 
 export const BUNDLED = fileURLToPath(new URL('../../../desktop/resources/system-skills', import.meta.url));
 
-/**
- * A fake Codex app-server: answers initialize, config/read (ephemeral credential store, as the
- * discovery host requires) and skills/list (no Skills), refuses every other request, and appends
- * each request with the CODEX_HOME and HOME it was started with to `<root>/codex-requests.jsonl`.
- * Exits when its stdin closes. POSIX only: the Codex transport spawns the binary without a shell.
- */
 function fakeCodexScript(log) {
-  return `#!${process.execPath}
+  return `
 const fs = require('node:fs');
 const readline = require('node:readline');
 const ephemeral = process.argv.includes('cli_auth_credentials_store="ephemeral"');
@@ -66,13 +55,11 @@ export async function learnFixture(t, { publish = true } = {}) {
   const project = path.join(root, 'project');
   fs.mkdirSync(profile, { recursive: true });
   fs.mkdirSync(project);
-  // Native Skill discovery walks ancestors to a Git root; keep it inside the fixture.
   fs.mkdirSync(path.join(project, '.git'));
   configureHostOwner({ userDataDir: profile, ownerId: 'learn-capture-owner' });
   t.after(() => configureHostOwner({ userDataDir: profile, ownerId: null }));
   configureAppDataDir(appData);
   if (publish) await prepareBuiltInSkills({ bundledRoot: BUNDLED, userDataDir: profile, appDataDir: appData, homeDir: home });
-  // Only the table the bot-session check reads.
   const sqlite = new Database(':memory:');
   sqlite.exec('CREATE TABLE bot_session_links(id TEXT PRIMARY KEY, session_id TEXT NOT NULL)');
   const db = { drizzle: drizzle(sqlite) };
@@ -86,16 +73,17 @@ export async function learnFixture(t, { publish = true } = {}) {
   fs.mkdirSync(rgDir, { recursive: true });
   fs.writeFileSync(path.join(rgDir, process.platform === 'win32' ? 'rg.exe' : 'rg'), '');
   const codexRequests = path.join(root, 'codex-requests.jsonl');
-  if (process.platform !== 'win32') fs.writeFileSync(path.join(root, 'codex'), fakeCodexScript(codexRequests), { mode: 0o755 });
+  if (process.platform !== 'win32') {
+    fs.writeFileSync(path.join(root, 'codex.cjs'), fakeCodexScript(codexRequests));
+    fs.writeFileSync(path.join(root, 'codex'), `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' "$0.cjs" "$@"\n`, { mode: 0o755 });
+  }
   const sessions = new Map();
   const mcp = createHostMcpRuntime({ appServerIds: () => [], getRemoteMcpBridgeToken: () => null });
   t.after(() => mcp.close());
-  // Only the agents' Skill listing is used; Claude and Pi are never spawned (see the header).
   const graph = createHostAgentGraph({ userDataDir: profile, harnessRoot, gateway: null,
     getManagedSkills: () => catalog.listCindyManagedSkills(),
     binaryPath: path.join(root, 'claude'), codexBinaryPath: path.join(root, 'codex'), piBinaryPath: path.join(root, 'pi'),
     mcpRuntime: mcp, mcpProviders: [],
-    // The task rows the Skill listing reads (maker.listAgentSkills): kind, not review, local.
     storage: { get: async id => (sessions.has(id) ? { id, agentKind: sessions.get(id).agentKind, reviewMode: false, remoteHostId: null } : null) },
     providerConfig: {
       grok: { hasGrokOAuthLogin: () => false, grokAccountIdentity: () => null },

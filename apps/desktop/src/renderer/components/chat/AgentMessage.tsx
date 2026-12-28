@@ -9,15 +9,8 @@ import { cn } from '@/lib/utils';
 import { ChatBubble } from './ChatBubble';
 import { CHAT_CHEVRON_TRANSITION_CLASS, CHAT_COLOR_TRANSITION_CLASS, CHAT_FOCUS_CLASS } from './chatChrome';
 
-/**
- * Fold an agent's message once its rendered body is taller than about five lines of reply text
- * (text-15 × leading 1.6 → 8em). Measured, not guessed from the text length: tables, code blocks
- * and the column width all change how tall the same text draws.
- */
 const FOLDED_BODY_CLASS = 'max-h-[8em] overflow-hidden';
-/** Functional edge fade over the folded body (DESIGN.md §2 Gradient System: collapsed-body mask). */
 const FOLDED_FADE_MASK = 'linear-gradient(to bottom, black calc(100% - 2.5em), transparent 100%)';
-/** Touch: grow the hit area to 40px without making the 24px row taller. */
 const TOUCH_HIT_AREA_CLASS =
   "relative before:absolute before:inset-x-0 before:-inset-y-2 before:content-[''] [@media(pointer:fine)]:before:hidden";
 
@@ -34,14 +27,9 @@ export interface AgentMessageOpenAction {
   navigatesToTask?: boolean;
 }
 
-/**
- * A message another agent sent into this task (Lead / Worker reports in a collaboration). Only
- * what the person wrote sits on the right in a bubble; this sits on the reply side under one
- * sender row, with a thin rail from the sender's icon down the body. A long body shows its first
- * five lines until expanded; a short one shows whole with no expand control.
- */
 export function AgentMessage({
   sender,
+  oneLine,
   display,
   open,
   renderBody,
@@ -49,14 +37,11 @@ export function AgentMessage({
   footer,
 }: {
   sender: MessageSender;
-  /** Visible text and automatic-report outcome (`messageSenderDisplay`); copy keeps the original. */
+  oneLine: boolean;
   display: MessageSenderDisplay;
-  /** Where the sender row's open icon goes; absent when the host gave no sender task. */
   open?: AgentMessageOpenAction;
   renderBody: (text: string) => ReactNode;
-  /** The message action bar. */
   actions?: ReactNode;
-  /** Host notices under the body (e.g. oversized input skipped). */
   footer?: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -78,11 +63,10 @@ export function AgentMessage({
     return () => observer.disconnect();
   }, [expanded]);
 
-  const foldable = expanded || overflowing;
+  const foldable = oneLine || expanded || overflowing;
   const cut = !expanded && overflowing;
   const failed = display.autoReport === 'failed';
   const toggle = () => setExpanded((value) => !value);
-  // A link or button under the fold must not take keyboard focus unseen.
   const revealOnFocus = (event: FocusEvent<HTMLDivElement>) => {
     if (cut && event.target instanceof Element && event.target.matches(':focus-visible')) setExpanded(true);
   };
@@ -179,52 +163,55 @@ export function AgentMessage({
           </Tip>
         )}
       </div>
-      <div className="relative w-full min-w-0 pl-[22px]">
-        <span
-          aria-hidden
-          data-agent-message-rail=""
-          className={cn(
-            'pointer-events-none absolute bottom-0.5 left-[7.5px] top-0 w-px',
-            failed ? 'bg-[var(--error-fg)]' : 'bg-[var(--agent-actions-rail)]',
-          )}
-        />
-        <div
-          ref={bodyRef}
-          data-selection-quote-body=""
-          data-agent-message-body={cut ? 'folded' : 'full'}
-          onFocus={revealOnFocus}
-          className={cn('min-w-0 text-15 leading-[1.6]', !expanded && FOLDED_BODY_CLASS)}
-          style={cut ? { WebkitMaskImage: FOLDED_FADE_MASK, maskImage: FOLDED_FADE_MASK } : undefined}
-        >
-          <ChatBubble bare>
+      {(!oneLine || expanded) && (
+        <>
+          <div className="relative w-full min-w-0 pl-[22px]">
+            <span
+              aria-hidden
+              data-agent-message-rail=""
+              className={cn(
+                'pointer-events-none absolute bottom-0.5 left-[7.5px] top-0 w-px',
+                failed ? 'bg-[var(--error-fg)]' : 'bg-[var(--agent-actions-rail)]',
+              )}
+            />
             <div
-              ref={contentRef}
-              className="chat-content-text min-w-0 [&_.msg-markdown>*:first-child]:mt-0 [&_.msg-markdown>*:last-child]:mb-0"
+              ref={bodyRef}
+              data-selection-quote-body=""
+              data-agent-message-body={cut ? 'folded' : 'full'}
+              onFocus={revealOnFocus}
+              className={cn('min-w-0 text-15 leading-[1.6]', !expanded && FOLDED_BODY_CLASS)}
+              style={cut ? { WebkitMaskImage: FOLDED_FADE_MASK, maskImage: FOLDED_FADE_MASK } : undefined}
             >
-              {display.text ? renderBody(display.text) : null}
+              <ChatBubble bare>
+                <div
+                  ref={contentRef}
+                  className="chat-content-text min-w-0 [&_.msg-markdown>*:first-child]:mt-0 [&_.msg-markdown>*:last-child]:mb-0"
+                >
+                  {display.text ? renderBody(display.text) : null}
+                </div>
+              </ChatBubble>
             </div>
-          </ChatBubble>
-        </div>
-        {cut && (
-          // The sender row already does this for the keyboard and for screen readers.
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-hidden
-            onClick={toggle}
-            data-agent-message-more=""
-            className={cn(
-              'mt-0.5 inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
-              CHAT_COLOR_TRANSITION_CLASS,
-              TOUCH_HIT_AREA_CLASS,
+            {cut && (
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-hidden
+                onClick={toggle}
+                data-agent-message-more=""
+                className={cn(
+                  'mt-0.5 inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
+                  CHAT_COLOR_TRANSITION_CLASS,
+                  TOUCH_HIT_AREA_CLASS,
+                )}
+              >
+                <ChevronDown size={14} strokeWidth={1.9} />
+              </button>
             )}
-          >
-            <ChevronDown size={14} strokeWidth={1.9} />
-          </button>
-        )}
-        {footer}
-      </div>
-      {actions}
+            {footer}
+          </div>
+          {actions}
+        </>
+      )}
     </div>
   );
 }

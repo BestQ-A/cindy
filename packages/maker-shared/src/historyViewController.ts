@@ -1,8 +1,13 @@
 import {
   HISTORY_VIEW_VERSION, nextHistoryCacheReceipt, type HistoryCacheReceipt,
-  historyNeedsGapFill, readHistoryWorkDetails, readContinuousHistoryPage, retainHistoryViewPrefix, isHistoryViewUnavailable, historyWorkSummaries, historyViewLeaves, type HistoryDetailPage, type HistoryMessageSource,
+  historyNeedsGapFill, readHistoryWorkDetails, readContinuousHistoryPage, retainHistoryViewPrefix, isHistoryViewUnavailable, historyDetailRevision, historyWorkSummaries, historyViewLeaves, settleHistoryViewItems, stitchHistoryWindows, HISTORY_EARLIER_WINDOW_LIMIT, type HistoryEarlierWindow, type HistoryDetailPage, type HistoryMessageSource,
   type HistoryViewItem, type HistoryViewPage, type HistoryWorkPatch, type HistoryWorkReference, type HistoryWorkSummary,
+  historyViewLimit, type HistoryViewLimit,
 } from './historyView.js';
+
+interface HistoryPageResult { receipt?: HistoryCacheReceipt; failure?: unknown }
+
+export type HistoryFreshness = boolean | string;
 
 export interface HistoryWorkDetailState<T extends HistoryMessageSource> {
   messages: readonly T[];
@@ -11,6 +16,11 @@ export interface HistoryWorkDetailState<T extends HistoryMessageSource> {
   loading: boolean;
   complete: boolean;
   error: unknown | null;
+}
+
+export interface HistoryEarlierWindows<T extends HistoryMessageSource> {
+  windows: readonly HistoryEarlierWindow<T>[];
+  loading: boolean;
 }
 
 export interface HistoryViewSnapshot<T extends HistoryMessageSource> {
@@ -22,46 +32,34 @@ export interface HistoryViewSnapshot<T extends HistoryMessageSource> {
   loading: boolean;
   ready: boolean;
   error: unknown | null;
-  /**
-   * The latest page may be behind rows the raw store already received: it came from
-   * disk, or was read before the view went inactive/offline. Cleared by a latest-page read.
-   */
   stale?: boolean;
-  /** Controller-local start of the latest page read, also retained in its disk cache. */
   readReceipt?: HistoryCacheReceipt;
+  earlier?: HistoryEarlierWindows<T>;
+}
+
+export function historyLoadedItems<T extends HistoryMessageSource>(
+  snapshot: Pick<HistoryViewSnapshot<T>, 'items' | 'earlier'>,
+): readonly HistoryViewItem<T>[] {
+  return snapshot.earlier
+    ? [...snapshot.earlier.windows.flatMap((window) => window.items), ...snapshot.items]
+    : snapshot.items;
 }
 
 export interface HistoryViewTransport<T extends HistoryMessageSource> {
-  /** False when the owning screen already coordinates focus/reconnect snapshots. */
   refreshOnResume?: boolean;
-  /** Optional cap on backward gap-fill pages before publishing the collected contiguous window. */
   maxGapPages?: number;
-  /**
-   * When true and `maxGapPages` allows bridging, immediately publish the fresh latest page on a
-   * missed-page gap (never blocking display behind older pages) and bridge the gap in the
-   * background to stitch the prior multi-page cache prefix back behind it.
-   */
+  maxCollapsedDetailChars?: number;
   publishLatestBeforeGap?: boolean;
-  /** Keep the collected contiguous latest window if a mid-gap older-page read fails transiently. */
   fallbackOnGapError?: boolean;
   page(before?: string): Promise<HistoryViewPage<T>>;
   details(ref: HistoryWorkReference, after?: string): Promise<HistoryDetailPage<T>>;
-  /** Full replacement of this view's intent; empty releases detail streaming. */
   expanded(refs: readonly HistoryWorkReference[]): Promise<void>;
-  /** Local diagnostics only: counts and lifecycle, never message bodies. */
   diagnostic?(event: HistoryViewDiagnostic): void;
-  /** A mounted surface kept releasing and re-retaining a range; ids and counts only. */
   expansionLoop?(event: HistoryViewExpansionLoop): void;
 }
 
-/**
- * A render feedback loop: retaining a range changed the display so its surface
- * unmounted (releasing it), which changed the display back and remounted it.
- * The controller keeps the range retained to break the loop; this records why.
- */
 export interface HistoryViewExpansionLoop {
   key: string;
-  /** All keys the looping surface retained together. */
   retainedWith: readonly string[];
   releases: number;
   itemCount: number;
@@ -74,18 +72,22 @@ export interface HistoryViewExpansionLoop {
     lastMessageId: string;
     messageCount: number;
     hasLines: boolean;
-    /** For a preview key: the enclosing range's state. */
     fullExpanded?: boolean;
   };
   detail?: { revision: string; loading: boolean; complete: boolean; failed: boolean; messageCount: number };
 }
 
-/** Releases of one range within one synchronous update before the guard keeps it retained. */
 const EXPANSION_LOOP_RELEASES = 3;
-/** Bounded retry cycles when a Phase-2 gap bridge hits transient errors. */
 const HISTORY_GAP_BRIDGE_MAX_RETRIES = 3;
-/** Base backoff before automatically retrying a transiently failed Phase-2 gap read on an active view. */
 const HISTORY_GAP_BRIDGE_RETRY_BASE_MS = 800;
+const HISTORY_REFRESH_RETRY_BASE_MS = 500;
+const HISTORY_REFRESH_RETRY_MAX_ATTEMPTS = 3;
+const HISTORY_REFRESH_TERMINAL_ERROR_CODES = new Set([
+  'AUTHORIZATION_REQUIRED', 'INTERNAL', 'INVALID_ARGUMENT', 'INVALID_PARAMS',
+  'METHOD_NOT_FOUND', 'NOT_FOUND', 'PERMISSION_DENIED',
+]);
+
+export interface HistoryViewFailure { read: 'latest' | 'older'; code: string; reason?: HistoryViewLimit }
 
 export interface HistoryViewDiagnostic {
   source: 'cache' | 'latest' | 'older' | 'details' | 'fallback' | 'reset' | 'failed';
@@ -95,20 +97,10 @@ export interface HistoryViewDiagnostic {
   detailMessageCount: number;
   ready: boolean;
   stale: boolean;
-  /**
-   * 只在 source='failed' 时出现:哪一种分页读取失败,以及错误码(`[CODE]` 前缀,缺省 UNKNOWN)。
-   * 只带枚举,不带错误正文 —— 正文可能含路径或对端返回内容。
-   */
-  failure?: { read: 'latest' | 'older'; code: string };
-  /** Gap-fill telemetry when a latest read bridged or hit the backward-page ceiling. */
-  gap?: { pages: number; capped: boolean; fallbackOnError: boolean; errorCode?: string };
+  failure?: HistoryViewFailure;
+  gap?: { pages: number; capped: boolean; fallbackOnError: boolean; errorCode?: string; reason?: HistoryViewLimit };
 }
 
-/**
- * 诊断只取 `[CODE] …` 前缀里的错误码;其它形状一律记 UNKNOWN。
- * Desktop 的读取经 `ipcRenderer.invoke`,失败消息带 Electron 包装:
- * `Error invoking remote method '<channel>': Error: [CODE] …`,同样只取其中的错误码。
- */
 export function historyViewErrorCode(error: unknown): string {
   const rawCode = error && typeof error === 'object' && 'code' in error
     ? (error as { code?: unknown }).code : undefined;
@@ -118,7 +110,11 @@ export function historyViewErrorCode(error: unknown): string {
     .exec(message)?.[1] ?? 'UNKNOWN';
 }
 
-/** Display-only artifact paths and live tool inputs are not read-request inputs. */
+export function historyViewFailure(read: HistoryViewFailure['read'], error: unknown): HistoryViewFailure {
+  const reason = historyViewLimit(error);
+  return { read, code: historyViewErrorCode(error), ...(reason ? { reason } : {}) };
+}
+
 function workReference(summary: HistoryWorkSummary): HistoryWorkReference {
   return {
     key: summary.key,
@@ -131,8 +127,11 @@ function workReference(summary: HistoryWorkSummary): HistoryWorkReference {
   };
 }
 
-// Keep small collapsed ranges warm, but never serialize large bodies just to
-// measure them. Count every string field (including tool input), with cycle safety.
+function isSameWorkRange(left: HistoryWorkSummary, right: HistoryWorkSummary): boolean {
+  return left.firstMessageId === right.firstMessageId && left.lastMessageId === right.lastMessageId
+    && left.messageCount === right.messageCount && left.toolCount === right.toolCount;
+}
+
 function detailCharacters(value: unknown): number {
   const pending = [value];
   const seen = new Set<object>();
@@ -148,10 +147,19 @@ function detailCharacters(value: unknown): number {
   return size;
 }
 
-/**
- * Shared reading state for native and desktop controllers. Raw message stores never
- * receive synthetic rows or a false promise that deferred source ranges are loaded.
- */
+interface PendingGap<T extends HistoryMessageSource> {
+  windows: readonly HistoryEarlierWindow<T>[];
+  details: ReadonlyMap<string, HistoryWorkDetailState<T>>;
+  bridgedPrefix: readonly HistoryViewItem<T>[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  fetchedPages: number;
+  seenCursors: Set<string>;
+  failedAttempts: number;
+  paused: boolean;
+  awaitingLatest: boolean;
+}
+
 export class HistoryViewController<T extends HistoryMessageSource> {
   private state: HistoryViewSnapshot<T> = {
     items: [], details: new Map(), expanded: new Set(), nextCursor: null,
@@ -159,9 +167,7 @@ export class HistoryViewController<T extends HistoryMessageSource> {
   };
   private listeners = new Set<() => void>();
   private generation = 0;
-  // Transport changes invalidate remote reads, not local disk restoration.
   private cacheGeneration = 0;
-  // Invalidates background Phase-2 gap bridges when a newer disjoint read/scroll/reset starts.
   private gapBridgeGeneration = 0;
   private gapBridgeActiveGen = 0;
   private gapRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -169,69 +175,131 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     cursor: string;
     promise: Promise<HistoryViewPage<T> | null | undefined>;
   } | null = null;
-  // Durable Phase-2 bridge state: survives leaving the page, transient failures, continuous
-  // streaming tail refreshes, and user scroll-up until prior is stitched or the ceiling is hit.
-  private pendingGap: {
-    prior: {
-      items: readonly HistoryViewItem<T>[];
-      hasMore: boolean;
-      nextCursor: string | null;
-      details: ReadonlyMap<string, HistoryWorkDetailState<T>>;
-    };
-    intermediate?: HistoryViewPage<T>;
-    bridgedPrefix: readonly HistoryViewItem<T>[];
-    nextCursor: string | null;
-    hasMore: boolean;
-    fetchedPages: number;
-    seenCursors: Set<string>;
-    failedAttempts: number;
-  } | null = null;
+  private pendingGap: PendingGap<T> | null = null;
+  private settledWindows = new WeakMap<HistoryEarlierWindow<T>, HistoryEarlierWindow<T>>();
   private detailRuns = new Map<string, { promise: Promise<void> }>();
   private expandedHolds = new Map<string, number>();
-  // Release counts within the current synchronous update (cleared on the next task), and
-  // ranges kept retained after a loop. See `guardReleaseLoop`.
   private loopReleases = new Map<string, number>();
   private loopReleaseTimer: ReturnType<typeof setTimeout> | null = null;
   private loopPinned = new Set<string>();
   private active = true;
   private networkAvailable = true;
   private pagePromise: Promise<void> | null = null;
+  private pageResult: HistoryPageResult = {};
   private pageOlder = false;
   private pageErrorOlder = false;
   private pageGeneration = 0;
+  private pageFreshKey: string | null = null;
+  private pageInvalidationEpoch = 0;
+  private invalidationEpoch = 0;
+  private lastCommittedFreshKey: string | null = null;
+  private lastCommittedGeneration = 0;
+  private lastCommittedInvalidationEpoch = 0;
   private intentVersion = 0;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private refreshRetryEpoch = 0;
+  private refreshRetryAttempts = 0;
   private latestReadStartedAtMs = 0;
   private latestReadOkStartedAtMs = 0;
 
   constructor(
     private readonly transport: HistoryViewTransport<T>,
-    // A replacement controller can inherit the same ordering without waiting
-    // for the old source's page/detail requests.
     private readonly intentQueue = { tail: Promise.resolve() as Promise<void> },
   ) {}
+  private clearFreshCommit(): void {
+    this.lastCommittedFreshKey = null;
+  }
+  private hasPendingInvalidation(): boolean {
+    return this.invalidationEpoch > this.lastCommittedInvalidationEpoch;
+  }
+  private resetRefreshRetry(): void {
+    this.refreshRetryEpoch = this.invalidationEpoch;
+    this.refreshRetryAttempts = 0;
+  }
+  private canAutoRetryLatest(error: unknown): boolean {
+    return !isHistoryViewUnavailable(error)
+      && !HISTORY_REFRESH_TERMINAL_ERROR_CODES.has(historyViewErrorCode(error));
+  }
+  private scheduleRefresh(retry = false): void {
+    if (!this.isActive() || isHistoryViewUnavailable(this.state.error)) return;
+    if (this.refreshRetryEpoch !== this.invalidationEpoch) this.resetRefreshRetry();
+    if (!retry && this.refreshRetryAttempts >= HISTORY_REFRESH_RETRY_MAX_ATTEMPTS) return;
+    if (retry) {
+      if (this.refreshRetryAttempts >= HISTORY_REFRESH_RETRY_MAX_ATTEMPTS) return;
+      this.refreshRetryAttempts++;
+    }
+    if (this.refreshTimer) return;
+    const delayMs = retry
+      ? HISTORY_REFRESH_RETRY_BASE_MS * 2 ** (this.refreshRetryAttempts - 1)
+      : HISTORY_REFRESH_RETRY_BASE_MS;
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      const inFlight = this.pagePromise;
+      if (inFlight) {
+        void inFlight.finally(() => {
+          if (this.hasPendingInvalidation()) this.scheduleRefresh();
+        });
+      } else if (this.hasPendingInvalidation() && !isHistoryViewUnavailable(this.state.error)) {
+        void this.refresh();
+      }
+    }, delayMs);
+  }
+  noteRemoteChange(): void {
+    this.invalidationEpoch++;
+    this.clearFreshCommit();
+  }
   isActive = (): boolean => this.active && this.networkAvailable;
-  /** Inactive views can reload on return; offline/fallback views cannot. */
   canReloadDetails = (): boolean => this.networkAvailable && this.state.ready && !this.state.error;
-  /** Offline reading retains the view, but never sends page/detail/interest requests. */
   setNetworkAvailable(available: boolean): void {
     if (this.networkAvailable === available) return;
     this.networkAvailable = available;
     this.generation++;
+    this.pageFreshKey = null;
+    this.clearFreshCommit();
+    this.resetRefreshRetry();
     this.cancelGapBridge();
+    if (available) this.resumePausedGap(true);
     this.detailRuns.clear();
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     this.refreshTimer = null;
     this.publish({ loading: false, ...(available ? {} : { stale: this.state.ready }),
       details: new Map([...this.state.details].map(([key, detail]) =>
         [key, detail.loading ? { ...detail, loading: false } : detail])) });
-    // Wait for a fresh latest-page read on reconnect before resuming a pending gap bridge
-    // so a Host rewind while offline cannot stitch a new branch onto a stale tail.
     if (available && this.active && this.transport.refreshOnResume !== false) void this.refresh();
   }
   getSnapshot = (): HistoryViewSnapshot<T> => this.state;
-  /** True while a two-phase latest-first refresh still has an unfinished gap bridge to its prior cache. */
-  isBridgingGap = (): boolean => this.pendingGap !== null;
+  isBridgingGap = (): boolean => this.pendingGap !== null && !this.pendingGap.paused
+    && !this.pendingGap.awaitingLatest;
+  private earlierWindows(): HistoryEarlierWindows<T> | undefined {
+    const pending = this.pendingGap;
+    if (!pending) return undefined;
+    const windows = pending.windows.map((window) => {
+      let settled = this.settledWindows.get(window);
+      if (!settled) {
+        settled = { ...window, items: settleHistoryViewItems(window.items) };
+        this.settledWindows.set(window, settled);
+      }
+      return settled;
+    });
+    const loading = !pending.paused && !pending.awaitingLatest && this.isActive();
+    const current = this.state.earlier;
+    return current && current.loading === loading && current.windows.length === windows.length
+      && current.windows.every((window, index) => window === windows[index]) ? current : { windows, loading };
+  }
+  private restoreEarlier(snapshot: HistoryViewSnapshot<T>): void {
+    this.pendingGap = snapshot.earlier?.windows.length && snapshot.hasMore ? {
+      windows: snapshot.earlier.windows, details: snapshot.details, bridgedPrefix: [],
+      nextCursor: snapshot.nextCursor, hasMore: snapshot.hasMore,
+      fetchedPages: 0, seenCursors: new Set(), failedAttempts: 0, paused: !this.active,
+      awaitingLatest: !this.state.loading,
+    } : null;
+  }
+  private resumePausedGap(awaitingLatest = false): void {
+    if (!this.pendingGap) return;
+    this.pendingGap = this.pendingGap.paused
+      ? { ...this.pendingGap, fetchedPages: 0, failedAttempts: 0, seenCursors: new Set(), paused: false, awaitingLatest }
+      : { ...this.pendingGap, awaitingLatest };
+  }
   private isGapBridgeRunning(): boolean {
     return this.gapBridgeActiveGen !== 0 && this.gapBridgeActiveGen === this.gapBridgeGeneration;
   }
@@ -245,7 +313,7 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     this.gapBridgeActiveGen = 0;
     this.gapBridgeFetch = null;
   }
-  private scheduleGapRetry(generation: number, pending: NonNullable<HistoryViewController<T>['pendingGap']>): void {
+  private scheduleGapRetry(generation: number, pending: PendingGap<T>): void {
     this.clearGapRetryTimer();
     const delayMs = HISTORY_GAP_BRIDGE_RETRY_BASE_MS * Math.max(1, pending.failedAttempts);
     this.gapRetryTimer = setTimeout(() => {
@@ -259,21 +327,9 @@ export class HistoryViewController<T extends HistoryMessageSource> {
       else resume();
     }, delayMs);
   }
-  /** Pagination feedback only; background validation must not disturb the reading viewport. */
   isLoadingOlder = (): boolean => this.state.loading && this.pageOlder;
-  /**
-   * Wall-clock start of the most recent latest-page read (0 before the first). A caller
-   * holding the time a change notice arrived can tell whether a read already covers it,
-   * instead of forcing one more page read per notice.
-   */
   latestReadStartedAt = (): number => this.latestReadStartedAtMs;
-  /**
-   * Start time of the most recent latest-page read that completed and was applied (0 before
-   * the first). A failed or superseded read never advances it, so "covered by a read" can
-   * be certified without trusting an error-cleared snapshot.
-   */
   latestReadOkStartedAt = (): number => this.latestReadOkStartedAtMs;
-  /** True while a latest-page read is in flight; older-page reads do not count. */
   isReadingLatest = (): boolean => this.pagePromise !== null && !this.pageOlder;
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -294,7 +350,7 @@ export class HistoryViewController<T extends HistoryMessageSource> {
         ready: this.state.ready, stale: this.state.stale === true,
         ...(failure ? { failure } : {}),
         ...(gap ? { gap } : {}) });
-    } catch { /* Diagnostics must not interrupt cache restoration or remote reads. */ }
+    } catch { }
   }
   private publish(
     patch: Partial<HistoryViewSnapshot<T>>,
@@ -303,29 +359,27 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     gap?: HistoryViewDiagnostic['gap'],
   ): void {
     const previousItemCount = this.state.items.length;
-    this.state = { ...this.state, ...patch };
+    this.state = { ...this.state, ...patch, earlier: this.earlierWindows() };
     if (source) this.emitDiagnostic(source, previousItemCount, failure, gap);
     for (const listener of this.listeners) listener();
   }
 
-  /** Optimistic local display only. A fresh response or reset always wins over disk IO. */
   async restoreCachedView(read: () => Promise<HistoryViewSnapshot<T> | null>): Promise<void> {
     if (this.state.ready || isHistoryViewUnavailable(this.state.error)) return;
     const generation = this.cacheGeneration;
     const cached = await read().catch(() => null);
     if (!cached || this.state.ready || isHistoryViewUnavailable(this.state.error) || generation !== this.cacheGeneration) return;
+    this.clearFreshCommit();
+    this.restoreEarlier(cached);
     this.publish({ ...cached, loading: this.state.loading, error: this.state.error, stale: true }, 'cache');
   }
 
-  /**
-   * Update a detached retained view with a newer prefetched snapshot in place so
-   * reopening does not drop back to an empty controller and wait for disk IO.
-   */
   applyPrefetchedSnapshot(snapshot: HistoryViewSnapshot<T>): void {
     if (this.active || !snapshot.ready || isHistoryViewUnavailable(this.state.error)) return;
     this.cacheGeneration++;
+    this.clearFreshCommit();
     this.cancelGapBridge();
-    this.pendingGap = null;
+    this.restoreEarlier(snapshot);
     const previous = new Map(this.state.items.map((item) => [item.key, item]));
     const items = snapshot.items.map((item) => {
       const cached = previous.get(item.key);
@@ -333,7 +387,7 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     });
     const stableItems = items.length === this.state.items.length
       && items.every((item, index) => item === this.state.items[index]) ? this.state.items : items;
-    const presentKeys = new Set(historyWorkSummaries(stableItems).map((summary) => summary.key));
+    const presentKeys = new Set(this.loadedSummaries(stableItems).map((summary) => summary.key));
     for (const key of this.detailRuns.keys()) {
       if (!presentKeys.has(key)) this.detailRuns.delete(key);
     }
@@ -351,46 +405,110 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     }, 'cache');
   }
 
-  refresh(older = false, fresh = false): Promise<void> {
-    // Keep the existing raw fallback until an explicit reset; a later latest
-    // page must not re-enable projection after an oversized older-page read.
-    if (/UNSUPPORTED_CAPABILITY/.test(String(this.state.error))) return Promise.resolve();
+  refresh(older = false, fresh: HistoryFreshness = false): Promise<void> {
+    return this.requestPage(older, fresh);
+  }
+
+  refreshLatest(fresh: HistoryFreshness = false): Promise<HistoryCacheReceipt | undefined> {
+    let result: HistoryPageResult | undefined;
+    return this.requestPage(false, fresh, (page) => { result = page; }).then(() => result?.receipt);
+  }
+
+  loadOlder(): Promise<unknown | null> {
+    let result: HistoryPageResult | undefined;
+    return this.requestPage(true, false, (page) => { result = page; }, true)
+      .then(() => result?.failure ?? this.state.error);
+  }
+
+  private requestPage(
+    older: boolean, fresh: HistoryFreshness, capture?: (page: HistoryPageResult) => void, keepLoaded = false,
+  ): Promise<void> {
+    if (/UNSUPPORTED_CAPABILITY/.test(String(this.state.error))) return Promise.resolve(undefined);
+    const freshKey = !older && typeof fresh === 'string' && fresh.length > 0 ? fresh : null;
     if (this.pagePromise) {
-      // Subscription recovery must read after its ACK, not reuse a pre-ACK page.
-      // Reuse the same wait queue and preserve expansion; no parallel read is needed.
-      // A caller after reset/reactivation must await its own generation's read,
-      // even when the invalidated request happened to have the same direction.
-      if (!fresh && older === this.pageOlder && this.pageGeneration === this.generation) return this.pagePromise;
+      const canJoinInFlight = older === this.pageOlder
+        && this.pageGeneration === this.generation
+        && (
+          fresh === false
+          || (
+            freshKey !== null
+            && this.pageFreshKey === freshKey
+            && this.pageInvalidationEpoch === this.invalidationEpoch
+          )
+        );
+      if (canJoinInFlight) {
+        if (freshKey !== null) {
+          const joinedGeneration = this.generation;
+          const joinedInvalidationEpoch = this.pageInvalidationEpoch;
+          const joinedResult = this.pageResult;
+          return this.pagePromise.then(() => {
+            if (
+              this.isActive()
+              && joinedGeneration === this.generation
+              && this.invalidationEpoch !== joinedInvalidationEpoch
+            ) {
+              return this.requestPage(older, freshKey, capture);
+            }
+            capture?.(joinedResult);
+          });
+        }
+        capture?.(this.pageResult);
+        return this.pagePromise;
+      }
       const generation = this.generation;
+      const nextFresh: HistoryFreshness = freshKey ?? false;
       return this.pagePromise.then(() => {
-        if (this.isActive() && generation === this.generation && (fresh || !this.state.error)) return this.refresh(older);
+        if (this.isActive() && generation === this.generation && (Boolean(fresh) || !this.state.error)) {
+          return this.requestPage(older, nextFresh, capture, keepLoaded);
+        }
       });
+    }
+    if (
+      freshKey !== null
+      && this.isActive()
+      && this.lastCommittedFreshKey === freshKey
+      && this.lastCommittedGeneration === this.generation
+      && this.lastCommittedInvalidationEpoch === this.invalidationEpoch
+      && this.state.ready
+      && !this.state.stale
+      && !this.state.error
+      && this.state.readReceipt !== undefined
+    ) {
+      capture?.({ receipt: this.state.readReceipt });
+      return Promise.resolve();
+    }
+    const invalidationEpoch = this.invalidationEpoch;
+    if (!older && this.refreshTimer) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = null;
     }
     this.pageOlder = older;
     this.pageGeneration = this.generation;
-    const promise = this.readPage(older);
+    this.pageFreshKey = freshKey;
+    this.pageInvalidationEpoch = invalidationEpoch;
+    this.pageResult = {};
+    capture?.(this.pageResult);
+    const promise = this.readPage(older, this.pageResult, freshKey, invalidationEpoch, keepLoaded);
     this.pagePromise = promise;
-    void promise.finally(() => { if (this.pagePromise === promise) this.pagePromise = null; });
+    void promise.finally(() => {
+      if (this.pagePromise === promise) {
+        this.pagePromise = null;
+        this.pageFreshKey = null;
+      }
+    });
     return promise;
   }
 
-  /** Coalesce activity notices; full assistant streaming continues on its existing path. */
   invalidate(): void {
-    if (!this.isActive() || this.refreshTimer) return;
-    this.refreshTimer = setTimeout(() => {
-      this.refreshTimer = null;
-      if (this.pagePromise) {
-        void this.pagePromise.then(() => this.invalidate());
-      } else void this.refresh();
-    }, 500);
+    this.invalidationEpoch++;
+    this.clearFreshCommit();
+    this.scheduleRefresh();
   }
 
-  /**
-   * Replace one running top-level work item in place. Anything this controller cannot
-   * prove to be the Host's base (a read in flight, a missing or reshaped item, another
-   * revision) falls back to the ordinary page refresh the notice used to trigger.
-   */
   applyWorkPatch(patch: HistoryWorkPatch): void {
+    const hadPendingInvalidation = this.hasPendingInvalidation();
+    this.invalidationEpoch++;
+    this.clearFreshCommit();
     if (!this.isActive()) return;
     const index = this.state.items.findIndex((item) => item.key === patch.item.key);
     const current = this.state.items[index];
@@ -403,23 +521,29 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     const items = [...this.state.items];
     items[index] = patch.item;
     this.publish({ items });
+    if (!hadPendingInvalidation) {
+      this.lastCommittedInvalidationEpoch = this.invalidationEpoch;
+      this.resetRefreshRetry();
+    }
+    else this.scheduleRefresh();
     for (const summary of historyWorkSummaries([patch.item])) {
       if (this.state.expanded.has(summary.key)) void this.loadDetails(summary);
     }
   }
 
-  private downgradeUnavailable(error: unknown): void {
-    // A downgraded Host must not leave a ready projection masking the raw
-    // fallback. Invalidate in-flight details and every cached source row.
+  private downgradeUnavailable(error: unknown, read: HistoryViewFailure['read']): void {
     this.generation++;
     this.cacheGeneration++;
+    this.pageFreshKey = null;
+    this.clearFreshCommit();
+    this.resetRefreshRetry();
     this.cancelGapBridge();
     this.pendingGap = null;
     this.detailRuns.clear();
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     this.refreshTimer = null;
     this.publish({ items: [], details: new Map(), expanded: new Set(), ready: false,
-      nextCursor: null, hasMore: false, loading: false, error }, 'fallback');
+      nextCursor: null, hasMore: false, loading: false, error }, 'fallback', historyViewFailure(read, error));
   }
 
   private mergePriorDetails(
@@ -432,18 +556,27 @@ export class HistoryViewController<T extends HistoryMessageSource> {
       if (this.state.details.has(summary.key)) continue;
       const priorDetail = priorDetails.get(summary.key);
       if (!priorDetail || !priorDetail.complete || priorDetail.loading || priorDetail.error
-        || priorDetail.revision !== summary.revision) continue;
+        || priorDetail.revision !== historyDetailRevision(summary)) continue;
       (copied ??= new Map(this.state.details)).set(summary.key, priorDetail);
     }
     return copied ?? this.state.details;
   }
 
-  private async readPage(older: boolean): Promise<void> {
+  private async readPage(
+    older: boolean,
+    result: HistoryPageResult,
+    freshKey: string | null,
+    startedInvalidationEpoch: number,
+    keepLoaded: boolean,
+  ): Promise<void> {
     if (!this.isActive() || this.state.loading || (older && !this.state.hasMore)) return;
+    if (older) this.clearFreshCommit();
     const generation = this.generation;
+    if (older) this.resumePausedGap();
     const savedGapForOlder = older ? this.pendingGap : null;
     const inFlightBridgeFetch = older ? this.gapBridgeFetch : null;
     if (older) this.cancelGapBridge();
+    if (this.pendingGap) this.pendingGap.awaitingLatest = false;
     const before = older
       ? (savedGapForOlder && savedGapForOlder.bridgedPrefix.length > 0
         ? savedGapForOlder.nextCursor ?? undefined
@@ -503,19 +636,21 @@ export class HistoryViewController<T extends HistoryMessageSource> {
             },
           });
       }
-      if (!continuous) return;
+      if (!continuous || generation !== this.generation || !this.active) return;
       const previousFirstKey = this.state.items[0]?.key;
       let retained = older ? continuous : retainHistoryViewPrefix(continuous, this.state);
       let restoredPriorDetails: ReadonlyMap<string, HistoryWorkDetailState<T>> | undefined;
       let startGapBridge = false;
       if (older && savedGapForOlder) {
-        retained = this.stitchGapWindow(retained, savedGapForOlder);
-        if (!historyNeedsGapFill(retained, savedGapForOlder.prior)) {
-          restoredPriorDetails = savedGapForOlder.prior.details;
+        const stitched = stitchHistoryWindows(retained, savedGapForOlder.windows);
+        retained = stitched.page;
+        if (!stitched.windows.length) {
+          restoredPriorDetails = savedGapForOlder.details;
           this.pendingGap = null;
         } else {
           this.pendingGap = {
             ...savedGapForOlder,
+            windows: stitched.windows,
             bridgedPrefix: [],
             hasMore: retained.hasMore,
             nextCursor: retained.nextCursor,
@@ -524,47 +659,59 @@ export class HistoryViewController<T extends HistoryMessageSource> {
               ...(before ? [before] : []),
             ]),
           };
-          // Resume background gap bridging from the new older boundary so pendingGap never stalls idle.
           startGapBridge = true;
         }
       } else if (!older && twoPhaseGap) {
-        const continuousWithExistingPhase1 = this.pendingGap !== null
+        const pending = this.pendingGap;
+        const continuousWithExistingPhase1 = pending !== null
           && retained.hasMore
           && retained.items.length > 0
           && previousFirstKey !== undefined
           && retained.items[0]?.key === previousFirstKey;
         if (continuousWithExistingPhase1) {
-          // Tail refreshed continuously (e.g. live streaming): keep pendingGap and any in-flight
-          // Phase-2 bridge running uninterrupted; resume only if previously paused/failed.
-          startGapBridge = !this.isGapBridgeRunning();
+          startGapBridge = !pending.paused && !this.isGapBridgeRunning();
         } else if (historyNeedsGapFill(page, this.state)) {
-          const pending = this.pendingGap;
           this.cancelGapBridge();
           this.pendingGap = {
-            prior: pending?.prior ?? {
-              items: this.state.items,
-              hasMore: this.state.hasMore,
-              nextCursor: this.state.nextCursor,
-              details: this.state.details,
-            },
-            intermediate: pending ? {
-              version: HISTORY_VIEW_VERSION,
+            windows: [...(pending?.windows ?? []), pending ? {
               items: [...pending.bridgedPrefix, ...this.state.items],
               hasMore: pending.hasMore,
               nextCursor: pending.nextCursor,
-            } : undefined,
+            } : {
+              items: this.state.items,
+              hasMore: this.state.hasMore,
+              nextCursor: this.state.nextCursor,
+            }].slice(-HISTORY_EARLIER_WINDOW_LIMIT),
+            details: pending ? new Map([...pending.details, ...this.state.details]) : this.state.details,
             bridgedPrefix: [],
             nextCursor: retained.nextCursor,
             hasMore: retained.hasMore,
-            fetchedPages: pending?.fetchedPages ?? 0,
+            fetchedPages: pending && !pending.paused ? pending.fetchedPages : 0,
             seenCursors: new Set(),
             failedAttempts: 0,
+            paused: false,
+            awaitingLatest: false,
           };
           startGapBridge = true;
         } else {
-          // Host returned full history, cleared, or rewound: drop any stale pending bridge.
           this.cancelGapBridge();
           this.pendingGap = null;
+          if (pending && retained.hasMore) {
+            const stitched = stitchHistoryWindows(retained, pending.windows);
+            retained = stitched.page;
+            restoredPriorDetails = pending.details;
+            if (stitched.windows.length) {
+              this.pendingGap = {
+                ...pending,
+                windows: stitched.windows,
+                bridgedPrefix: [],
+                hasMore: retained.hasMore,
+                nextCursor: retained.nextCursor,
+                seenCursors: new Set(),
+              };
+              startGapBridge = !pending.paused;
+            }
+          }
         }
       }
       let items = retained.items;
@@ -572,29 +719,21 @@ export class HistoryViewController<T extends HistoryMessageSource> {
         const keys = new Set(items.map((item) => item.key));
         items = [...items, ...this.state.items.filter((item) => !keys.has(item.key))];
       }
-      // A background validation of the same page must not replace rendering
-      // identities. Applies to both Mobile and Desktop history consumers.
       const previous = new Map(this.state.items.map((item) => [item.key, item]));
       const priorByKey = older && savedGapForOlder
-        ? new Map(savedGapForOlder.prior.items.map((item) => [item.key, item]))
+        ? new Map(savedGapForOlder.windows.flatMap((window) => window.items).map((item) => [item.key, item]))
         : null;
       items = items.map((item) => {
         const cached = previous.get(item.key) ?? priorByKey?.get(item.key);
-        // Retained pages already share the view's references. Only compare the
-        // bodies of items returned as new objects.
         if (cached === item) return item;
         return cached && JSON.stringify(cached) === JSON.stringify(item) ? cached : item;
       });
       const stableItems = items.length === this.state.items.length
         && items.every((item, index) => item === this.state.items[index]) ? this.state.items : items;
-      const presentKeys = new Set(historyWorkSummaries(stableItems).map(summary => summary.key));
-      // Evicting an obsolete range must also invalidate its pending read, or a
-      // late reply can resurrect an unreachable detail body.
+      const presentKeys = new Set(this.loadedSummaries(stableItems).map(summary => summary.key));
       for (const key of this.detailRuns.keys()) {
         if (!presentKeys.has(key)) this.detailRuns.delete(key);
       }
-      // A range kept retained by the loop guard is released once it leaves the page
-      // (a finished run drops its preview), unless a surface holds it again.
       let expanded = this.state.expanded;
       for (const key of this.loopPinned) {
         if (presentKeys.has(key)) continue;
@@ -611,40 +750,62 @@ export class HistoryViewController<T extends HistoryMessageSource> {
         ...(older ? {} : { stale: false, readReceipt }),
         hasMore: retained.hasMore, nextCursor: retained.nextCursor }, older ? 'older' : 'latest', undefined, gapDiagnostic);
       if (!older) this.latestReadOkStartedAtMs = readStartedAt;
-      for (const summary of historyWorkSummaries(stableItems)) {
+      for (const summary of this.loadedSummaries(stableItems)) {
         if (this.state.expanded.has(summary.key)) void this.loadDetails(summary);
       }
       this.sendIntent();
       if (startGapBridge) {
         void this.runGapBridge(generation);
       }
+      if (!older) {
+        result.receipt = readReceipt;
+        if (startedInvalidationEpoch === this.invalidationEpoch) {
+          this.lastCommittedInvalidationEpoch = startedInvalidationEpoch;
+          this.resetRefreshRetry();
+          if (freshKey !== null) {
+            this.lastCommittedFreshKey = freshKey;
+            this.lastCommittedGeneration = generation;
+          } else {
+            this.clearFreshCommit();
+          }
+        } else {
+          this.clearFreshCommit();
+          this.scheduleRefresh();
+        }
+      }
     } catch (error) {
       if (generation === this.generation && this.active) {
-        if (isHistoryViewUnavailable(error)) {
-          this.downgradeUnavailable(error);
+        this.clearFreshCommit();
+        const read = older ? 'older' : 'latest';
+        const unavailable = isHistoryViewUnavailable(error);
+        result.failure = error;
+        if (unavailable && !keepLoaded) {
+          this.downgradeUnavailable(error, read);
         } else {
           this.pageErrorOlder = older;
-          // 读取失败过去不留任何诊断:界面停在缓存上,事后无从判断是没发出去还是发出去失败了。
-          this.publish({ loading: false, error }, 'failed',
-            { read: older ? 'older' : 'latest', code: historyViewErrorCode(error) });
+          if (!older && this.pendingGap && !this.gapRetryTimer && !this.isGapBridgeRunning()) {
+            this.pendingGap.awaitingLatest = true;
+          }
+          this.publish({ loading: false, ...(unavailable ? {} : { error }) }, 'failed', historyViewFailure(read, error));
           if (older && this.pendingGap) this.scheduleGapRetry(generation, this.pendingGap);
+          else if (!older && this.hasPendingInvalidation() && this.canAutoRetryLatest(error)) this.scheduleRefresh(true);
         }
       }
     }
   }
 
-  private stitchGapWindow(
-    window: HistoryViewPage<T>,
-    pending: NonNullable<HistoryViewController<T>['pendingGap']>,
-  ): HistoryViewPage<T> {
-    return retainHistoryViewPrefix(retainHistoryViewPrefix(window, pending.intermediate), pending.prior);
+  private loadedSummaries(items: readonly HistoryViewItem<T>[] = this.state.items): HistoryWorkSummary[] {
+    const summaries = historyWorkSummaries(items);
+    if (!this.pendingGap) return summaries;
+    const present = new Set(summaries.map((summary) => summary.key));
+    return [...this.pendingGap.windows.flatMap((window) => historyWorkSummaries(window.items))
+      .filter((summary) => !present.has(summary.key)), ...summaries];
   }
 
   private commitGapBridge(
-    pending: NonNullable<HistoryViewController<T>['pendingGap']>,
+    pending: PendingGap<T>,
     gapDiagnostic?: HistoryViewDiagnostic['gap'],
   ): void {
-    if (this.pendingGap === pending) this.pendingGap = null;
     const error = this.pageErrorOlder ? null : this.state.error;
     this.pageErrorOlder = false;
     const tailKeys = new Set(this.state.items.map((item) => item.key));
@@ -655,11 +816,12 @@ export class HistoryViewController<T extends HistoryMessageSource> {
       hasMore: pending.hasMore,
       nextCursor: pending.nextCursor,
     };
-    const stitched = this.stitchGapWindow(windowPage, pending);
-    // Preserve current tail item identities (including live applyWorkPatch / streaming refreshes)
-    // and prior cached item identities.
+    const { page: stitched, windows } = stitchHistoryWindows(windowPage, pending.windows);
+    this.pendingGap = windows.length ? {
+      ...pending, windows, bridgedPrefix: [], hasMore: stitched.hasMore, nextCursor: stitched.nextCursor, paused: true,
+    } : null;
     const latestByKey = new Map(this.state.items.map((item) => [item.key, item]));
-    const priorByKey = new Map(pending.prior.items.map((item) => [item.key, item]));
+    const priorByKey = new Map(pending.windows.flatMap((window) => window.items).map((item) => [item.key, item]));
     const items = stitched.items.map((item) => {
       const current = latestByKey.get(item.key);
       if (current) return current;
@@ -672,11 +834,10 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     if (stableItems === this.state.items
       && stitched.hasMore === this.state.hasMore
       && stitched.nextCursor === this.state.nextCursor) {
-      // Notify subscribers that isBridgingGap() transitioned to false so disk persistence commits.
       this.publish({ error }, 'older', undefined, gapDiagnostic);
       return;
     }
-    const mergedDetails = this.mergePriorDetails(stableItems, pending.prior.details);
+    const mergedDetails = this.mergePriorDetails(stableItems, pending.details);
     this.publish({
       items: stableItems,
       details: this.trimCollapsedDetails(this.state.expanded, stableItems, mergedDetails),
@@ -708,7 +869,7 @@ export class HistoryViewController<T extends HistoryMessageSource> {
           hasMore: pending.hasMore,
           nextCursor: pending.nextCursor,
         };
-        if (!historyNeedsGapFill(currentWindow, pending.prior)) {
+        if (!stitchHistoryWindows(currentWindow, pending.windows).windows.length) {
           this.commitGapBridge(
             pending,
             pending.fetchedPages > 0 ? { pages: pending.fetchedPages, capped: false, fallbackOnError: false } : undefined,
@@ -738,22 +899,19 @@ export class HistoryViewController<T extends HistoryMessageSource> {
         } catch (error) {
           if (this.gapBridgeFetch?.promise === fetchPromise) this.gapBridgeFetch = null;
           if (!isBridgeCurrent()) return;
-          if (isHistoryViewUnavailable(error)) {
-            this.downgradeUnavailable(error);
-            return;
-          }
           pending.failedAttempts += 1;
           const exhausted = pending.failedAttempts >= HISTORY_GAP_BRIDGE_MAX_RETRIES;
+          const reason = historyViewLimit(error);
           const diag: HistoryViewDiagnostic['gap'] = {
             pages: pending.fetchedPages + 1,
             capped: false,
             fallbackOnError: exhausted,
             errorCode: historyViewErrorCode(error),
+            ...(reason ? { reason } : {}),
           };
           if (exhausted) {
             this.commitGapBridge(pending, diag);
           } else {
-            // Schedule a bounded backoff retry so quiet tasks never remain stuck in bridging state.
             this.emitDiagnostic('older', this.state.items.length, undefined, diag);
             this.scheduleGapRetry(generation, pending);
           }
@@ -782,7 +940,8 @@ export class HistoryViewController<T extends HistoryMessageSource> {
         pending.seenCursors.add(cursor);
         pending.fetchedPages += 1;
         pending.failedAttempts = 0;
-        older = retainHistoryViewPrefix(older, pending.intermediate);
+        const covered = stitchHistoryWindows(older, pending.windows);
+        older = covered.windows.length ? covered.page : older;
         const existingKeys = new Set([
           ...pending.bridgedPrefix.map((item) => item.key),
           ...this.state.items.map((item) => item.key),
@@ -809,7 +968,7 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     if (this.state.expanded.has(key)) return;
     this.publish({ expanded: new Set(this.state.expanded).add(key) });
     this.sendIntent();
-    const summary = historyWorkSummaries(this.state.items).find((value) => value.key === key);
+    const summary = this.loadedSummaries().find((value) => value.key === key);
     if (summary) void this.loadDetails(summary);
   }
 
@@ -823,8 +982,6 @@ export class HistoryViewController<T extends HistoryMessageSource> {
       this.detailRuns.delete(key);
       this.loopPinned.delete(key);
     }
-    // Apply the warm-cache budget to the final collapsed set, after cancelling
-    // all of its pending reads so they cannot pin a body or publish a late reply.
     const trimmed = this.trimCollapsedDetails(next);
     let settled: Map<string, HistoryWorkDetailState<T>> | undefined;
     for (const key of collapsed) {
@@ -842,28 +999,23 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     items = this.state.items,
     baseDetails: ReadonlyMap<string, HistoryWorkDetailState<T>> = this.state.details,
   ) {
-    // Offline readers cannot reload an evicted body. Running/expanded ranges and
-    // in-flight reads are owned by their visible surfaces, not this warm cache.
     if (!this.networkAvailable) return baseDetails;
     const details = new Map(baseDetails);
     const summaries = historyWorkSummaries(items);
-    const present = new Set(summaries.map(row => row.key));
+    const present = new Set(this.loadedSummaries(items).map(row => row.key));
     const running = new Set(summaries.filter(row => row.isStreaming).map(row => row.key));
+    const maxCollapsedChars = this.transport.maxCollapsedDetailChars ?? 32 * 1024 * 1024;
     let retained = 0;
     for (const [key, detail] of [...details].reverse()) {
       if (!present.has(key)) { details.delete(key); continue; }
       if (expanded.has(key) || running.has(key) || (detail.loading && this.detailRuns.has(key))) continue;
       const size = detailCharacters(detail.messages);
-      if (size >= 1024 * 1024 || retained + size > 32 * 1024 * 1024) details.delete(key);
+      if (size >= 1024 * 1024 || retained + size > maxCollapsedChars) details.delete(key);
       else retained += size;
     }
     return details.size === baseDetails.size ? baseDetails : details;
   }
 
-  /**
-   * Mounted surfaces hold ranges open until the last one releases. Groups split
-   * from one range share keys, so one unmount must not collapse the others.
-   */
   retainExpanded(keys: readonly string[]): () => void {
     for (const key of keys) {
       this.expandedHolds.set(key, (this.expandedHolds.get(key) ?? 0) + 1);
@@ -887,13 +1039,6 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     };
   }
 
-  /**
-   * Break a retain/release feedback loop before React aborts the page (#185).
-   * A surface that releases the same range repeatedly within one synchronous
-   * update is oscillating with its own display. Keep that range retained, which
-   * is a fixed point: further retains are no-ops and publish nothing. It is
-   * collapsed by a user toggle, a later normal release, or once it leaves the page.
-   */
   private guardReleaseLoop(keys: readonly string[], retainedWith: readonly string[]): string[] {
     if (!keys.length) return [];
     this.loopReleaseTimer ??= setTimeout(() => {
@@ -920,7 +1065,6 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     if (!this.transport.expansionLoop) return;
     try {
       const summaries = historyWorkSummaries(this.state.items);
-      // Summaries list previews too; a preview key is identified by its enclosing range.
       const owner = summaries.find((summary) => summary.preview?.key === key);
       const summary = owner?.preview ?? summaries.find((summary) => summary.key === key);
       const detail = this.state.details.get(key);
@@ -928,7 +1072,7 @@ export class HistoryViewController<T extends HistoryMessageSource> {
         key, retainedWith: [...retainedWith], releases,
         itemCount: this.state.items.length, expandedCount: this.state.expanded.size,
         ...(summary ? { range: {
-          preview: !!owner, isStreaming: summary.isStreaming, revision: summary.revision,
+          preview: !!owner, isStreaming: summary.isStreaming, revision: historyDetailRevision(summary),
           firstMessageId: summary.firstMessageId, lastMessageId: summary.lastMessageId,
           messageCount: summary.messageCount, hasLines: !!summary.lines,
           ...(owner ? { fullExpanded: this.state.expanded.has(owner.key) } : {}),
@@ -938,24 +1082,18 @@ export class HistoryViewController<T extends HistoryMessageSource> {
           failed: detail.error != null, messageCount: detail.messages.length,
         } } : {}),
       });
-    } catch { /* Diagnostics must not interrupt the guard. */ }
+    } catch { }
   }
 
   private sendIntent(): void {
     if (!this.networkAvailable) return;
-    // Serialize replacement intents: a late expand ACK can never win over collapse.
     const generation = this.generation;
     const version = ++this.intentVersion;
     this.intentQueue.tail = this.intentQueue.tail.catch(() => undefined).then(async () => {
-      // Each replacement carries the latest state. Skip superseded *unsent*
-      // requests, but still resend after page reads/reconnects. Keep this token
-      // controller-local: a replacement Host must not cancel the old Host's release.
       if (version !== this.intentVersion || generation !== this.generation || !this.networkAvailable) return;
-      // Empty replacement intents must release old interest even before a reset view is ready.
       const summaries = this.active ? historyWorkSummaries(this.state.items).filter((item) => this.state.expanded.has(item.key)) : [];
       await this.transport.expanded(summaries.map(workReference));
     }).catch(() => {
-      // Detail interest is advisory; a transient ACK failure must not poison a successful page.
       if (this.active && version === this.intentVersion && generation === this.generation) this.invalidate();
     });
   }
@@ -966,30 +1104,24 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     const inFlight = this.detailRuns.get(summary.key);
     if (inFlight) return inFlight.promise;
     const existing = this.state.details.get(summary.key);
-    if (existing?.complete && existing.revision === summary.revision) return;
+    const revision = historyDetailRevision(summary);
+    if (existing?.complete && existing.revision === revision) return;
     const token = { promise: Promise.resolve() };
     const generation = this.generation;
     this.detailRuns.set(summary.key, token);
     const current = () => this.active && generation === this.generation
       && this.detailRuns.get(summary.key) === token
       && (allowCollapsed || this.state.expanded.has(summary.key));
-    // A changed revision may include late edits anywhere in the range, even
-    // when its endpoint also advances. Keep the old display while rereading.
     let collected: T[] = [];
     const update = (patch: Partial<HistoryWorkDetailState<T>>) => {
       const completed = this.state.details.get(summary.key);
-      if (completed?.complete && completed.revision === summary.revision && !patch.complete) return;
+      if (completed?.complete && completed.revision === revision && !patch.complete) return;
       const details = new Map(this.state.details);
-      // Only a full range using the detail-preview fallback needs an atomic
-      // first read: a partial body can split past the render-window boundary,
-      // release its full-range owner and switch back to the preview in a loop.
-      // Host lines (including []) do not use that fallback. Ordinary history
-      // and previews keep incremental reads; rereads retain the previous body.
       const settled = patch.complete === true;
       const deferFirstBody = !!summary.preview && !summary.lines;
       const messages = !settled && (existing?.messages?.length || deferFirstBody) ? (existing?.messages ?? [])
         : collected.length ? collected : (existing?.messages ?? []);
-      details.set(summary.key, { messages, revision: summary.revision,
+      details.set(summary.key, { messages, revision,
         lastMessageId: summary.lastMessageId, loading: true, complete: false, error: null, ...patch });
       this.publish({ details }, settled ? 'details' : undefined);
     };
@@ -1012,20 +1144,86 @@ export class HistoryViewController<T extends HistoryMessageSource> {
         if (this.detailRuns.get(summary.key) === token) {
           const stillCurrent = current();
           this.detailRuns.delete(summary.key);
-          const latest = historyWorkSummaries(this.state.items).find((item) => item.key === summary.key);
-          if (stillCurrent && latest && latest.revision !== summary.revision) await this.loadDetails(latest);
+          const latest = this.loadedSummaries().find((item) => item.key === summary.key);
+          if (stillCurrent && latest && historyDetailRevision(latest) !== revision) await this.loadDetails(latest);
         }
       }
     })();
     return token.promise;
   }
 
-  /** Locate by visible pages, preserving the original folded aggregate focus behavior. */
-  async locate(clientId: string, createdAt: string): Promise<T | null> {
+  async openReadingWindow(
+    before: string,
+    matches: (row: T) => boolean,
+    isCurrent: () => boolean,
+  ): Promise<HistoryViewController<T> | null> {
+    const generation = this.generation;
+    if (!this.isActive() || !isCurrent()) return null;
+    const page = await this.transport.page(before);
+    if (!this.isActive() || generation !== this.generation || !isCurrent()) return null;
+    if (!historyViewLeaves(page.items).some(item => item.type === 'messages' && item.messages.some(matches))) return null;
+    const section = this.createReadingSection();
+    section.publish({ items: page.items, hasMore: page.hasMore, nextCursor: page.nextCursor, ready: true });
+    return section;
+  }
+
+  private createReadingSection(): HistoryViewController<T> {
+    return new HistoryViewController<T>({
+      page: before => this.transport.page(before),
+      details: (ref, after) => this.transport.details(ref, after),
+      expanded: async () => {},
+      refreshOnResume: false,
+    });
+  }
+
+  async appendFollowingPage(before: string, isCurrent: () => boolean): Promise<boolean> {
+    const generation = this.generation;
+    if (!this.isActive() || !isCurrent()) return false;
+    const page = await this.transport.page(before);
+    if (!this.isActive() || generation !== this.generation || !isCurrent()) return false;
+    const previous = this.state.items;
+    const start = previous.findIndex(item => item.key === page.items[0]?.key);
+    if (start < 0) return false;
+    const overlap = previous.slice(start);
+    if (overlap.length >= page.items.length || !overlap.every((item, index) => {
+      const next = page.items[index];
+      if (item.key !== next.key || item.type !== next.type) return false;
+      if (item.type === 'work') return next.type === 'work' && isSameWorkRange(item.summary, next.summary);
+      return next.type === 'messages' && item.messages.length === next.messages.length
+        && item.messages.every((row, i) => row.id === next.messages[i].id);
+    })) return false;
+    this.publish({ items: [...previous.slice(0, start), ...page.items] });
+    for (const summary of historyWorkSummaries(page.items)) {
+      if (this.state.expanded.has(summary.key)) void this.loadDetails(summary);
+    }
+    return true;
+  }
+
+  async locate(clientId: string, createdAt: string, isCurrent?: () => boolean): Promise<T | null> {
+    if (!isCurrent) return this.locateInSection(clientId, createdAt, () => true);
+    if (this.pagePromise) await this.pagePromise;
+    if (!isCurrent() || !this.isActive() || this.isBridgingGap()) return null;
+    const start = this.state;
+    const current = () => this.state === start && this.isActive() && isCurrent();
+    const section = this.createReadingSection();
+    section.publish({ items: start.items, details: start.details, hasMore: start.hasMore,
+      nextCursor: start.nextCursor, ready: start.ready });
+    const found = await section.locateInSection(clientId, createdAt, current);
+    if (!current() || !found) return null;
+    const { items, details, hasMore, nextCursor } = section.state;
+    const { page, windows } = stitchHistoryWindows(
+      { version: HISTORY_VIEW_VERSION, items: [...items], hasMore, nextCursor }, this.pendingGap?.windows ?? []);
+    this.pendingGap = this.pendingGap && windows.length
+      ? { ...this.pendingGap, windows, bridgedPrefix: [], hasMore: page.hasMore, nextCursor: page.nextCursor } : null;
+    this.publish({ items: page.items, details, hasMore: page.hasMore, nextCursor: page.nextCursor }, 'older');
+    return found;
+  }
+
+  private async locateInSection(clientId: string, createdAt: string, isCurrent: () => boolean): Promise<T | null> {
     const generation = this.generation;
     const targetMs = Date.parse(createdAt);
     const tried = new Set<string>();
-    while (this.active && generation === this.generation) {
+    while (this.active && generation === this.generation && isCurrent()) {
       for (const item of historyViewLeaves(this.state.items)) {
         if (item.type === 'messages') {
           const found = item.messages.find((row) => row.clientId === clientId);
@@ -1034,14 +1232,13 @@ export class HistoryViewController<T extends HistoryMessageSource> {
         const summary = item.type === 'work' ? item.summary : item.deferred;
         if (summary && !tried.has(summary.key) && targetMs >= summary.startedAtMs && targetMs <= summary.endedAtMs) {
           tried.add(summary.key);
-          const current = () => this.active && generation === this.generation
-            && historyWorkSummaries(this.state.items).some((value) => value.key === summary.key && value.revision === summary.revision
+          const revision = historyDetailRevision(summary);
+          const current = () => this.active && generation === this.generation && isCurrent()
+            && historyWorkSummaries(this.state.items).some((value) => value.key === summary.key && historyDetailRevision(value) === revision
               && value.firstMessageId === summary.firstMessageId && value.lastMessageId === summary.lastMessageId);
           const cached = this.state.details.get(summary.key);
-          let messages = cached?.complete && cached.revision === summary.revision ? [...cached.messages] : [];
+          let messages = cached?.complete && cached.revision === revision ? [...cached.messages] : [];
           if (!messages.length && this.networkAvailable) {
-            // Search reads the bounded range without changing user expansion memory
-            // or subscribing to hidden activity. Mount/collapse cannot cancel it.
             try {
               await readHistoryWorkDetails({
                 readPage: (cursor) => this.transport.details(workReference(summary), cursor ?? undefined),
@@ -1054,7 +1251,7 @@ export class HistoryViewController<T extends HistoryMessageSource> {
             }
             if (!current()) return null;
             const details = new Map(this.state.details);
-            details.set(summary.key, { messages, revision: summary.revision, lastMessageId: summary.lastMessageId,
+            details.set(summary.key, { messages, revision, lastMessageId: summary.lastMessageId,
               loading: false, complete: true, error: null });
             this.publish({ details });
           }
@@ -1070,7 +1267,6 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     return null;
   }
 
-  /** View blur/background and source resets invalidate all outstanding reads. */
   setActive(active: boolean): void {
     if (active === this.active) {
       if (active && !this.state.ready && this.transport.refreshOnResume !== false) void this.refresh();
@@ -1080,22 +1276,23 @@ export class HistoryViewController<T extends HistoryMessageSource> {
     this.refreshTimer = null;
     this.active = active;
     this.generation++;
+    this.pageFreshKey = null;
+    this.clearFreshCommit();
+    this.resetRefreshRetry();
     this.cancelGapBridge();
-    // Leaving drops a late disk read, but preserves pendingGap on the retained controller so
-    // re-entering resumes bridging prior cached history instead of shrinking disk to latest-only.
-    if (!active) {
-      this.cacheGeneration++;
-    }
+    if (active) this.resumePausedGap(true);
+    else this.cacheGeneration++;
     this.detailRuns.clear();
     this.publish({ loading: false, ...(active ? {} : { stale: this.state.ready }) });
     this.sendIntent();
-    // Wait for a fresh latest-page read on resume before restarting a pending gap bridge
-    // so a Host rewind while blurred cannot stitch a new branch onto a stale tail.
     if (active && this.transport.refreshOnResume !== false) void this.refresh();
   }
   reset(): void {
     this.generation++;
     this.cacheGeneration++;
+    this.pageFreshKey = null;
+    this.clearFreshCommit();
+    this.resetRefreshRetry();
     this.cancelGapBridge();
     this.pendingGap = null;
     this.detailRuns.clear();

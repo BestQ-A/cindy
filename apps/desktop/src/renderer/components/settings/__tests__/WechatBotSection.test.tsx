@@ -12,7 +12,9 @@ const mocks = vi.hoisted(() => ({
   unbind: vi.fn(),
   chooseWorkingDirectory: vi.fn(),
   resetWorkingDirectory: vi.fn(),
+  setSyncDesktopReplies: vi.fn(),
   setCompanion: vi.fn(),
+  syncDesktopReplies: false as boolean | undefined,
   companionBotId: undefined as string | undefined,
   state: {
     phase: 'disconnected',
@@ -39,6 +41,7 @@ vi.mock('@/hooks/useWechatBot', () => ({
       workingDir: null,
       workingDirAvailable: true,
       companionBotId: mocks.companionBotId,
+      syncDesktopReplies: mocks.syncDesktopReplies,
     },
     isAuthorizing: false,
     isUnbinding: false,
@@ -48,6 +51,8 @@ vi.mock('@/hooks/useWechatBot', () => ({
     unbind: mocks.unbind,
     chooseWorkingDirectory: mocks.chooseWorkingDirectory,
     resetWorkingDirectory: mocks.resetWorkingDirectory,
+    setSyncDesktopReplies: mocks.setSyncDesktopReplies,
+    isUpdatingSyncDesktopReplies: false,
     setCompanion: mocks.setCompanion,
     isUpdatingCompanion: false,
   }),
@@ -62,7 +67,6 @@ vi.mock('../ImChannelSettingsCard', async (importOriginal) => ({
   useImChannelSettingsSummary: () => [null, vi.fn()],
 }));
 
-// 应用子页(WechatBotSettings)才用到项目与回复对象两行; 这里测的是伙伴页那张微信卡。
 vi.mock('../ImChannelProjectRows', () => ({
   ImChannelProjectRows: () => null,
   usePersonalChannelProject: () => ({ state: null }),
@@ -86,11 +90,11 @@ describe('WechatBotSection', () => {
     mocks.authorize.mockResolvedValue(true);
     mocks.unbind.mockResolvedValue(true);
     mocks.companionBotId = undefined;
+    mocks.syncDesktopReplies = false;
     mocks.setCompanion.mockResolvedValue(true);
+    mocks.setSyncDesktopReplies.mockResolvedValue(true);
   });
 
-  // The teammate entry must use the existing authorization and binding APIs, without
-  // exposing independent model defaults or replacing another teammate's connection.
   it('adopts an already connected WeChat account without reauthorizing it', async () => {
     mocks.state = { phase: 'connected', bound: true, queuedTasks: 0 };
     render(<WechatBotSection expanded onToggle={vi.fn()} companion={{ id: 'bot-cindy', name: 'Cindy' }} />);
@@ -108,7 +112,6 @@ describe('WechatBotSection', () => {
     mocks.companionBotId = 'bot-cindy';
     const { rerender } = render(<WechatBotSection expanded onToggle={vi.fn()} companion={{ id: 'bot-cindy', name: 'Cindy' }}
       host={{ name: 'Studio', api: {} as never }} />);
-    // Re-binding opens a browser on the computer that runs WeChat: not offered here.
     expect(screen.queryByRole('button', { name: 'settings.wechatBot.actions.rebind' })).toBeNull();
     expect(screen.getByRole('button', { name: 'settings.wechatBot.actions.unbind' })).toBeTruthy();
     mocks.state = { phase: 'disconnected', bound: false, queuedTasks: 0 };
@@ -135,8 +138,6 @@ describe('WechatBotSection', () => {
     expect(mocks.authorize).not.toHaveBeenCalled();
   });
 
-  // CI #39297827964: verify the catalog's dynamic WeChat target in the real card DOM
-  // (unit tier), rather than assuming every anchor is a literal JSX attribute.
   it('preserves the personal search target and explains authorization before starting it', async () => {
     const onToggle = vi.fn();
     render(<WechatBotSection expanded onToggle={onToggle} />);
@@ -186,6 +187,28 @@ describe('WechatBotSection', () => {
     fireEvent.click(screen.getByRole('button', { name: 'settings.wechatBot.waiting.cancel' }));
 
     expect(mocks.cancelAuthorization).toHaveBeenCalledTimes(1);
+  });
+
+  it('exposes desktop reply sync only when the host API reports the setting', async () => {
+    mocks.state = { phase: 'connected', bound: true, queuedTasks: 0 };
+    const { rerender } = render(<WechatBotSection expanded onToggle={vi.fn()} />);
+    const toggle = await screen.findByRole('switch', { name: 'settings.wechatBot.syncDesktopReplies.title' });
+    expect((toggle as HTMLButtonElement).getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(toggle);
+    await waitFor(() => expect(mocks.setSyncDesktopReplies).toHaveBeenCalledWith(true));
+
+    mocks.syncDesktopReplies = true;
+    rerender(<WechatBotSection expanded onToggle={vi.fn()} />);
+    expect((screen.getByRole('switch', { name: 'settings.wechatBot.syncDesktopReplies.title' }) as HTMLButtonElement)
+      .getAttribute('aria-checked')).toBe('true');
+
+    rerender(<WechatBotSection expanded onToggle={vi.fn()}
+      host={{ name: 'Studio', api: {} as never }} />);
+    expect(screen.queryByRole('switch', { name: 'settings.wechatBot.syncDesktopReplies.title' })).toBeNull();
+
+    mocks.syncDesktopReplies = undefined;
+    rerender(<WechatBotSection expanded onToggle={vi.fn()} />);
+    expect(screen.queryByRole('switch', { name: 'settings.wechatBot.syncDesktopReplies.title' })).toBeNull();
   });
 
   it('confirms unbind while retaining existing Cindy history', async () => {

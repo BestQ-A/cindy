@@ -78,7 +78,6 @@ describe('remote resource request parsing', () => {
     expect(parseRemoteResourceGetRequest({ client, ref, query: '咖啡' })).toEqual({
       client: { protocolVersion: 1, primitives: ['markdown', 'action'], locale: 'zh-CN' }, ref, query: '咖啡',
     });
-    // Old controllers never send it; an empty query is the same as no filter.
     expect(parseRemoteResourceGetRequest({ client, ref })).not.toHaveProperty('query');
     expect(parseRemoteResourceGetRequest({ client, ref, query: '' })).not.toHaveProperty('query');
     expect(parseRemoteResourceGetRequest({ client, ref, query: 42 })).toBeNull();
@@ -100,6 +99,16 @@ describe('remote resource request parsing', () => {
       collectionId: 'teammates',
       resourceRefs: [{ collectionId: 'other', kind: 'bot', id: 'bot-1' }],
     })).toBeNull();
+  });
+
+  it('only preserves recognized companion activity hints and falls back to ordinary invalidation', () => {
+    const change = { collectionId: 'teammates', resourceRefs: [{ collectionId: 'teammates', kind: 'bot', id: 'bot-1' }] };
+    for (const activity of [{ kind: 'message', sessionId: 'task-1' }, { kind: 'read-position' }]) {
+      expect(parseRemoteResourceChangedPayload({ ...change, activity })).toEqual({ ...change, activity });
+    }
+    for (const activity of [true, { kind: 'message' }, { kind: 'message', sessionId: ' ' }, { kind: 'future' }]) {
+      expect(parseRemoteResourceChangedPayload({ ...change, activity })).toEqual(change);
+    }
   });
 
   it('accepts bounded generic action input and rejects oversized payloads', () => {

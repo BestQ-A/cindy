@@ -1,16 +1,22 @@
-import { Navigate, Outlet } from 'react-router-dom';
+import { Navigate, Outlet, useLocation, type Location } from 'react-router-dom';
 
 import { useAuth } from '@/contexts/AuthContext';
 
+function settingsReturnState({ pathname, state }: Location): { returnTo: string } | undefined {
+  if (pathname !== '/add-account') return undefined;
+  const returnTo = (state as { returnTo?: unknown } | null)?.returnTo;
+  const settings = typeof returnTo === 'string' ? /^\/settings(?:\?([^#]*))?(?:#.*)?$/.exec(returnTo) : null;
+  if (!settings) return undefined;
+  const tab = new URLSearchParams(settings[1]).get('tab');
+  return { returnTo: tab ? `/settings?${new URLSearchParams({ tab })}` : '/settings' };
+}
+
 export function ProtectedRoute() {
   const { canEnterApp, isInitializing, dataOwnerId } = useAuth();
+  const location = useLocation();
 
   if (isInitializing) return null;
-  // canEnterApp is false for a real signed-out session and while a real owner
-  // change is in flight. Same-owner token refresh keeps it true.
-  if (!canEnterApp) return <Navigate to="/login" replace />;
+  if (!canEnterApp) return <Navigate to="/login" state={settingsReturnState(location)} replace />;
 
-  // Owner changes must remount the protected tree so transient New Maker
-  // drafts and other route-local state cannot leak across data namespaces.
   return <Outlet key={dataOwnerId ?? 'signed-out'} />;
 }

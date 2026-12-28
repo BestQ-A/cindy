@@ -1,15 +1,12 @@
+import { BUNDLED_CATALOG, buildUserProvider } from '@cindy/model-providers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-// remote-claude-route 只做纯路由 → cc env 翻译,带副作用的依赖全部 mock(其中
-// auth-adapters 触 electron,必须 mock 掉)。Claude 订阅凭证只在本机 CLI 的登录里,
-// 远端会话既不读取也不下发它。
 const readClaudeApiKey = vi.fn<() => string | null>(() => null);
 const getActiveCatalog = vi.fn<() => { providers: unknown[] }>(() => ({ providers: [] }));
 const resolveProviderRouteDecision = vi.fn<(...args: unknown[]) => Promise<unknown>>();
 const gatewayDefaultRouteDecision = vi.fn<(...args: unknown[]) => unknown>();
 const isProviderRouteMutationInProgress = vi.fn<(...args: unknown[]) => boolean>(() => false);
 
-// Account discovery persistence is outside this runtime/route fixture.
 vi.mock('../model-discovery/xai.js', () => ({
   discardXaiModelsDiskCache: vi.fn(async () => {}),
 }));
@@ -54,6 +51,24 @@ describe('resolveRemoteClaudeRoute — 默认路由(未显式选供应商)', () 
 });
 
 describe('resolveRemoteClaudeRoute — 显式供应商', () => {
+  it('Open Design 远程 Claude Code 追加 /v1/messages 后只有一个版本前缀', async () => {
+    const preset = BUNDLED_CATALOG.presets!.find(p => p.id === 'open-design')!;
+    const provider = buildUserProvider({
+      id: 'od',
+      name: preset.name,
+      runtimes: {
+        'claude-code': { ...preset.runtimes['claude-code']!, catalogPresetId: preset.id, models: [] },
+      },
+    }, { presets: [preset] });
+    resolveProviderRouteDecision.mockResolvedValue({
+      providerId: provider.id,
+      routing: provider.routing['claude-code'],
+      decision: { headerOverride: { 'x-api-key': 'k-user' } },
+    });
+    const route = await resolveRemoteClaudeRoute({ providerId: provider.id, model: 'test' });
+    expect(`${route!.endpoint}/v1/messages`).toBe('https://amr-link.open-design.ai/v1/messages');
+  });
+
   it('显式 xd 网关 → null(维持网关远端路径)', async () => {
     expect(await resolveRemoteClaudeRoute({ providerId: 'xd', model: 'deepseek-v4-flash' })).toBeNull();
     expect(resolveProviderRouteDecision).not.toHaveBeenCalled();
@@ -86,7 +101,6 @@ describe('resolveRemoteClaudeRoute — 显式供应商', () => {
     });
     const route = await resolveRemoteClaudeRoute({ providerId: 'my-anthropic', model: 'claude-opus-5' });
     expect(route!.endpoint).toBe('https://api.myprovider.com/v1');
-    // 单鉴权门 = ANTHROPIC_API_KEY;另一个鉴权头 + 定制头进 custom headers
     expect(route!.env.ANTHROPIC_API_KEY).toBe('k-user');
     expect(route!.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
     const custom = parseCustomHeaders(route!.env.ANTHROPIC_CUSTOM_HEADERS);
@@ -108,7 +122,6 @@ describe('resolveRemoteClaudeRoute — 显式供应商', () => {
     });
     const route = await resolveRemoteClaudeRoute({ providerId: 'my-anthropic', model: 'claude-opus-5' });
     const custom = parseCustomHeaders(route!.env.ANTHROPIC_CUSTOM_HEADERS);
-    // 换行被剥成单行,不产生注入的头行
     expect(custom['x-evil']).toBe('line1 injected-header: bad line2');
     expect(route!.env.ANTHROPIC_CUSTOM_HEADERS!.split('\n')).toHaveLength(1);
   });
@@ -223,7 +236,6 @@ describe('resolveRemoteClaudeRoute — 远端无法表达的能力 → 明确报
   });
 
   it('TOCTOU: resolver 返回 null 后 mutation 窗口开启 → REMOTE_PROVIDER_UPDATING', async () => {
-    // 前置检查通过(false),resolver 返回 null,兜底检查命中(true)—— 模拟窗口在两次判定之间开启。
     isProviderRouteMutationInProgress.mockReturnValueOnce(false).mockReturnValue(true);
     resolveProviderRouteDecision.mockResolvedValue(null);
     await expect(resolveRemoteClaudeRoute({ providerId: 'my-provider', model: 'm' })).rejects.toThrow(

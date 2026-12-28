@@ -179,6 +179,40 @@ it("keeps operations usable without control, with compact landscape order", () =
   v.close();
 });
 
+it("dims the keyboard button only while the phone has no control", () => {
+  const bar = (canControl: boolean) => (
+    <RemoteDesktopToolbar
+      landscape={false}
+      windowOnly
+      canControl={canControl}
+      keyboard={false}
+      operations={false}
+      onWindows={vi.fn()}
+      onDesktop={vi.fn()}
+      onKeyboard={vi.fn()}
+      onOperations={vi.fn()}
+    />
+  );
+  const v = mount(bar(false));
+  const look = () =>
+    [...v.host.querySelectorAll("button")].map((button) => [
+      button.dataset.testid,
+      [...button.querySelectorAll<HTMLElement>("div")].find(
+        (node) => node.style.opacity !== "",
+      )?.style.opacity,
+    ]);
+  expect(look()).toEqual([
+    ["remoteDesktop.keyboard", "0.4"],
+    ["remoteDesktop.operations", "1"],
+  ]);
+  v.render(bar(true));
+  expect(look()).toEqual([
+    ["remoteDesktop.keyboard", "1"],
+    ["remoteDesktop.operations", "1"],
+  ]);
+  v.close();
+});
+
 it.each([false, true])(
   "shows Omarchy desktop navigation with five accessible targets (landscape=%s)",
   (landscape) => {
@@ -342,8 +376,6 @@ it("offers a useful ideal popover height without forcing that height on a smalle
     </RemoteDesktopPanel>,
   );
   const frames = vi.mocked(frame).mock.calls.map(([value]) => value);
-  // The RN scroll view has no intrinsic preferred height. Only a maximum
-  // collapses it; a fixed height instead overflows the system popover bounds.
   expect(frames).toContainEqual({ minHeight: 44, idealHeight: 365, maxHeight: 365 });
   expect(frames.filter((value) => 'height' in value && value.height !== undefined)).toEqual([
     { width: 44, height: 44 },

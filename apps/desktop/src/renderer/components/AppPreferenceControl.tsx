@@ -1,10 +1,10 @@
 import { setModelVisibility, resetModelVisibilities, isModelEnabled, isModelVisibilityCustomized } from '@/state/modelVisibilityPrefs';
 import { clearModelEngineOverride, getModelEngineOverride, listModelEngineOverrides, setModelEngineOverride } from '@/state/modelEnginePrefs';
-import { getUserPrompt, setUserPrompt } from '@/lib/userPromptStore';
+import { readUserPrompt, setUserPrompt } from '@/lib/userPromptStore';
 import { clearProviderModelEffort, getProviderModelEffort, setProviderModelEffort } from '@/state/providerModelMemory';
 import { modelEffortSnapshot } from '@/state/modelEffortSnapshot';
 import type { Effort } from '@/lib/userPreferences.types';
-import { setMakerMemoryEnabled } from '@/lib/memorySettingsStore';
+import { observeMemorySettingsChanges, setMakerMemoryEnabled } from '@/lib/memorySettingsStore';
 import { useEffect, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { isDataOwnerPushStampCurrent } from '@/contexts/dataOwnerGeneration';
@@ -21,6 +21,7 @@ import { useMessageNavRailPreference } from '@/hooks/useMessageNavRailPreference
 import { useFileBrowserPreference } from '@/hooks/useFileBrowserPreference';
 import { useHomeUsageDashboardPreference } from '@/hooks/useHomeUsageDashboardPreference';
 import { usePromptRecommendationPreference } from '@/hooks/usePromptRecommendationPreference';
+import { useSessionRecapPreference, SESSION_RECAP_STORAGE_KEY } from '@/hooks/useSessionRecapPreference';
 import { useWorktreeModelNamingPreference, WORKTREE_MODEL_NAMING_STORAGE_KEY } from '@/hooks/useWorktreeModelNamingPreference';
 import { useSidebarCardMode, useSidebarMainViewMode } from '@/hooks/useSidebarCardMode';
 import { useFeishuNotificationSettings } from '@/hooks/useFeishuNotificationSettings';
@@ -29,7 +30,6 @@ import { useExperimentalFlag } from '@/hooks/useExperimentalFeatures';
 import { getThemeFamilies, tryGetFamily } from '@/themes/families';
 import { refreshLocalThemes } from '@/themes/local-themes';
 
-/** Validate persistence separately from hook memory: legacy setters may swallow quota errors. */
 const persisted: Record<Exclude<keyof AppPreferencePatch, 'language'>, { key: string; absent?: unknown }> = {
   theme: { key: 'theme' }, themeFamily: { key: 'theme.familyId' },
   notifications: { key: 'notifications.enabled' }, sendShortcut: { key: 'chat.sendShortcutPreference', absent: 'enter' },
@@ -41,6 +41,7 @@ const persisted: Record<Exclude<keyof AppPreferencePatch, 'language'>, { key: st
   showIgnoredDirectories: { key: 'fileBrowser.showIgnoredDirs', absent: false },
   homeUsageDashboard: { key: 'home.usageDashboard.enabled' },
   promptRecommendations: { key: 'prompt-recommendation-enabled' },
+  sessionRecap: { key: SESSION_RECAP_STORAGE_KEY, absent: true },
   worktreeModelNaming: { key: WORKTREE_MODEL_NAMING_STORAGE_KEY, absent: false },
   sidebarPinned: { key: 'sidebar.cardMode' }, sidebarTasks: { key: 'sidebar.mainListMode' },
   feishuNotifications: { key: 'notifications.feishuEnabled' },
@@ -48,13 +49,13 @@ const persisted: Record<Exclude<keyof AppPreferencePatch, 'language'>, { key: st
   networkDebug: { key: 'experimental.debug-network' },
 };
 
-/** Mounted once in the main App. Reuses the same setters and subscribers as Settings. */
 export function AppPreferenceControl() {
   const theme = useTheme(); const locale = useLocale(); const notifications = useNotificationSettings();
   const shortcut = useComposerSendShortcutPreference(); const followUp = useComposerFollowUpPreference(); const web = useLinkOpenPreference('web');
   const local = useLinkOpenPreference('local'); const fade = useStreamFadePreference();
   const navigation = useMessageNavRailPreference(); const files = useFileBrowserPreference();
   const home = useHomeUsageDashboardPreference(); const recommendations = usePromptRecommendationPreference();
+  const sessionRecap = useSessionRecapPreference();
   const worktreeNaming = useWorktreeModelNamingPreference();
   const pinned = useSidebarCardMode(); const tasks = useSidebarMainViewMode(); const feishu = useFeishuNotificationSettings();
   const swallow = useSwallowActivationClickSettings(); const networkDebug = useExperimentalFlag('debug-network');
@@ -63,13 +64,12 @@ export function AppPreferenceControl() {
     webLinks: web.preference, localLinks: local.preference, streamFade: fade.preference,
     messageNavigation: navigation.enabled, showIgnoredDirectories: files.showIgnoredDirs,
     homeUsageDashboard: home.enabled, promptRecommendations: recommendations.enabled,
-    worktreeModelNaming: worktreeNaming.enabled,
+    sessionRecap: sessionRecap.enabled, worktreeModelNaming: worktreeNaming.enabled,
     sidebarPinned: pinned.mode, sidebarTasks: tasks.mode, feishuNotifications: feishu.enabled,
     swallowActivationClick: swallow.enabled, networkDebug: networkDebug.enabled };
   const current = useRef<{ state: Required<AppPreferencePatch>; apply: (patch: AppPreferencePatch, active: () => boolean) => Promise<void> | undefined }>({ state, apply: () => undefined });
   current.current = { state, apply: (patch, active) => {
     if (patch.themeFamily !== undefined && !tryGetFamily(patch.themeFamily)) throw new Error('UNKNOWN_THEME');
-    // The shortcut setter can reject a voice-input conflict, before other fields change.
     if (patch.sendShortcut !== undefined && !shortcut.setPreference(patch.sendShortcut).ok) throw new Error('SHORTCUT_CONFLICT');
     const applyOtherFields = () => {
       if (patch.followUpBehavior !== undefined) followUp.setPreference(patch.followUpBehavior);
@@ -81,6 +81,7 @@ export function AppPreferenceControl() {
       if (patch.showIgnoredDirectories !== undefined) files.setShowIgnoredDirs(patch.showIgnoredDirectories);
       if (patch.homeUsageDashboard !== undefined) home.setEnabled(patch.homeUsageDashboard);
       if (patch.promptRecommendations !== undefined) recommendations.setEnabled(patch.promptRecommendations);
+      if (patch.sessionRecap !== undefined) sessionRecap.setEnabled(patch.sessionRecap);
       if (patch.worktreeModelNaming !== undefined) worktreeNaming.setEnabled(patch.worktreeModelNaming);
       if (patch.sidebarPinned !== undefined) pinned.setMode(patch.sidebarPinned);
       if (patch.sidebarTasks !== undefined) tasks.setMode(patch.sidebarTasks);
@@ -89,7 +90,6 @@ export function AppPreferenceControl() {
         ? undefined : swallow.setEnabled(patch.swallowActivationClick);
       if (patch.networkDebug !== undefined) {
         networkDebug.setEnabled(patch.networkDebug);
-        // Same main-side switch the About row syncs; development builds keep it on.
         void window.electronAPI?.ccSetDebugNet?.(import.meta.env.DEV ? true : patch.networkDebug);
       }
       const localeSave = patch.language === undefined
@@ -111,12 +111,7 @@ export function AppPreferenceControl() {
     });
     return applyOtherFields();
   } };
-  useEffect(() => window.electronAPI?.appPreferenceControl?.onSettingsChanged(event => {
-    if (event.section !== 'memory' || !isDataOwnerPushStampCurrent(event.ownerStamp)) return;
-    void window.electronAPI.maker.memoryGetSettings().then(settings => {
-      if (isDataOwnerPushStampCurrent(event.ownerStamp)) setMakerMemoryEnabled(settings.maker);
-    }).catch(() => {});
-  }), []);
+  useEffect(observeMemorySettingsChanges, []);
   useEffect(() => {
     const bridge = window.electronAPI?.appPreferenceControl;
     if (!bridge) return;
@@ -155,10 +150,17 @@ export function AppPreferenceControl() {
         let userPrompt: string | undefined;
         if (request.operation === 'user-prompt') {
           if (request.userPrompt !== undefined) {
-            setUserPrompt(request.userPrompt);
-            if (getUserPrompt() !== request.userPrompt) throw new Error('USER_PROMPT_NOT_SAVED');
+            if (request.expectedUserPrompt === undefined) throw new Error('MISSING_EXPECTED_USER_PROMPT');
+            const active = () => isDataOwnerPushStampCurrent(request.ownerStamp) && Date.now() <= request.expiresAt;
+            const result = await setUserPrompt(request.userPrompt, request.expectedUserPrompt, active);
+            if (result === 'conflict') {
+              bridge.reply({ requestId: request.requestId, ok: false, code: 'CONFLICT' }); return;
+            }
+            if (!active()) throw new Error('REQUEST_EXPIRED');
+            userPrompt = request.userPrompt;
+          } else {
+            userPrompt = readUserPrompt();
           }
-          userPrompt = getUserPrompt();
         }
         let modelEfforts: Record<string, Record<string, string>> | undefined;
         if (request.operation === 'model-effort') {
@@ -174,7 +176,6 @@ export function AppPreferenceControl() {
         let language: AppPreferencePatch['language'];
         if (request.operation === 'update') {
           const patch = appPreferenceSchema.parse(request.patch);
-          // A change read before this window saved something newer applies nothing.
           const expected = request.expected === undefined ? {} : appPreferenceSchema.parse(request.expected);
           if (Object.entries(expected).some(([key, value]) => current.current.state[key as keyof typeof expected] !== value)) {
             bridge.reply({ requestId: request.requestId, ok: false, code: 'CONFLICT' }); return;

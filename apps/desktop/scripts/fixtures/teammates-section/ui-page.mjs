@@ -23,7 +23,7 @@ export default {
     'src/renderer/features/bots/companionCloudStore': { partial: 'const snapshot={enabled:false,actors:[],demotedBotIds:[]}; export const useCompanionCloud=()=>snapshot;' },
     'src/renderer/features/bots/botGroupStore': { partial: `export const useBotGroupList=()=>({groups:${data}.groups||[],loaded:true});` },
     'src/renderer/features/device-link/useDeviceLinkDeviceList': { partial: 'export const useDeviceLinkDeviceList=()=>[]; export const useDeviceLinkDeviceListRequestState=()=>({status:"ready",error:null});' },
-    'src/renderer/state/agentIslandActivity': { partial: `export const useAgentIslandActivityMap=()=>new Map(${data}.activities||[]);` },
+    'src/renderer/state/agentIslandActivity': { partial: `export const useAgentIslandActivityMap=()=>new Map(${data}.activities||[]); const picked=new Map(); export const useAgentIslandActivitiesFor=(ids)=>{const all=new Map(${data}.activities||[]); const next=new Map(ids.filter((id)=>all.has(id)).map((id)=>[id,all.get(id)])); const key=ids.join('|'); const prev=picked.get(key); if(prev&&prev.size===next.size&&[...next].every(([id,activity])=>prev.get(id)===activity)) return prev; picked.set(key,next); return next;};` },
     'src/renderer/features/bots/BotCreateMenu': 'export const BotCreateMenu=()=>null;',
     'src/renderer/features/bots/BotDeleteDialog': 'export const BotDeleteDialog=()=>null;',
   },
@@ -44,6 +44,65 @@ export default {
     'pinned-sort': {
       about: 'Pinned display sorting changes task order and restores the manual order without changing view style',
       data: { showPinned: true, profiles: [], remoteBots: [], route: '/bots' },
+    },
+    'pinned-collapsed-avatars': {
+      about: 'Minimal Dock-style pinned divider, auto-enabled collapsed avatars, clean avatars without pin stickers, overflow fit, and local avatar context menu',
+      storage: {
+        'sidebar.teammatesSection.v1.owner.ui-fixture': 'collapsed',
+        'sidebar.pinnedBotGroups.v1.owner.ui-fixture': JSON.stringify({ 'group-trip': 200 }),
+      },
+      data: {
+        showPinned: true,
+        sidebarWidth: 260,
+        route: '/bots/mate-1',
+        profiles: [
+          { ...profiles[0], name: 'Cindy', avatar: 'cindy://avatar/preset/cindy', pinnedAt: 300, lastMessageAt: Date.now() - 180000 },
+          { ...profiles[1], name: '写作伙伴', avatar: 'cindy://avatar/preset/dash', pinnedAt: 100, lastMessageAt: Date.now() - 120000 },
+          { ...profiles[2], name: '研究伙伴', avatar: 'cindy://avatar/preset/lizi', lastMessageAt: Date.now() - 60000 },
+          { ...profiles[3], name: '设计伙伴', avatar: 'cindy://avatar/preset/dash', lastMessageAt: Date.now() - 50000 },
+          { ...profiles[4], name: '翻译伙伴', avatar: 'cindy://avatar/preset/lizi', lastMessageAt: Date.now() - 40000 },
+          { ...profiles[5], name: '评审伙伴', avatar: 'cindy://avatar/preset/cindy', lastMessageAt: Date.now() - 30000 },
+        ],
+        unread: { 'mate-3': 1, 'mate-6': 1 },
+        activities: [['chat-1', { sessionId: 'chat-1', phase: 'needs-interaction' }]],
+        remoteBots: [],
+        groups: [{
+          id: 'group-trip', name: '周末出游', replyMode: 'all', speakingMode: 'auto',
+          members: ['dash', 'lizi'].map((preset, index) => ({
+            botId: `pin-member-${index}`, name: preset, avatar: `cindy://avatar/preset/${preset}`, avatarColor: 'violet', status: 'active',
+          })),
+          speakingBotIds: [], organizerBotId: 'pin-member-0', projectDir: null,
+          lastMessage: { authorKind: 'user', isSelf: false, authorName: 'Alex', preview: '@你 周末集合时间确认', createdAt: Date.now() - 90000 },
+          planningBotId: null, openPlan: null, createdAt: 1, updatedAt: Date.now() - 90000,
+          serverUnread: { count: 2, mentioned: true },
+        }],
+      },
+    },
+    'compact-list': {
+      about: 'Compact local, remote, multi-device and group rows keep two lines, timestamps and status across UI font sizes',
+      data: {
+        sidebarWidth: 280, route: '/bots', unread: { 'mate-2': 1 },
+        profiles: [
+          { ...profiles[0], id: 'cindy-default', avatar: 'cindy://avatar/preset/cindy', lastMessageAt: Date.now(), lastMessagePreview: '日程已更新' },
+          { ...profiles[1], avatar: 'cindy://avatar/live/blackcat', lastMessageAt: Date.now() - 60000, lastMessagePreview: '草稿已完成' },
+        ],
+        remoteBots: ['cindy-default', 'editor'].map((id, index) => ({
+          id, name: index ? 'Editor' : 'Cindy', deviceId: 'studio', deviceName: 'Studio', online: true,
+          avatar: 'cindy://avatar/preset/lizi', avatarColor: 'violet', activityAt: Date.now() - 120000, preview: '已校对',
+        })),
+        groups: [{
+          id: 'review', name: '周报', replyMode: 'all', speakingMode: 'auto',
+          members: ['dash', 'lizi'].map(preset => ({ botId: preset, name: preset, avatar: `cindy://avatar/preset/${preset}`, avatarColor: 'violet', status: 'active' })),
+          organizerBotId: 'dash', projectDir: null, speakingBotIds: [], planningBotId: null, openPlan: null,
+          lastMessage: { authorKind: 'user', isSelf: false, authorName: 'Alex', preview: '周五发布', createdAt: Date.now() - 180000 },
+          serverUnread: { count: 2, mentioned: false }, createdAt: 1, updatedAt: Date.now() - 180000,
+        }],
+        sessions: [{
+          id: 'draft', title: 'Draft', userId: 'ui-fixture', status: 'active', workspaceKind: 'dialogue', agentKind: 'pi',
+          createdBySession: { kind: 'session', sessionId: 'chat-1', botId: 'mate-2', botName: 'Writer' },
+          createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), _count: { messages: 1 },
+        }],
+      },
     },
     'collapse-attention': {
       about: 'Independent icon/list choice; collapsed avatars opt-in preserves the default attention-only behavior',
@@ -94,8 +153,8 @@ export default {
       },
     },
     'completed-group-unread': {
-      about: 'Completed unread uses only green points; ordinary unread uses an expanded gray count and collapsed blue point',
-      data: { profiles: [], remoteBots: [], route: '/bots', groups: ['完成未读', '普通未读'].map((name, index) => ({
+      about: 'Group bot replies stay ordinary unread without turning green or blue; list shows neutral counts and icons aggregate into header badge without gray dots',
+      data: { profiles: [], remoteBots: [], route: '/bots', groups: ['伙伴回复未读', '普通未读'].map((name, index) => ({
         id: `completed-${index}`, name, replyMode: 'all', speakingMode: 'auto',
         members: ['dash', 'lizi'].map(preset => ({ botId: preset, name: preset, avatar: `cindy://avatar/preset/${preset}`, avatarColor: 'violet', status: 'active' })),
         organizerBotId: 'dash', projectDir: null, speakingBotIds: [], planningBotId: null, openPlan: null,
@@ -104,7 +163,6 @@ export default {
         serverUnread: { count: index === 0 ? 3 : 12, mentioned: false }, createdAt: 1, updatedAt: Date.now() - (index + 1) * 60000,
       })) },
     },
-    // 副标题横贯整行（时间在名称行），未读角标必须自己占列，不能压住预览文字。
     'topic-reply-unread': {
       about: 'Topic-reply preview truncates before the unread count instead of running under it',
       data: { profiles: [], remoteBots: [], route: '/bots', groups: [{
@@ -116,19 +174,59 @@ export default {
       }] },
     },
     'message-kinds': {
-      about: 'Bot result green, ordinary group unread count, group mention blue count; execution states retain priority',
+      about: '1-on-1 bot green, ordinary group neutral list count & header aggregate without avatar dot, @me group blue even while running or awaiting',
       data: {
         profiles: [{ ...profiles[0], name: 'Cindy', avatar: 'cindy://avatar/preset/cindy', lastMessageAt: Date.now(), lastMessageRole: 'assistant', lastMessagePreview: '报告已整理好，等你查看' }],
         unread: { 'mate-1': 1 }, remoteBots: [], route: '/bots/groups/attention-1',
-        groups: ['普通群消息', '有人提到我', '群里正在处理', '群里执行失败'].map((name, index) => ({
+        groups: ['普通群消息', '有人提到我', '群里正在处理', '群里等待确认'].map((name, index) => ({
           id: `attention-${index}`, name, replyMode: 'all', speakingMode: 'auto',
           members: ['dash', 'lizi'].map(preset => ({ botId: preset, name: preset, avatar: `cindy://avatar/preset/${preset}`, avatarColor: 'violet', status: 'active' })),
           speakingBotIds: index === 2 ? ['dash'] : [], organizerBotId: 'dash', projectDir: null,
-          lastMessage: { authorKind: 'user', isSelf: false, authorName: 'Alex', preview: ['今天的讨论有新消息', '请你看一下这份方案', '正在整理讨论内容', '这一步需要重新检查'][index], createdAt: Date.now() - (index + 1) * 60000 },
+          lastMessage: { authorKind: 'user', isSelf: false, authorName: 'Alex', preview: ['今天的讨论有新消息', '请你看一下这份方案', '正在整理讨论内容', '这一步需要你确认'][index], createdAt: Date.now() - (index + 1) * 60000 },
           planningBotId: null, openPlan: null, createdAt: 1, updatedAt: Date.now() - (index + 1) * 60000,
-          ...(index === 3 ? { teammateActivity: { phase: 'error' } } : {}),
+          ...(index === 3 ? { teammateActivity: { phase: 'needs-interaction' } } : {}),
           serverUnread: { count: index === 0 ? 12 : 2, mentioned: index !== 0 },
         })),
+      },
+    },
+    'group-notification-modes': {
+      about: 'Group notification modes: all shows neutral count & header aggregate, mentions hides plain count and surfaces @me blue, none stays muted even on @me',
+      data: {
+        profiles: [], remoteBots: [], route: '/bots',
+        groups: [
+          {
+            id: 'mode-all', name: '关注群普通未读', replyMode: 'all', speakingMode: 'auto', notificationMode: 'all',
+            members: ['dash', 'lizi'].map(preset => ({ botId: preset, name: preset, avatar: `cindy://avatar/preset/${preset}`, avatarColor: 'violet', status: 'active' })),
+            speakingBotIds: [], organizerBotId: 'dash', projectDir: null,
+            lastMessage: { authorKind: 'user', isSelf: false, authorName: 'Alex', preview: '今天的同步纪要发群里了', createdAt: Date.now() - 60000 },
+            planningBotId: null, openPlan: null, createdAt: 1, updatedAt: Date.now() - 60000,
+            serverUnread: { count: 8, mentioned: false },
+          },
+          {
+            id: 'mode-mentions-hit', name: '仅@我群被提及', replyMode: 'all', speakingMode: 'auto', notificationMode: 'mentions',
+            members: ['cindy', 'dash'].map(preset => ({ botId: preset, name: preset, avatar: `cindy://avatar/preset/${preset}`, avatarColor: 'violet', status: 'active' })),
+            speakingBotIds: [], organizerBotId: 'cindy', projectDir: null,
+            lastMessage: { authorKind: 'user', isSelf: false, authorName: 'Alex', preview: '@你 看一下这个改动', createdAt: Date.now() - 120000 },
+            planningBotId: null, openPlan: null, createdAt: 1, updatedAt: Date.now() - 120000,
+            serverUnread: { count: 2, mentioned: true },
+          },
+          {
+            id: 'mode-mentions-plain', name: '仅@我群无提及', replyMode: 'all', speakingMode: 'auto', notificationMode: 'mentions',
+            members: ['cindy', 'lizi'].map(preset => ({ botId: preset, name: preset, avatar: `cindy://avatar/preset/${preset}`, avatarColor: 'violet', status: 'active' })),
+            speakingBotIds: [], organizerBotId: 'cindy', projectDir: null,
+            lastMessage: { authorKind: 'user', isSelf: false, authorName: 'Alex', preview: '大家中午吃什么', createdAt: Date.now() - 180000 },
+            planningBotId: null, openPlan: null, createdAt: 1, updatedAt: Date.now() - 180000,
+            serverUnread: { count: 19, mentioned: false },
+          },
+          {
+            id: 'mode-none', name: '静音公告群', replyMode: 'all', speakingMode: 'auto', notificationMode: 'none',
+            members: ['dash', 'lizi'].map(preset => ({ botId: preset, name: preset, avatar: `cindy://avatar/preset/${preset}`, avatarColor: 'violet', status: 'active' })),
+            speakingBotIds: [], organizerBotId: 'dash', projectDir: null,
+            lastMessage: { authorKind: 'user', isSelf: false, authorName: 'Alex', preview: '@你 周末系统维护通知', createdAt: Date.now() - 240000 },
+            planningBotId: null, openPlan: null, createdAt: 1, updatedAt: Date.now() - 240000,
+            serverUnread: { count: 5, mentioned: true },
+          },
+        ],
       },
     },
     ...Object.fromEntries(['other-computer-running', 'other-computer-running-mirror', 'local-working-remote-selected'].map(name => {
@@ -224,9 +322,8 @@ export default {
     }])),
     ...Object.fromEntries([true, false].map(withMentions => [withMentions ? 'collapsed-mention' : 'collapsed-plain', {
       about: withMentions
-        ? 'Collapsed strip: running stays orange, group mentions blue, ordinary group unread blue'
-        : 'Collapsed strip: ordinary group unread stays blue and selection uses an outline',
-      // Real preset portraits and a selected group, so captures match the shipped strip.
+        ? 'Collapsed strip: group mentions stay blue while ordinary watched group unread aggregates in the section header without gray dots'
+        : 'Collapsed strip: ordinary watched group unread aggregates in the section header without avatar dots and selection uses an outline',
       data: { profiles: profiles.slice(0, 2).map((bot, index) => ({ ...bot, avatar: `cindy://avatar/preset/${['dash', 'lizi'][index]}` })),
         remoteBots: [], route: '/bots/groups/group-0', groups: ['周末出游', '设计评审', '读书会'].map((name, index) => ({
         id: `group-${index}`, name, replyMode: 'all', speakingMode: 'auto',
@@ -292,8 +389,145 @@ export default {
         route: '/bots/mate-1',
       },
     },
+    'nested-collapsed-spacing': {
+      about: 'Collapsed nested task disclosures on Cindy and groups keep uniform 2px row gaps matching rows without nested tasks',
+      data: {
+        sidebarWidth: 300,
+        profiles: [
+          {
+            ...profiles[0], id: 'cindy-default', templateId: 'cindy', name: 'Cindy',
+            avatar: 'cindy://avatar/preset/cindy', pinnedAt: 300, lastMessageAt: Date.now() - 60000,
+            lastMessagePreview: 'Ready', sessions: [{ id: 'cindy-chat', kind: 'chat', role: 'canonical' }],
+          },
+          {
+            ...profiles[1], id: 'mate-assistant', name: '小助理',
+            avatar: 'cindy://avatar/preset/dash', pinnedAt: 100, lastMessageAt: Date.now() - 120000,
+            lastMessagePreview: '已在 Gmail 确认回信发给了 William Liu',
+            sessions: [{ id: 'assistant-chat', kind: 'chat', role: 'canonical' }],
+          },
+          {
+            ...profiles[2], id: 'mate-analyst', name: '数据师',
+            avatar: 'cindy://avatar/preset/lizi', lastMessageAt: Date.now() - 180000,
+            lastMessagePreview: 'Cindy 双站 GA4 日报',
+            sessions: [{ id: 'analyst-chat', kind: 'chat', role: 'canonical' }],
+          },
+        ],
+        remoteBots: [],
+        groups: [
+          {
+            id: 'group-feedback', name: 'Cindy反馈交流', external: true, notificationMode: 'none',
+            replyMode: 'all', speakingMode: 'auto',
+            members: ['cindy', 'dash', 'lizi'].map((preset, index) => ({
+              botId: `fb-${index}`, name: preset, avatar: `cindy://avatar/preset/${preset}`, avatarColor: 'violet', status: 'active',
+            })),
+            speakingBotIds: [], organizerBotId: 'fb-0', projectDir: null,
+            assistantSessionIds: ['group-nested-1'],
+            lastMessage: { authorKind: 'user', isSelf: false, authorName: 'mingzaily', preview: '左边列表筛选项 放出来之后间距更清楚', createdAt: Date.now() - 90000 },
+            planningBotId: null, openPlan: null, createdAt: 1, updatedAt: Date.now() - 90000,
+          },
+          {
+            id: 'group-plugin', name: 'Cindy Plugin For XD', notificationMode: 'none',
+            replyMode: 'all', speakingMode: 'auto',
+            members: ['dash', 'lizi'].map((preset, index) => ({
+              botId: `pl-${index}`, name: preset, avatar: `cindy://avatar/preset/${preset}`, avatarColor: 'blue', status: 'active',
+            })),
+            speakingBotIds: [], organizerBotId: 'pl-0', projectDir: null,
+            lastMessage: { authorKind: 'user', isSelf: false, authorName: '章弘毅', preview: '我在使用 Cindy 进行 Windows 桌面端验收', createdAt: Date.now() - 240000 },
+            planningBotId: null, openPlan: null, createdAt: 1, updatedAt: Date.now() - 240000,
+          },
+        ],
+        sessions: [
+          {
+            id: 'cindy-nested-1', title: 'Investigate sidebar spacing', userId: 'ui-fixture', status: 'active',
+            workspaceKind: 'dialogue', agentKind: 'pi', source: 'desktop', workingDir: '/example', projectDir: null,
+            createdBySession: { kind: 'session', sessionId: 'cindy-chat', botId: 'cindy-default', botName: 'Cindy' },
+            userSendAt: new Date(Date.now() - 60000).toISOString(),
+            lastActivityAt: new Date(Date.now() - 60000).toISOString(),
+            createdAt: new Date(Date.now() - 60000).toISOString(),
+            updatedAt: new Date(Date.now() - 60000).toISOString(),
+            _count: { messages: 1 },
+          },
+          {
+            id: 'group-nested-1', title: 'Group feedback triage', userId: 'ui-fixture', status: 'active',
+            workspaceKind: 'dialogue', agentKind: 'pi', source: 'desktop', workingDir: '/example', projectDir: null,
+            createdBySession: { kind: 'session', sessionId: 'group-feedback-origin', groupId: 'group-feedback' },
+            userSendAt: new Date(Date.now() - 90000).toISOString(),
+            lastActivityAt: new Date(Date.now() - 90000).toISOString(),
+            createdAt: new Date(Date.now() - 90000).toISOString(),
+            updatedAt: new Date(Date.now() - 90000).toISOString(),
+            _count: { messages: 1 },
+          },
+        ],
+        activities: [
+          ['cindy-chat', { sessionId: 'cindy-chat', phase: 'running', workingPhase: 'thinking', startedAtMs: null }],
+          ['cindy-nested-1', { sessionId: 'cindy-nested-1', phase: 'needs-interaction' }],
+          ['group-nested-1', { sessionId: 'group-nested-1', phase: 'needs-interaction' }],
+        ],
+        route: '/bots',
+      },
+    },
   },
   async check(page, ui) {
+    if (ui.case === 'compact-list') {
+      const section = page.locator('[data-sidebar-section="teammates"]');
+      await section.getByTestId('bot-nested-toggle').waitFor();
+      const rows = section.locator('[data-testid="cindy-device-row"], [data-bot-group-id], button:has([data-teammate-timestamp])');
+      assert.equal(await rows.count(), 4);
+      for (const row of await rows.all()) assert.equal(Math.round((await row.boundingBox()).height), 59);
+      await section.getByRole('button', { name: await ui.t('bots.title'), exact: true }).hover();
+      await section.getByRole('button', { name: await ui.t('ccAgent.sidebar.viewStyle'), exact: true }).click();
+      const compact = page.getByRole('menuitem', { name: await ui.t('bots.list.viewCompact'), exact: true });
+      assert.equal(await compact.count(), 1);
+      await ui.capture('menu');
+      await compact.click();
+      for (const size of [14, 18, 24, 12]) {
+        if (size !== 14) await section.evaluate((root, uiSize) => {
+          for (const [token, base] of Object.entries({ xs: 12, 11: 11, 12: 12, 14: 14 })) {
+            root.style.setProperty(`--text-${token}`, `${Math.round(base * uiSize / 14)}px`);
+          }
+        }, size);
+        await ui.capture(`compact-${size}`, { locator: section });
+        const picker = section.getByRole('combobox');
+        assert.equal(await picker.count(), 1);
+        const [content, height] = await picker.evaluate(node => [node.scrollHeight, node.clientHeight]);
+        assert.ok(content <= height, `device picker content ${content}px exceeds ${height}px at ${size}px`);
+        assert.equal(await section.locator('[data-teammate-status="unread"]').count(), 1);
+        for (const preview of ['日程已更新', '草稿已完成', '已校对', '周五发布']) assert.ok((await section.innerText()).includes(preview));
+        for (const row of await rows.all()) {
+          const box = await row.boundingBox();
+          if (size === 14) assert.ok(Math.abs(box.height - 48) <= 1, `row height ${box.height}`);
+          if (size > 14) assert.ok(box.height > 49, `row height ${box.height}`);
+          const avatar = await row.locator('.w-9.h-9').first().boundingBox();
+          assert.equal(avatar.width, 36);
+          assert.equal(avatar.height, 36);
+          const time = row.locator('[data-teammate-timestamp]');
+          assert.ok(await time.innerText());
+          const stamp = await time.boundingBox();
+          const toggle = row.locator('..').getByTestId('bot-nested-toggle');
+          if (await toggle.count()) {
+            const button = await toggle.boundingBox();
+            assert.ok(stamp.y + stamp.height <= button.y && button.y + button.height <= box.y + box.height, `toggle overlaps timestamp or row edge at ${size}px`);
+          }
+        }
+      }
+      return;
+    }
+    if (ui.case === 'nested-collapsed-spacing') {
+      const section = page.locator('[data-sidebar-section="teammates"]');
+      await section.getByTestId('bot-nested-toggle').nth(1).waitFor();
+      await ui.capture('buddies-list', { locator: section });
+      const gaps = await section.evaluate((root) => {
+        const rects = [...root.querySelectorAll('[data-testid="cindy-device-row"], [data-bot-group-id], .group.relative.flex.w-full.min-w-0.items-center.rounded-lg')]
+          .map((el) => el.getBoundingClientRect())
+          .sort((a, b) => a.top - b.top);
+        return rects.slice(1).map((rect, index) => Math.round(rect.top - rects[index].bottom));
+      });
+      assert.equal(gaps.length, 4, `expected 4 gaps between 5 rows, got ${JSON.stringify(gaps)}`);
+      for (const gap of gaps) {
+        assert.equal(gap, 2, `expected every collapsed row gap to be 2px, got ${JSON.stringify(gaps)}`);
+      }
+      return;
+    }
     if (ui.case === 'startup-read-pending') {
       assert.equal(await page.getByRole('status').innerText(), await ui.t('ccAgent.common.loading'));
       assert.equal(await page.getByRole('status').isVisible(), true);
@@ -374,7 +608,6 @@ export default {
       const row = page.locator('[data-bot-group-id="topic-unread"]');
       await row.getByText('Cindy Plugin For VSCode', { exact: true }).waitFor();
       assert.equal((await row.locator('[data-teammate-unread-count]').innerText()).trim(), '1');
-      // 预览与角标各占一列：预览（包括可点的话题回复行）右缘必须停在角标左边。
       const [previewRight, badgeLeft] = await row.evaluate(el => {
         const badge = el.querySelector('[data-teammate-unread-count]').getBoundingClientRect();
         const preview = el.querySelector('button[title]').getBoundingClientRect();
@@ -390,6 +623,42 @@ export default {
       await section.getByRole('button', { name: await ui.t('ccAgent.sidebar.viewStyle'), exact: true }).click();
       await page.getByRole('menuitem', { name: await ui.t('bots.list.viewIcons') }).click();
     };
+    if (ui.case === 'pinned-collapsed-avatars') {
+      const section = page.locator('[data-sidebar-section="teammates"]');
+      const divider = section.locator('[data-teammate-pin-divider]');
+      await divider.waitFor({ state: 'visible' });
+      assert.equal(await divider.count(), 1);
+      assert.equal(await section.locator('button[data-teammate-pinned]').count(), 3);
+      assert.equal(await section.locator('button[data-teammate-pinned] svg.lucide-pin').count(), 0);
+      assert.equal(await page.evaluate(() => localStorage.getItem('sidebar.teammatesCollapsedAvatars.v1.owner.ui-fixture')), 'true');
+      const overflowButton = section.getByRole('button', { name: /\+\d+/ });
+      await overflowButton.waitFor({ state: 'visible' });
+      const fit = await section.evaluate((root) => {
+        const dividerNode = root.querySelector('[data-teammate-pin-divider]');
+        const strip = dividerNode?.parentElement;
+        if (!strip) return null;
+        const stripRect = strip.getBoundingClientRect();
+        const items = [...strip.querySelectorAll('button')].map((button) => {
+          const rect = button.getBoundingClientRect();
+          return { label: button.getAttribute('aria-label'), left: rect.left, right: rect.right };
+        });
+        return { stripLeft: stripRect.left, stripRight: stripRect.right, scrollWidth: strip.scrollWidth, clientWidth: strip.clientWidth, items };
+      });
+      assert.ok(fit && fit.items.length >= 4);
+      assert.ok(fit.scrollWidth <= fit.clientWidth + 1, `strip overflowed: scrollWidth=${fit.scrollWidth} clientWidth=${fit.clientWidth}`);
+      for (const item of fit.items) {
+        assert.ok(item.right <= fit.stripRight + 1, `avatar button clipped on right: ${JSON.stringify(item)} vs ${fit.stripRight}`);
+      }
+      await ui.capture('pinned-collapsed-strip', { locator: section });
+      await ui.capture('pinned-collapsed-sidebar');
+      const localAvatar = section.getByRole('button', { name: `Cindy · ${await ui.t('bots.list.pinned')}`, exact: true });
+      await localAvatar.click({ button: 'right' });
+      const unpinItem = page.getByRole('menuitem', { name: await ui.t('bots.list.unpin'), exact: true });
+      await unpinItem.waitFor({ state: 'visible' });
+      await ui.capture('pinned-local-avatar-menu');
+      await page.keyboard.press('Escape');
+      return;
+    }
     if (ui.case === 'collapse-attention') {
       const header = page.getByRole('button', { name: await ui.t('bots.title'), exact: true });
       await ui.capture('expanded-list');
@@ -426,13 +695,12 @@ export default {
       await ui.capture('collapsed-icons');
       await openDisplayMenu();
       assert.equal(await avatarsOption.count(), 0);
-      await page.getByRole('menuitem', { name: await ui.t('ccAgent.sidebar.viewStyleListWide') }).click();
+      await page.getByRole('menuitem', { name: await ui.t('ccAgent.sidebar.viewStyleListWide'), exact: true }).click();
       await header.click();
       await showIcons();
       await ui.capture('expanded-icons');
-      // Leave the published final capture on the list-mode collapsed-avatars option and strip.
       await openDisplayMenu();
-      await page.getByRole('menuitem', { name: await ui.t('ccAgent.sidebar.viewStyleListWide') }).click();
+      await page.getByRole('menuitem', { name: await ui.t('ccAgent.sidebar.viewStyleListWide'), exact: true }).click();
       await header.click();
       await openDisplayMenu();
       await avatarsOption.click();
@@ -440,10 +708,6 @@ export default {
       return;
     }
     if (ui.case === 'group-avatar-hover') {
-      // Regression from the reported hover screenshots: translucent hover paint was
-      // reused as a separating border. jsdom's member-order tests cannot see pixels.
-      // UI tier: real rows, minimum 2 overlapping avatars, sample the foreground rim
-      // against the real row backdrop, including during its color transition.
       await page.locator('[data-bot-group-id] img').first().waitFor();
       await page.waitForFunction(() => [...document.querySelectorAll('[data-bot-group-id] img')].every(image => image.complete && image.naturalWidth > 0));
       const assertGap = async (row, backdrop = row) => {
@@ -498,9 +762,6 @@ export default {
       await page.locator('[data-bot-group-id]').first().waitFor({ state: 'hidden' });
       const section = page.locator('[data-sidebar-section="teammates"]');
       await page.waitForFunction(() => [...document.querySelectorAll('[data-sidebar-section="teammates"] img')].every(image => image.complete && image.naturalWidth > 0));
-      // The compact two-member layout has its own dimensions. Screenshots and
-      // expanded checks alone miss a misplaced compact cutout or enlarged portrait.
-      // Reuse the real-row pixel assertion for each composition in this UI tier.
       for (const [count, diameter] of [[2, 26], [3, 17.6], [4, 15.8], [5, 14]]) {
         const name = count === 4 ? 'Agent群聊' : `Group ${count}`;
         const button = section.getByRole('button', { name, exact: true });
@@ -531,7 +792,6 @@ export default {
       await ui.capture('compact');
       return;
     }
-    // Time and status coexist in the existing trailing column, without overlap.
     for (const time of await page.locator('[data-teammate-timestamp]:visible').all()) {
       assert.equal(await time.evaluate(node => getComputedStyle(node).visibility), 'visible');
       const row = time.locator('xpath=ancestor::*[@data-testid="cindy-device-row" or self::button][1]');
@@ -556,7 +816,6 @@ export default {
     if (ui.case === 'running-preview-parity') {
       const expand = page.getByRole('button', { name: /Show all|显示全部|查看全部/ });
       if (await expand.count()) await expand.click();
-      // A draggable attribute alone cannot override the global native drag reset.
       const chatSources = page.locator('[data-sidebar-section="teammates"] button[draggable=true]');
       assert.equal(await chatSources.count(), 4);
       for (const source of await chatSources.all()) {
@@ -564,7 +823,6 @@ export default {
       }
       const previews = page.locator('[data-teammate-running-preview]');
       assert.equal(await previews.count(), 3);
-      // The screenshot runner defaults to reduced motion. Verify both modes explicitly.
       for (const preview of await previews.all()) {
         assert.equal(await preview.locator('.session-status-breathing').evaluate(node => getComputedStyle(node).animationName), 'none');
       }
@@ -598,19 +856,17 @@ export default {
     }).filter(Boolean));
     assert.ok(statusAlignment.every(item => Math.abs(item.offset) <= 0.5), `Status alignment: ${JSON.stringify(statusAlignment)}`);
     if (ui.case === 'completed-group-unread') {
-      const done = page.locator('[data-bot-group-id="completed-0"]');
-      assert.equal(await done.locator('[data-teammate-unread-count]').count(), 0);
-      const point = done.locator('[data-teammate-row-status] [data-teammate-status="done"] > span');
-      assert.equal(await point.evaluate(node => node.style.backgroundColor), 'var(--card-status-done)');
-      assert.equal(await done.locator('[data-teammate-status]').count(), 1);
+      const botReply = page.locator('[data-bot-group-id="completed-0"]');
+      assert.equal(await botReply.locator('[data-teammate-unread-count]').innerText(), '3');
+      assert.equal(await botReply.locator('[data-teammate-status]').count(), 0);
       const plain = page.locator('[data-bot-group-id="completed-1"]');
       assert.equal(await plain.locator('[data-teammate-unread-count]').innerText(), '12');
       assert.equal(await plain.locator('[data-teammate-status]').count(), 0);
       await ui.capture('expanded-completed-and-ordinary');
       await showIcons();
-      const avatar = page.getByRole('button', { name: /^完成未读 ·/ });
-      assert.equal(await avatar.locator('[data-teammate-status="done"] > span').evaluate(node => node.style.backgroundColor), 'var(--card-status-done)');
-      assert.equal(await page.getByRole('button', { name: /^普通未读 ·/ }).locator('[data-teammate-status] > span').evaluate(node => node.style.backgroundColor), 'var(--bot-unread-bg)');
+      assert.equal(await page.getByRole('button', { name: /^伙伴回复未读 ·/ }).locator('[data-teammate-status]').count(), 0);
+      assert.equal(await page.getByRole('button', { name: /^普通未读 ·/ }).locator('[data-teammate-status]').count(), 0);
+      assert.equal(await page.locator('[data-teammate-header-unread]').innerText(), '15');
       await ui.capture('collapsed-completed-and-ordinary');
       return;
     }
@@ -619,19 +875,56 @@ export default {
       if (await expand.count()) await expand.click();
       const plain = page.locator('[data-bot-group-id="attention-0"]');
       assert.equal(await plain.locator('[data-teammate-unread-count]').innerText(), '12');
+      const resolveColor = (node, expr) => {
+        const probe = document.createElement('span');
+        probe.style.backgroundColor = expr;
+        node.appendChild(probe);
+        const color = getComputedStyle(probe).backgroundColor;
+        probe.remove();
+        return color;
+      };
       const mention = page.locator('[data-bot-group-id="attention-1"] [data-teammate-unread-count] > span');
       assert.equal(await mention.innerText(), '2');
-      assert.equal(await mention.evaluate(node => getComputedStyle(node).backgroundColor), await mention.evaluate(node => { const probe = document.createElement('span'); probe.style.backgroundColor = 'var(--bot-unread-bg)'; node.appendChild(probe); const color = getComputedStyle(probe).backgroundColor; probe.remove(); return color; }));
+      assert.equal(await mention.evaluate(node => getComputedStyle(node).backgroundColor), await mention.evaluate(resolveColor, 'var(--bot-unread-bg)'));
       assert.equal(await page.locator('[data-bot-group-id="attention-1"] [data-teammate-status]').count(), 0);
       assert.equal(await page.locator('[data-bot-group-id="attention-2"] [data-teammate-status]').count(), 0);
-      assert.equal(await page.locator('[data-bot-group-id="attention-2"] [data-teammate-unread-count]').innerText(), '2');
-      assert.equal(await page.locator('[data-bot-group-id="attention-3"] [data-teammate-status="error"]').count(), 1);
+      const runningMention = page.locator('[data-bot-group-id="attention-2"] [data-teammate-unread-count] > span');
+      assert.equal(await runningMention.innerText(), '2');
+      assert.equal(await runningMention.evaluate(node => getComputedStyle(node).backgroundColor), await runningMention.evaluate(resolveColor, 'var(--bot-unread-bg)'));
+      assert.equal(await page.locator('[data-bot-group-id="attention-3"] [data-teammate-status="awaiting"]').count(), 0);
+      const awaitingMention = page.locator('[data-bot-group-id="attention-3"] [data-teammate-unread-count] > span');
+      assert.equal(await awaitingMention.innerText(), '2');
+      assert.equal(await awaitingMention.evaluate(node => getComputedStyle(node).backgroundColor), await awaitingMention.evaluate(resolveColor, 'var(--bot-unread-bg)'));
       await ui.capture('expanded-message-kinds');
       await showIcons();
       const ordinary = page.getByRole('button', { name: /^普通群消息 ·/ });
-      assert.equal(await ordinary.locator('[data-teammate-status] > span').evaluate(node => node.style.backgroundColor), 'var(--bot-unread-bg)');
+      assert.equal(await ordinary.locator('[data-teammate-status]').count(), 0);
+      const mentionedIcon = page.getByRole('button', { name: /^有人提到我 ·/ });
+      assert.equal(await mentionedIcon.locator('[data-teammate-status] > span').evaluate(node => node.style.backgroundColor), 'var(--bot-unread-bg)');
+      const awaitingIcon = page.getByRole('button', { name: /^群里等待确认 ·/ });
+      assert.equal(await awaitingIcon.locator('[data-teammate-status="awaiting"]').count(), 0);
+      assert.equal(await awaitingIcon.locator('[data-teammate-status] > span').evaluate(node => node.style.backgroundColor), 'var(--bot-unread-bg)');
+      assert.equal(await page.locator('[data-teammate-header-unread]').innerText(), '12');
       assert.equal(await page.locator('[data-teammate-mention]:visible').count(), 3);
       await ui.capture('collapsed-message-kinds');
+      return;
+    }
+    if (ui.case === 'group-notification-modes') {
+      assert.equal(await page.locator('[data-bot-group-id="mode-all"] [data-teammate-unread-count]').innerText(), '8');
+      assert.equal(await page.locator('[data-bot-group-id="mode-mentions-hit"] [data-teammate-unread-count]').innerText(), '2');
+      assert.equal(await page.locator('[data-bot-group-id="mode-mentions-plain"] [data-teammate-muted="mentions"]').count(), 1);
+      assert.equal(await page.locator('[data-bot-group-id="mode-mentions-plain"] [data-teammate-unread-count]').count(), 0);
+      assert.equal(await page.locator('[data-bot-group-id="mode-none"] [data-teammate-muted="none"]').count(), 1);
+      assert.equal(await page.locator('[data-bot-group-id="mode-none"] [data-teammate-unread-count]').count(), 0);
+      await ui.capture('expanded-group-notification-modes');
+      await showIcons();
+      assert.equal(await page.locator('[data-teammate-header-unread]').innerText(), '8');
+      assert.equal(await page.locator('[data-teammate-status]:visible').count(), 1);
+      assert.equal(await page.locator('[data-teammate-mention]:visible').count(), 1);
+      assert.equal(await page.getByRole('button', { name: /^仅@我群被提及 ·/ }).locator('[data-teammate-status] > span').evaluate(node => node.style.backgroundColor), 'var(--bot-unread-bg)');
+      assert.equal(await page.getByRole('button', { name: '静音公告群' }).locator('[data-teammate-status]').count(), 0);
+      assert.equal(await page.getByRole('button', { name: '仅@我群无提及' }).locator('[data-teammate-status]').count(), 0);
+      await ui.capture('collapsed-group-notification-modes');
       return;
     }
     if (['other-computer-running', 'other-computer-running-mirror', 'local-working-remote-selected'].includes(ui.case)) {
@@ -684,7 +977,6 @@ export default {
       }
       return;
     }
-    // Read the painted selection, including the wrapper used by local/Cindy rows.
     const selectedRow = page.locator('[data-sidebar-section="teammates"] [aria-current="page"]').first();
     if (await selectedRow.count()) {
       const colors = await selectedRow.evaluate(node => {
@@ -699,7 +991,6 @@ export default {
           expectedBackground: expected.backgroundColor, expectedForeground: expected.color };
         probe.remove(); return result;
       });
-      // 2026-11-06: same selected pill as list-mode task rows (fill, text and 1px inset outline).
       assert.equal(colors.background, colors.expectedBackground, 'selection uses the task row fill');
       assert.equal(colors.foreground, colors.expectedForeground, 'selection uses the task row text color');
       assert.match(colors.shadow, /inset/, 'selection draws the task row inset outline');
@@ -720,8 +1011,6 @@ export default {
       const selected = page.locator('[data-sidebar-section="teammates"]').first().locator('button[aria-current="page"]').first();
       const dot = selected.locator('[data-teammate-status="awaiting"]');
       assert.equal(await dot.count(), 1, 'selection preserves the pending point');
-      // Regression: collapsing enlarged the portrait to meet touch-target sizing.
-      // Measure the real rendered portrait and corner dot, independently of its button.
       const portrait = await selected.locator('[aria-hidden="true"]:not([data-teammate-selected])').first().boundingBox();
       const target = await selected.boundingBox();
       const dotBox = await dot.boundingBox();

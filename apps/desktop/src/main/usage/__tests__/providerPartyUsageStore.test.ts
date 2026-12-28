@@ -40,11 +40,9 @@ describe('provider party usage store', () => {
     const store = createProviderPartyUsageStore(file, { now: () => now });
     expect(store.record({ kind: 'local' }, { kind: 'claude-code', providerId: 'anthropic', memberKey: 'local', samples: [sample('opus', 10, 5)] }))
       .toBe('2026-10-07');
-    // 同一个模型在组里另一台运行：分开记。
     store.record({ kind: 'local' }, { kind: 'claude-code', providerId: 'anthropic', memberKey: 'device:studio:anthropic-2', samples: [sample('opus', 3, 1)] });
     store.record({ kind: 'device', deviceId: 'studio' }, { kind: 'claude-code', providerId: 'anthropic', memberKey: 'local', samples: [sample('opus', 7, 3)] });
     store.record({ kind: 'relay', deviceId: 'mini' }, { kind: 'claude-code', providerId: 'anthropic', memberKey: 'local', samples: [sample('opus', 2, 2)] });
-    // 别的供应商不混进来。
     store.record({ kind: 'local' }, { kind: 'codex', providerId: 'openai', memberKey: 'local', samples: [sample('gpt', 1, 1)] });
     now = new Date(2026, 8, 20, 12).getTime();
     store.record({ kind: 'local' }, { kind: 'claude-code', providerId: 'anthropic', memberKey: 'local', samples: [sample('opus', 100, 50)] });
@@ -58,7 +56,6 @@ describe('provider party usage store', () => {
     ]);
     expect(month.devices).toHaveLength(1);
     expect(month.devices[0]).toMatchObject({ deviceId: 'studio' });
-    // 替受邀者转来的单独一项，不算进我的其他电脑。
     expect(month.relays).toEqual([expect.objectContaining({ deviceId: 'mini' })]);
     expect(store.query('anthropic', 'all').local?.models[0]).toMatchObject({ memberKey: 'local', turns: 2, inputTokens: 110, outputTokens: 55 });
     expect(store.query('xai', 'all')).toEqual({ local: null, devices: [], relays: [] });
@@ -67,6 +64,29 @@ describe('provider party usage store', () => {
     const reloaded = createProviderPartyUsageStore(file, { now: () => now });
     expect(reloaded.query('anthropic', 'all').devices[0]?.models[0]).toMatchObject({ inputTokens: 7 });
     expect(reloaded.query('openai', 'all').local?.models[0]).toMatchObject({ model: 'gpt' });
+  });
+
+  it('counts only positive own usage, collapses login clones and never exposes provider or member names', async () => {
+    let now = new Date(2025, 11, 31, 12).getTime();
+    const file = path.join(dir, 'summary.json');
+    const store = createProviderPartyUsageStore(file, { now: () => now });
+    const usage = (providerId: string, input = 1) => ({
+      providerId, kind: 'pi', memberKey: 'secret', samples: [sample('model', input, 0)],
+    });
+    store.record({ kind: 'local' }, usage('xai'));
+    now = new Date(2026, 0, 1, 12).getTime();
+    store.record({ kind: 'local' }, usage('xai-01234567'));
+    store.record({ kind: 'device', deviceId: 'other' }, usage('xai-89abcdef'));
+    store.record({ kind: 'relay', deviceId: 'someone' }, usage('other-provider'));
+    store.record({ kind: 'group', deviceId: 'group' }, usage('external'));
+    store.record({ kind: 'local' }, usage('empty', 0));
+    expect(store.providerYears()[2026]).toHaveLength(1);
+    expect(store.providerYears()[2026]).not.toEqual(store.providerYears()[2025]);
+    store.record({ kind: 'local' }, usage('acp-plugin:cindy-antigravity-acp:agy'));
+    expect(store.providerYears()[2026]).toHaveLength(2);
+    expect(JSON.stringify(store.providerYears())).not.toMatch(/xai|acp|secret/);
+    await store.flush();
+    expect(createProviderPartyUsageStore(file, { now: () => now }).providerYears()).toEqual(store.providerYears());
   });
 
   it('reads rows written before parties and group computers were recorded', () => {
@@ -90,7 +110,6 @@ describe('provider party usage store', () => {
       version: 1,
       rows: [
         { day: '2026-10-01', providerId: 'p', deviceId: '', kind: 'pi', model: 'x', turns: 1 },
-        // 本机的行不能带设备，其他电脑的行必须带设备。
         { day: '2026-10-01', providerId: 'p', party: 'local', deviceId: 'x', memberKey: 'local', kind: 'pi', model: 'x', turns: 1, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheCreateTokens: 0, sdkCostUsd: 0, lastAt: 1 },
         { day: '2026-10-01', providerId: 'p', party: 'nobody', deviceId: 'x', memberKey: 'local', kind: 'pi', model: 'x', turns: 1, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheCreateTokens: 0, sdkCostUsd: 0, lastAt: 1 },
       ],
@@ -102,19 +121,17 @@ describe('provider party usage store', () => {
     const file = path.join(dir, 'usage.json');
     const now = new Date(2026, 9, 11, 9).getTime();
     const store = createProviderPartyUsageStore(file, { now: () => now });
-    // 这台电脑经 mini 的组、在组里的 studio 上运行：只用来报告给 mini，不算进本机的 anthropic。
     store.record({ kind: 'group', deviceId: 'mini' }, { kind: 'claude-code', providerId: 'anthropic', memberKey: 'device:studio:a2', samples: [sample('opus', 40, 2)] });
     expect(store.query('anthropic', 'all')).toEqual({ local: null, devices: [], relays: [] });
     expect(store.groupOwners()).toEqual(['mini']);
     expect(store.groupReport('mini', null)).toEqual([
       expect.objectContaining({ day: '2026-10-11', providerId: 'anthropic', memberKey: 'device:studio:a2', inputTokens: 40 }),
     ]);
-    // 报告端与组所在电脑可能跨时区，边界前两天也要带上供接收端按时间戳归一。
     expect(store.groupReport('mini', '2026-10-12')).toHaveLength(1);
-    expect(store.groupReport('mini', '2026-10-14')).toEqual([]);
+    expect(store.groupReport('mini', '2026-10-15')).toHaveLength(1);
+    expect(store.groupReport('mini', '2026-10-16')).toEqual([]);
     expect(store.groupReport('other', null)).toEqual([]);
 
-    // 组所在电脑这边：laptop 报来的整体替换它从那天起的行，并进 laptop 那台。
     store.record({ kind: 'device', deviceId: 'laptop' }, { kind: 'claude-code', providerId: 'anthropic', memberKey: 'local', samples: [sample('opus', 1, 1)] });
     store.replaceReported('laptop', null, [reportRow('2026-10-09', 'device:studio:a2', 5), reportRow('2026-10-10', 'device:studio:a2', 6)]);
     store.replaceReported('laptop', '2026-10-10', [reportRow('2026-10-10', 'device:studio:a2', 8)]);
@@ -124,12 +141,10 @@ describe('provider party usage store', () => {
       expect.objectContaining({ memberKey: 'local', inputTokens: 1 }),
       expect.objectContaining({ memberKey: 'device:studio:a2', inputTokens: 8 }),
     ]));
-    // 再报一次同样的一份不会多算。
     store.replaceReported('laptop', '2026-10-10', [reportRow('2026-10-10', 'device:studio:a2', 8)]);
     expect(store.query('anthropic', 'all').devices[0]?.models.find((model) => model.memberKey !== 'local')).toMatchObject({ inputTokens: 8 });
   });
 
-  // 「用量」块按天筛选(provider-groups.md §7)：你自己(本机、我的其他电脑与报告来的)合成一份，转来的按那台分开。
   it('lists daily usage for one provider with you combined across your computers and relays kept apart', () => {
     const file = path.join(dir, 'usage.json');
     let now = new Date(2026, 9, 10, 9).getTime();
@@ -139,19 +154,16 @@ describe('provider party usage store', () => {
     store.record({ kind: 'local' }, { kind: 'claude-code', providerId: 'anthropic', memberKey: 'local', samples: [sample('opus', 20, 2)] });
     store.record({ kind: 'device', deviceId: 'studio' }, { kind: 'claude-code', providerId: 'anthropic', memberKey: 'local', samples: [sample('opus', 5, 5)] });
     store.record({ kind: 'relay', deviceId: 'mini' }, { kind: 'claude-code', providerId: 'anthropic', memberKey: 'local', samples: [sample('opus', 2, 2)] });
-    // 要报告给另一台的组的不算；别的供应商不混进来。
     store.record({ kind: 'group', deviceId: 'mini' }, { kind: 'claude-code', providerId: 'anthropic', memberKey: 'device:studio:a2', samples: [sample('opus', 40, 2)] });
     store.record({ kind: 'local' }, { kind: 'codex', providerId: 'openai', memberKey: 'local', samples: [sample('gpt', 1, 1)] });
     store.replaceReported('laptop', null, [reportRow('2026-10-11', 'device:studio:a2', 6)]);
 
     const history = store.history('anthropic');
-    // 新的日子在前；本机与 studio 同一天、同一台组内电脑的合成一行。
     expect(history.self.days.map((row) => [row.day, row.memberKey, row.turns, row.inputTokens])).toEqual([
       ['2026-10-11', 'local', 2, 25],
       ['2026-10-11', 'device:studio:a2', 1, 6],
       ['2026-10-10', 'local', 1, 10],
     ]);
-    // 报告行的 lastAt 由接收端按本地时区归一；这份 fixture 的报告时刻是当天 12 点。
     expect(history.self.lastUsedAt).toBe(new Date(2026, 9, 11, 12).getTime());
     expect(history.relays).toEqual([
       expect.objectContaining({ deviceId: 'mini', days: [expect.objectContaining({ day: '2026-10-11', inputTokens: 2 })] }),
@@ -165,6 +177,194 @@ describe('provider party usage store', () => {
     row.lastAt = new Date(2026, 9, 11, 0, 30).getTime();
     store.replaceReported('laptop', null, [row]);
     expect(store.history('anthropic').self.days[0]?.day).toBe('2026-10-11');
+  });
+
+  it('preserves cross-timezone boundary days on incremental reports without double-counting earlier days', () => {
+    const memberFile = path.join(dir, 'member-tz.json');
+    const ownerFile = path.join(dir, 'owner-tz.json');
+    const groupRow = (day: string, lastAt: number, inputTokens: number, outputTokens = 1, turns = 1) => ({
+      day,
+      providerId: 'anthropic',
+      party: 'group',
+      deviceId: 'owner-pc',
+      memberKey: 'device:studio:a2',
+      kind: 'claude-code',
+      model: 'opus',
+      turns,
+      inputTokens,
+      outputTokens,
+      cacheReadTokens: 0,
+      cacheCreateTokens: 0,
+      sdkCostUsd: 0,
+      lastAt,
+    });
+    const memberRows = [
+      groupRow('2026-10-06', new Date(2026, 9, 7, 12, 0).getTime(), 200, 2, 1),
+      groupRow('2026-10-07', new Date(2026, 9, 8, 12, 0).getTime(), 300, 3, 1),
+      groupRow('2026-10-08', new Date(2026, 9, 9, 12, 0).getTime(), 100, 10, 2),
+      groupRow('2026-10-11', new Date(2026, 9, 11, 12, 0).getTime(), 50, 5, 1),
+    ];
+    fs.writeFileSync(memberFile, JSON.stringify({ version: 1, rows: memberRows }));
+    const member = createProviderPartyUsageStore(memberFile);
+    const owner = createProviderPartyUsageStore(ownerFile);
+
+    owner.replaceReported('member-pc', null, member.groupReport('owner-pc', null));
+    const incremental = member.groupReport('owner-pc', '2026-10-11');
+    expect(incremental.map((r) => r.day)).toEqual(['2026-10-11', '2026-10-08', '2026-10-07']);
+
+    owner.replaceReported('member-pc', '2026-10-11', incremental);
+    owner.replaceReported('member-pc', '2026-10-11', incremental);
+
+    expect(owner.history('anthropic').self.days.map((d) => [d.day, d.turns, d.inputTokens, d.outputTokens])).toEqual([
+      ['2026-10-11', 1, 50, 5],
+      ['2026-10-09', 2, 100, 10],
+      ['2026-10-08', 1, 300, 3],
+      ['2026-10-07', 1, 200, 2],
+    ]);
+
+    const extremeMemberFile = path.join(dir, 'member-tz-extreme.json');
+    const extremeOwnerFile = path.join(dir, 'owner-tz-extreme.json');
+    fs.writeFileSync(extremeMemberFile, JSON.stringify({
+      version: 1,
+      rows: [
+        groupRow('2026-10-07', new Date(2026, 9, 9, 0, 30).getTime(), 40, 4, 1),
+        groupRow('2026-10-11', new Date(2026, 9, 11, 12, 0).getTime(), 50, 5, 1),
+      ],
+    }));
+    const extremeMember = createProviderPartyUsageStore(extremeMemberFile);
+    const extremeOwner = createProviderPartyUsageStore(extremeOwnerFile);
+    extremeOwner.replaceReported('member-pc', null, extremeMember.groupReport('owner-pc', null));
+    extremeOwner.replaceReported('member-pc', '2026-10-11', extremeMember.groupReport('owner-pc', '2026-10-11'));
+    expect(extremeOwner.history('anthropic').self.days.map((d) => [d.day, d.turns, d.inputTokens])).toEqual([
+      ['2026-10-11', 1, 50],
+      ['2026-10-09', 1, 40],
+    ]);
+  });
+
+  it('merges two member local days that map to the same owner local day with exact totals', () => {
+    const memberFile = path.join(dir, 'member-merge.json');
+    const ownerFile = path.join(dir, 'owner-merge.json');
+    const lateOwnerTs = new Date(2026, 9, 9, 18, 0).getTime();
+    fs.writeFileSync(memberFile, JSON.stringify({
+      version: 1,
+      rows: [
+        {
+          day: '2026-10-08', providerId: 'anthropic', party: 'group', deviceId: 'owner-pc',
+          memberKey: 'device:studio:a2', kind: 'claude-code', model: 'opus',
+          turns: 2, inputTokens: 60, outputTokens: 10, cacheReadTokens: 5, cacheCreateTokens: 1, sdkCostUsd: 0.2,
+          lastAt: new Date(2026, 9, 9, 2, 0).getTime(),
+        },
+        {
+          day: '2026-10-09', providerId: 'anthropic', party: 'group', deviceId: 'owner-pc',
+          memberKey: 'device:studio:a2', kind: 'claude-code', model: 'opus',
+          turns: 3, inputTokens: 90, outputTokens: 20, cacheReadTokens: 7, cacheCreateTokens: 2, sdkCostUsd: 0.3,
+          lastAt: lateOwnerTs,
+        },
+        {
+          day: '2026-10-11', providerId: 'anthropic', party: 'group', deviceId: 'owner-pc',
+          memberKey: 'device:studio:a2', kind: 'claude-code', model: 'opus',
+          turns: 1, inputTokens: 15, outputTokens: 5, cacheReadTokens: 0, cacheCreateTokens: 0, sdkCostUsd: 0.1,
+          lastAt: new Date(2026, 9, 11, 10, 0).getTime(),
+        },
+      ],
+    }));
+
+    const member = createProviderPartyUsageStore(memberFile);
+    const owner = createProviderPartyUsageStore(ownerFile);
+    owner.replaceReported('member-pc', null, member.groupReport('owner-pc', null));
+    const incremental = member.groupReport('owner-pc', '2026-10-11');
+    owner.replaceReported('member-pc', '2026-10-11', incremental);
+    owner.replaceReported('member-pc', '2026-10-11', incremental);
+
+    const history = owner.history('anthropic');
+    expect(history.self.days).toEqual([
+      expect.objectContaining({ day: '2026-10-11', turns: 1, inputTokens: 15, outputTokens: 5 }),
+      expect.objectContaining({
+        day: '2026-10-09',
+        turns: 5,
+        inputTokens: 150,
+        outputTokens: 30,
+        cacheReadTokens: 12,
+        cacheCreateTokens: 3,
+      }),
+    ]);
+    expect(history.self.days[1]?.sdkCostUsd).toBeCloseTo(0.5);
+  });
+
+  it('stays compatible when a new member reports to an old owner or an old member reports to a new owner', () => {
+    const owner = createProviderPartyUsageStore(path.join(dir, 'compat-owner.json'));
+    const mkRow = (day: string, lastAt: number, inputTokens: number) => ({
+      ...reportRow(day, 'device:studio:a2', inputTokens),
+      lastAt,
+    });
+    const d07 = mkRow('2026-10-07', new Date(2026, 9, 7, 12, 0).getTime(), 20);
+    const d08 = mkRow('2026-10-08', new Date(2026, 9, 8, 12, 0).getTime(), 30);
+    const d09 = mkRow('2026-10-09', new Date(2026, 9, 9, 12, 0).getTime(), 40);
+    const d11 = mkRow('2026-10-11', new Date(2026, 9, 11, 12, 0).getTime(), 50);
+
+    owner.replaceReported('old-member', null, [d07, d08, d09, d11]);
+    owner.replaceReported('old-member', '2026-10-11', [d09, mkRow('2026-10-11', d11.lastAt, 55)]);
+    expect(owner.history('anthropic').self.days.map((d) => [d.day, d.inputTokens])).toEqual([
+      ['2026-10-11', 55],
+      ['2026-10-09', 40],
+      ['2026-10-08', 30],
+      ['2026-10-07', 20],
+    ]);
+
+    const oldOwner = createProviderPartyUsageStore(path.join(dir, 'compat-old-owner.json'));
+    oldOwner.replaceReported('new-member', null, [d07, d08, d09, d11]);
+    oldOwner.replaceReported('new-member', '2026-10-11', [d07, d08, d09, mkRow('2026-10-11', d11.lastAt, 60)]);
+    expect(oldOwner.history('anthropic').self.days.map((d) => [d.day, d.inputTokens])).toEqual([
+      ['2026-10-11', 60],
+      ['2026-10-09', 40],
+      ['2026-10-08', 30],
+      ['2026-10-07', 20],
+    ]);
+  });
+
+  it('with a transaction check it writes only on flush, checks right before the replace and keeps a refused write pending', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const file = path.join(dir, 'checked.json');
+      const seen: boolean[] = [];
+      let revokeAtReplace = false;
+      const store = createProviderPartyUsageStore(file, {
+        transactionCheck: () => {
+          const staged = fs.readdirSync(dir).some((name) => name.endsWith('.tmp'));
+          seen.push(staged);
+          if (staged && revokeAtReplace) throw new Error('write revoked');
+        },
+      });
+      const usage = (input: number) => ({ kind: 'pi', providerId: 'anthropic', memberKey: 'local', samples: [sample('m', input, 1)] });
+      store.record({ kind: 'local' }, usage(1));
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fs.existsSync(file)).toBe(false);
+      await store.flush();
+      expect(seen).toEqual([false, false, true]);
+      const saved = fs.readFileSync(file, 'utf8');
+      await store.flush();
+      expect(seen).toHaveLength(3);
+      store.record({ kind: 'local' }, usage(2));
+      revokeAtReplace = true;
+      await expect(store.flush()).rejects.toThrow('write revoked');
+      expect(fs.readFileSync(file, 'utf8')).toBe(saved);
+      expect(fs.readdirSync(dir).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+      revokeAtReplace = false;
+      await store.flush();
+      expect(createProviderPartyUsageStore(file).query('anthropic', 'all').local?.models[0]?.inputTokens).toBe(3);
+      fs.rmSync(file);
+      fs.mkdirSync(path.join(file, 'blocker'), { recursive: true });
+      store.record({ kind: 'local' }, usage(4));
+      await expect(store.flush()).rejects.toThrow();
+      const plain = createProviderPartyUsageStore(path.join(dir, 'plain.json'));
+      plain.record({ kind: 'local' }, usage(1));
+      expect(vi.getTimerCount()).toBe(1);
+      await plain.flush();
+      expect(fs.existsSync(path.join(dir, 'plain.json'))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps one ledger per account', async () => {

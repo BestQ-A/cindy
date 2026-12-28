@@ -1,6 +1,4 @@
 // @vitest-environment jsdom
-// Unit: account management contract. Real dialog/actions, fake IPC. The existing
-// form tests cannot catch releasing another device, stale quotas, or late owner responses.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -75,6 +73,73 @@ it('结果未知时隐藏旧用量，要求刷新再操作', async () => {
   await waitFor(() => expect(dialog.queryByRole('alert')).toBeNull());
 });
 
+function deferReads() {
+  const reads: Array<(value: unknown) => void> = [];
+  read.mockImplementation(() => new Promise((resolve) => { reads.push(resolve); }));
+  return reads;
+}
+const buttonNamed = (dialog: Awaited<ReturnType<typeof open>>, name: string) =>
+  dialog.getByRole('button', { name }) as HTMLButtonElement;
+
+it.each(['完成', 'Escape'])('释放成功后不等刷新，也能用%s关闭', async (way) => {
+  render(element());
+  const dialog = await open();
+  const reads = deferReads();
+  fireEvent.click(buttonNamed(dialog, '释放'));
+  fireEvent.click(buttonNamed(dialog, '释放地址'));
+  await dialog.findByText(/已释放/);
+  expect(reads).toHaveLength(1);
+
+  expect(buttonNamed(dialog, '释放').disabled).toBe(true);
+  fireEvent.click(buttonNamed(dialog, '释放'));
+  expect(dialog.queryByRole('button', { name: '释放地址' })).toBeNull();
+  if (way === 'Escape') fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+  else fireEvent.click(buttonNamed(dialog, way));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+  const reopened = await open();
+  expect(reads).toHaveLength(2);
+  expect(buttonNamed(reopened, '释放').disabled).toBe(true);
+  await act(async () => reads[1]!({ used: 0, limit: 10, endpoints: [] }));
+  await act(async () => reads[0]!(overview));
+  expect(reopened.queryByText('旧电脑巡检')).toBeNull();
+  expect(reopened.getByText('接收地址 0 / 10')).toBeTruthy();
+  expect(release).toHaveBeenCalledTimes(1);
+});
+
+it('释放请求返回前不能关闭或重复释放', async () => {
+  render(element());
+  const dialog = await open();
+  let finish!: () => void;
+  release.mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
+  fireEvent.click(buttonNamed(dialog, '释放'));
+  const confirm = buttonNamed(dialog, '释放地址');
+  fireEvent.click(confirm);
+  expect(confirm.disabled).toBe(true);
+  fireEvent.click(confirm);
+  expect(buttonNamed(dialog, '完成').disabled).toBe(true);
+  fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+  expect(screen.getByRole('dialog')).toBeTruthy();
+  expect(release).toHaveBeenCalledTimes(1);
+  await act(async () => finish());
+  await waitFor(() => expect(buttonNamed(dialog, '完成').disabled).toBe(false));
+});
+
+it('释放后切换账号，迟到的刷新不写入新账号', async () => {
+  const view = render(element());
+  const dialog = await open();
+  const reads = deferReads();
+  fireEvent.click(buttonNamed(dialog, '释放'));
+  fireEvent.click(buttonNamed(dialog, '释放地址'));
+  await waitFor(() => expect(reads).toHaveLength(1));
+  state.owner = 1;
+  view.rerender(element());
+  await waitFor(() => expect(reads).toHaveLength(2));
+  await act(async () => reads[1]!({ used: 0, limit: 10, endpoints: [] }));
+  await act(async () => reads[0]!(overview));
+  expect(screen.getByText('接收地址 0 / 10')).toBeTruthy();
+});
+
 it('切换账号时丢弃旧清单与迟到的响应', async () => {
   let finish!: (value: typeof overview) => void;
   read.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
@@ -90,9 +155,6 @@ it('切换账号时丢弃旧清单与迟到的响应', async () => {
   expect(screen.queryByText('旧电脑巡检')).toBeNull();
 });
 
-// 2026-11-04 detail redesign, unit/jsdom: the real panel now collapses saved
-// settings. Account-dialog tests do not cover discoverability or retaining a
-// newly generated secret across the status refresh that marks it saved.
 function connection(preset = 'github', id = 'fixture') {
   let current = { receiver: 'cloud', connected: true, url: 'https://example.test/hooks/test',
     hasSecret: true, lastReceivedAt: Date.UTC(2026, 10, 4, 11), ignored: 0 };
@@ -107,8 +169,6 @@ function connection(preset = 'github', id = 'fixture') {
     render: () => render(<MemoryRouter><WebhookTriggerPanel schedule={schedule} /></MemoryRouter>) };
 }
 
-// PR #8470, unit/jsdom: a slow status read must not enqueue unbounded IPC calls.
-// Existing panel tests only exercise immediately resolved status requests.
 it('keeps one status read in flight across timer ticks and schedule revisions', async () => {
   vi.useFakeTimers();
   const c = connection();
@@ -151,9 +211,6 @@ it('首次配置自动展开，生成密钥后不因状态刷新而收起明文'
   expect(c.api.setWebhookSecret).toHaveBeenCalledWith('fixture');
 });
 
-// A missing key used to reopen settings on every visit. Existing tests only
-// exercised one mount; revisit the real panel after leaving an unfinished setup.
-// Unit/jsdom: persists only the one-time UI hint, never the URL or secret.
 it('首次配置收起后，切走再回来不再自动展开，也不闪现配置内容', async () => {
   const c = connection(); c.patch({ hasSecret: false, lastReceivedAt: null });
   const first = c.render();
@@ -208,10 +265,6 @@ it('已释放状态和重新连接入口不藏在配置里，仍须确认后恢�
   await waitFor(() => expect(c.api.restoreWebhookEndpoint).toHaveBeenCalledWith('fixture'));
 });
 
-// PR #10662 review regression / unit-jsdom: the editor and background detail
-// previously each refreshed GitHub account state on focus. Existing tests only
-// mount one card. Minimal input: active App task with an unauthorized repository,
-// detail setup suspended while the real source form is mounted.
 it('lets the editor own account reads while the background detail is covered', async () => {
   const githubAppStatus = vi.fn(async () => ({ available: true, login: 'example',
     repositories: [], unavailable: ['example/project'] }));

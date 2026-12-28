@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryStorage } from './storage.js';
+import { MemoryFts } from './fts.js';
 import { MakerMemoryStore } from './store.js';
 import { MemoryError } from './types.js';
 import Database from 'better-sqlite3';
@@ -23,7 +24,6 @@ afterEach(async () => {
   await fs.rm(dir, { recursive: true, force: true });
 });
 
-// Pause real file I/O so a competing operation enters the exact read/write window.
 function pauseNextRead() {
   let entered!: () => void;
   let release!: () => void;
@@ -111,6 +111,173 @@ describe('conditional memory mutations', () => {
     }
   });
 
+  it.each(['write', 'update', 'writeRaw', 'delete'] as const)(
+    'reads committed shards after the index rename fails during %s', async (operation) => {
+      const db = new Database(':memory:');
+      const logger: Logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {}, child() { return logger; } };
+      const store = new MakerMemoryStore({ storageDir: dir, absWorkdir: dir, db, logger });
+      try {
+        const opened = await store.read(filename);
+        const changed = { ...seed, title: 'Changed', description: 'Changed', body: 'Changed' };
+        const raw = await fs.readFile(path.join(dir, filename), 'utf8');
+        const rename = fs.rename.bind(fs);
+        vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+          if (path.basename(String(to)) === 'MEMORY.md') throw new Error('index unavailable');
+          await rename(from, to);
+        });
+        const mutations = {
+          write: () => store.write({ ...changed, mode: 'update' }),
+          update: () => store.update(filename, opened.frontmatter.updatedAt, changed),
+          writeRaw: () => store.writeRaw(filename, raw.replaceAll('Original', 'Changed')),
+          delete: () => store.delete(filename, opened.frontmatter.updatedAt),
+        };
+        await expect(mutations[operation]()).rejects.toThrow('index unavailable');
+        expect((await store.list()).map((r) => r.body)).toEqual(operation === 'delete' ? [] : ['Changed']);
+        const index = await store.getIndex();
+        expect.soft(index).not.toContain('Original');
+        expect.soft(await store.search('Original')).toEqual([]);
+        if (operation !== 'delete') {
+          expect(index).toContain(`[${filename}] Changed`);
+          expect(await store.search('Changed')).toMatchObject([{ filename }]);
+        } else {
+          expect(index).not.toContain(filename);
+        }
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it.each(['upsert', 'delete'] as const)('repairs search after an FTS %s failure with a current markdown index', async (operation) => {
+    const db = new Database(':memory:');
+    const logger: Logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {}, child() { return logger; } };
+    const store = new MakerMemoryStore({ storageDir: dir, absWorkdir: dir, db, logger });
+    try {
+      await store.init();
+      const fault = vi.spyOn(MemoryFts.prototype, operation).mockImplementationOnce(() => {
+        throw new MemoryError('io-error', 'fts unavailable');
+      });
+      if (operation === 'delete') await store.delete(filename);
+      else await store.write({ ...seed, mode: 'update', title: 'Changed', description: 'Changed', body: 'Changed' });
+      expect(fault).toHaveBeenCalledOnce();
+      expect(await store.getIndex()).not.toContain('Original');
+      expect(await store.search('Original')).toEqual([]);
+      if (operation === 'upsert') expect(await store.search('Changed')).toMatchObject([{ filename }]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each([false, true])('keeps unrelated hits during a read-only FTS deletion (nativeFileEdits=%s)', async (nativeFileEdits) => {
+    const db = new Database(':memory:');
+    const logger: Logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {}, child() { return logger; } };
+    const store = new MakerMemoryStore({ storageDir: dir, absWorkdir: dir, db, logger, nativeFileEdits });
+    try {
+      await store.write({ ...seed, name: 'other', title: 'Other', description: 'Other', body: 'apple' });
+      db.pragma('query_only = ON');
+      await store.delete(filename);
+      expect(await store.search('apple')).toMatchObject([{ filename: 'user_other.md' }]);
+      expect(await store.search('Original')).toEqual([]);
+      db.pragma('query_only = OFF');
+      expect(await store.search('Original')).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('warns once per read-only FTS outage while retrying every search', async () => {
+    const db = new Database(':memory:');
+    const warn = vi.fn();
+    const logger: Logger = { trace() {}, debug() {}, info() {}, warn, error() {}, fatal() {}, child() { return logger; } };
+    const store = new MakerMemoryStore({ storageDir: dir, absWorkdir: dir, db, logger, nativeFileEdits: true });
+    try {
+      await store.init();
+      const rebuild = vi.spyOn(MemoryFts.prototype, 'rebuild');
+      for (const outage of [1, 2]) {
+        await store.write({ ...seed, mode: 'update', body: `apple${outage}` });
+        db.pragma('query_only = ON');
+        rebuild.mockClear();
+        for (let i = 0; i < 4; i++) {
+          expect(await store.search('Original')).toMatchObject([{ filename }]);
+        }
+        expect(rebuild).toHaveBeenCalledTimes(4);
+        expect(warn).toHaveBeenCalledTimes(outage);
+        db.pragma('query_only = OFF');
+        expect(await store.search('Original')).toMatchObject([{ filename }]);
+        expect(rebuild).toHaveBeenCalledTimes(5);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('retries a native edit when only the incremental FTS upsert fails', async () => {
+    const db = new Database(':memory:');
+    const logger: Logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {}, child() { return logger; } };
+    const store = new MakerMemoryStore({ storageDir: dir, absWorkdir: dir, db, logger, nativeFileEdits: true });
+    try {
+      expect(await store.search('Original')).toMatchObject([{ filename }]);
+      await fs.writeFile(path.join(dir, filename), 'replacement');
+      vi.spyOn(MemoryFts.prototype, 'upsert').mockImplementationOnce(() => {
+        throw new MemoryError('io-error', 'fts unavailable');
+      });
+      expect(await store.search('replacement')).toMatchObject([{ filename }]);
+      expect(await store.search('Original')).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('does not return an old snippet after a body edit while FTS is read-only', async () => {
+    const db = new Database(':memory:');
+    const logger: Logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {}, child() { return logger; } };
+    const store = new MakerMemoryStore({ storageDir: dir, absWorkdir: dir, db, logger });
+    try {
+      await store.write({ ...seed, mode: 'update', body: 'obsolete' });
+      db.pragma('query_only = ON');
+      await store.write({ ...seed, mode: 'update', body: 'replacement' });
+      expect(await store.search('obsolete')).toEqual([]);
+      db.pragma('query_only = OFF');
+      expect(await store.search('replacement')).toMatchObject([{ filename }]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('repairs search after clearing all shards while FTS is read-only', async () => {
+    const db = new Database(':memory:');
+    const logger: Logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {}, child() { return logger; } };
+    const store = new MakerMemoryStore({ storageDir: dir, absWorkdir: dir, db, logger });
+    try {
+      await store.init();
+      db.pragma('query_only = ON');
+      expect(await store.resetAll()).toEqual({ removedCount: 1 });
+      db.pragma('query_only = OFF');
+      expect(await store.search('Original')).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('repairs a held FTS index again when an ordinary deletion lands during the repair', async () => {
+    const db = new Database(':memory:');
+    const logger: Logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {}, child() { return logger; } };
+    const store = new MakerMemoryStore({ storageDir: dir, absWorkdir: dir, db, logger });
+    try {
+      const opened = await store.read(filename);
+      const held = await store.update(filename, opened.frontmatter.updatedAt, { title: 'Held', description: 'Held', body: 'heldkeyword' }, () => false);
+      const paused = pauseNextRead();
+      const repairing = store.search('heldkeyword');
+      await paused.started;
+      await store.delete(filename, held.frontmatter.updatedAt);
+      paused.release();
+      expect(await repairing).toEqual([]);
+      expect(await store.search('heldkeyword')).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
   it('releases the queue after a rejected mutation', async () => {
     await expect(storage.update(filename, 'stale', seed)).rejects.toMatchObject({ code: 'version-conflict' });
     await storage.write({ ...seed, mode: 'update', body: 'Recovered' });
@@ -118,19 +285,6 @@ describe('conditional memory mutations', () => {
   });
 });
 
-/*
- * 测试价值
- * - 生产入口与可观察结果：MakerMemoryStore.init（getStore 打开记忆的入口）与 MemoryStorage.write
- *   在 Windows 文件替换语义下是否成功落盘。
- * - Bug／规则依据：Windows unit tests 上 manager.scope.test.ts「同 workdir 并发 getStore」间歇失败
- *   （PR #10035 a73f4a3、#10037 92a0e69）：两个 store 同时首次打开同一文件夹，各自 rename 替换
- *   meta.json / MEMORY.md，重叠的 rename 报 EPERM；杀毒、索引器短暂占用目标时单次 rename 也会 EPERM。
- * - 现有覆盖缺口：POSIX 上重叠 rename 不报错，只有 Windows runner 偶发暴露；这里按 Windows 语义模拟。
- *   重试必须在每次 rename 前复核账号，退避期间切换账号不得覆盖旧账号的记忆（PR #10044 review）。
- * - 最小失败输入：同一文件夹两个 store 并发 init；目标被短暂占用、首次 rename 返回 EPERM 的一次写入；
- *   首次 rename EPERM 后账号切换。
- * - tier：unit（临时目录真实文件 I/O，只替换 rename 的失败语义）。
- */
 describe('replacing memory files under Windows rename semantics', () => {
   function windowsRename(lockedOnce: Set<string> = new Set()) {
     const rename = fs.rename.bind(fs);
@@ -187,16 +341,6 @@ describe('replacing memory files under Windows rename semantics', () => {
   });
 });
 
-/*
- * 测试价值
- * - 生产入口与可观察结果：MemoryStorage 的 write / list / rebuildIndex 对记忆文件夹里被换成链接的文件的处理，
- *   看链接指向的真实文件是否被改写或读进记忆。
- * - 规则依据：伙伴记忆搬进伙伴项目 `.cindy/memory/`（2026-11-09），该文件夹可被任务的文件工具改动；
- *   宿主写记忆不得顺着链接写到文件夹外，也不得把链接指向的文件读成记忆。
- * - 现有覆盖缺口：记忆此前只在任务碰不到的宿主目录，没有链接相关覆盖。
- * - 最小失败输入：一条记录与 MEMORY.md 被换成指向文件夹外文件的链接后再写一次。
- * - tier：unit（临时目录真实文件 I/O）。
- */
 // symlink-platform-skip: Windows creates file symbolic links only with Developer Mode or administrator rights.
 describe.skipIf(process.platform === 'win32')('links in the memory folder', () => {
   it('never writes through a link and never reads one as a memory', async () => {

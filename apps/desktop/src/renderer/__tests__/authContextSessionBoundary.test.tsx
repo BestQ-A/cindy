@@ -79,6 +79,7 @@ vi.mock('@/lib/localCatalogSnapshot', () => ({
 vi.mock('@/lib/memorySettingsStore', () => ({
   setMemorySettingsOwner: mocks.setMemorySettingsOwner,
   bootstrapMemorySettingsFromMain: mocks.bootstrapMemorySettingsFromMain,
+  observeMemorySettingsChanges: () => () => {},
 }));
 vi.mock('@/components/ui/confirm-dialog-provider', () => ({
   useConfirmDialog: () => ({ confirm: mocks.confirm }),
@@ -88,9 +89,10 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: translate }),
   initReactI18next: { type: '3rdParty', init: vi.fn() },
 }));
+const unsupportedToast = vi.hoisted(() => vi.fn());
 const restoredToast = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/toast', () => ({
-  toast: { success: restoredToast },
+  toast: { success: restoredToast, error: unsupportedToast },
 }));
 
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
@@ -287,10 +289,6 @@ describe('AuthContext session cache boundaries', () => {
   });
 
   it('preserves a generation-zero pending rollback from a startup-local boundary', async () => {
-    // A renderer opened while a process that started in local mode is leaving
-    // that owner receives the transient signed-out projection at generation 0.
-    // The explicit pending marker disambiguates it from a stable signed-out
-    // startup snapshot.
     mocks.service.initialize.mockResolvedValue({
       ...authState(null),
       ownerGeneration: 0,
@@ -360,6 +358,67 @@ describe('AuthContext session cache boundaries', () => {
     mocks.reset.mockClear();
     act(() => mocks.emitExpired());
     await waitFor(() => expect(mocks.reset).toHaveBeenCalledTimes(1));
+  });
+
+  describe('when an expiry prompt is still open', () => {
+    const signedInAgain = (id: string) => ({ ...authState(id), ownerGeneration: 3 });
+
+    async function openPrompt() {
+      const confirmed: Array<() => void> = [];
+      mocks.confirm.mockImplementation(() => new Promise<boolean>(resolve => { confirmed.push(() => resolve(true)); }));
+      const view = renderHook(() => useAuth(), { wrapper });
+      await waitFor(() => expect(view.result.current.user?.id).toBe('account-a'));
+      act(() => mocks.emitAuth(authState(null)));
+      act(() => mocks.emitExpired());
+      expect(confirmed).toHaveLength(1);
+      mocks.reset.mockClear();
+      mocks.clearWorkersCache.mockClear();
+      const click = (index = 0) => act(async () => { confirmed[index]!(); });
+      return { view, confirmed, click };
+    }
+
+    afterEach(() => { mocks.confirm.mockImplementation(async () => true); });
+
+    it.each([
+      ['the same account', signedInAgain('account-a'), 'account-a'],
+      ['another account', signedInAgain('account-b'), 'account-b'],
+      ['local mode', localAuthState(), 'local-v1'],
+    ])('keeps the newer sign-in when another window already entered %s', async (_label, next, ownerId) => {
+      const { view, confirmed, click } = await openPrompt();
+      act(() => mocks.emitAuth(next));
+      mocks.reset.mockClear();
+      mocks.clearWorkersCache.mockClear();
+      await click();
+      expect(view.result.current).toMatchObject({
+        canEnterApp: true, dataOwnerId: ownerId, mode: next.mode, isAuthenticated: next.isAuthenticated,
+      });
+      expect(view.result.current.user?.id ?? null).toBe(next.user?.id ?? null);
+      expect(getDataOwnerGeneration()).toMatchObject({ dataOwnerId: ownerId, generation: 3 });
+      expect(mocks.reset).not.toHaveBeenCalled();
+      expect(mocks.clearWorkersCache).not.toHaveBeenCalled();
+
+      act(() => mocks.emitExpired());
+      expect(confirmed).toHaveLength(2);
+      await click(1);
+      expect(view.result.current).toMatchObject({ canEnterApp: false, mode: 'signed-out', dataOwnerId: null });
+    });
+
+    it('still signs out when the newer sign-in has expired as well', async () => {
+      const { view, confirmed, click } = await openPrompt();
+      act(() => mocks.emitAuth(signedInAgain('account-a')));
+      act(() => mocks.emitExpired());
+      expect(confirmed).toHaveLength(1);
+      expect(getDataOwnerGeneration().dataOwnerId).toBeNull();
+      await click();
+      expect(view.result.current).toMatchObject({ canEnterApp: false, mode: 'signed-out', dataOwnerId: null });
+    });
+
+    it('still signs out while the account teardown has not finished', async () => {
+      const { view, click } = await openPrompt();
+      act(() => mocks.emitAuth({ ...authState('account-a'), user: null, isAuthenticated: false }));
+      await click();
+      expect(view.result.current).toMatchObject({ canEnterApp: false, mode: 'signed-out', dataOwnerId: null });
+    });
   });
 
   it.each([
@@ -482,6 +541,26 @@ describe('AuthContext session cache boundaries', () => {
     expect(mocks.cancelRemoteOptimisticSendsForDataOwnerBoundary).toHaveBeenCalledTimes(2);
   });
 
+  it('applies a completed native local exit even when a login action starts before it returns', async () => {
+    mocks.service.initialize.mockResolvedValue(localAuthState());
+    const exited = { ...authState(null), ownerGeneration: 4 };
+    const reply = Promise.withResolvers<typeof exited>();
+    mocks.service.exitLocalMode.mockImplementationOnce(() => reply.promise);
+    Object.assign(mocks.service, { cancelAddAccount: vi.fn(async () => undefined) });
+    const view = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(view.result.current.dataOwnerId).toBe('local-v1'));
+
+    let exit!: Promise<void>;
+    act(() => { exit = view.result.current.exitLocalMode(); });
+    await act(async () => { await view.result.current.cancelAddAccount(); });
+    reply.resolve(exited);
+    await act(async () => { await exit; });
+
+    expect(view.result.current.mode).toBe('signed-out');
+    expect(view.result.current.dataOwnerId).toBeNull();
+    expect(getDataOwnerGeneration()).toEqual({ dataOwnerId: null, generation: 4 });
+  });
+
   it('does not consume the rollback marker on a same-owner push during teardown', async () => {
     let rejectLogout!: (error: Error) => void;
     mocks.service.logout.mockReturnValueOnce(
@@ -533,8 +612,6 @@ describe('AuthContext session cache boundaries', () => {
       mocks.emitAuth({ ...authState(null), ownerGeneration: 1, ownerBoundaryPending: true }),
     );
     act(() => mocks.emitAuth({ ...authState('account-b'), ownerGeneration: 2 }));
-    // A second window starts another boundary after the first commit but
-    // before the first window receives its own IPC promise settlement.
     act(() =>
       mocks.emitAuth({ ...authState(null), ownerGeneration: 2, ownerBoundaryPending: true }),
     );
@@ -737,7 +814,6 @@ describe('AuthContext session cache boundaries', () => {
     const epochBefore = result.current.dataOwnerRecoveryEpoch;
     mocks.reset.mockClear();
 
-    // Same-owner projection repair: generation advances, owner and epoch do not.
     act(() => {
       mocks.emitAuth({ ...authState('a'), ownerGeneration: 2 });
     });
@@ -757,6 +833,18 @@ describe('AuthContext session cache boundaries', () => {
 
     expect(view.result.current.isCanary).toBe(true);
     expect(mocks.reset).not.toHaveBeenCalled();
+  });
+
+  it('keeps the login page and reports a Host without local mode support', async () => {
+    mocks.service.initialize.mockResolvedValue(authState(null));
+    const view = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(view.result.current.mode).toBe('signed-out'));
+    mocks.service.enterLocalMode.mockRejectedValueOnce(new Error('[UNSUPPORTED_CAPABILITY] The Host request failed'));
+    await act(async () => {
+      await expect(view.result.current.enterLocalMode!()).rejects.toThrow('UNSUPPORTED_CAPABILITY');
+    });
+    expect(unsupportedToast).toHaveBeenCalledWith('logic.errors.remoteCapabilityUnavailable');
+    expect(view.result.current.mode).toBe('signed-out');
   });
 
   it('clears an in-progress login flow when entering local mode', async () => {
@@ -867,11 +955,6 @@ describe('AuthContext session cache boundaries', () => {
     ).toBeNull();
   });
 
-  /**
-   * 本地模式也是一次 dataOwnerId 切换。enterLocalMode / exitLocalMode 必须走完整
-   * applyIncomingState,不能自己拼半套 setter —— 漏接任一 owner 分区都会让本地模式
-   * 读写上一个身份的数据:跨身份可见,还会把改动写进别人的账号。
-   */
   it('repartitions unified-picker favorites, recents and engine overrides across local mode', async () => {
     resetFavorites();
     resetEnginePrefs();
@@ -886,7 +969,6 @@ describe('AuthContext session cache boundaries', () => {
     await act(async () => {
       await view.result.current.enterLocalMode!();
     });
-    // 本地模式是另一个分区:云端身份存的东西一条都不该露出来。
     expect(listModelFavorites()).toHaveLength(0);
     expect(getModelEngineOverride('xd', 'gpt-5.5')).toBeUndefined();
     expect(listRecentModels()).toHaveLength(0);
@@ -903,7 +985,6 @@ describe('AuthContext session cache boundaries', () => {
     await act(async () => {
       await view.result.current.exitLocalMode();
     });
-    // 退出本地模式:云端那一份原样回来,本地模式里写的东西留在本地分区。
     expect(listModelFavorites().map((item) => item.uid)).toEqual([cloudUid]);
     expect(getModelEngineOverride('xd', 'gpt-5.5')).toBe('cc');
     expect(getModelEngineOverride('anthropic', 'claude-opus-5')).toBeUndefined();
@@ -912,6 +993,137 @@ describe('AuthContext session cache boundaries', () => {
     resetEnginePrefs();
     resetRecentModels();
     window.localStorage.clear();
+  });
+
+  it('shows a restored notice once when the Host clears the flag before the consume reply', async () => {
+    const reply = Promise.withResolvers<boolean>();
+    mocks.service.consumeAccountDeletionRestoredNotice.mockReturnValueOnce(reply.promise);
+    const view = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(view.result.current.user?.id).toBe('account-a'));
+
+    act(() => mocks.emitAuth({ ...authState('account-a'), accountDeletionRestored: true }));
+    expect(mocks.service.consumeAccountDeletionRestoredNotice).toHaveBeenCalledTimes(1);
+    act(() => mocks.emitAuth(authState('account-a')));
+    expect(restoredToast).not.toHaveBeenCalled();
+    await act(async () => {
+      reply.resolve(true);
+      await reply.promise;
+    });
+    expect(restoredToast).toHaveBeenCalledTimes(1);
+    expect(restoredToast).toHaveBeenCalledWith('accountDeletion.restoredNotice', { duration: 5000 });
+    expect(mocks.service.consumeAccountDeletionRestoredNotice).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps restored notice consumption single-flight across duplicate true events for the same session', async () => {
+    const reply = Promise.withResolvers<boolean>();
+    mocks.service.consumeAccountDeletionRestoredNotice.mockReturnValueOnce(reply.promise);
+    const view = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(view.result.current.user?.id).toBe('account-a'));
+
+    act(() => mocks.emitAuth({ ...authState('account-a'), accountDeletionRestored: true }));
+    act(() => mocks.emitAuth({ ...authState('account-a'), accountDeletionRestored: true }));
+    expect(mocks.service.consumeAccountDeletionRestoredNotice).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      reply.resolve(true);
+      await reply.promise;
+    });
+    expect(restoredToast).toHaveBeenCalledTimes(1);
+    expect(mocks.service.consumeAccountDeletionRestoredNotice).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows no restored notice when consume returns false or rejects', async () => {
+    const falseReply = Promise.withResolvers<boolean>();
+    const failedReply = Promise.withResolvers<boolean>();
+    mocks.service.consumeAccountDeletionRestoredNotice
+      .mockReturnValueOnce(falseReply.promise)
+      .mockReturnValueOnce(failedReply.promise)
+      .mockResolvedValueOnce(true);
+    const view = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(view.result.current.user?.id).toBe('account-a'));
+
+    act(() => mocks.emitAuth({ ...authState('account-a'), accountDeletionRestored: true }));
+    await act(async () => {
+      falseReply.resolve(false);
+      await falseReply.promise;
+    });
+    expect(restoredToast).not.toHaveBeenCalled();
+
+    act(() => mocks.emitAuth({ ...authState('account-a'), accountDeletionRestored: true }));
+    await act(async () => {
+      failedReply.reject(new Error('ipc failed'));
+      await failedReply.promise.catch(() => undefined);
+    });
+    expect(restoredToast).not.toHaveBeenCalled();
+
+    act(() => mocks.emitAuth({ ...authState('account-a'), accountDeletionRestored: true }));
+    await waitFor(() => expect(restoredToast).toHaveBeenCalledTimes(1));
+  });
+
+  it('discards late restored notice replies on account switch, generation advance, same-value switch-back, and unmount', async () => {
+    const switchReply = Promise.withResolvers<boolean>();
+    const genReply = Promise.withResolvers<boolean>();
+    const roundTripReply = Promise.withResolvers<boolean>();
+    const unmountReply = Promise.withResolvers<boolean>();
+    mocks.service.consumeAccountDeletionRestoredNotice
+      .mockReturnValueOnce(switchReply.promise)
+      .mockReturnValueOnce(genReply.promise)
+      .mockReturnValueOnce(roundTripReply.promise)
+      .mockReturnValueOnce(unmountReply.promise);
+
+    const view = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(view.result.current.user?.id).toBe('account-a'));
+
+    act(() => mocks.emitAuth({ ...authState('account-a'), accountDeletionRestored: true }));
+    act(() => mocks.emitAuth({ ...authState('account-b'), ownerGeneration: 2 }));
+    await act(async () => {
+      switchReply.resolve(true);
+      await switchReply.promise;
+    });
+    expect(restoredToast).not.toHaveBeenCalled();
+
+    act(() => mocks.emitAuth({ ...authState('account-b'), ownerGeneration: 2, accountDeletionRestored: true }));
+    act(() => mocks.emitAuth({ ...authState('account-b'), ownerGeneration: 3 }));
+    await act(async () => {
+      genReply.resolve(true);
+      await genReply.promise;
+    });
+    expect(restoredToast).not.toHaveBeenCalled();
+
+    act(() => mocks.emitAuth({ ...authState('account-a'), ownerGeneration: 4, accountDeletionRestored: true }));
+    act(() => mocks.emitAuth({ ...authState('account-b'), ownerGeneration: 5 }));
+    act(() => mocks.emitAuth({ ...authState('account-a'), ownerGeneration: 4 }));
+    await act(async () => {
+      roundTripReply.resolve(true);
+      await roundTripReply.promise;
+    });
+    expect(restoredToast).not.toHaveBeenCalled();
+
+    act(() => mocks.emitAuth({ ...authState('account-a'), ownerGeneration: 4, accountDeletionRestored: true }));
+    view.unmount();
+    await act(async () => {
+      unmountReply.resolve(true);
+      await unmountReply.promise;
+    });
+    expect(restoredToast).not.toHaveBeenCalled();
+  });
+
+  it('does not consume or toast restored notices in secondary or sidebar windows', async () => {
+    const originalUrl = window.location.href;
+    try {
+      for (const query of ['/?secondaryWindow=1', '/?sidebarWindow=1']) {
+        window.history.replaceState(null, '', query);
+        const view = renderHook(() => useAuth(), { wrapper });
+        await waitFor(() => expect(view.result.current.user?.id).toBe('account-a'));
+        act(() => mocks.emitAuth({ ...authState('account-a'), accountDeletionRestored: true }));
+        expect(mocks.service.consumeAccountDeletionRestoredNotice).not.toHaveBeenCalled();
+        expect(restoredToast).not.toHaveBeenCalled();
+        expect(view.result.current.accountDeletionRestored).toBe(false);
+        view.unmount();
+      }
+    } finally {
+      window.history.replaceState(null, '', originalUrl);
+    }
   });
 
   it('consumes the restored account-deletion notice once', async () => {
@@ -931,9 +1143,6 @@ describe('AuthContext session cache boundaries', () => {
     expect(view.result.current.accountDeletionRestored).toBe(false);
   });
 
-  // §8.6: Host-pushed direct A -> B switch (without this window calling runDataOwnerBoundary)
-  // finalizes A's session cache, resets sessionsStore & workers cache, switches partitioned
-  // stores to B, and discards late-arriving in-flight responses issued under A.
   it('cleans up A state and discards stale A responses on a direct Host-pushed A to B auth_changed event (§8.6)', async () => {
     resetFavorites();
     resetEnginePrefs();
@@ -941,14 +1150,12 @@ describe('AuthContext session cache boundaries', () => {
     const view = renderHook(() => useAuth(), { wrapper });
     await waitFor(() => expect(view.result.current.user?.id).toBe('account-a'));
 
-    // Seed account-A partitioned state
     addModelFavorite({ providerId: 'xd', modelId: 'model-a', agent: 'cc' });
     setModelEngineOverride('xd', 'model-a', 'cc');
     recordRecentModel({ providerId: 'xd', modelId: 'model-a', agent: 'cc' }, 1000);
     const generationUnderA = getDataOwnerGeneration();
     expect(generationUnderA.dataOwnerId).toBe('account-a');
 
-    // Start an in-flight renderer read under account A that will settle ONLY AFTER B arrives
     let resolveWorkdirsA!: (entries: Array<{ path: string; lastUsedAt: string; exists: boolean }>) => void;
     const prevElectronApi = window.electronAPI;
     (window as unknown as { electronAPI: unknown }).electronAPI = {
@@ -972,7 +1179,6 @@ describe('AuthContext session cache boundaries', () => {
       mocks.setModelVisibilityOwner.mockClear();
       mocks.setMemorySettingsOwner.mockClear();
 
-      // Host pushes B directly (no local runDataOwnerBoundary fence)
       act(() => {
         mocks.emitAuth({
           ...authState('account-b'),
@@ -994,13 +1200,11 @@ describe('AuthContext session cache boundaries', () => {
       );
       expect(mocks.setMemorySettingsOwner).toHaveBeenCalledWith('account-b');
 
-      // Partitioned stores now belong to B with zero leakage from A
       expect(listModelFavorites()).toHaveLength(0);
       expect(getModelEngineOverride('xd', 'model-a')).toBeUndefined();
       expect(listRecentModels()).toHaveLength(0);
       expect(isDataOwnerGenerationCurrent(generationUnderA)).toBe(false);
 
-      // Late A response arrives after B's push: must be discarded, never populating B's store
       resolveWorkdirsA([{ path: '/private/account-a-project', lastUsedAt: '2026-12-05T00:00:00Z', exists: true }]);
       await inflightA;
       expect(recentWorkdirsStore.get()).toBeNull();

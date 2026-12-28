@@ -19,6 +19,7 @@ import {
 describe('durable Subagent runs', () => {
   let rawDb: Database.Database;
   let client: DbClient;
+  let walDirectory: string | undefined;
 
   beforeEach(() => {
     rawDb = new Database(':memory:');
@@ -112,10 +113,65 @@ describe('durable Subagent runs', () => {
   afterEach(() => {
     clearCurrentDbClient(client);
     rawDb.close();
+    if (walDirectory) rmSync(walDirectory, { recursive: true, force: true });
+    walDirectory = undefined;
   });
 
-  // Unit — real IPC read service and SQLite. A repeated chunk must update its original
-  // position, and an unannounced sibling must not be readable through this parent.
+  it('persists every progress update without rewriting unchanged run identity indexes', async () => {
+    walDirectory = mkdtempSync(join(tmpdir(), 'subagent-progress-wal-'));
+    const dbPath = join(walDirectory, 'progress.db');
+    await rawDb.backup(dbPath);
+    rawDb.close();
+    rawDb = new Database(dbPath);
+    client.drizzle = drizzle(rawDb, { schema });
+    rawDb.pragma('journal_mode = WAL');
+    rawDb.pragma('wal_autocheckpoint = 0');
+    insertMessage('parent', 'tool_use', '{}', 'spawn', 1);
+    const base = {
+      provider: 'claude-code', taskId: 'child', parentToolUseId: 'spawn', status: 'running',
+      lastToolName: 'Bash', usage: { toolUses: 100, totalTokens: 10000, durationMs: 10000 },
+    };
+    const created = await persistSubagentTaskUpdate('session-1', observed(base), undefined, 1000);
+    await persistSubagentTaskUpdate('session-1', observed(base, { kind: 'progress' }), undefined, 1001);
+    rawDb.pragma('wal_checkpoint(TRUNCATE)');
+
+    for (let step = 1; step <= 30; step += 1) {
+      const usage = { toolUses: 100 + step, totalTokens: 10000 + step, durationMs: 10000 + step };
+      expect(await persistSubagentTaskUpdate(
+        'session-1', observed({ ...base, usage }, { kind: 'progress' }), undefined, 1001 + step,
+      )).toEqual({ runId: created!.runId, created: false, firstForSession: false });
+      expect(await getSubagentRunDetail('session-1', 'claude-code', 'child')).toMatchObject({
+        status: 'running', startedAt: 1000, updatedAt: 1001 + step, usage,
+      });
+    }
+
+    const wal = readFileSync(`${dbPath}-wal`);
+    const pageSize = rawDb.pragma('page_size', { simple: true }) as number;
+    const indexPages = new Set(rawDb.prepare(
+      "SELECT pageno FROM dbstat WHERE name IN ('subagent_runs_session_idx', 'subagent_runs_parent_tool_use_idx')",
+    ).all().map(row => (row as { pageno: number }).pageno));
+    const writtenPages: number[] = [];
+    for (let offset = 32; offset < wal.length; offset += pageSize + 24) {
+      writtenPages.push(wal.readUInt32BE(offset));
+    }
+    expect(writtenPages.filter(page => indexPages.has(page))).toEqual([]);
+    expect(writtenPages).toHaveLength(30);
+  });
+
+  it('persists a newly discovered parent identity without changing the original start time', async () => {
+    const base = { provider: 'claude-code', taskId: 'child', status: 'running' };
+    const created = await persistSubagentTaskUpdate('session-1', observed(base), undefined, 1000);
+    insertMessage('parent', 'tool_use', '{}', 'spawn', 1001);
+    await persistSubagentTaskUpdate('session-1', observed({
+      ...base, parentToolUseId: 'spawn', lastToolName: 'Bash',
+    }, { kind: 'progress' }), undefined, 2000);
+    expect(await getSubagentRunDetail('session-1', 'claude-code', 'spawn')).toMatchObject({
+      id: created!.runId, parentToolUseId: 'spawn', startedAt: 1000, updatedAt: 2000,
+    });
+    expect(rawDb.prepare('SELECT parent_tool_use_id, started_at FROM subagent_runs WHERE id = ?')
+      .get(created!.runId)).toEqual({ parent_tool_use_id: 'spawn', started_at: 1000 });
+  });
+
   it.each(['acp', 'codex'] as const)('reopens, tails and deletes %s child conversations', async provider => {
     const service = () => createSubagentReadService({ getUserDataDir: () => '', activeOwnerScopeKey: () => 'owner' });
     const input = { sessionId: 'session-1', provider, runIdOrAlias: 'spawn' };
@@ -138,8 +194,6 @@ describe('durable Subagent runs', () => {
     expect(rawDb.prepare('SELECT count(*) AS count FROM subagent_transcript_entries').get()).toEqual({ count: 0 });
   });
 
-  // Unit — a late spawn/progress frame must not restore deleted child output. The
-  // existing reload test deletes the whole task and never replays a frame.
   it.each(['acp', 'codex'] as const)('ignores replayed %s observations after deleting the turn', async provider => {
     const update = observed({
       provider, taskId: 'spawn', parentToolUseId: 'spawn', status: 'running',
@@ -154,8 +208,83 @@ describe('durable Subagent runs', () => {
     expect(await persistSubagentTaskUpdate('session-1', newLaunch)).toMatchObject({ created: true });
   });
 
-  // Unit — use the real Codex history reader behind the detail service. An inherited
-  // parent frame in a child's rollout and a partially written child frame are both common.
+  it('persists viewFullTranscript (including remote sessions) and hydrates returnedResult from summary for ACP runs', async () => {
+    insertMessage('parent-acp', 'tool_use', '{}', 'acp-spawn-1', 1);
+    const transcriptEntry = { id: 'msg-1', role: 'subagent', childId: 'acp-child-1', content: 'Found root cause', occurredAt: 10 };
+    await persistSubagentTaskUpdate(
+      'session-1',
+      observed(
+        {
+          provider: 'acp',
+          taskId: 'acp-spawn-1',
+          parentToolUseId: 'acp-spawn-1',
+          status: 'running',
+          title: 'Codebase Researcher',
+          model: 'Gemini Neon (High)',
+          subagentTranscript: [transcriptEntry],
+        },
+        { kind: 'spawn', providerRunIds: ['acp-child-1'] },
+      ),
+    );
+    await persistSubagentTaskUpdate(
+      'session-1',
+      observed(
+        {
+          provider: 'acp',
+          taskId: 'acp-spawn-1',
+          parentToolUseId: 'acp-spawn-1',
+          status: 'completed',
+          title: 'Codebase Researcher',
+          model: 'Gemini Neon (High)',
+          summary: 'Found root cause in acp/subagents.ts',
+          usage: { totalTokens: 4200, toolUses: 4, durationMs: 3100 },
+        },
+        { kind: 'terminal' },
+      ),
+    );
+
+    const localDetail = await getSubagentRunDetail('session-1', 'acp', 'acp-spawn-1');
+    expect(localDetail).toMatchObject({
+      provider: 'acp',
+      status: 'completed',
+      model: 'Gemini Neon (High)',
+      returnedResult: 'Found root cause in acp/subagents.ts',
+      capabilities: expect.objectContaining({ viewFullTranscript: true }),
+    });
+
+    rawDb.exec("UPDATE sessions SET remote_host_id='peer-1' WHERE id='session-1'");
+    const remoteDetail = await getSubagentRunDetail('session-1', 'acp', 'acp-spawn-1');
+    expect(remoteDetail?.capabilities.viewFullTranscript).toBe(true);
+    expect(remoteDetail?.returnedResult).toBe('Found root cause in acp/subagents.ts');
+
+    const child = { provider: 'acp', taskId: 'acp-spawn-1', parentToolUseId: 'acp-spawn-1' };
+    await persistSubagentTaskUpdate('session-1', observed({ ...child, status: 'running' }, { providerRunIds: ['acp-child-1'] }));
+    await persistSubagentTaskUpdate('session-1', observed({ ...child, status: 'completed' }, { kind: 'terminal' }));
+    const reopened = await getSubagentRunDetail('session-1', 'acp', child.taskId);
+    expect(reopened?.status).toBe('completed');
+    expect(reopened?.summary).toBeUndefined();
+    expect(reopened?.returnedResult).toBeUndefined();
+    const service = createSubagentReadService({ getUserDataDir: () => '', activeOwnerScopeKey: () => 'owner' });
+    const history = await service.transcript({ sessionId: 'session-1', provider: 'acp', runIdOrAlias: child.taskId });
+    expect(history.entries.map(entry => entry.content)).toEqual([transcriptEntry.content]);
+  });
+  it('clears the persisted ACP result on resume while retaining the transcript', async () => {
+    insertMessage('parent-acp-resume', 'tool_use', '{}', 'acp-resume', 1);
+    const base = { provider: 'acp', taskId: 'acp-resume', parentToolUseId: 'acp-resume' };
+    await persistSubagentTaskUpdate('session-1', observed({ ...base, status: 'running',
+      subagentTranscript: [{ id: 'old', role: 'subagent', childId: 'child', content: 'old answer', occurredAt: 10 }],
+    }, { kind: 'spawn', providerRunIds: ['child'] }));
+    await persistSubagentTaskUpdate('session-1', observed({ ...base, status: 'completed', summary: 'old answer' }, { kind: 'terminal' }));
+    await persistSubagentTaskUpdate('session-1', observed({ ...base, status: 'running', summary: '' }, { kind: 'spawn', providerRunIds: ['child'] }));
+    await persistSubagentTaskUpdate('session-1', observed({ ...base, status: 'completed', summary: '' }, { kind: 'terminal' }));
+    const detail = await getSubagentRunDetail('session-1', 'acp', 'acp-resume');
+    expect(detail?.summary).toBeUndefined();
+    expect(detail?.returnedResult).toBeUndefined();
+    const service = createSubagentReadService({ getUserDataDir: () => '', activeOwnerScopeKey: () => 'owner' });
+    const transcript = await service.transcript({ sessionId: 'session-1', provider: 'acp', runIdOrAlias: 'acp-resume' });
+    expect(transcript.entries.map(entry => entry.content)).toContain('old answer');
+  });
+
   it('reads only the verified native Codex thread and tails a completed UTF-8 line', async () => {
     const parent = '00000000-0000-4000-8000-000000000001';
     const child = '00000000-0000-4000-8000-000000000002';
@@ -182,8 +311,6 @@ describe('durable Subagent runs', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  // Unit — the parent tool id in Claude's persisted metadata, not the nearest
-  // message or its timestamp, identifies which child owns an interleaved event.
   it('paginates only the Claude messages and tool results under the selected spawn', async () => {
     insertMessage('launch', 'tool_use', '{}', 'spawn', 1);
     await persistSubagentTaskUpdate('session-1', observed({ provider: 'claude-code', taskId: 'child', parentToolUseId: 'spawn', status: 'running' }));
@@ -205,7 +332,6 @@ describe('durable Subagent runs', () => {
       { role: 'tool', content: '42', toolCallId: 'command', toolPhase: 'end' },
     ]);
     expect((await service.detail(input)).run?.transcriptRevision).toBe(revision);
-    // The writer backfills this same row after the summary has been displayed.
     const error = '<tool_use_error>Permission denied</tool_use_error>';
     rawDb.prepare("UPDATE messages SET content = ? WHERE id = 'output'").run(JSON.stringify(error));
     expect((await service.detail(input)).run?.transcriptRevision).not.toBe(revision);
@@ -257,7 +383,6 @@ describe('durable Subagent runs', () => {
       2100,
     );
 
-    // Read through the DB API only: there is no renderer/live-map state to help.
     const listed = (await listSubagentRuns('session-1'))?.runs;
     expect(listed).toHaveLength(1);
     expect(listed?.[0]).toMatchObject({
@@ -324,7 +449,6 @@ describe('durable Subagent runs', () => {
       }),
       'pi',
     );
-    // A later terminal enrichment without the full field must not erase it.
     await persistSubagentTaskUpdate(
       'session-1',
       observed({
@@ -404,12 +528,6 @@ describe('durable Subagent runs', () => {
   });
 
   it('restores the row after a transient diagnostic, down to its capabilities', async () => {
-    // One unreadable read of an already-finished status.json — a Windows
-    // sharing conflict is enough — used to be permanent: the diagnostic wrote
-    // `failed` plus the reduced PR1 capability set, and the healthy write that
-    // followed was absorbed by the failed state and inherited those reduced
-    // capabilities, so the finished result never came back and the transcript
-    // and resume affordances stayed gone.
     const generation = '123e4567-e89b-42d3-a456-4266141740f0';
     const spawn = {
       kind: 'spawn' as const,
@@ -428,7 +546,6 @@ describe('durable Subagent runs', () => {
     const broken = await getSubagentRunDetail('session-1', 'pi', generation);
     expect(broken?.status).toBe('failed');
 
-    // The file reads again, and the durable record is the authority.
     await persistSubagentTaskUpdate('session-1', observed({
       provider: 'pi', taskId: 'flaky-tool', status: 'completed', taskType: 'pi_subagent',
       summary: 'the answer',
@@ -471,14 +588,6 @@ describe('durable Subagent runs', () => {
   });
 
   it('keeps the newest generations once providerRunIds passes its cap', async () => {
-    // The cap used to truncate the head, so past 64 generations the current run
-    // id could never land. Two things broke at once: the transcript reader
-    // walks this array oldest-first and tails the newest generation, so the
-    // panel pinned itself to an old generation forever; and "is this a resume?"
-    // is decided by asking whether
-    // an incoming id is missing from the persisted list, so every reconciliation
-    // tick re-fired `resumed` — reopening the terminal row and discarding its
-    // result each pass.
     const generation = (index: number) =>
       `123e4567-e89b-42d3-a456-4266141${String(index).padStart(5, '0')}`;
     const total = 70;
@@ -493,19 +602,11 @@ describe('durable Subagent runs', () => {
     const detail = await getSubagentRunDetail('session-1', 'pi', 'capped-tool');
     const ids = detail?.providerRunIds ?? [];
     expect(ids).toHaveLength(64);
-    // Newest survives and stays at the tail: the transcript reader reads the
-    // array in order and tails its last entry, so a rolled window must not
-    // reorder. Generations evicted from the front are the ones the panel
-    // truthfully no longer shows.
     expect(ids.at(-1)).toBe(generation(total - 1));
     expect(ids[0]).toBe(generation(total - 64));
-    // The evicted head is genuinely gone from the array (it stays resolvable
-    // through the append-only alias index, which this row does not own).
     expect(ids).not.toContain(generation(0));
     expect(detail?.returnedResult).toBe(`result ${total - 1}`);
 
-    // Re-persisting the current generation is not a resume: no new id, so the
-    // terminal row keeps its result and grows no further activity.
     const activityBefore = detail?.activity.length ?? 0;
     await persistSubagentTaskUpdate('session-1', observed({
       provider: 'pi', taskId: 'capped-tool',
@@ -620,8 +721,6 @@ describe('durable Subagent runs', () => {
         { providerRunIds: ['codex-thread-1'] },
       ),
     );
-    // Two commands on the same tool used to collapse to one anonymous "exec"
-    // in the detail history. Keep both redacted activity descriptions (DB tier).
     for (const command of ['pnpm build', 'pnpm test']) {
       await persistSubagentTaskUpdate('session-1', observed({
         provider: 'codex', taskId: 'codex-spawn', parentToolUseId: 'codex-spawn',
@@ -724,8 +823,6 @@ describe('durable Subagent runs', () => {
   });
 
   it('creates a completed-only Codex spawn before later progress and terminal updates', async () => {
-    // The translator reconstructs this parent tool boundary before emitting
-    // the completed-only task update.
     insertMessage(
       'completed-only-tool-use',
       'tool_use',
@@ -876,8 +973,6 @@ describe('durable Subagent runs', () => {
       status: 'completed',
       updatedAt: '1970-01-01T00:00:02.100Z',
     }));
-    // A pre-clear tool row with the same provider id must not make the new run
-    // visible or expose the old returned result.
     expect((await listSubagentRuns('session-1'))?.runs.map((run) => run.id)).toEqual([
       afterClear!.runId,
     ]);
@@ -926,12 +1021,6 @@ describe('durable Subagent runs', () => {
     rawDb.prepare('UPDATE messages SET rewind_at = 2500 WHERE id = ?').run('pi-tool-use');
     rawDb.prepare('UPDATE subagent_runs SET rewind_at = 2500 WHERE id = ?').run(first!.runId);
 
-    // A rewind withdraws the conversation, not the detached runner, so this
-    // still-running generation now reconciles in place rather than being
-    // refused (see the boundary table in subagentRuns.ts). What this test has
-    // always guarded is unchanged and is the part that matters here: every
-    // Fleet read must land on the *same* row instead of inserting a hidden
-    // duplicate, and the rewind stamp must survive the write.
     await expect(persistSubagentTaskUpdate('session-1', event))
       .resolves.toMatchObject({ runId: first!.runId, created: false });
     expect(rawDb.prepare('SELECT id FROM subagent_runs').all()).toHaveLength(1);
@@ -1246,10 +1335,6 @@ describe('durable Subagent runs', () => {
     expect(first?.nextCursor).toBeUndefined();
   });
 
-  // `/clear` closes the message history but takes an ordinary navigation close,
-  // so a durable PI runner deliberately keeps running behind it. Hiding its row
-  // took the Subagents tab — and the only stop entry — away from a process that
-  // was still spending credentials and writing the workspace.
   describe('a durable runner that outlives /clear', () => {
     const CLEARED_AT = 1500;
 
@@ -1257,7 +1342,6 @@ describe('durable Subagent runs', () => {
       rawDb.prepare('UPDATE sessions SET cleared_at = ? WHERE id = ?').run(CLEARED_AT, 'session-1');
     }
 
-    /** Launched at 1000, i.e. entirely inside the history the clear removes. */
     async function startDurableRun(): Promise<string> {
       insertMessage('durable-tool-use', 'tool_use', '{}', 'durable-parent', 900);
       const created = await persistSubagentTaskUpdate('session-1', observed({
@@ -1274,7 +1358,6 @@ describe('durable Subagent runs', () => {
       return created!.runId;
     }
 
-    /** Reconciliation restates the run's original, pre-clear `createdAt`. */
     function durableFrame(
       status: 'running' | 'completed',
       updatedAt: string,
@@ -1296,12 +1379,9 @@ describe('durable Subagent runs', () => {
       const runId = await startDurableRun();
       clear();
 
-      // Both halves of the boundary have to give way: the row's own `startedAt`
-      // and the launch tool call it hangs off, which is older still.
       expect((await listSubagentRuns('session-1'))?.runs.map((run) => run.id)).toEqual([runId]);
       const detail = await getSubagentRunDetail('session-1', 'pi', runId);
       expect(detail).toMatchObject({ status: 'running', title: 'Long background job' });
-      // The stop entry the user needs is carried on the row itself.
       expect(detail?.capabilities.stop).toBe(true);
     });
 
@@ -1330,8 +1410,6 @@ describe('durable Subagent runs', () => {
         durableFrame('completed', '1970-01-01T00:00:05.000Z', { summary: 'done' }),
       );
 
-      // Deliberate: the exemption is for live work, not for reading history back.
-      // The durable transcript stays on disk, and the audit row is untouched.
       expect(finished).toMatchObject({ runId, created: false });
       expect((await listSubagentRuns('session-1'))?.runs).toEqual([]);
       expect(await getSubagentRunDetail('session-1', 'pi', runId)).toBeNull();
@@ -1353,9 +1431,6 @@ describe('durable Subagent runs', () => {
     });
 
     it('never rebuilds a cleared row from a stale pre-clear spawn observation', async () => {
-      // Parent tool call is post-clear, so only the event's own age can stop it:
-      // the exemption is for updating a row that exists and is alive, never for
-      // creating one out of history the user dismissed.
       insertMessage('orphan-tool-use', 'tool_use', '{}', 'orphan-parent', 2000);
       clear();
 
@@ -1373,14 +1448,9 @@ describe('durable Subagent runs', () => {
     });
   });
 
-  // Rewind re-cuts the parent session tree; PI's rewind does not stop the
-  // detached runner. The commit stamps rewind_at on the messages *and* the run,
-  // so without an exemption the list, the detail view and the only stop entry
-  // all disappear while the child keeps spending credentials.
   describe('a durable runner that outlives Rewind', () => {
     const REWOUND_AT = 2500;
 
-    /** Launched at 1000, i.e. inside the branch the rewind withdraws. */
     async function startDurableRun(): Promise<string> {
       insertMessage('rw-tool-use', 'tool_use', '{}', 'rw-parent', 900);
       const created = await persistSubagentTaskUpdate('session-1', observed({
@@ -1397,7 +1467,6 @@ describe('durable Subagent runs', () => {
       return created!.runId;
     }
 
-    /** What the rewind transaction writes: the messages and the run together. */
     function rewind(runId: string, opts: { row?: boolean; parent?: boolean } = {}): void {
       if (opts.parent !== false) {
         rawDb.prepare('UPDATE messages SET rewind_at = ? WHERE id = ?').run(REWOUND_AT, 'rw-tool-use');
@@ -1435,8 +1504,6 @@ describe('durable Subagent runs', () => {
     });
 
     it('stays visible when only its parent message was rewound', async () => {
-      // The parent-visibility half on its own: the row carries no stamp, so
-      // this isolates it from the row-level rewindAt exemption.
       const runId = await startDurableRun();
       rewind(runId, { row: false });
 
@@ -1460,8 +1527,6 @@ describe('durable Subagent runs', () => {
         status: 'running',
         summary: 'still working',
       });
-      // The projection writes no visibility column, so the withdrawal survives
-      // and takes effect again the moment the run goes terminal.
       expect(
         rawDb.prepare('SELECT rewind_at FROM subagent_runs WHERE id = ?').get(runId),
       ).toEqual({ rewind_at: REWOUND_AT });

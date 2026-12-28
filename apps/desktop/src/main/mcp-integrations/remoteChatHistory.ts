@@ -1,9 +1,3 @@
-/**
- * cindy_helper history 的 device-link adapter。
- *
- * Wire 查询始终限定到一个远程 session；本模块负责保留公开 history 契约的
- * 过滤/分页参数，并把隧道错误收敛成 MCP 可稳定分支的业务错误码。
- */
 import {
   DeviceLinkError,
   DL_HISTORY_MESSAGES_CHANNEL,
@@ -19,10 +13,9 @@ import type {
 
 import type { RemoteHistoryMessagesRequest } from '../localDb/ipc/history.js';
 
-/** Dependencies are injected in tests; production uses the main-process readers. */
 export interface ChatHistoryReaderDeps {
   readLocal(args: GetMessagesArgs): Promise<HistoryPage<HistoryMessage>>;
-  invokeRemote(deviceId: string, channel: string, args: unknown[]): Promise<InvokeResultPayload>;
+  invokeRemote?: (deviceId: string, channel: string, args: unknown[]) => Promise<InvokeResultPayload>;
 }
 
 type ChatHistoryReadResult = ControlResult<
@@ -36,7 +29,6 @@ interface QualifiedSessionId {
   qualifiedId: string;
 }
 
-/** Keep remote MCP history rows bounded before they cross the device-link relay. */
 export const REMOTE_HISTORY_CONTENT_CHAR_LIMIT = 8_000;
 
 function shouldPreserveStructuredHistoryContent(
@@ -68,7 +60,6 @@ export function parseEncodedIpcError(message: string): { code: string; message: 
   return match ? { code: match[1], message: match[2] || message } : null;
 }
 
-/** Convert device-link and remote IPC failures into the public history error vocabulary. */
 export function classifyRemoteHistoryError(
   code: string,
   message: string,
@@ -83,6 +74,9 @@ export function classifyRemoteHistoryError(
     case 'NOT_FOUND':
       return { errorCode: 'NOT_FOUND', message };
     case 'INVALID_PARAMS':
+      if (/^Unsupported history query$/i.test(message.trim())) {
+        return { errorCode: 'REMOTE_UNSUPPORTED', message };
+      }
       return { errorCode: 'INVALID_ARGS', message };
     case 'DEVICE_OFFLINE':
       return { errorCode: 'REMOTE_DEVICE_OFFLINE', message };
@@ -123,7 +117,6 @@ function isHistoryPage(value: unknown): value is HistoryPage<HistoryMessage> {
     ));
 }
 
-/** Read local history or route one explicitly qualified session to its source device. */
 export async function readChatHistoryMessages(
   args: GetMessagesArgs,
   deps: ChatHistoryReaderDeps,
@@ -150,6 +143,10 @@ export async function readChatHistoryMessages(
       'remote history requires exactly one deviceId::sessionId and cannot be mixed with local or other remote sessions',
     );
   }
+  const invokeRemote = deps.invokeRemote;
+  if (!invokeRemote) {
+    return errorResult('REMOTE_UNSUPPORTED', '当前宿主尚不支持作为发起端跨设备读取聊天记录（目标电脑在线也一样）；重连或升级目标电脑均无效。');
+  }
   const target = qualified[0];
   const request: RemoteHistoryMessagesRequest = {
     sessionId: target.sessionId,
@@ -169,7 +166,7 @@ export async function readChatHistoryMessages(
 
   let response: InvokeResultPayload;
   try {
-    response = await deps.invokeRemote(target.deviceId, DL_HISTORY_MESSAGES_CHANNEL, [request]);
+    response = await invokeRemote(target.deviceId, DL_HISTORY_MESSAGES_CHANNEL, [request]);
   } catch (err) {
     if (err instanceof DeviceLinkError) {
       const classified = classifyRemoteHistoryError(err.code, err.message);

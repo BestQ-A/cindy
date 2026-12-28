@@ -1,8 +1,5 @@
-/**
- * Opens the same managed dictation session the composer uses, aimed at the
- * question card's answer text instead of the chat draft.
- */
 import { AppState } from 'react-native';
+import { getLocales } from 'expo-localization';
 
 import type { RetainedFailedVoiceAudio } from '@cindy/voice-input-core';
 
@@ -13,6 +10,16 @@ import {
   createMobileCindyVoiceCredential,
   MobileCindyVoiceRunContext,
 } from '@/session/mobileCindyVoiceSession';
+import {
+  createMobileOnDeviceAsrProvider,
+  warmOnDeviceSpeechAssets,
+} from '@/session/mobileOnDeviceAsrProvider';
+import {
+  hydrateMobileSpokenLocale,
+  recordObservedSpokenText,
+  resolveMobileOnDeviceSpeechLocale,
+} from '@/session/mobileSpokenLocaleStore';
+import { hydrateMobileVoiceInteractionSounds } from '@/session/mobileVoiceInteractionSoundStore';
 import {
   createMobileVoiceControllerSession,
   replayMobileVoiceAudio,
@@ -29,7 +36,6 @@ import { resolveMobileVoiceRecordingPermission } from '@/session/mobileVoiceStar
 
 type AppStateListener = (state: string) => void;
 
-/** Startup aborted because the user stopped or the card went away. */
 export class AskCardVoiceCancelledError extends Error {
   constructor() {
     super(i18n.t('composer.voice.cancelled'));
@@ -52,10 +58,10 @@ export async function startAskCardDictation(input: {
   getText: () => string;
   setText: (value: string, selection?: MobileVoiceSelection) => void;
   getSelection: () => MobileVoiceSelection;
+  onPermissionPromptChange?: (pending: boolean) => void;
   onListening: () => void;
   onRunCreated?: (run: { stop: () => Promise<void>; cancel: () => Promise<void> }) => void;
   onError: (message: string) => void;
-  /** The voiceprint filter muted someone else's speech. */
   onSpeakerFiltered?: () => void;
   onRetainedFailedAudio?: (audio: RetainedFailedVoiceAudio) => void;
 }): Promise<{ stop: () => Promise<void>; cancel: () => Promise<void> }> {
@@ -76,7 +82,14 @@ export async function startAskCardDictation(input: {
   try {
     const permission = await resolveMobileVoiceRecordingPermission({
       getPermission: getRecordingPermissionsAsync,
-      requestPermission: requestRecordingPermissionsAsync,
+      requestPermission: async () => {
+        input.onPermissionPromptChange?.(true);
+        try {
+          return await requestRecordingPermissionsAsync();
+        } finally {
+          input.onPermissionPromptChange?.(false);
+        }
+      },
       isRequestCurrent: () => !abort.signal.aborted,
       isAppActive,
       subscribeToAppState,
@@ -90,6 +103,17 @@ export async function startAskCardDictation(input: {
     input.signal?.removeEventListener('abort', forwardAbort);
   }
 
+  await Promise.all([
+    hydrateMobileVoiceInteractionSounds().catch(() => undefined),
+    hydrateMobileSpokenLocale(),
+  ]);
+  const deviceLanguageTag = getLocales()[0]?.languageTag;
+  const onDeviceSpeechLocale = resolveMobileOnDeviceSpeechLocale({
+    appLanguage: i18n.language,
+    deviceLanguageTag,
+  });
+  if (input.signal?.aborted) throw new AskCardVoiceCancelledError();
+  warmOnDeviceSpeechAssets(onDeviceSpeechLocale);
   const credential = createMobileCindyVoiceCredential(input.deviceId);
   const voiceContext = new MobileCindyVoiceRunContext(
     input.getAccessToken,
@@ -104,7 +128,14 @@ export async function startAskCardDictation(input: {
     credential,
     audioGate,
     requestedAt,
-    connectionProvider: (providerId) => voiceContext.createAsrConnection(providerId),
+    onDeviceAsr: createMobileOnDeviceAsrProvider({
+      locale: onDeviceSpeechLocale,
+      sampleRate: credential.asr.pcmSampleRate ?? 16_000,
+    }),
+    onCloudTranscriptObserved: (text) => {
+      recordObservedSpokenText(text, { appLanguage: i18n.language, deviceLanguageTag });
+    },
+    connectionProvider: (providerId, signal) => voiceContext.createAsrConnection(providerId, signal),
     refinerTargetProvider: (providerId, options) => voiceContext.createRefinerTarget(providerId, options),
     warmRefiner: (request) => voiceContext.warmRefiner(request),
     refineRequestBudget: () => voiceContext.refineRequestBudget(),
@@ -119,24 +150,24 @@ export async function startAskCardDictation(input: {
     onRetainedFailedAudio: input.onRetainedFailedAudio,
     onReadyForEndCue: credential.settings?.playInteractionSound ? playMobileVoiceInputEndCue : undefined,
   });
+  let cancelling: Promise<void> | undefined;
   const run = {
     stop: () => session.stop().then(() => undefined),
-    cancel: () => session.cancel(),
+    cancel: () => cancelling ??= session.cancel(),
   };
-  if (input.signal?.aborted) throw new AskCardVoiceCancelledError();
-  // Publish the handle before awaiting the handshake. stop() closes native
-  // capture immediately and still flushes audio recorded before the press.
+  if (!isAppActive() && AppState.currentState === 'inactive') {
+    await waitUntilActive(isAppActive, subscribeToAppState, input.signal ?? abort.signal);
+  }
+  if (input.signal?.aborted || !isAppActive()) throw new AskCardVoiceCancelledError();
   input.onRunCreated?.(run);
   try {
     await session.start();
   } catch (error) {
-    await session.cancel().catch(() => undefined);
+    await run.cancel().catch(() => undefined);
     throw error;
   }
-  // The user may have stopped while the voice service was connecting: the
-  // microphone is now open, so release it right away instead of leaving it on.
   if (input.signal?.aborted) {
-    await session.cancel().catch(() => undefined);
+    await run.cancel().catch(() => undefined);
     throw new AskCardVoiceCancelledError();
   }
   return run;
@@ -167,7 +198,7 @@ export async function replayAskCardDictation(input: {
     signal: input.signal,
     credential,
     requestedAt: Date.now(),
-    connectionProvider: (providerId) => voiceContext.createAsrConnection(providerId),
+    connectionProvider: (providerId, signal) => voiceContext.createAsrConnection(providerId, signal),
     refinerTargetProvider: (providerId, options) => voiceContext.createRefinerTarget(providerId, options),
     warmRefiner: (request) => voiceContext.warmRefiner(request),
     refineRequestBudget: () => voiceContext.refineRequestBudget(),
@@ -184,6 +215,7 @@ function waitUntilActive(
   subscribe: (listener: AppStateListener) => () => void,
   signal: AbortSignal,
 ): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
   if (isAppActive()) return Promise.resolve(true);
   return new Promise((resolve, reject) => {
     const unsubscribe = subscribe((state) => {

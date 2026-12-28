@@ -5,10 +5,11 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
+import { RESTRICTED_DIRECTORY_REFRESH } from '../../__tests__/fixtures/acpDirectoryGrants';
 import { AgentInputCoordinator } from '../agent-input-coordinator';
 import type { AgentInputCreateOpts } from '../../../shared/agentInputQueue';
 import { knownNonOrcaSessionIds } from '../orcaMcpHydrationCache';
-import { appendOrcaDiscoveryPrompt, applyLeadVendorOptions, createAcpLeadBriefingHandoff, createAcpOrcaDiscoveryHandoff, ORCA_DIRECT_TASK_CREATE, prepareAcpRoleBriefingForStart, preparePersistedOrcaSessionStart, renderOrcaRoleInstructions } from '../orcaSessionStartOptions';
+import { appendOrcaDiscoveryPrompt, applyLeadVendorOptions, createAcpLeadBriefingHandoff, createAcpOrcaDiscoveryHandoff, ORCA_DIRECT_TASK_CREATE, prepareAcpRoleBriefingForStart, preparePersistedOrcaSessionStart, reconcileOrcaRemoteWorkerBeforePublish, renderOrcaRoleInstructions } from '../orcaSessionStartOptions';
 import { beginAppSessionBoundary } from '../../appSessionState';
 import type { SessionRowSnapshot } from '../../localDb/sessionDispatchSnapshot';
 import type { MakerSessionCreateOpts } from '../sessionRequest';
@@ -27,8 +28,6 @@ describe('persisted Orca session start options', () => {
     knownNonOrcaSessionIds.clear();
   });
 
-  // ACP harness §5, unit: the handoff used by the old and rebuilt runtimes
-  // shares delivery, but neither a new owner nor an old team can reuse it.
   it.each(['undelivered', 'already sent', 'revoked', 'team replaced', 'owner changed'] as const)(
     'only gives the replacement runtime the current undelivered promotion (%s)', async state => {
       let owner = 'owner-1';
@@ -54,8 +53,6 @@ describe('persisted Orca session start options', () => {
     },
   );
 
-  // Unit: the account boundary must prevent ACP promotion from staging an old
-  // owner's briefing without changing the existing built-in handle update.
   it.each(['claude-code', 'codex', 'pi', 'acp live', 'acp cold'] as const)(
     'preserves built-in updates but blocks ACP promotion during an account switch (%s)', async (engine) => {
       const acp = engine.startsWith('acp');
@@ -88,8 +85,6 @@ describe('persisted Orca session start options', () => {
     },
   );
 
-  // The execution device has no local team/role row. Its persisted origin must enable
-  // the bridge across fresh/resumed starts without turning it into a nested local Worker.
   it.each(['codex', 'claude-code', 'pi'] as const)('enables the remote bridge for %s without a local role', async agentKind => {
     const lead = { leadDeviceId: 'pc', leadDeviceName: 'PC', leadSessionId: 'lead-1', leadTitle: 'Lead', workerLabel: 'tester' };
     const opts = { ...baseOpts('remote-session'), agentKind };
@@ -99,12 +94,11 @@ describe('persisted Orca session start options', () => {
     });
     expect(opts.vendorOptions).toMatchObject({ orcaRemoteWorker: true, orcaRemoteLead: lead });
     expect(opts.orcaRole).toBeUndefined();
-    expect(opts.userPrompt).toBeUndefined();
+    expect(opts.userPrompt?.match(/never open or manage user question cards/g)).toHaveLength(1);
+    expect(opts.userPrompt).toContain('latest Bridge note');
     expect(knownNonOrcaSessionIds.has('remote-session')).toBe(false);
   });
 
-  // Unit through the persisted startup entry used after initial open and
-  // runtime release. A local ACP Worker needs the tool caller attestation.
   it.each(['fresh', 'resumed', 'released', 'review', 'remote-agent', 'unbound'] as const)(
     'only attests the active local ACP Worker (%s)', async state => {
       const opts: MakerSessionCreateOpts = { ...baseOpts('remote-session'), agentKind: 'acp',
@@ -122,6 +116,44 @@ describe('persisted Orca session start options', () => {
       expect(opts.orcaRole).toBeUndefined();
     },
   );
+
+  it('drops the runtime guard when a persisted remote Worker was released during startup', async () => {
+    const opts = baseOpts('remote-starting');
+    const lead = { leadDeviceId: 'pc', leadDeviceName: 'PC', leadSessionId: 'lead-1',
+      leadTitle: 'Lead', workerLabel: 'tester' };
+    await preparePersistedOrcaSessionStart('remote-starting', opts, {
+      getSessionRole: async () => null, getRemoteLead: async () => lead, getWorkerLink: vi.fn(), warn: vi.fn(),
+    });
+    const handle = { setVendorOptions: vi.fn(async (_patch: Record<string, unknown>) => {}) };
+    await reconcileOrcaRemoteWorkerBeforePublish('remote-starting', opts, handle, async () => lead);
+    expect(handle.setVendorOptions).not.toHaveBeenCalled();
+    await reconcileOrcaRemoteWorkerBeforePublish('remote-starting', opts, handle, async () => ({ ...lead, releasedAt: 0 }));
+    expect(handle.setVendorOptions).toHaveBeenCalledExactlyOnceWith({ orcaRemoteWorker: false, orcaRemoteLead: null });
+    expect(opts.vendorOptions).toMatchObject({ orcaRemoteWorker: false, orcaRemoteLead: null });
+    expect(opts.orcaRole).toBeUndefined();
+  });
+
+  it('rebuilds only the injected remote Worker text when preparing the same options again', async () => {
+    const original = 'Keep the user preferences exactly.';
+    const opts: MakerSessionCreateOpts = { ...baseOpts('remote-repeat'), agentKind: 'acp',
+      userPrompt: original, pluginEngineBriefing: 'User briefing' };
+    let lead = { leadDeviceId: 'pc', leadDeviceName: 'PC', leadSessionId: 'lead-1',
+      leadTitle: 'Lead', workerLabel: 'tester', releasedAt: undefined as number | undefined };
+    const deps = { getSessionRole: async () => null, getWorkerLink: vi.fn(), getRemoteLead: async () => lead, warn: vi.fn() };
+    await preparePersistedOrcaSessionStart('remote-repeat', opts, deps);
+    await preparePersistedOrcaSessionStart('remote-repeat', opts, deps);
+    expect(opts.userPrompt?.match(/never open or manage user question cards/g)).toHaveLength(1);
+    expect(opts.userPrompt).toContain('actual worker_id in your latest Bridge note');
+    expect(opts.userPrompt).not.toMatch(/worker_id[=:]|lead-1|remote-repeat/);
+    expect(opts.pluginEngineBriefing).toContain('send_to_lead');
+    opts.userPrompt += '\n\nKeep an appended preference too.';
+    lead = { ...lead, releasedAt: 42 };
+    await preparePersistedOrcaSessionStart('remote-repeat', opts, deps);
+    expect(opts.userPrompt).toBe(original + '\n\nKeep an appended preference too.');
+    expect(opts.pluginEngineBriefing).toBe('User briefing');
+    expect(opts.pluginEngineTrustedCaller).toBeUndefined();
+    expect(opts.vendorOptions?.orcaRemoteWorker).toBeUndefined();
+  });
 
   it('reconstructs persisted Lead vendor options and instructions', async () => {
     const opts = baseOpts('lead-session');
@@ -146,8 +178,6 @@ describe('persisted Orca session start options', () => {
     expect(getWorkerLink).not.toHaveBeenCalled();
   });
 
-  // A cold Lead used to discover even its sole visible Worker through model calls. Give it a route
-  // only when the active team justifies it, including when a saved initial Worker has gone away.
   it('falls back to discovery for ambiguous or stale routes and keeps custom role text out of instructions', async () => {
     const reviewer = { id: 'worker-1', sessionId: 'review-session', role: 'reviewer', teamId: 'team-1' };
     const other = { ...reviewer, id: 'worker-2', sessionId: 'other-session' };
@@ -241,8 +271,6 @@ describe('persisted Orca session start options', () => {
 });
 
 describe('ordinary Orca discovery at session startup', () => {
-  // Unit: exercise the production startup injection. The existing role tests
-  // cannot catch advertising unavailable tools to ordinary sessions.
   const row: SessionRowSnapshot = {
     status: 'idle', title: null, userSendAt: null, providerId: null,
     workingDir: '/repo', workspaceKind: 'project', source: 'desktop',
@@ -324,9 +352,6 @@ describe('ordinary Orca discovery at session startup', () => {
     expect(opts.userPrompt).toBe('My preferences');
   });
 
-  // Unit (2026-11-27 discovery decision and review): production Desktop startup
-  // policy -> AcpAgent.startSession -> wire prompts. Inspect the native ID and
-  // actual writes across handle replacement, not just opts or send acceptance.
   it.each([
     'queued first composer message', 'native CLI slash', 'global disabled', 'project disabled', 'no HTTP', 'no bridge',
     'lead', 'worker', 'promoted before first prompt', 'isolated companion', 'native resume', 'remote hosted', 'review',
@@ -344,8 +369,6 @@ describe('ordinary Orca discovery at session startup', () => {
     }
     if (scenario === 'native resume') opts.resumeSessionId = 'old-acp';
     if (scenario === 'review') {
-      // Main now permits read-only ACP review when the transport supports the
-      // per-turn permission gate. Verify that a real review prompt stays bare.
       const root = mkdtempSync(join(tmpdir(), 'orca-discovery-review-'));
       onTestFinished(() => rmSync(root, { recursive: true, force: true }));
       opts.workingDir = root;
@@ -424,8 +447,6 @@ describe('ordinary Orca discovery at session startup', () => {
       },
     });
     if (scenario === 'queued first composer message') {
-      // Unit, sixth review: real enqueue touches the same task row the startup
-      // policy reads. A static userSendAt:null fixture missed this dispatch order.
       const db = new DatabaseSync(':memory:');
       let handle: Awaited<ReturnType<AcpAgent['startSession']>> | undefined;
       const sessionId = opts.id!;
@@ -439,6 +460,7 @@ describe('ordinary Orca discovery at session startup', () => {
       let dispatchFailed!: (error: unknown) => void;
       const completion = new Promise<void>((resolve, reject) => { dispatched = resolve; dispatchFailed = reject; });
       const coordinator = new AgentInputCoordinator({
+        closeSessionForRebuild: async () => {},
         async sendToAgent(id, message, createOpts) {
           try {
             const stored = readRow.get(id) as Pick<SessionRowSnapshot, 'userSendAt' | 'sdkSessionId'>;
@@ -478,8 +500,6 @@ describe('ordinary Orca discovery at session startup', () => {
           model: '', effort: 'medium', permissionMode: 'default',
           chatMessage: { clientId: 'first-input', role: 'user', content: text, isStreaming: false,
             createdAt: '2026-11-27T00:00:00.000Z' },
-          // The persisted queue's old TS type still lists only the built-in
-          // kinds; preserve the real ACP discriminator at the runtime boundary.
           createOpts: { agentKind: 'acp', workingDir: '/repo', model: '' } as unknown as AgentInputCreateOpts,
         }, { wasFirst: true, sendAtMs: 1234 });
         await completion;
@@ -533,9 +553,11 @@ describe('ordinary Orca discovery at session startup', () => {
         expect(startedNativeIds).toEqual([undefined, nativeId]);
         expect(mcpNames.includes('cindy_orca')).toBe(canUseHttp);
         if (scenario === 'rebuild with failed row lookup') {
-          // An undefined row is what the real startup hook passes after a read error.
           await session.send({ type: 'user', content: 'first write while row unavailable' });
-          expect(prompts[0]).toEqual([{ type: 'text', text: 'first write while row unavailable' }]);
+          expect(prompts[0]).toEqual([
+            { type: 'text', text: RESTRICTED_DIRECTORY_REFRESH },
+            { type: 'text', text: 'first write while row unavailable' },
+          ]);
           await session.close();
           appendOrcaDiscoveryPrompt(next, { ...row, sdkSessionId: nativeId }, isEnabled, managed, next.id, discoveryHandoff);
           session = await engine.startSession(next);
@@ -550,10 +572,17 @@ describe('ordinary Orca discovery at session startup', () => {
         'rebuild after CLI slash', 'rebuild after write failure'].includes(scenario);
       expect(text.split(sharedText)).toHaveLength(wantsDiscovery || scenario === 'rebuild after success' ? 2 : 1);
       const ordinary = prompts[ordinaryIndex];
-      if (scenario === 'review') expect(ordinary).toEqual([{ type: 'text', text: 'ordinary request' }]);
-      if (wantsDiscovery) expect(ordinary).toEqual([
-        { type: 'text', text: sharedText }, { type: 'text', text: 'ordinary request' },
-      ]);
+      const resumesNativeHistory = rebuilt || scenario === 'native resume';
+      if (resumesNativeHistory || wantsDiscovery || scenario === 'review') {
+        const expectedBriefing = [
+          wantsDiscovery ? sharedText : '',
+          resumesNativeHistory ? RESTRICTED_DIRECTORY_REFRESH : '',
+        ].filter(Boolean).join('\n\n');
+        expect(ordinary).toEqual([
+          ...(expectedBriefing ? [{ type: 'text', text: expectedBriefing }] : []),
+          { type: 'text', text: 'ordinary request' },
+        ]);
+      }
       if (roleText) expect(ordinary?.[0]?.text).toBe(roleText);
       expect(prompts.at(-1)).toEqual([{ type: 'text', text: 'next request' }]);
     } finally {

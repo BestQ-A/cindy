@@ -29,6 +29,12 @@ interface Stored extends CompanyPolicy {
 }
 
 const counters = ['input', 'output', 'cacheRead', 'cacheWrite'] as const;
+export function companyTokenDayTimestamp(day: unknown): number | undefined {
+  if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return;
+  const parsed = new Date(day + 'T00:00:00.000Z');
+  if (Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === day) return parsed.getTime();
+}
+
 export function projectUsage(
   models: ReadonlySet<string>,
   day: string,
@@ -38,7 +44,7 @@ export function projectUsage(
   const canonical = publicUsagePolicyModel(models, model);
   if (
     !canonical ||
-    !/^\d{4}-\d{2}-\d{2}$/.test(day) ||
+    companyTokenDayTimestamp(day) === undefined ||
     !counters.every((k) => Number.isSafeInteger(counts[k]) && counts[k] >= 0) ||
     counters.every((k) => counts[k] === 0)
   )
@@ -53,7 +59,6 @@ export function projectUsage(
   };
 }
 
-/** Single main-process writer. A rename commits the aggregate and its outbox together. */
 export class CompanyTokenQueue {
   constructor(private readonly file: string) {}
 
@@ -63,10 +68,20 @@ export class CompanyTokenQueue {
   }
 
   scope(): CompanyPolicy {
-    const { owner, orgRevision, memberRevision } = JSON.parse(
-      readFileSync(this.file, 'utf8'),
-    ) as Stored;
+    const { owner, orgRevision, memberRevision } = this.load();
     return { owner, orgRevision, memberRevision };
+  }
+
+  private load(): Stored {
+    const data = JSON.parse(readFileSync(this.file, 'utf8')) as Stored | null;
+    if (!data || typeof data.owner !== 'string' || !Number.isSafeInteger(data.orgRevision) ||
+        !Number.isSafeInteger(data.memberRevision) || !Array.isArray(data.rows) ||
+        !data.rows.every(row => row && companyTokenDayTimestamp(row.day) !== undefined) ||
+        (data.pending !== null && (!data.pending || typeof data.pending.batchId !== 'string' ||
+          !Array.isArray(data.pending.rows) || !data.pending.rows.every(row => row && companyTokenDayTimestamp(row.day) !== undefined)))) {
+      throw new SyntaxError('Invalid company token queue');
+    }
+    return data;
   }
 
   private save(data: Stored) {
@@ -76,7 +91,7 @@ export class CompanyTokenQueue {
 
   private read(policy: CompanyPolicy): Stored {
     if (existsSync(this.file)) {
-      const data: Stored = JSON.parse(readFileSync(this.file, 'utf8'));
+      const data = this.load();
       if (
         data.owner === policy.owner &&
         data.orgRevision === policy.orgRevision &&
@@ -91,7 +106,6 @@ export class CompanyTokenQueue {
   add(policy: CompanyPolicy, rows: readonly DailyTokens[]) {
     if (!rows.length) return;
     const data = this.read(policy);
-    // UTC day has fixed width. Only index open rows; a pending batch is immutable.
     const byBucket = new Map(data.rows.map(row => [row.day + row.model, row]));
     for (const row of rows) {
       const key = row.day + row.model;
@@ -106,6 +120,14 @@ export class CompanyTokenQueue {
       }
     }
     this.save(data);
+  }
+
+  nextDay(policy: CompanyPolicy): string | undefined {
+    const data = this.read(policy);
+    return [...(data.pending?.rows ?? []), ...data.rows].reduce<string | undefined>(
+      (day, row) => !day || row.day < day ? row.day : day,
+      undefined,
+    );
   }
 
   next(policy: CompanyPolicy, cutoff: string): Batch | null {

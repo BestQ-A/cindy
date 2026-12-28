@@ -1,20 +1,13 @@
-/**
- * PrDetailsSections — PR 详情浮窗（PrSummaryPopoverContent）的明细区：
- *   - 合并冲突；
- *   - Checks：汇总数 + 逐条 CI（失败置顶 → 运行中实时跳秒 → 排队 → 通过 / 跳过；同仓可点外开）。
- *     读不到明细（GitLab、旧主机、共享任务、读取中、超过 300 条或被截断）时退回原有分类汇总；
- *   - Comments：评论总数与未解决讨论数（`13 · 2 未解决` / `13`；总数未知时按旧版只显示未解决数）；
- *   - Approvals：审核结论 + 每位 Reviewer 的最新表态。
- */
-
 import {
   Check,
   CircleAlert,
   CircleCheck,
   CircleDashed,
   CircleMinus,
+  CircleSlash,
   CircleX,
   Clock,
+  TimerOff,
   type LucideIcon,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -22,7 +15,9 @@ import { useTranslation } from 'react-i18next';
 import {
   prApprovalState,
   prCheckElapsedMs,
+  prCheckNotPassed,
   prCommentSummary,
+  prDetailCheckCounts,
   type PrApprovalState,
   type PrCheckItem,
   type PrCheckState,
@@ -37,6 +32,8 @@ type OkStatus = Extract<PrStatusResult, { ok: true }>;
 
 const CHECK_ICON: Readonly<Record<PrCheckState, LucideIcon>> = {
   failed: CircleX,
+  cancelled: CircleSlash,
+  timedOut: TimerOff,
   running: Clock,
   queued: CircleDashed,
   passed: Check,
@@ -45,6 +42,8 @@ const CHECK_ICON: Readonly<Record<PrCheckState, LucideIcon>> = {
 
 const CHECK_ICON_CLASS: Readonly<Record<PrCheckState, string>> = {
   failed: 'text-[var(--error-fg)]',
+  cancelled: 'text-[var(--text-secondary)]',
+  timedOut: 'text-[var(--warning-fg)]',
   running: 'text-[var(--status-bar-accent)]',
   queued: 'text-[var(--text-tertiary)]',
   passed: 'text-[var(--status-success)]',
@@ -53,6 +52,8 @@ const CHECK_ICON_CLASS: Readonly<Record<PrCheckState, string>> = {
 
 const CHECK_LABEL_KEY: Readonly<Record<PrCheckState, string>> = {
   failed: 'ccAgent.gitContext.pr.failed',
+  cancelled: 'ccAgent.gitContext.pr.cancelled',
+  timedOut: 'ccAgent.gitContext.pr.timedOut',
   running: 'ccAgent.gitContext.pr.running',
   queued: 'ccAgent.gitContext.pr.queued',
   passed: 'ccAgent.gitContext.pr.passed',
@@ -65,7 +66,6 @@ const APPROVAL_CLASS: Readonly<Record<PrApprovalState, string>> = {
   reviewRequired: 'text-[var(--text-secondary)]',
 };
 
-/** 运行中的 Check 每秒刷新用时；没有运行中的就不起计时器。 */
 function useNow(running: boolean): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -82,6 +82,7 @@ function CheckRow({ check, now }: { check: PrCheckItem; now: number }) {
   const Icon = CHECK_ICON[check.state];
   const label = t(CHECK_LABEL_KEY[check.state]);
   const elapsed = prCheckElapsedMs(check, now);
+  const notPassed = prCheckNotPassed(check.state);
   const body = (
     <>
       <Icon
@@ -93,12 +94,16 @@ function CheckRow({ check, now }: { check: PrCheckItem; now: number }) {
       />
       <span
         className={cn(
-          'min-w-0 flex-1 truncate',
+          'min-w-0 flex-1',
+          notPassed ? 'whitespace-normal [overflow-wrap:anywhere]' : 'truncate',
           check.state === 'skipped' ? 'text-[var(--text-secondary)]' : 'text-[var(--text-primary)]',
         )}
       >
         {check.name}
       </span>
+      {notPassed && (
+        <span aria-hidden="true" className={cn('shrink-0', CHECK_ICON_CLASS[check.state])}>{label}</span>
+      )}
       {elapsed !== null && (
         <span className="shrink-0 tabular-nums text-[var(--text-tertiary)]">
           {formatSessionDuration(elapsed, t)}
@@ -106,7 +111,7 @@ function CheckRow({ check, now }: { check: PrCheckItem; now: number }) {
       )}
     </>
   );
-  const rowClass = 'flex h-6 items-center gap-2 rounded-lg px-1.5 text-12';
+  const rowClass = cn('flex items-center gap-2 rounded-lg px-1.5 text-12', notPassed ? 'min-h-6 py-0.5' : 'h-6');
   return (
     <li data-check-state={check.state}>
       {check.url ? (
@@ -133,7 +138,7 @@ function CheckRow({ check, now }: { check: PrCheckItem; now: number }) {
   );
 }
 
-function ChecksSummary({ checks }: { checks: NonNullable<OkStatus['checks']> }) {
+function ChecksSummary({ checks, github }: { github: boolean; checks: NonNullable<OkStatus['checks']> }) {
   const { t } = useTranslation();
   const parts = [
     { icon: CircleX, count: checks.failed, label: 'failed' },
@@ -158,7 +163,7 @@ function ChecksSummary({ checks }: { checks: NonNullable<OkStatus['checks']> }) 
             className={label === 'passed' ? 'text-[var(--status-success)]' : undefined}
           />
           <span className="font-medium tabular-nums">{count}</span>
-          <span>{t(`ccAgent.gitContext.pr.${label}`)}</span>
+          <span>{t(`ccAgent.gitContext.pr.${github && label === 'failed' ? 'notPassed' : label}`)}</span>
         </span>
       ))}
     </div>
@@ -174,12 +179,12 @@ export function PrDetailsSections({
   status: OkStatus;
   details: PrDetails | null;
   conflicts: boolean;
-  /** 审批只对 GitHub PR 有意义；GitLab MR 不显示该行。 */
   github: boolean;
 }) {
   const { t } = useTranslation();
   const checks = status.checks ?? null;
   const rows = details?.checks ?? null;
+  const counts = github ? prDetailCheckCounts(details, checks) : checks;
   const now = useNow(rows?.some((check) => check.state === 'running') === true);
   const { total, unresolved } = prCommentSummary(status);
   const hasUnresolved = unresolved !== null && unresolved > 0;
@@ -205,7 +210,10 @@ export function PrDetailsSections({
           <div className="flex items-center justify-between gap-3">
             <span className="text-[var(--text-primary)]">{t('ccAgent.gitContext.pr.checks')}</span>
             <span className="tabular-nums text-[var(--text-secondary)]">
-              {t('ccAgent.gitContext.pr.checksTotal', { count: rows?.length || checks?.total })}
+              {github && !!rows?.length && !!counts?.failed && (
+                <>{counts.failed} {t('ccAgent.gitContext.pr.notPassed')} · </>
+              )}
+              {t('ccAgent.gitContext.pr.checksTotal', { count: counts?.total ?? rows?.length })}
             </span>
           </div>
           {rows && rows.length > 0 ? (
@@ -218,7 +226,7 @@ export function PrDetailsSections({
               ))}
             </ul>
           ) : (
-            checks && <ChecksSummary checks={checks} />
+            checks && <ChecksSummary checks={checks} github={github} />
           )}
         </section>
       )}

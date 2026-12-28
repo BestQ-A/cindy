@@ -1,5 +1,6 @@
 import { mobileDebugLog } from "@/debug/mobileDebugLog";
 import type { RemoteSession } from "@/session/types";
+import type { AgentActivityState } from "./agentActivity";
 
 export interface AgentActivitySink {
   setState(json: string | null): void;
@@ -11,17 +12,13 @@ export type AgentActivityRetention = {
   row: Pick<RemoteSession, "id" | "deviceLinkDeviceId">;
   workerQuestion: boolean;
 };
-type AgentActivityWrite = { json: string; identity: AgentActivityRetention };
+type AgentActivityWrite = { json: string; status: AgentActivityState["status"]; identity: AgentActivityRetention };
 
 function sameSelection(a: AgentActivityRetention, b: AgentActivityRetention): boolean {
   return a.scopeKey === b.scopeKey &&
     a.row.id === b.row.id && a.row.deviceLinkDeviceId === b.row.deviceLinkDeviceId;
 }
 
-/** Coalesce store bursts without postponing the latest state indefinitely. Undefined
- * means the connection cannot attest to the snapshot; null means no tasks remain.
- * The next read sees the last sent selection with its latest matching evidence.
- * `isExpired` reports whether the activity on screen is past its stale date. */
 export function createAgentActivitySync(
   read: (lastSent: AgentActivityRetention | undefined) => AgentActivityWrite | null | undefined,
   sink: AgentActivitySink,
@@ -34,6 +31,7 @@ export function createAgentActivitySync(
   let disposed = false;
   let checking = false;
   let checkPending = false;
+  let pendingFlush = false;
   let staleEpisode = 0;
   let lastCheck = -Infinity;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -45,16 +43,15 @@ export function createAgentActivitySync(
     stale = false;
   };
 
-  // Content nobody can confirm stays until its own stale date, then goes: an
-  // absent activity is better than outdated information left on the Lock Screen.
-  const endIfExpired = async () => {
+  const endIfExpired = async (bypassActiveCheck = false) => {
     if (!isExpired || last === null) return;
     if (checking) {
       checkPending = true;
+      if (bypassActiveCheck) pendingFlush = true;
       return;
     }
     const remaining = 1_000 - (Date.now() - lastCheck);
-    if (remaining > 0) {
+    if (!bypassActiveCheck && remaining > 0) {
       timer ??= setTimeout(() => { timer = undefined; sync(); }, remaining);
       return;
     }
@@ -62,28 +59,34 @@ export function createAgentActivitySync(
     lastCheck = Date.now();
     checking = true;
     try {
-      if (!(await isExpired()) || disposed || episode !== staleEpisode || !stale || !canSync()) return;
+      if (!(await isExpired()) || disposed || episode !== staleEpisode || !stale || (!bypassActiveCheck && !canSync())) return;
       write(null);
       mobileDebugLog("info", "lifecycle", "activity-local-sync", { outcome: "expired", recovered: false });
     } catch {
-      /* native module unavailable: the system still marks the activity stale */
     } finally {
       checking = false;
       if (checkPending) {
         checkPending = false;
-        if (stale) sync();
+        const retryFlush = pendingFlush;
+        pendingFlush = false;
+        if (stale) {
+          if (retryFlush) flush();
+          else sync();
+        }
       }
     }
   };
 
-  const sync = (force = false) => {
+  const runSync = (force: boolean, bypassActiveCheck: boolean) => {
     if (disposed) return;
-    // Background JS/store state cannot attest to host freshness. Retain the last
-    // native deadline instead of ending, renewing or expiring it on suspension.
-    // Check here as well as at the event source so queued writes obey this gate.
-    if (!canSync()) {
+    if (!bypassActiveCheck && !canSync()) {
       clearTimeout(timer);
       timer = undefined;
+      return;
+    }
+    const elapsedBeforeRead = Date.now() - lastWrite;
+    if (!force && !stale && last === null && elapsedBeforeRead < 1_000) {
+      timer ??= setTimeout(() => { timer = undefined; sync(); }, 1_000 - elapsedBeforeRead);
       return;
     }
     const next = read(last?.identity);
@@ -91,24 +94,22 @@ export function createAgentActivitySync(
       if (!stale) {
         clearTimeout(timer);
         timer = undefined;
-        // Older native builds cannot report expiry; they keep the early grey-out.
         if (!isExpired) sink.markStale();
         mobileDebugLog("info", "lifecycle", "activity-unverified");
       }
       stale = true;
-      void endIfExpired();
+      void endIfExpired(bypassActiveCheck);
       return;
     }
     if (stale) staleEpisode++;
     const elapsed = Date.now() - lastWrite;
-    // Refresh the native stale deadline while a healthy foreground connection
-    // still confirms the same task. No network request is involved.
     const samePresentation = !!next && !!last && next.json === last.json && sameSelection(next.identity, last.identity);
-    // Same selection and display, but its offline evidence can get more precise.
-    // Do not renew the native deadline or adopt an unsent replacement.
     if (samePresentation) last = next;
     if (!force && !stale && (next === null ? last === null : samePresentation && elapsed < 60_000)) return;
-    if (!force && (next !== null || last === null) && elapsed < 1_000) {
+    const finished = (next?.status === "completed" || next?.status === "error") &&
+      (last?.status === "running" || last?.status === "attention" ||
+        (last?.status === "completed" && next.status === "error"));
+    if (!force && !finished && (next !== null || last === null) && elapsed < 1_000) {
       timer ??= setTimeout(() => { timer = undefined; sync(); }, 1_000 - elapsed);
       return;
     }
@@ -120,8 +121,11 @@ export function createAgentActivitySync(
       outcome: next === null ? "ended" : "confirmed", recovered,
     });
   };
+  const sync = (force = false) => runSync(force, false);
+  const flush = () => runSync(true, true);
   return {
     sync,
+    flush,
     dispose() { disposed = true; clearTimeout(timer); },
   };
 }

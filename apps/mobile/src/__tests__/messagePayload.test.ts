@@ -3,6 +3,7 @@ import { i18n } from '@/i18n';
 import {
   buildAttachmentPayload,
   buildFilePayload,
+  attachmentFileForShare,
   resolveAttachmentPreviewSource,
   buildDiffPayload,
   buildMediaPayload,
@@ -12,6 +13,9 @@ import {
   formatDiffPayloadRows,
   formatDiffPayloadView,
   formatMediaActionNotice,
+  filePayloadPreviewKind,
+  filePayloadPreviewName,
+  imagePreviewPayloadForFile,
   isPayloadDesktopLocalMediaUrl,
   isPayloadDirectPreviewableUrl,
   payloadMediaKindLabel,
@@ -21,13 +25,11 @@ import {
 import { ComposerAttachmentPreview } from '@/session/ComposerAttachmentPreview';
 import { resolveMobileRemoteMedia, type ResolveRemoteMediaFn } from '@/session/remoteMedia';
 
-// Keep the real composer callback; native viewer leaves are outside this unit tier.
 vi.mock('@/session/ImageLightbox', () => ({ ImageLightbox: () => null }));
 vi.mock('@/session/RemoteAttachmentPreview', () => ({ RemoteAttachmentPreview: () => null }));
 
 import type { NormalizedRemoteMessage } from '@/session/messageNormalize';
 
-// 文案已 i18n 化;固定 zh-CN 让字面量断言与语言环境解耦(全局 mock 默认 en-US)。
 beforeAll(async () => {
   await i18n.changeLanguage('zh-CN');
 });
@@ -267,8 +269,6 @@ describe('messagePayload', () => {
   });
 });
 
-// #8356 r4436061981: direct audio must reach the player without a host fetch.
-// Existing payload-format tests never executed the preview resolver (unit tier).
 describe('attachment preview source', () => {
   it.each(['https://media.example.invalid/clip.mp3', 'data:audio/mpeg;base64,SUQz'])('plays direct audio %s without remote fetching', async (url) => {
     const resolve = vi.fn();
@@ -289,16 +289,25 @@ describe('attachment preview source', () => {
   });
 });
 
-// #8804/#8607 unit regression: existing tests fake the preview resolver and miss
-// the real remote-media whitelist. Assert fetch protocol/result at both entry points;
-// network and native preview/share are outside this in-memory fixture.
+describe('audio attachments sent as files', () => {
+  it('streams for playback and exports the saved copy for sharing', async () => {
+    const signal = new AbortController().signal;
+    const resolve = vi.fn().mockResolvedValue({ url: 'https://media.example.invalid/voice.mp3' });
+    const payload = buildFilePayload('voice.mp3', '/out/voice.mp3');
+    const url = 'xdt-file://open?path=%2Fout%2Fvoice.mp3';
+    await resolveAttachmentPreviewSource(payload, resolve, signal);
+    expect(resolve).toHaveBeenLastCalledWith({ kind: 'audio', url, previewable: false }, { front: true, signal });
+    await attachmentFileForShare(payload, resolve)!(signal);
+    expect(resolve).toHaveBeenLastCalledWith({ kind: 'file', url, previewable: false }, { front: true, signal });
+  });
+});
+
 describe('Windows attachment fetching', () => {
   it('fetches message and draft documents through the host-file protocol', async () => {
     const fetchRemoteMedia = vi.fn(async () => ({ ossKey: 'fixture/document', mimeType: 'text/plain', size: 20 }));
     const presignGet = vi.fn(async () => ({ getUrl: 'https://fixture.invalid/document', expiresAt: '2099-01-01T00:00:00Z' }));
     const resolve: ResolveRemoteMediaFn = (media, opts) => resolveMobileRemoteMedia(media, { fetchRemoteMedia, presignGet }, opts);
     const signal = new AbortController().signal;
-    // Remote host paths are protocol inputs, independent of the test runner OS.
     for (const extension of ['pdf', 'md', 'txt', 'html', 'json', 'csv']) {
       for (const source of [`D:\\Cindy 附件\\sample.${extension}`, `d:/Cindy 附件/sample.${extension}`]) {
         const message = () => resolveAttachmentPreviewSource(buildFilePayload(`sample.${extension}`, source), resolve, signal);
@@ -340,5 +349,72 @@ describe('Windows attachment fetching', () => {
       await resolveAttachmentPreviewSource(buildFilePayload('report.txt', source), passthrough, signal);
       expect(passthrough).toHaveBeenLastCalledWith({ kind: 'file', url: source, previewable: false }, { front: true, signal });
     }
+  });
+
+  it('routes file payloads identified as audio by title or source path with kind audio', async () => {
+    const signal = new AbortController().signal;
+    const resolve = vi.fn(async () => ({
+      url: 'http://127.0.0.1:41234/' + 'a'.repeat(43),
+      ossKey: '',
+      mimeType: 'audio/mpeg',
+      size: 1024,
+      expiresAt: '2099-01-01T00:00:00Z',
+      previewable: true,
+    }));
+    await resolveAttachmentPreviewSource(buildFilePayload('voice.mp3', 'D:\\audio\\voice.mp3'), resolve, signal);
+    expect(resolve).toHaveBeenLastCalledWith(
+      { kind: 'audio', url: `xdt-file://open?path=${encodeURIComponent('D:\\audio\\voice.mp3')}`, previewable: false },
+      { front: true, signal },
+    );
+    await resolveAttachmentPreviewSource(buildFilePayload('recording', 'xdt-file://open?path=%2Faudio%2Fclip.flac'), resolve, signal, true);
+    expect(resolve).toHaveBeenLastCalledWith(
+      { kind: 'audio', url: 'xdt-file://open?path=%2Faudio%2Fclip.flac', previewable: false },
+      { front: true, signal, forceRefresh: true },
+    );
+  });
+});
+
+describe('file payload preview kind and name fallback', () => {
+  const imageUrl = 'xdt-file://open?path=D%3A%5Cproject%5Ccindy%5Cdocs%5C01-%E5%B0%81%E9%9D%A2.png';
+  const rawWindowsImageWithHash = 'D:\\project\\draft#1\\01-封面.png';
+  const markdownUrl = 'xdt-file://open?path=%2Fdocs%2F%E6%96%87%E6%A1%88.md';
+
+  it('detects preview kind from the source path when the display title has no extension', () => {
+    expect(filePayloadPreviewKind('贴图1-封面', imageUrl)).toBe('image');
+    expect(filePayloadPreviewKind('01-封面.png', imageUrl)).toBe('image');
+    expect(filePayloadPreviewKind('贴图1-封面', rawWindowsImageWithHash)).toBe('image');
+    expect(filePayloadPreviewKind('贴图文案 + 发布说明', markdownUrl)).toBe('markdown');
+    expect(filePayloadPreviewKind('演示录像', 'xdt-file://open?path=%2Fdocs%2Fdemo.mp4')).toBe('video');
+    expect(filePayloadPreviewKind('语音播报', 'D:\\audio\\#1\\voice.mp3')).toBe('audio');
+    expect(filePayloadPreviewKind('附件', 'https://fixture.invalid/download')).toBe('file');
+  });
+
+  it('falls back preview name to the source basename only when the title lacks a preview extension', () => {
+    expect(filePayloadPreviewName('01-封面.png', imageUrl)).toBe('01-封面.png');
+    expect(filePayloadPreviewName('贴图1-封面', imageUrl)).toBe('01-封面.png');
+    expect(filePayloadPreviewName('贴图1-封面', rawWindowsImageWithHash)).toBe('01-封面.png');
+    expect(filePayloadPreviewName('贴图文案 + 发布说明', markdownUrl)).toBe('文案.md');
+    expect(filePayloadPreviewName('附件', 'https://fixture.invalid/download')).toBe('附件');
+  });
+
+  it('converts image file payloads to image media previews even without an extension in the title', () => {
+    expect(imagePreviewPayloadForFile(buildFilePayload('贴图1-封面', imageUrl))).toMatchObject({
+      kind: 'media',
+      title: '贴图1-封面',
+      media: { kind: 'image', url: imageUrl, previewable: false },
+    });
+    expect(imagePreviewPayloadForFile(buildFilePayload('贴图1-封面', rawWindowsImageWithHash))).toMatchObject({
+      kind: 'media',
+      title: '贴图1-封面',
+      media: {
+        kind: 'image',
+        url: `xdt-file://open?path=${encodeURIComponent(rawWindowsImageWithHash)}`,
+        previewable: false,
+      },
+    });
+    expect(imagePreviewPayloadForFile(buildFilePayload('贴图文案 + 发布说明', markdownUrl))).toMatchObject({
+      kind: 'file',
+      title: '贴图文案 + 发布说明',
+    });
   });
 });

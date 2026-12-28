@@ -1,11 +1,4 @@
 // @vitest-environment jsdom
-/**
- * providerUpstreamErrorToast 单测（unit，通过真实 handleProviderUpstreamError /
- * registerForegroundSession / isWindowHidden 入口验证）：
- *   - 覆盖缺口：后台 Worker/非当前前台会话、可重试 5xx（500/502/503/504/529）及隐藏窗口
- *     不应弹出全局 toast，同时保留前台会话的不可重试错误与 429 限流提示。
- *   - 最小失败输入：foreground='fg-session' 时收到 bg-session 401 或 fg-session 504。
- */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -106,6 +99,20 @@ describe('handleProviderUpstreamError', () => {
     expect(toastMocks.warning).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])('shows guidance only for an explicit input count rejection without copying upstream details (wrapped=%s)', wrapped => {
+    mountForeground('fg-session');
+    const body = JSON.stringify({ error: { message: 'Invalid input: Maximum of 48 items allowed in input.', id: 'private-note' } });
+    const detail = wrapped ? JSON.stringify({ message: 'Proxy - ' + body }) : body;
+    handleProviderUpstreamError(makePayload({ code: 'UNKNOWN', status: 400, detail }));
+    expect(toastMocks.error).toHaveBeenLastCalledWith('OpenAI-Codex: chat.errorBanner.inputItemLimit');
+    handleProviderUpstreamError(makePayload({ code: 'WIRE_INCOMPATIBLE', status: 400, detail }));
+    expect(toastMocks.error).toHaveBeenLastCalledWith('OpenAI-Codex: chat.errorBanner.inputItemLimit');
+    handleProviderUpstreamError(makePayload({ code: 'UNKNOWN', status: 400, detail: 'Invalid request' }));
+    expect(toastMocks.error).toHaveBeenLastCalledWith('OpenAI-Codex: providerError.UNKNOWN');
+    handleProviderUpstreamError(makePayload({ code: 'AUTH_INVALID', status: 401, detail }));
+    expect(toastMocks.error).toHaveBeenLastCalledWith('OpenAI-Codex: providerError.AUTH_INVALID');
+  });
+
   it('suppresses retryable 5xx responses (500/502/503/504/529) even for the foreground session', () => {
     mountForeground('fg-session');
     for (const [status, code] of [
@@ -187,7 +194,6 @@ describe('handleProviderUpstreamError', () => {
     const releaseSecond = mountForeground('shared-session');
     expect(isForegroundSession('shared-session')).toBe(true);
 
-    // Calling the first disposer twice must not decrement the second mount's count.
     releaseFirst();
     releaseFirst();
     expect(isForegroundSession('shared-session')).toBe(true);

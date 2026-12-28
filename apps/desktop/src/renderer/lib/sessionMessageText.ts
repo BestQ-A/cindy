@@ -1,27 +1,30 @@
-/**
- * Resolve the user-facing text behind a message-anchored session deep link.
- *
- * Only conversational rows are eligible. Tool payloads and other structured
- * metadata deliberately have no fallback stringify path: showing raw JSON in
- * a compact reference chip would both leak implementation detail and make the
- * chip look like it references a whole transcript fragment.
- */
+import { getDataOwnerGeneration, isDataOwnerGenerationCurrent } from '@/contexts/dataOwnerGeneration';
+import { getOwnedShareHost } from '@/features/device-link/ownedSharedTasks';
+import { getSessionDeviceId } from '@/features/device-link/remoteProjectsStore';
+import { getCurrentAuthDeviceId } from '@/lib/authDeviceIdStore';
 import type { Message } from '@/lib/ccAgent.types';
 import { stripChatQuoteMarkerLines } from '@/lib/chatQuotes';
 import { parseUserContent } from '@/lib/imageRef';
 import { aroundMessagesByClientIdFor } from '@/lib/makerTransport';
 
-function trimmedText(value: unknown): string | null {
-  return typeof value === 'string' && value.trim() ? value.trim() : null;
+type MessageTextFormat = 'display' | 'markdown';
+
+function trimmedText(value: unknown, format: MessageTextFormat): string | null {
+  if (typeof value !== 'string') return null;
+  const text = format === 'markdown' ? value.trimEnd().replace(/^\s*[\r\n]/u, '') : value.trim();
+  return text || null;
 }
 
-/** Extract readable message text without serializing tool or SDK metadata. */
-export function sessionMessageDisplayText(message: Message): string | null {
+export function sessionMessageDisplayText(
+  message: Message,
+  format: MessageTextFormat = 'display',
+): string | null {
   if (message.role === 'user') {
     const parsed = parseUserContent(message.content);
-    const text = parsed.quotesEncoded
-      ? stripChatQuoteMarkerLines(parsed.text).trim()
-      : parsed.text.trim();
+    const text = trimmedText(
+      parsed.quotesEncoded ? stripChatQuoteMarkerLines(parsed.text) : parsed.text,
+      format,
+    );
     if (text) return text;
 
     const attachmentNames = [
@@ -32,11 +35,9 @@ export function sessionMessageDisplayText(message: Message): string | null {
   }
 
   if (message.role === 'assistant') {
-    const direct = trimmedText(message.content);
+    const direct = trimmedText(message.content, format);
     if (direct) return direct;
 
-    // Defensive compatibility for text-block arrays. Do not stringify any
-    // other object shape: those are SDK/tool metadata rather than prose.
     if (Array.isArray(message.content)) {
       const text = message.content
         .flatMap((block) => {
@@ -46,21 +47,31 @@ export function sessionMessageDisplayText(message: Message): string | null {
             ? [candidate.text]
             : [];
         })
-        .join('')
-        .trim();
-      return text || null;
+        .join('');
+      return trimmedText(text, format);
     }
   }
 
   return null;
 }
 
-/** Fetch exactly one anchored row, routed to its owning local/remote device. */
+function readsFromLinkedDevice(sessionId: string, deviceId: string): boolean {
+  const source = getSessionDeviceId(sessionId);
+  const host = getOwnedShareHost(deviceId, sessionId) ?? deviceId;
+  return deviceId === 'local' || host === getCurrentAuthDeviceId()
+    ? source === undefined
+    : source === host;
+}
+
 export async function resolveSessionMessageText(
   sessionId: string,
   clientId: string,
+  deviceId?: string | null,
 ): Promise<string | null> {
+  const owner = getDataOwnerGeneration();
+  if (deviceId && !readsFromLinkedDevice(sessionId, deviceId)) return null;
   const rows = await aroundMessagesByClientIdFor(sessionId, clientId, { radius: 0 });
+  if (deviceId && (!isDataOwnerGenerationCurrent(owner) || !readsFromLinkedDevice(sessionId, deviceId))) return null;
   const target = rows.find((message) => message.clientId === clientId);
   return target ? sessionMessageDisplayText(target) : null;
 }

@@ -1,14 +1,5 @@
-/**
- * markdownCarousel — shared parser for ````carousel fenced blocks.
- *
- * Slides inside a `carousel` fence are separated by standalone `<!-- slide -->`
- * HTML comment lines. Nested fenced code blocks (e.g. a ```html block inside a
- * 4-backtick ````carousel) are tracked so a literal `<!-- slide -->` example
- * inside code never splits the outer carousel.
- */
-
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-const SLIDE_SEPARATOR_RE = /^\s*<!--\s*slide\s*-->\s*$/i;
+const SLIDE_SEPARATOR_RE = /^ {0,3}<!--\s*slide\s*-->[ \t]*$/i;
 
 function isFenceClose(line: string, fenceChar: string, fenceLen: number): boolean {
   let i = 0;
@@ -31,7 +22,6 @@ function isFenceClose(line: string, fenceChar: string, fenceLen: number): boolea
   return true;
 }
 
-/** True when a fenced code block's info string names the `carousel` language. */
 export function isCarouselFenceLanguage(lang: string | undefined | null): boolean {
   if (!lang) return false;
   const trimmed = lang.trim();
@@ -40,10 +30,6 @@ export function isCarouselFenceLanguage(lang: string | undefined | null): boolea
   return firstToken.toLowerCase() === 'carousel';
 }
 
-/**
- * Split the raw body of a ````carousel block into non-empty slide markdown
- * strings, respecting nested fenced code blocks.
- */
 export function splitCarouselSlides(raw: string): string[] {
   if (!raw) return [];
   const normalized = raw.replace(/\r\n?/g, '\n');
@@ -53,7 +39,18 @@ export function splitCarouselSlides(raw: string): string[] {
   let activeFence: { char: string; len: number } | null = null;
 
   const flush = () => {
-    const joined = current.join('\n').trim();
+    let start = 0;
+    let end = current.length;
+    while (start < end && !current[start].trim()) start += 1;
+    while (end > start && !current[end - 1].trim()) end -= 1;
+    const content = current.slice(start, end);
+    if (content.length > 0 && !/^(?: {4,}| *\t)/.test(content[0])) {
+      content[0] = content[0].trimStart();
+    }
+    if (content.length > 0) {
+      content[content.length - 1] = content[content.length - 1].trimEnd();
+    }
+    const joined = content.join('\n');
     if (joined) slides.push(joined);
     current = [];
   };
@@ -76,7 +73,6 @@ export function splitCarouselSlides(raw: string): string[] {
     if (fence) {
       const marker = fence[1];
       const info = fence[2] ?? '';
-      // Per CommonMark, backtick fence info strings cannot contain backticks.
       if (marker[0] !== '`' || !info.includes('`')) {
         activeFence = { char: marker[0], len: marker.length };
       }

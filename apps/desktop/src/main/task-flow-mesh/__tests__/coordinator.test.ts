@@ -553,9 +553,12 @@ describe('cross-device task-flow coordinator', () => {
       status: 'in_progress',
     });
     expect(dlRes.ok).toBe(true);
-    expect(remoteWriteMock).toHaveBeenCalledWith('dev-dl', GOAL_BOARD_TRANSITION_ITEM_CHANNEL, [
-      { goalId: 'goal-on-dl', itemId: 'I1', status: 'in_progress' },
-    ]);
+    expect(remoteWriteMock).toHaveBeenCalledWith(
+      'dev-dl',
+      GOAL_BOARD_TRANSITION_ITEM_CHANNEL,
+      [{ goalId: 'goal-on-dl', itemId: 'I1', status: 'in_progress' }],
+      expect.any(Function),
+    );
     expect(
       peerCache
         .getGoalBoardPeers()

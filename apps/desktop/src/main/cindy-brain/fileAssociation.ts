@@ -8,24 +8,6 @@ import { CINDY_MIME_TYPE, SHARE_MIME_TYPE } from '../../shared/fileTypes.js';
 import { CURRENT_CINDY_REGION } from '../../shared/brandRegion.js';
 import { createLogger } from '../logger.js';
 
-/**
- * Windows 自有文件类型自注册:.cindy 文件关联(双击装入的
- * Windows 半边)+ .cindy / .cshare 的 MIME 媒体类型(注册表 Content Type)。
- *
- * 口径完全对齐 folderContextMenu.ts 的先例:
- * - HKCU(无需管理员,首次启动即写;多用户各自注册,与 installer.nsh 同路);
- * - best-effort:reg.exe 失败 / 超时一律 swallow + warn,绝不影响启动;
- * - 仅 packaged 构建注册 —— dev 的 electron.exe 路径写进注册表只会指向
- *   某个 checkout 的临时二进制,污染用户机器;
- * - 幂等:先查关键值,已是目标值就跳过(免得每次启动都写注册表)。
- *
- * .cshare(会话分享)只登记 MIME,不注册打开命令 —— 双击导入链路尚未实现,
- * 半吊子的 open command 只会把 app 拉起来然后没反应;导入入口仍是拖入窗口 /
- * 设置页按钮。macOS 的关联与 MIME 走 forge.config.ts 的 CFBundleDocumentTypes
- * + UTExportedTypeDeclarations(打包期声明,运行时无事可做);Finder 双击
- * .cindy 经 open-file 事件进 handleIncomingCindyFile。
- */
-
 const log = createLogger('ghosts:file-assoc');
 const execFileAsync = promisify(execFile);
 const REG_TIMEOUT_MS = 5_000;
@@ -40,7 +22,6 @@ const KEY_OPEN_WITH = `${KEY_EXT}\\OpenWithProgids`;
 const KEY_PROG = `HKCU\\Software\\Classes\\${PROG_ID}`;
 const KEY_EXT_SHARE = 'HKCU\\Software\\Classes\\.cshare';
 
-/** 自有格式的 MIME 类型,与 renderer 的拖拽识别共用一份定义(shared/fileTypes.ts)。 */
 const CINDY_MIME = CINDY_MIME_TYPE;
 const SHARE_MIME = SHARE_MIME_TYPE;
 
@@ -48,7 +29,6 @@ async function regQueryDefault(keyPath: string): Promise<string | null> {
   return regQuery(keyPath, ['/ve']);
 }
 
-/** 查命名值(如 Content Type);键或值不存在 → null。 */
 async function regQueryNamed(keyPath: string, valueName: string): Promise<string | null> {
   return regQuery(keyPath, ['/v', valueName]);
 }
@@ -61,7 +41,7 @@ async function regQuery(keyPath: string, selector: string[]): Promise<string | n
     const match = stdout.match(/REG_(?:SZ|NONE)[ \t]*(.*)$/m);
     return match ? match[1].trim() : null;
   } catch {
-    return null; // 键不存在 / reg.exe 非 0 退出 → 当作未注册
+    return null;
   }
 }
 
@@ -75,7 +55,6 @@ async function regSetNamed(keyPath: string, valueName: string, value: string): P
   });
 }
 
-/** 启动时调用:fire-and-forget,内部吞掉一切失败。 */
 export function registerCindyFileAssociation(): void {
   if (process.platform !== 'win32' || !app.isPackaged) return;
   void (async () => {

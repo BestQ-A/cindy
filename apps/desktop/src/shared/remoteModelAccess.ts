@@ -1,6 +1,14 @@
 import type { ProviderShareMemberBudget, ProviderShareBudgetStatus } from './providerShareBudget.js';
-/** null follows all currently offered models; [] deliberately grants none. IDs are exact catalog IDs. */
 export type RemoteModelSelection = string[] | null;
+
+export const MAX_SHARE_RESERVE_PERCENT = 99;
+export const DEFAULT_SHARE_RESERVE_PERCENT: number | null = null;
+export const DEFAULT_SHARE_RESERVE_ACTION = 'block' as const;
+export type ShareReserveAction = typeof DEFAULT_SHARE_RESERVE_ACTION;
+
+export function isShareReservePercent(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_SHARE_RESERVE_PERCENT;
+}
 
 export interface RemoteModelAccessView {
   version: 1;
@@ -9,9 +17,12 @@ export interface RemoteModelAccessView {
   budgetStatus?: ProviderShareBudgetStatus;
   budgetSupported?: boolean;
   budgetAvailable?: boolean;
-  /** Current provider catalog models eligible for member limits. */
   budgetModelIds?: string[];
   recommendationModelIds?: string[];
+  shareReserveSupported?: boolean;
+  shareReservePercent?: number | null;
+  shareReserveAction?: ShareReserveAction;
+  inheritedReservePercent?: number;
   models: RemoteModelSelection;
   providerModels: RemoteModelSelection;
   availableModels: Array<{ id: string; name: string }>;

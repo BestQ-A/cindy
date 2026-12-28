@@ -1,17 +1,27 @@
-/**
- * provider-upstream-error-observer 单测：
- *   - 成功响应 / 非 user 供应商流量 → null sink（成功路径零开销，规则 10）；
- *   - 4xx 错误体 tee → 分类 → 经注入 broadcaster 广播结构化事件；
- *   - 同 (providerId, code) 30s 节流；不同 code / 不同 provider 不互相压制；
- *   - gzip 错误体按 content-encoding 解压后再分类；
- *   - count_tokens 404 静默（上游未实现的良性缺失，如 Moonshot /anthropic），非 404 照常广播。
- */
-
+import { createServer, request, type RequestOptions, type IncomingMessage } from 'node:http';
 import { gzipSync } from 'node:zlib';
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 
-import type { ResponseObserverCtx } from '@cindy/anthropic-compat-proxy';
+import { createAnthropicCompatProxy, type ResponseObserverCtx } from '@cindy/anthropic-compat-proxy';
+
+const upstreamRequest = vi.hoisted(() => vi.fn());
+vi.mock('node:https', async importOriginal => ({
+  ...await importOriginal<typeof import('node:https')>(),
+  request: upstreamRequest,
+}));
+
+const logMock = vi.hoisted(() => ({ warn: vi.fn() }));
+vi.mock('../logger-adapter.js', () => ({
+  createMakerLogger: () => ({
+    trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: logMock.warn, error: vi.fn(),
+    child: () => ({ trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: logMock.warn, error: vi.fn() }),
+  }),
+  desktopMakerLogger: {
+    trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: logMock.warn, error: vi.fn(),
+    child: () => ({ trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: logMock.warn, error: vi.fn() }),
+  },
+}));
 
 import {
   createProviderUpstreamErrorObserver,
@@ -42,7 +52,6 @@ function ctx(over: Partial<ResponseObserverCtx> = {}): ResponseObserverCtx {
   };
 }
 
-/** 驱动一次完整观察：建 sink → 喂 body → end。返回 sink 是否存在。 */
 function drive(observer: ReturnType<typeof createProviderUpstreamErrorObserver>, c: ResponseObserverCtx, body: Buffer): boolean {
   const sink = observer(c);
   if (!sink) return false;
@@ -52,8 +61,6 @@ function drive(observer: ReturnType<typeof createProviderUpstreamErrorObserver>,
 }
 
 describe('createProviderUpstreamErrorObserver', () => {
-  // Real response observer, fake upstream frames. HTTP/header-only, empty,
-  // interrupted and failed streams cannot prove direct recovery.
   it('observes completed text only for a verified direct Responses request', () => {
     let completed = 0;
     setProviderUpstreamSuccessObserver((session, id, agent, response) =>
@@ -80,8 +87,6 @@ describe('createProviderUpstreamErrorObserver', () => {
     expect(completed).toBe(1);
   });
 
-  // Unit through the response observer. Billing and rate failures on the same
-  // connection must be delivered independently of UI notification throttling.
   it('records Pi account health from authenticated upstream error responses', () => {
     const observed: unknown[] = [];
     const events: ProviderUpstreamErrorEvent[] = [];
@@ -107,8 +112,6 @@ describe('createProviderUpstreamErrorObserver', () => {
     expect(events).toEqual([]);
   });
 
-  // #9470: unit, production observer and broadcaster. Existing 4xx coverage did
-  // not exercise JSON-escaped Unknown name messages; no socket or account used.
   it('broadcasts Unknown name field rejections as WIRE_INCOMPATIBLE', () => {
     const events: ProviderUpstreamErrorEvent[] = [];
     setProviderUpstreamErrorBroadcaster((e) => events.push(e));
@@ -162,7 +165,6 @@ describe('createProviderUpstreamErrorObserver', () => {
       code: 'AUTH_INVALID',
       retryable: false,
       status: 401,
-      // #2333：errorType 与本地代理 reqId 进入事件契约（诊断详情用），不属日志上传。
       errorType: 'authentication_error',
       reqId: 1,
     });
@@ -221,8 +223,6 @@ describe('createProviderUpstreamErrorObserver', () => {
       resolveUserProviderId: () => 'my-relay',
       now: () => t,
     });
-    // 每轮推进时钟 > 30s 节流窗，保证每条都被广播。
-    // 凭证前缀守卫：动态拼接，避免安全门把测试占位符误判为真实凭证。
     const credShapes = [
       ['sk', 'live', '1234567890abcdef'].join('-'),
       ['sk', 'live', '1234567890abcdef'].join('_'),
@@ -231,19 +231,16 @@ describe('createProviderUpstreamErrorObserver', () => {
       ['ghp', 'abcdefghijklmnopqrstuvwxyz0123456789'].join('_'),
       'bearer_abc123',
     ];
-    // 未知 / 非白名单形态（含点分 —— 不在已知枚举内，fail-closed 省略）。
     const badTypes = [...credShapes, 'unknown_new_error_type', 'agent.router_api_error', 'a'.repeat(80), 'has space'];
     for (const bad of badTypes) {
       drive(observer, ctx({ status: 400 }), Buffer.from(JSON.stringify({ error: { type: bad } })));
       t += 31_000;
     }
-    // 白名单内的合法类型应保留。
     drive(
       observer,
       ctx({ status: 400 }),
       Buffer.from('{"error":{"type":"agent_router_api_error"}}'),
     );
-    // 10 个 bad（6 凭证 + 4 非白名单）全部省略，最后一个合法值保留。
     expect(events.map((e) => e.errorType)).toEqual([
       ...Array.from({ length: 10 }, () => undefined),
       'agent_router_api_error',
@@ -265,14 +262,14 @@ describe('createProviderUpstreamErrorObserver', () => {
 
     drive(observer, c('p1', 401, 'bg-session'), Buffer.from(''));
     t += 1_000;
-    drive(observer, c('p1', 401, 'bg-session'), Buffer.from('')); // 同会话节流
+    drive(observer, c('p1', 401, 'bg-session'), Buffer.from(''));
     t += 1_000;
-    drive(observer, c('p1', 401, 'fg-session'), Buffer.from('')); // 不同会话（前台）不被后台会话压制
+    drive(observer, c('p1', 401, 'fg-session'), Buffer.from(''));
     t += 1_000;
-    drive(observer, c('p1', 429, 'bg-session'), Buffer.from('')); // 不同 code → 放行
-    drive(observer, c('p2', 401, 'bg-session'), Buffer.from('')); // 不同 provider → 放行
+    drive(observer, c('p1', 429, 'bg-session'), Buffer.from(''));
+    drive(observer, c('p2', 401, 'bg-session'), Buffer.from(''));
     t += 31_000;
-    drive(observer, c('p1', 401, 'bg-session'), Buffer.from('')); // 窗口过 → 放行
+    drive(observer, c('p1', 401, 'bg-session'), Buffer.from(''));
 
     expect(events.map((e) => `${e.sessionId ?? ''}:${e.providerId}:${e.code}`)).toEqual([
       'bg-session:p1:AUTH_INVALID',
@@ -283,8 +280,6 @@ describe('createProviderUpstreamErrorObserver', () => {
     ]);
   });
 
-  // Unit through createProviderUpstreamErrorObserver. Codex separates resolveUserSessionId
-  // (null for subagent turns) from resolveSessionId (still attributes errors to the parent session).
   it('resolveSessionId 优先归属事件会话，缺省时回退到 resolveUserSessionId', () => {
     const events: ProviderUpstreamErrorEvent[] = [];
     setProviderUpstreamErrorBroadcaster((e) => events.push(e));
@@ -307,8 +302,6 @@ describe('createProviderUpstreamErrorObserver', () => {
     expect(events.map((e) => e.sessionId)).toEqual(['parent-session', 'direct-session']);
   });
 
-  // Unit through createProviderUpstreamErrorObserver. HTTP 529 and 429 both classify
-  // as RATE_LIMITED, but renderer suppresses retryable 5xx (529); 529 must not starve 429.
   it('529 与 429 分桶节流：同一会话 30s 内先 529 后 429 时不压制 429', () => {
     const events: ProviderUpstreamErrorEvent[] = [];
     setProviderUpstreamErrorBroadcaster((e) => events.push(e));
@@ -322,11 +315,11 @@ describe('createProviderUpstreamErrorObserver', () => {
 
     drive(observer, ctx({ status: 529 }), Buffer.from('{"error":{"type":"overloaded_error"}}'));
     t += 1_000;
-    drive(observer, ctx({ status: 529 }), Buffer.from('{"error":{"type":"overloaded_error"}}')); // 同桶节流
+    drive(observer, ctx({ status: 529 }), Buffer.from('{"error":{"type":"overloaded_error"}}'));
     t += 1_000;
-    drive(observer, ctx({ status: 429 }), Buffer.from('{"error":{"type":"rate_limit_error"}}')); // 非 5xx 桶放行
+    drive(observer, ctx({ status: 429 }), Buffer.from('{"error":{"type":"rate_limit_error"}}'));
     t += 1_000;
-    drive(observer, ctx({ status: 429 }), Buffer.from('{"error":{"type":"rate_limit_error"}}')); // 同桶节流
+    drive(observer, ctx({ status: 429 }), Buffer.from('{"error":{"type":"rate_limit_error"}}'));
 
     expect(events.map((e) => `${e.status}:${e.code}`)).toEqual([
       '529:RATE_LIMITED',
@@ -341,14 +334,11 @@ describe('createProviderUpstreamErrorObserver', () => {
       agent: 'claude-code',
       resolveUserProviderId: () => 'kimi-moonshot',
     });
-    // Moonshot /anthropic 实测形态：CLI 带 ?beta=true 的 count_tokens 打到未实现端点回 404。
     expect(observer(ctx({ status: 404, url: '/v1/messages/count_tokens?beta=true' }))).toBeNull();
     expect(observer(ctx({ status: 404, url: '/v1/messages/count_tokens' }))).toBeNull();
     expect(events).toHaveLength(0);
-    // 同路径非 404（如 401）仍是真信号 → 照常广播。
     drive(observer, ctx({ status: 401, url: '/v1/messages/count_tokens?beta=true' }), Buffer.from(''));
     expect(events.map((e) => e.code)).toEqual(['AUTH_INVALID']);
-    // 主链路 /v1/messages 的 404 仍照常广播（真·端点配置问题不能被吞掉）。
     drive(observer, ctx({ status: 404, url: '/v1/messages?beta=true' }), Buffer.from('{"error":"url.not_found"}'));
     expect(events.map((e) => e.code)).toEqual(['AUTH_INVALID', 'ENDPOINT_NOT_FOUND']);
   });
@@ -396,7 +386,6 @@ describe('reportProviderUpstreamError (localHandler 桥接路径)', () => {
       agent: 'codex',
       providerId: 'my-relay',
       status: 502,
-      // bridge 在 SSE 200 流内把 event.error 解包后 JSON.stringify 传给回调。
       bodyText: '{"type":"upstream_error","message":"boom","status":502}',
     });
     expect(events[0]?.errorType).toBe('upstream_error');
@@ -438,7 +427,6 @@ describe('reportProviderUpstreamError (localHandler 桥接路径)', () => {
     expect(events[1]).toMatchObject({ sessionId: 'fg-session', errorType: 'invalid_request_error' });
   });
 
-  // Unit through reportProviderUpstreamError. Keeps bridge 529 from starving a 429 toast.
   it('桥接路径 529 不压制同一会话 30s 内的 429', () => {
     const events: ProviderUpstreamErrorEvent[] = [];
     setProviderUpstreamErrorBroadcaster((e) => events.push(e));
@@ -464,5 +452,238 @@ describe('reportProviderUpstreamError (localHandler 桥接路径)', () => {
       '529:RATE_LIMITED',
       '429:RATE_LIMITED',
     ]);
+  });
+});
+
+describe('Zhipu 1113 quota notice', () => {
+  const zhipu = 'https://open.bigmodel.cn/api/anthropic';
+  const quota = '{"error":{"code":"1113","message":"fixture"}}';
+
+  it.each([
+    [zhipu, 429, quota, 'QUOTA_EXCEEDED'],
+    [zhipu, 429, '{"error":{"code":1113}}', 'QUOTA_EXCEEDED'],
+    ['https://open.bigmodel.cn:443/api/coding/paas/v4', 429, quota, 'QUOTA_EXCEEDED'],
+    [zhipu, 429, '{"error":{"code":"1302"}}', 'RATE_LIMITED'],
+    [zhipu, 429, '{"error":{}}', 'RATE_LIMITED'],
+    [zhipu, 429, '{"code":"1113"}', 'RATE_LIMITED'],
+    [zhipu, 429, 'null', 'RATE_LIMITED'],
+    [zhipu, 429, 'not json', 'RATE_LIMITED'],
+    [zhipu, 529, quota, 'RATE_LIMITED'],
+    ['', 429, quota, 'RATE_LIMITED'],
+    ['local-handler', 429, quota, 'RATE_LIMITED'],
+    ['http://open.bigmodel.cn/api/anthropic', 429, quota, 'RATE_LIMITED'],
+    ['https://open.bigmodel.cn:8443/api/anthropic', 429, quota, 'RATE_LIMITED'],
+    ['https://open.bigmodel.cn.example.org/api/anthropic', 429, quota, 'RATE_LIMITED'],
+    ['https://relay.example/open.bigmodel.cn', 429, quota, 'RATE_LIMITED'],
+    ['https://api.z.ai/api/anthropic', 429, quota, 'RATE_LIMITED'],
+  ] as const)('classifies the notice from %s with HTTP %s and body %s', (upstreamBase, status, body, code) => {
+    const events: ProviderUpstreamErrorEvent[] = [];
+    const health: unknown[] = [];
+    setProviderUpstreamErrorBroadcaster((event) => events.push(event));
+    setProviderUpstreamHealthCapture(() => async (result, retryAt) => { health.push({ ...result, retryAt }); });
+    const observer = createProviderUpstreamErrorObserver({
+      agent: 'claude-code', resolveUserProviderId: () => 'fixture', now: () => 1000,
+    });
+
+    drive(observer, ctx({ upstreamBase, status, responseHeaders: { 'retry-after': '7' } }), Buffer.from(body));
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ status, code, retryable: code === 'RATE_LIMITED' });
+    expect(health).toEqual([{ ok: false, code: 'RATE_LIMITED', retryAt: 8000 }]);
+  });
+});
+
+describe('Zhipu 1113 bridge report', () => {
+  const zhipu = 'https://open.bigmodel.cn/api/paas/v4/chat/completions';
+
+  it.each([
+    [zhipu, '1113', 'QUOTA_EXCEEDED'],
+    [zhipu, '1302', 'RATE_LIMITED'],
+    [undefined, '1113', 'RATE_LIMITED'],
+    ['http://open.bigmodel.cn/api', '1113', 'RATE_LIMITED'],
+    ['https://open.bigmodel.cn.example.org/api', '1113', 'RATE_LIMITED'],
+  ] as const)('reports %s with business code %s as %s', (upstreamUrl, business, code) => {
+    const events: ProviderUpstreamErrorEvent[] = [];
+    setProviderUpstreamErrorBroadcaster((event) => events.push(event));
+
+    reportProviderUpstreamError({
+      agent: 'codex', providerId: `bridge-${business}-${upstreamUrl}`, status: 429,
+      bodyText: JSON.stringify({ error: { code: business } }), upstreamUrl,
+    });
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ code, retryable: code === 'RATE_LIMITED' });
+    expect(events[0]).not.toHaveProperty('upstreamUrl');
+  });
+});
+
+describe('provider upstream failure diagnostic', () => {
+  const privateMarkers = [
+    'fixture-private-key',
+    'private-body-marker',
+    'private-session-marker',
+    '/api/anthropic',
+    '/v1/messages',
+    'relay.example',
+  ];
+
+  it.each([
+    {
+      name: 'Zhipu quota error',
+      upstreamBase: 'https://open.bigmodel.cn/api/anthropic',
+      url: '/v1/messages?beta=true',
+      status: 429,
+      body: '{"error":{"code":"1113","message":"private-body-marker"}}',
+      code: 'QUOTA_EXCEEDED',
+      reason: 'ZHIPU_QUOTA_1113',
+    },
+    {
+      name: 'Zhipu ordinary rate limit',
+      upstreamBase: 'https://open.bigmodel.cn/api/anthropic',
+      url: '/v1/messages?beta=true',
+      status: 429,
+      body: '{"error":{"code":"1302","message":"private-body-marker"}}',
+      code: 'RATE_LIMITED',
+      reason: 'RATE_LIMITED',
+    },
+    {
+      name: 'custom relay authentication failure',
+      upstreamBase: 'https://relay.example/v1',
+      url: '/v1/messages',
+      status: 401,
+      body: '{"error":{"message":"private-body-marker"}}',
+      code: 'AUTH_INVALID',
+      reason: 'AUTH_INVALID',
+    },
+  ])('logs only fixed stage and reason codes for $name', ({ upstreamBase, url, status, body, code, reason }) => {
+    const events: ProviderUpstreamErrorEvent[] = [];
+    setProviderUpstreamErrorBroadcaster(event => events.push(event));
+    logMock.warn.mockClear();
+    const observer = createProviderUpstreamErrorObserver({
+      agent: 'claude-code',
+      resolveUserProviderId: () => 'fixture',
+      now: () => 1000,
+    });
+
+    drive(observer, ctx({
+      upstreamBase,
+      url,
+      status,
+      requestHeaders: { 'x-claude-code-session-id': 'private-session-marker' },
+      outboundHeaders: { authorization: 'Bearer fixture-private-key', 'x-api-key': 'fixture-private-key' },
+    }), Buffer.from(body));
+
+    expect(logMock.warn).toHaveBeenCalledTimes(1);
+    const [message, payload] = logMock.warn.mock.calls[0] as [string, Record<string, unknown>];
+    expect(message).toBe('provider upstream failure');
+    expect(payload).toEqual({ stage: 'upstream-response', reason });
+    expect(Object.keys(payload).sort()).toEqual(['reason', 'stage']);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ code, status });
+    const logged = JSON.stringify(logMock.warn.mock.calls);
+    for (const marker of privateMarkers) expect(logged).not.toContain(marker);
+  });
+
+  it.each([
+    ['1113', 'ZHIPU_QUOTA_1113'],
+    ['1302', 'RATE_LIMITED'],
+  ])('logs only fixed stage and reason codes for bridge reports with business code %s', (business, reason) => {
+    logMock.warn.mockClear();
+    reportProviderUpstreamError({
+      agent: 'codex',
+      providerId: 'fixture',
+      sessionId: 'private-session-marker',
+      status: 429,
+      bodyText: JSON.stringify({ error: { code: business, message: 'private-body-marker' } }),
+      upstreamUrl: 'https://open.bigmodel.cn/api/anthropic',
+      now: () => 1000,
+    });
+
+    expect(logMock.warn).toHaveBeenCalledTimes(1);
+    const [message, payload] = logMock.warn.mock.calls[0] as [string, Record<string, unknown>];
+    expect(message).toBe('provider upstream failure');
+    expect(payload).toEqual({ stage: 'upstream-response', reason });
+    expect(Object.keys(payload).sort()).toEqual(['reason', 'stage']);
+    const logged = JSON.stringify(logMock.warn.mock.calls);
+    for (const marker of privateMarkers) expect(logged).not.toContain(marker);
+  });
+
+  it('distinguishes Zhipu 1113 from 1302 when proxy non-2xx logs are identical', async () => {
+    const proxyWarnings: Array<{ message: string; fields: Record<string, unknown> }> = [];
+    const server = createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on('data', chunk => chunks.push(chunk));
+      request.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        const code = body.includes('quota-marker') ? '1113' : '1302';
+        response.writeHead(429, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: { code, message: 'private-body-marker' } }));
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing fixture address');
+    upstreamRequest.mockImplementation((options: RequestOptions, callback: (res: IncomingMessage) => void) =>
+      request({ ...options, hostname: '127.0.0.1', port: address.port, agent: false, protocol: 'http:' }, callback),
+    );
+    const proxy = await createAnthropicCompatProxy({
+      upstream: 'https://open.bigmodel.cn/api/anthropic',
+      responseObserver: createProviderUpstreamErrorObserver({
+        agent: 'claude-code',
+        resolveUserProviderId: () => 'fixture',
+        now: (() => {
+          let time = 1000;
+          return () => (time += 31_000);
+        })(),
+      }),
+      logger: {
+        warn: (message: string, fields?: Record<string, unknown>) => {
+          proxyWarnings.push({ message, fields: fields ?? {} });
+        },
+      },
+    });
+    try {
+      logMock.warn.mockClear();
+      for (const marker of ['quota-marker', 'rate-marker']) {
+        const response = await fetch(`${proxy.url}/v1/messages`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-claude-code-session-id': 'private-session-marker' },
+          body: JSON.stringify({ model: 'glm-5.4', messages: [{ role: 'user', content: marker }] }),
+          signal: AbortSignal.timeout(5_000),
+        });
+        expect(response.status).toBe(429);
+        await response.text();
+      }
+      expect(upstreamRequest).toHaveBeenCalledTimes(2);
+      for (const [options] of upstreamRequest.mock.calls) {
+        expect(options).toMatchObject({ hostname: 'open.bigmodel.cn', path: '/api/anthropic/v1/messages' });
+      }
+      const non2xx = proxyWarnings
+        .filter(entry => entry.message === 'anthropic passthrough upstream response rejected')
+        .map(entry => entry.fields);
+      expect(non2xx).toHaveLength(2);
+      expect(non2xx[0]).toEqual(non2xx[1]);
+      expect(non2xx[0]).toEqual({ status: 429, reason: 'unknown' });
+      const proxyLogged = JSON.stringify(proxyWarnings);
+      expect(proxyLogged).not.toContain('1113');
+      expect(proxyLogged).not.toContain('1302');
+      expect(proxyLogged).not.toContain('private-body-marker');
+      expect(proxyLogged).not.toContain('private-session-marker');
+      expect(proxyLogged).not.toContain('quota-marker');
+      expect(proxyLogged).not.toContain('rate-marker');
+      expect(logMock.warn).toHaveBeenCalledTimes(2);
+      expect(logMock.warn.mock.calls).toEqual([
+        ['provider upstream failure', { stage: 'upstream-response', reason: 'ZHIPU_QUOTA_1113' }],
+        ['provider upstream failure', { stage: 'upstream-response', reason: 'RATE_LIMITED' }],
+      ]);
+    } finally {
+      upstreamRequest.mockReset();
+      await proxy.dispose();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
   });
 });

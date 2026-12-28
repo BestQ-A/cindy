@@ -1,9 +1,4 @@
 // @vitest-environment jsdom
-// User regression: the model form's save was below the scrollable content.
-// Exercise the actual iOS view and sheet together: one native Save beside Back,
-// outside the form, retaining submission and disabled states. Existing profile
-// tests replace this iOS view; sheet tests alone never render its model page.
-// Minimal input: page=models, an actionable panel and a dirty online draft (unit).
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -23,7 +18,11 @@ vi.mock('@expo/ui/swift-ui', () => {
   return {
     BottomSheet: Container, Group: Container, HStack: Container, VStack: Container, ZStack: Container,
     RNHostView: Container, ScrollView: Container, Text: Container, Image: () => null,
-    Spacer: () => null, ProgressView: () => null, Toggle: () => null, Picker: Container, TextField: () => null,
+    Spacer: () => null, ProgressView: () => <div data-testid="native-progress" />,
+    Toggle: ({ children, isOn, onIsOnChange, testID, modifiers = [] }: any) => <label>
+      <input type="checkbox" data-testid={testID} checked={isOn} disabled={modifiers.some((m: any) => m.disabled)} onChange={e => onIsOnChange(e.currentTarget.checked)} />{children}
+    </label>,
+    Picker: Container, TextField: () => null,
     Form: ({ children }: any) => <form>{children}</form>, List: Container,
     Button: ({ children, onPress, modifiers = [], testID }: any) => <button type="button"
       data-testid={testID} data-button-style={modifiers.find((m: any) => m.buttonStyle)?.buttonStyle}
@@ -123,8 +122,6 @@ it('keeps other form saves in place and removes the model action on page changes
   expect(container.querySelector('[data-testid="companionProfile.models.save"]')).toBeNull();
 });
 
-// #8087 is the placement reference. The existing tests only cover the model header;
-// a dirty settings form is the minimal input that must render one header Save (unit).
 it.each([
   ['profile', 'profile'], ['memory', 'memory'], ['permissions', 'permissions'], ['editor', 'avatar'],
 ])('moves %s (%s) Save out of the native form without changing its action', (page, id) => {
@@ -142,9 +139,34 @@ it.each([
   expect(container.querySelector<HTMLButtonElement>(`[data-testid="companionProfile.${id}.save"]`)!.disabled).toBe(true);
 });
 
-// Skill layers (cindy-bots-runtime.md §6「伙伴技能分层」) on the real iOS editor list: block titles become section
-// headers and a subtitle (a Skill turned off) sits under the row title; untitled hosts keep one section.
-// Minimal input: the host's skills page parsed by the real reader; unit.
+it('shows an automation read failure with retry instead of the spinner, and keeps rows when error is set', () => {
+  const retry = vi.fn();
+  const automationsPanel = { ...panel, id: 'automations', title: 'Automations' };
+  const failed = mount({
+    page: 'editor', panel: automationsPanel, loading: false,
+    automations: { title: 'Automations', rows: null, emptyText: null, pending: null, error: true, toggle: vi.fn(), retry },
+  });
+  expect(failed.container.querySelector('[data-testid="native-progress"]')).toBeNull();
+  expect(failed.container.textContent).toContain('devices.resources.loadFailed');
+  expect(failed.container.textContent).not.toContain('Automation row');
+  const retryButton = [...failed.container.querySelectorAll<HTMLButtonElement>('button')]
+    .find(button => button.textContent === 'devices.resources.retry');
+  expect(retryButton).toBeTruthy();
+  act(() => retryButton!.click());
+  expect(retry).toHaveBeenCalledOnce();
+  expect(failed.props.onRetry).not.toHaveBeenCalled();
+
+  failed.render({
+    automations: {
+      title: 'Automations', rows: [{ id: 'auto-1', title: 'Morning', on: true }], emptyText: null, pending: null, error: true, toggle: vi.fn(), retry,
+    },
+  });
+  const toggle = failed.container.querySelector<HTMLInputElement>('[data-testid="companionProfile.automation.auto-1"]');
+  expect(toggle).not.toBeNull();
+  expect(failed.container.textContent).not.toContain('devices.resources.loadFailed');
+  expect(failed.container.querySelector('[data-testid="native-progress"]')).toBeNull();
+});
+
 it('sections a host editor list by block title and shows entry subtitles', () => {
   const id = 'settings:bot/skills'; const ref = { collectionId: 'teammates', kind: 'bot', id };
   const editor = parseCompanionProfileData({ ref, revision: 'r1', display: { title: 'Skills' }, links: [], blocks: [

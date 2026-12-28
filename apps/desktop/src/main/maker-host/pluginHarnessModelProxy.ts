@@ -1,19 +1,3 @@
-/**
- * Single-session loopback model proxy for host-routed plugin harnesses.
- *
- * When a plugin harness declares `hostModelRouting` (e.g. Grok CLI) and a task
- * pairs it with one of Cindy's own model providers / account pools
- * (`acp-plugin:<ghostId>:<harnessId>@<hostProviderId>`), Cindy opens a dedicated
- * loopback listener on `127.0.0.1:0` with a random ephemeral Bearer secret:
- *
- * - Real OAuth tokens and API keys stay in the Cindy main process and are injected
- *   per request right before forwarding upstream.
- * - Requests are strictly pinned to the single authorized `(hostProviderId, model)`
- *   of this session and only whitelisted inference/model paths are served.
- * - Switching Cindy accounts or closing/aborting the session immediately revokes
- *   the token and closes the listener.
- */
-
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
@@ -21,12 +5,19 @@ import { Readable } from 'node:stream';
 import {
   appendProviderRequestPath,
   buildUserProvider,
+  isLegacyMiniMaxPlanSeed,
+  miniMaxPlanModelMetadata,
+  providerBaseUrlForApi,
   storedCustomProviderId,
+  type CatalogModel,
   type CustomProviderConfig,
 } from '@cindy/model-providers';
 import type { AgentKind } from '@cindy/maker-core';
-import type { GhostHarnessModelProtocol } from '@cindy/plugin-protocol';
+import { GHOST_HARNESS_MODEL_PROTOCOLS, type GhostHarnessModelProtocol } from '@cindy/plugin-protocol';
+import { matchesHostModelProviderAllowlist, stripXaiSubscriptionModelPrefix } from '../../shared/pluginEngines.js';
+import { getActiveCatalog, getBaseOfficialCatalog, getPublishedProviderPresets } from './active-catalog.js';
 import { resolveCopilotAccountUrl, withCopilotInferenceHeaders } from './copilot-account-url.js';
+import { lunaChatToolPayload } from './pi-provider-transport.js';
 import {
   getProviderRouteCredentialRevision,
   isProviderRouteMutationInProgress,
@@ -34,15 +25,16 @@ import {
 } from './provider-route.js';
 
 const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
+const REJECTED_BODY_DRAIN_MS = 500;
 const DEFAULT_XAI_OAUTH_UPSTREAM_BASE = 'https://cli-chat-proxy.grok.com/v1';
 
-/** Headers that are safe to forward from a local CLI harness to the upstream model API. */
 const FORWARDABLE_REQUEST_HEADERS = new Set([
   'accept',
   'content-type',
   'user-agent',
   'anthropic-version',
   'anthropic-beta',
+  'x-goog-api-client',
   'x-xai-token-auth',
   'x-authenticateresponse',
   'traceparent',
@@ -67,68 +59,78 @@ export class ProxyAuthorizationError extends Error {
   }
 }
 
-export interface PluginHarnessModelProxyRoute {
+export interface HostModelProxyLimits {
+  contextWindow?: number;
+  maxOutputTokens?: number;
+}
+
+export function hostModelProxyLimits(model?: CatalogModel): HostModelProxyLimits {
+  const known = (value?: number): value is number => value !== undefined && Number.isSafeInteger(value) && value > 0;
+  return {
+    ...(model?.contextWindowVerified && known(model.contextWindow) ? { contextWindow: model.contextWindow } : {}),
+    ...(known(model?.maxOutput) ? { maxOutputTokens: model.maxOutput } : {}),
+  };
+}
+
+export interface PluginHarnessModelProxyRoute extends HostModelProxyLimits {
   providerId: string;
   protocol: GhostHarnessModelProtocol;
-  /** Upstream base URL (e.g. `https://cli-chat-proxy.grok.com/v1` or custom provider baseUrl). */
   upstreamBaseUrl: string;
-  /** Wire model id sent to the upstream API (prefixes like `xai/` stripped when appropriate). */
   upstreamModelId: string;
-  /** Optional custom relative request path (e.g. custom provider `requestPath`). */
   requestPath?: string;
-  /** Per-request live upstream auth & custom headers. */
   resolveUpstreamHeaders: () => Promise<Record<string, string>>;
-  /**
-   * Optional per-request upstream base URL resolver (e.g. GitHub Copilot OAuth tokens
-   * specifying a Business/Enterprise `proxy-ep` host for the default Individual URL).
-   */
   resolveUpstreamBaseUrl?: (upstreamHeaders: Record<string, string>) => string;
-  /**
-   * Optional owner/provider-coherence guard checked before and after reading credentials.
-   * Throwing `ProxyAuthorizationError` with `revokeProxy: true` revokes and closes the proxy.
-   */
   assertAuthorized?: () => void | Promise<void>;
-  /** Optional upstream 401/403 error observer (e.g. xAI OAuth invalidation). */
   onUpstreamError?: (info: { status: number; body: string; requestHeaders: Record<string, string> }) => Promise<void> | void;
 }
 
-export interface PluginHarnessModelProxyHandle {
-  /** Loopback base URL with `/v1` prefix (e.g. `http://127.0.0.1:54321/v1`). */
+export interface PluginHarnessModelProxyHandle extends HostModelProxyLimits {
   url: string;
-  /** Ephemeral random Bearer token required on every request. */
   token: string;
   protocol: GhostHarnessModelProtocol;
   modelId: string;
-  /** Immediately revokes the session token and closes the loopback server. */
+  profileDir?: string;
+  byokRelay?: import('../cindy-brain/pluginHarnesses.js').PluginHarnessHostModelProxyConfig['byokRelay'];
+  byokModelEffort?: import('@cindy/maker-core').AcpLineTransport['byokModelEffort'];
   close: () => Promise<void>;
-  /**
-   * Fires once if the proxy revokes itself due to an authorization or provider-config change,
-   * so the host can close and evict the bound ACP session for clean recovery on the next turn.
-   */
   onRevoked?: (listener: () => void) => () => void;
 }
 
 export interface PluginHarnessModelProxyPorts {
   outboundFetch: typeof fetch;
+  prepareModelRequest?(request: Record<string, unknown>, signal: AbortSignal): Promise<
+    | { kind: 'unchanged' | 'degraded' }
+    | { kind: 'transformed'; request: Record<string, unknown>; isCurrent?: () => Promise<boolean> }
+    | { kind: 'skip' | 'block'; reason: string }
+  >;
   log?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
-function bearerTokenMatches(authHeader: string | undefined, expectedToken: string): boolean {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
-  const supplied = authHeader.slice('Bearer '.length);
+function constantTimeTokenMatches(supplied: string, expectedToken: string): boolean {
   const a = Buffer.from(supplied, 'utf8');
   const b = Buffer.from(expectedToken, 'utf8');
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function apiKeyHeaderMatches(req: IncomingMessage, expectedToken: string): boolean {
-  const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
-  if (bearerTokenMatches(auth, expectedToken)) return true;
-  const xApiKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'] : undefined;
-  if (!xApiKey) return false;
-  const a = Buffer.from(xApiKey, 'utf8');
-  const b = Buffer.from(expectedToken, 'utf8');
-  return a.length === b.length && timingSafeEqual(a, b);
+export function apiKeyHeaderMatches(headers: IncomingMessage['headers'], expectedToken: string): boolean {
+  let matched = false;
+  const auth = headers.authorization;
+  if (auth !== undefined) {
+    if (typeof auth !== 'string' || !auth.startsWith('Bearer ')) return false;
+    if (!constantTimeTokenMatches(auth.slice('Bearer '.length), expectedToken)) return false;
+    matched = true;
+  }
+  const xApiKey = headers['x-api-key'];
+  if (xApiKey !== undefined) {
+    if (typeof xApiKey !== 'string' || !constantTimeTokenMatches(xApiKey, expectedToken)) return false;
+    matched = true;
+  }
+  const xGoogApiKey = headers['x-goog-api-key'];
+  if (xGoogApiKey !== undefined) {
+    if (typeof xGoogApiKey !== 'string' || !constantTimeTokenMatches(xGoogApiKey, expectedToken)) return false;
+    matched = true;
+  }
+  return matched;
 }
 
 class RequestBodyAbortedError extends Error {
@@ -138,7 +140,91 @@ class RequestBodyAbortedError extends Error {
   }
 }
 
-async function readRequestBody(req: IncomingMessage, signal: AbortSignal): Promise<Buffer> {
+interface GeminiMediaPart {
+  inlineData?: { mimeType?: unknown; data?: unknown };
+  functionResponse?: { parts?: GeminiMediaPart[] };
+}
+
+function geminiInlineMediaBytes(part: GeminiMediaPart): number {
+  const media = part?.inlineData;
+  if (typeof media?.data !== 'string' || typeof media.mimeType !== 'string'
+    || !/^(?:(?:image|audio|video)\/|application\/pdf(?:;|$))/i.test(media.mimeType)) return 0;
+  return Buffer.byteLength(media.data, 'utf8');
+}
+
+export function geminiMediaExplainsBodyLimit(chunks: Buffer[], contentLength: string | undefined): boolean {
+  const declaredBytes = Number(contentLength);
+  if (!Number.isSafeInteger(declaredBytes) || declaredBytes <= MAX_REQUEST_BODY_BYTES) return false;
+  const prefix = Buffer.concat(chunks).toString('utf8');
+  let depth = 0;
+  let contentsDepth = 0;
+  let contentsKeyEnd = -1;
+  const maxInlineDataDepth = 9;
+  let closers = '';
+  let dataKeyEnd = -1;
+  let end = 0;
+  let suffix = '';
+  for (let i = 0; i < prefix.length; i++) {
+    const ch = prefix[i];
+    if (ch === '"') {
+      const start = i;
+      let stringEnd = prefix.length;
+      for (i++; i < prefix.length; i++) {
+        if (prefix[i] === '"') break;
+        if (prefix[i] === '\\') {
+          const escapeLength = prefix[i + 1] === 'u' ? 6 : 2;
+          if (i + escapeLength > prefix.length) stringEnd = i;
+          i += escapeLength - 1;
+        }
+      }
+      if (depth === 1 && prefix.slice(start, i + 1) === '"contents"') contentsKeyEnd = i + 1;
+      if (contentsDepth && depth <= maxInlineDataDepth) {
+        if (i >= prefix.length && dataKeyEnd >= 0 && prefix.slice(dataKeyEnd, start).trim() === ':') {
+          end = stringEnd;
+          suffix = '"' + closers;
+        }
+        dataKeyEnd = prefix.slice(start, i + 1) === '"data"' ? i + 1 : -1;
+      }
+    } else if (ch === '{' || ch === '[') {
+      if (depth === 1 && ch === '[' && contentsKeyEnd >= 0
+        && prefix.slice(contentsKeyEnd, i).trim() === ':') contentsDepth = depth + 1;
+      depth++;
+      if (depth <= maxInlineDataDepth) closers = (ch === '{' ? '}' : ']') + closers;
+    } else if (ch === '}' || ch === ']') {
+      if (depth === contentsDepth) break;
+      if (depth <= maxInlineDataDepth) {
+        closers = closers.slice(1);
+        if (contentsDepth && ch === '}') {
+          end = i + 1;
+          suffix = closers;
+        }
+      }
+      depth--;
+    }
+  }
+  if (!end) return false;
+  let parsed: { contents?: Array<{ parts?: GeminiMediaPart[] }> };
+  try {
+    parsed = JSON.parse(prefix.slice(0, end) + suffix) as typeof parsed;
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(parsed.contents)) return false;
+  let mediaBytes = 0;
+  for (const content of parsed.contents) {
+    if (!Array.isArray(content?.parts)) continue;
+    for (const part of content.parts) {
+      mediaBytes += geminiInlineMediaBytes(part);
+      const toolParts = part?.functionResponse?.parts;
+      if (Array.isArray(toolParts)) {
+        for (const toolPart of toolParts) mediaBytes += geminiInlineMediaBytes(toolPart);
+      }
+    }
+  }
+  return mediaBytes > 0 && declaredBytes - mediaBytes <= MAX_REQUEST_BODY_BYTES;
+}
+
+async function readRequestBody(req: IncomingMessage, signal: AbortSignal, isGemini: boolean): Promise<Buffer> {
   if (signal.aborted) throw new RequestBodyAbortedError();
   const onAbort = () => {
     req.destroy(new RequestBodyAbortedError());
@@ -147,12 +233,15 @@ async function readRequestBody(req: IncomingMessage, signal: AbortSignal): Promi
   const chunks: Buffer[] = [];
   let total = 0;
   try {
-    for await (const chunk of req) {
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
       if (signal.aborted) throw new RequestBodyAbortedError();
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : (chunk as Buffer);
       total += buf.length;
       if (total > MAX_REQUEST_BODY_BYTES) {
-        throw new Error('Request body exceeds maximum allowed size');
+        const mediaLimit = isGemini && geminiMediaExplainsBodyLimit(chunks, req.headers['content-length']);
+        throw new Error(mediaLimit
+          ? 'Request inline media budget exceeded: local model proxy request body exceeds maximum allowed size'
+          : 'Request body exceeds maximum allowed size');
       }
       chunks.push(buf);
     }
@@ -166,7 +255,65 @@ async function readRequestBody(req: IncomingMessage, signal: AbortSignal): Promi
   }
 }
 
-function allowedInferencePath(protocol: GhostHarnessModelProtocol): string {
+const GEMINI_INFERENCE_PATH_RE = /^\/(?:(v1beta|v1)\/)?models\/([^/:]+(?:\/[^/:]+)*):(streamGenerateContent|generateContent)$/;
+
+interface ParsedGeminiInferencePath {
+  versionPrefix?: 'v1beta' | 'v1';
+  action: 'streamGenerateContent' | 'generateContent';
+}
+
+function parseGeminiInferencePath(rawPathname: string): ParsedGeminiInferencePath | null {
+  if (/%(?:2f|5c)/i.test(rawPathname) || /(?:^|\/)\.\.?(?:\/|$)/.test(rawPathname)) {
+    return null;
+  }
+  const match = GEMINI_INFERENCE_PATH_RE.exec(rawPathname);
+  if (!match) return null;
+  const versionPrefix = match[1] === 'v1beta' || match[1] === 'v1' ? match[1] : undefined;
+  const action = match[3] as 'streamGenerateContent' | 'generateContent';
+  return { ...(versionPrefix ? { versionPrefix } : {}), action };
+}
+
+function encodeGeminiUpstreamModel(modelId: string): string {
+  const normalized = modelId.trim().replace(/^models\//, '');
+  const segments = normalized.split('/');
+  if (segments.length === 0 || segments.some((segment) => !segment || segment === '.' || segment === '..')) {
+    throw new Error(`Invalid Gemini upstream model id: ${modelId}`);
+  }
+  return segments.map((segment) => encodeURIComponent(segment)).join('/');
+}
+
+function resolveUpstreamGeminiEndpointUrl(
+  route: PluginHarnessModelProxyRoute,
+  incomingUrl: URL,
+  parsedPath: ParsedGeminiInferencePath,
+  baseUrlOverride?: string,
+): string {
+  const baseUrl = (baseUrlOverride ?? route.upstreamBaseUrl).trim();
+  let endpoint: string;
+  if (route.requestPath) {
+    const rel = route.requestPath.startsWith('/') ? route.requestPath : `/${route.requestPath}`;
+    endpoint = appendProviderRequestPath(baseUrl, rel);
+  } else {
+    const parsedBase = new URL(baseUrl);
+    const normalizedBasePath = parsedBase.pathname.replace(/\/+$/, '');
+    const encodedModel = encodeGeminiUpstreamModel(route.upstreamModelId);
+    const modelSuffix = `/models/${encodedModel}:${parsedPath.action}`;
+    const targetPath = /\/v\d+(?:(?:alpha|beta)\d*)?$/i.test(normalizedBasePath)
+      ? modelSuffix
+      : `/${parsedPath.versionPrefix ?? 'v1beta'}${modelSuffix}`;
+    endpoint = appendProviderRequestPath(baseUrl, targetPath);
+  }
+  const targetUrl = new URL(endpoint);
+  const alt = incomingUrl.searchParams.get('alt');
+  if (alt === 'sse' || alt === 'json') {
+    targetUrl.searchParams.set('alt', alt);
+  } else if (parsedPath.action === 'streamGenerateContent' && !targetUrl.searchParams.has('alt')) {
+    targetUrl.searchParams.set('alt', 'sse');
+  }
+  return targetUrl.toString();
+}
+
+function allowedInferencePath(protocol: Exclude<GhostHarnessModelProtocol, 'google-generative-ai'>): string {
   switch (protocol) {
     case 'openai-responses':
       return '/v1/responses';
@@ -178,7 +325,7 @@ function allowedInferencePath(protocol: GhostHarnessModelProtocol): string {
 }
 
 function resolveUpstreamEndpointUrl(
-  route: PluginHarnessModelProxyRoute,
+  route: Pick<PluginHarnessModelProxyRoute, 'protocol' | 'upstreamBaseUrl' | 'requestPath'>,
   incomingPath: string,
   baseUrlOverride?: string,
 ): string {
@@ -190,7 +337,6 @@ function resolveUpstreamEndpointUrl(
   const parsedBase = new URL(baseUrl);
   const normalizedBasePath = parsedBase.pathname.replace(/\/+$/, '');
   const suffix = incomingPath.startsWith('/v1/') ? incomingPath.slice('/v1'.length) : incomingPath;
-  // If baseUrl pathname already ends with /v<n>, append `/responses` (not `/v1/responses`).
   const targetPath = /\/v\d+$/i.test(normalizedBasePath)
     ? suffix
     : route.protocol === 'anthropic-messages'
@@ -210,9 +356,6 @@ function sendJson(res: ServerResponse, status: number, body: unknown, closeConne
   res.end(payload);
 }
 
-/**
- * Starts a dedicated loopback HTTP proxy scoped strictly to one session and one model route.
- */
 export async function openPluginHarnessModelProxy(
   route: PluginHarnessModelProxyRoute,
   ports: PluginHarnessModelProxyPorts,
@@ -221,7 +364,9 @@ export async function openPluginHarnessModelProxy(
   let closed = false;
   let closePromise: Promise<void> | null = null;
   const activeControllers = new Set<AbortController>();
-  const expectedPath = allowedInferencePath(route.protocol);
+  const rejectedBodies = new Set<IncomingMessage>();
+  const isGemini = route.protocol === 'google-generative-ai';
+  const expectedPath = route.protocol === 'google-generative-ai' ? null : allowedInferencePath(route.protocol);
 
   let server!: Server;
   const closeProxy = (): Promise<void> => {
@@ -229,6 +374,8 @@ export async function openPluginHarnessModelProxy(
     closed = true;
     for (const controller of activeControllers) controller.abort();
     activeControllers.clear();
+    for (const req of rejectedBodies) req.destroy();
+    rejectedBodies.clear();
     closePromise = new Promise<void>((resolve) => {
       server.close(() => resolve());
       server.closeIdleConnections?.();
@@ -246,7 +393,6 @@ export async function openPluginHarnessModelProxy(
       try {
         listener();
       } catch {
-        // Keep proxy teardown resilient if a listener throws.
       }
     }
   };
@@ -289,18 +435,26 @@ export async function openPluginHarnessModelProxy(
       sendJson(res, 503, { error: { message: 'Session model proxy is closed' } }, true);
       return;
     }
-    if (!apiKeyHeaderMatches(req, token)) {
+    if (!apiKeyHeaderMatches(req.headers, token)) {
       sendJson(res, 401, { error: { message: 'Invalid session proxy token' } });
       return;
     }
     if (!(await enforceAuthorized(res))) return;
 
     const method = (req.method ?? 'GET').toUpperCase();
-    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    const incomingUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const pathname = incomingUrl.pathname;
 
-    // Local CLI startup probes — never leave localhost and never expose other models.
     if (method === 'GET' && (pathname === '/v1/api-key' || pathname === '/api-key')) {
       sendJson(res, 200, { ok: true });
+      return;
+    }
+    if (isGemini && method === 'GET' && (pathname === '/v1/models' || pathname === '/v1beta/models')) {
+      sendJson(res, 200, { models: [{ name: `models/${route.upstreamModelId}`,
+        ...(route.contextWindow !== undefined ? { inputTokenLimit: route.contextWindow } : {}),
+        ...(route.maxOutputTokens !== undefined ? { outputTokenLimit: route.maxOutputTokens } : {}),
+        supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
+      }] });
       return;
     }
     if (method === 'GET' && (pathname === '/v1/models' || pathname === '/models')) {
@@ -311,10 +465,19 @@ export async function openPluginHarnessModelProxy(
       return;
     }
 
-    const alternatePath = expectedPath.startsWith('/v1/') ? expectedPath.slice('/v1'.length) : expectedPath;
-    if (method !== 'POST' || (pathname !== expectedPath && pathname !== alternatePath)) {
-      sendJson(res, 404, { error: { message: `Unsupported route ${method} ${pathname}` } });
-      return;
+    let geminiPath: ParsedGeminiInferencePath | null = null;
+    if (isGemini) {
+      geminiPath = method === 'POST' ? parseGeminiInferencePath(pathname) : null;
+      if (!geminiPath) {
+        sendJson(res, 404, { error: { message: `Unsupported route ${method} ${pathname}` } });
+        return;
+      }
+    } else {
+      const alternatePath = expectedPath!.startsWith('/v1/') ? expectedPath!.slice('/v1'.length) : expectedPath!;
+      if (method !== 'POST' || (pathname !== expectedPath && pathname !== alternatePath)) {
+        sendJson(res, 404, { error: { message: `Unsupported route ${method} ${pathname}` } });
+        return;
+      }
     }
 
     const controller = new AbortController();
@@ -327,13 +490,32 @@ export async function openPluginHarnessModelProxy(
     try {
       let rawBody: Buffer;
       try {
-        rawBody = await readRequestBody(req, controller.signal);
+        rawBody = await readRequestBody(req, controller.signal, isGemini);
       } catch (error) {
         if (closed || controller.signal.aborted || error instanceof RequestBodyAbortedError) {
           if (!res.headersSent && !res.destroyed) {
             sendJson(res, 503, { error: { message: 'Session model proxy is closed' } }, true);
           }
           return;
+        }
+        if (!req.destroyed && !req.readableEnded) {
+          rejectedBodies.add(req);
+          req.once('close', () => rejectedBodies.delete(req));
+          req.resume();
+          if (!res.shouldKeepAlive) {
+            await new Promise<void>(resolve => {
+              const finish = () => {
+                clearTimeout(timer);
+                req.off('end', finish);
+                req.off('close', finish);
+                resolve();
+              };
+              const timer = setTimeout(finish, REJECTED_BODY_DRAIN_MS);
+              req.once('end', finish);
+              req.once('close', finish);
+            });
+            if (closed || controller.signal.aborted || res.destroyed) return;
+          }
         }
         sendJson(res, 413, { error: { message: error instanceof Error ? error.message : 'Payload too large' } });
         return;
@@ -346,16 +528,14 @@ export async function openPluginHarnessModelProxy(
         return;
       }
 
-      let forwardedBody: string;
+      let parsed: Record<string, unknown>;
       try {
-        const parsed = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>;
+        parsed = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>;
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           sendJson(res, 400, { error: { message: 'Request body must be a JSON object' } });
           return;
         }
-        // Strictly pin the upstream model to the single authorized model of this session.
         parsed.model = route.upstreamModelId;
-        forwardedBody = JSON.stringify(parsed);
       } catch {
         sendJson(res, 400, { error: { message: 'Request body must be valid JSON' } });
         return;
@@ -404,11 +584,32 @@ export async function openPluginHarnessModelProxy(
       }
 
       const resolvedBaseUrl = route.resolveUpstreamBaseUrl?.(upstreamHeaders) ?? route.upstreamBaseUrl;
-      const upstreamUrl = resolveUpstreamEndpointUrl(route, expectedPath, resolvedBaseUrl);
+      const upstreamUrl = isGemini
+        ? resolveUpstreamGeminiEndpointUrl(route, incomingUrl, geminiPath!, resolvedBaseUrl)
+        : resolveUpstreamEndpointUrl(route, expectedPath!, resolvedBaseUrl);
+      const prepared = ports.prepareModelRequest ? await ports.prepareModelRequest(parsed, controller.signal) : undefined;
+      if (controller.signal.aborted || closed) throw new RequestBodyAbortedError();
+      const forwarded = prepared?.kind === 'transformed' && (!prepared.isCurrent || await prepared.isCurrent())
+        ? prepared.request : parsed;
+      if (prepared && !(await enforceAuthorized(res))) return;
+      if (controller.signal.aborted || closed) throw new RequestBodyAbortedError();
+      if (prepared?.kind === 'skip' || prepared?.kind === 'block') {
+        sendJson(res, 422, { type: 'error', error: {
+          type: prepared.kind === 'skip' ? 'plugin_request_skipped' : 'plugin_request_blocked',
+          message: prepared.reason,
+        } });
+        return;
+      }
+      const pinnedBody = { ...forwarded, model: route.upstreamModelId };
+      if (isGemini) Reflect.deleteProperty(pinnedBody, 'model');
+      const outboundBody = route.protocol === 'openai-chat'
+        ? lunaChatToolPayload(pinnedBody, { api: 'openai-completions', id: route.upstreamModelId })
+        : pinnedBody;
       const upstreamRes = await ports.outboundFetch(upstreamUrl, {
         method: 'POST',
         headers: forwardHeaders,
-        body: forwardedBody,
+        body: JSON.stringify(outboundBody),
+        ...(isGemini ? { redirect: 'manual' as const } : {}),
         signal: controller.signal,
       });
 
@@ -446,7 +647,6 @@ export async function openPluginHarnessModelProxy(
 
       const readable = Readable.fromWeb(upstreamRes.body as unknown as import('node:stream/web').ReadableStream);
       readable.on('error', () => {
-        // Destroy (never `res.end()`) so a mid-stream upstream reset is not disguised as clean EOF.
         if (!res.writableEnded && !res.destroyed) res.destroy();
       });
       const abortReadable = () => {
@@ -505,10 +705,12 @@ export async function openPluginHarnessModelProxy(
   }
 
   return {
-    url: `http://127.0.0.1:${address.port}/v1`,
+    url: isGemini ? `http://127.0.0.1:${address.port}` : `http://127.0.0.1:${address.port}/v1`,
     token,
     protocol: route.protocol,
     modelId: route.upstreamModelId,
+    ...(route.contextWindow !== undefined ? { contextWindow: route.contextWindow } : {}),
+    ...(route.maxOutputTokens !== undefined ? { maxOutputTokens: route.maxOutputTokens } : {}),
     close: closeProxy,
     onRevoked(listener) {
       if (revoked) {
@@ -520,8 +722,6 @@ export async function openPluginHarnessModelProxy(
     },
   };
 }
-
-/* ── Route resolution from Cindy's host providers & account pools ─────────── */
 
 export interface HostModelRouteResolverDeps {
   isXaiSubscriptionProviderId(providerId?: string | null): boolean;
@@ -544,6 +744,30 @@ interface ResolvedCustomRuntimeTarget {
   requestPath?: string;
 }
 
+function resolvePiNativeGeminiTarget(
+  provider: ReturnType<typeof buildUserProvider>,
+  wireModel: string | undefined,
+): ResolvedCustomRuntimeTarget | null {
+  const routing = provider.routing.pi;
+  if (!routing || routing.disabled) return null;
+  const model = wireModel
+    ? provider.models.pi?.find((candidate) => candidate.id === wireModel)
+    : undefined;
+  if (model?.interfaceUnavailable) return null;
+  const effectiveProtocol = model?.api ?? model?.piApi ?? model?.route?.wireProtocol ?? routing.wireProtocol;
+  if (effectiveProtocol !== 'google-generative-ai') return null;
+  const rawBaseUrl = model?.route?.baseUrl ?? providerBaseUrlForApi(routing.upstream, 'google-generative-ai');
+  const baseUrl = rawBaseUrl?.trim();
+  if (!baseUrl) return null;
+  const requestPath = model?.route ? model.route.requestPath : routing.requestPath;
+  return {
+    agent: 'pi',
+    protocol: 'google-generative-ai',
+    baseUrl,
+    ...(requestPath ? { requestPath } : {}),
+  };
+}
+
 function resolveCustomRuntimeTarget(
   provider: ReturnType<typeof buildUserProvider>,
   agent: AgentKind,
@@ -555,11 +779,12 @@ function resolveCustomRuntimeTarget(
   } catch {
     return null;
   }
-  if (!descriptor || descriptor.disabled) return null;
+  if (!descriptor) {
+    return agent === 'pi' ? resolvePiNativeGeminiTarget(provider, wireModel) : null;
+  }
+  if (descriptor.disabled) return null;
   const baseUrl = descriptor.upstream?.trim();
   if (!baseUrl) return null;
-  // `buildUserProvider` omits `wireProtocol` when it equals the runtime's implicit default
-  // (codex=openai-responses, claude-code=anthropic-messages); Pi has no implicit default.
   const rawWire = descriptor.wireProtocol ?? (
     agent === 'codex'
       ? 'openai-responses'
@@ -567,23 +792,16 @@ function resolveCustomRuntimeTarget(
         ? 'anthropic-messages'
         : undefined
   );
-  if (rawWire !== 'openai-responses' && rawWire !== 'openai-chat' && rawWire !== 'anthropic-messages') {
+  const protocol = GHOST_HARNESS_MODEL_PROTOCOLS.find(value => value === rawWire);
+  if (!protocol) {
     return null;
   }
   return {
     agent,
-    protocol: rawWire,
+    protocol,
     baseUrl,
     ...(descriptor.requestPath ? { requestPath: descriptor.requestPath } : {}),
   };
-}
-
-function stripXaiSubscriptionModelPrefix(modelId: string, providerId: string): string {
-  const trimmed = modelId.trim();
-  if (trimmed.startsWith('xai/')) return trimmed.slice('xai/'.length);
-  if (trimmed.startsWith('x-ai/')) return trimmed.slice('x-ai/'.length);
-  if (trimmed.startsWith(`${providerId}/`)) return trimmed.slice(providerId.length + 1);
-  return trimmed;
 }
 
 function stripCustomProviderModelPrefix(modelId: string, providerId: string, storedId: string): string {
@@ -593,10 +811,54 @@ function stripCustomProviderModelPrefix(modelId: string, providerId: string, sto
   return trimmed;
 }
 
-/**
- * Resolves a Cindy host provider + model into a single-session loopback proxy route
- * compatible with the plugin harness's declared `supportedProtocols`.
- */
+function buildHostProxyProvider(config: CustomProviderConfig) {
+  const { presets: activePresets } = getActiveCatalog();
+  const { presets: basePresets, modelRegistry } = getBaseOfficialCatalog();
+  const presets = activePresets?.length ? activePresets : basePresets;
+  const provider = buildUserProvider(config, { presets, publishedPresets: getPublishedProviderPresets() });
+  const openCodeAgents = RUNTIME_PREFERENCE.filter(agent => {
+    const presetId = config.runtimes[agent]?.catalogPresetId;
+    return presetId === 'opencode' || presetId === 'opencode-go';
+  });
+  if (openCodeAgents.length === 0) return provider;
+  const runtimes = Object.fromEntries(
+    openCodeAgents.map(agent => [agent, config.runtimes[agent]]),
+  );
+  const openCode = buildUserProvider({ ...config, runtimes }, { presets: basePresets, modelRegistry });
+  return {
+    ...provider,
+    routing: { ...provider.routing, ...openCode.routing },
+    models: { ...provider.models, ...openCode.models },
+  };
+}
+
+function miniMaxRegistryProxyLimits(
+  config: CustomProviderConfig,
+  target: ResolvedCustomRuntimeTarget & { upstreamModelId: string },
+): HostModelProxyLimits {
+  const { agent, protocol, baseUrl, requestPath, upstreamModelId } = target;
+  const runtime = config.runtimes[agent];
+  if (runtime?.catalogPresetId !== 'minimax-cn' || config.auth?.method !== 'oauth'
+      || (protocol !== 'anthropic-messages' && protocol !== 'openai-responses')
+      || !miniMaxPlanModelMetadata(upstreamModelId, config.auth.oauth, { baseUrl, wireProtocol: protocol, requestPath })) {
+    return {};
+  }
+  const model = runtime.models.find(entry => entry.id === upstreamModelId);
+  if (!model) return {};
+  const modelForProjection = isLegacyMiniMaxPlanSeed(agent, config.auth.oauth, runtime, model)
+    ? { ...model, contextWindow: undefined, supportsImageInput: undefined }
+    : model;
+  const route = {
+    baseUrl, wireProtocol: protocol,
+    requestPath: requestPath ?? (protocol === 'anthropic-messages' ? '/v1/messages' : '/responses'),
+  };
+  const { presets, modelRegistry } = getBaseOfficialCatalog();
+  const projected = buildUserProvider({
+    ...config, runtimes: { [agent]: { ...runtime, models: [{ ...modelForProjection, route }] } },
+  }, { presets, modelRegistry, publishedPresets: getPublishedProviderPresets() });
+  return hostModelProxyLimits(projected.models[agent]?.find(entry => entry.id === upstreamModelId));
+}
+
 export async function resolveHostModelProxyRoute(
   input: {
     hostProviderId: string;
@@ -611,7 +873,6 @@ export async function resolveHostModelProxyRoute(
     throw new Error('A model id is required to start a host-routed plugin harness task');
   }
 
-  // 1. Cindy's xAI / SuperGrok OAuth subscription account pool (`xai` and standalone xAI accounts).
   if (deps.isXaiSubscriptionProviderId(hostProviderId)) {
     if (isProviderRouteMutationInProgress(hostProviderId)) {
       throw new Error(`xAI provider ${hostProviderId} configuration is being updated; please retry`);
@@ -624,6 +885,12 @@ export async function resolveHostModelProxyRoute(
     }
     const initialRevision = getProviderRouteCredentialRevision(hostProviderId);
     const upstreamModelId = stripXaiSubscriptionModelPrefix(trimmedModel, hostProviderId);
+    const providers = getActiveCatalog().providers;
+    const catalogProvider = providers.find(provider => provider.id === hostProviderId)
+      ?? providers.find(provider => provider.id === 'xai');
+    const model = RUNTIME_PREFERENCE.map(agent => catalogProvider?.models[agent]?.find(entry =>
+      stripXaiSubscriptionModelPrefix(entry.id, hostProviderId) === upstreamModelId,
+    )).find(entry => entry !== undefined);
     const assertXaiCoherent = (): void => {
       deps.assertOwnerBoundary?.();
       if (isProviderRouteMutationInProgress(hostProviderId)) {
@@ -647,6 +914,7 @@ export async function resolveHostModelProxyRoute(
       protocol: 'openai-responses',
       upstreamBaseUrl: DEFAULT_XAI_OAUTH_UPSTREAM_BASE,
       upstreamModelId,
+      ...hostModelProxyLimits(model),
       assertAuthorized: assertXaiCoherent,
       resolveUpstreamHeaders: async () => {
         assertXaiCoherent();
@@ -662,7 +930,6 @@ export async function resolveHostModelProxyRoute(
     };
   }
 
-  // 2. User-configured / BYOM providers (`custom_providers` — API key, generic OAuth, or keyless).
   const storedId = storedCustomProviderId(hostProviderId);
   if (isProviderRouteMutationInProgress(hostProviderId) || isProviderRouteMutationInProgress(storedId)) {
     throw new Error(`Provider ${hostProviderId} configuration is being updated; please retry`);
@@ -677,14 +944,11 @@ export async function resolveHostModelProxyRoute(
     throw new Error(`Provider ${custom.name} OAuth mode is not supported for plugin harness routing`);
   }
 
-  const provider = buildUserProvider(custom);
+  const provider = buildHostProxyProvider(custom);
   const candidateModelId = stripCustomProviderModelPrefix(trimmedModel, hostProviderId, storedId);
   let matched: (ResolvedCustomRuntimeTarget & { upstreamModelId: string }) | null = null;
   let modelListedOnAnyRuntime = false;
 
-  // Prefer the runtime that explicitly configures the selected model, resolving its effective
-  // route through Cindy's shared providerRoutingForModel() SSoT (clearing inherited requestPath
-  // when a per-model route or Pi api switches protocol/endpoint).
   for (const agent of RUNTIME_PREFERENCE) {
     const runtime = custom.runtimes[agent];
     if (!runtime) continue;
@@ -697,7 +961,6 @@ export async function resolveHostModelProxyRoute(
     break;
   }
 
-  // Only fall back to runtime defaults when the model id is not explicitly listed on any runtime (freeform id).
   if (!matched && !modelListedOnAnyRuntime) {
     for (const agent of RUNTIME_PREFERENCE) {
       if (!custom.runtimes[agent]) continue;
@@ -716,10 +979,6 @@ export async function resolveHostModelProxyRoute(
   const authMethod = custom.auth?.method ?? 'apiKey';
   const runtimeHeaders = custom.runtimes[agent]?.headers;
 
-  // Guard every request against credential/endpoint drift: if the provider is being mutated,
-  // its credential revision advanced, it was removed, or its resolved endpoint/protocol/auth
-  // changed, fail closed and revoke this session proxy so newly saved credentials are never
-  // sent to a stale cached endpoint.
   const assertCustomCoherent = async (): Promise<void> => {
     deps.assertOwnerBoundary?.();
     if (isProviderRouteMutationInProgress(hostProviderId) || isProviderRouteMutationInProgress(storedId)) {
@@ -741,7 +1000,7 @@ export async function resolveHostModelProxyRoute(
         revokeProxy: true,
       });
     }
-    const liveProvider = buildUserProvider(liveCustom);
+    const liveProvider = buildHostProxyProvider(liveCustom);
     const liveWireModel = liveCustom.runtimes[agent]?.models?.some((item) => item.id === upstreamModelId)
       ? upstreamModelId
       : modelListedOnAnyRuntime
@@ -769,6 +1028,10 @@ export async function resolveHostModelProxyRoute(
     upstreamBaseUrl: baseUrl,
     ...(requestPath ? { requestPath } : {}),
     upstreamModelId,
+    ...hostModelProxyLimits(modelListedOnAnyRuntime ? provider.models[agent]?.find(entry =>
+      stripCustomProviderModelPrefix(entry.id, hostProviderId, storedId) === upstreamModelId,
+    ) : undefined),
+    ...(modelListedOnAnyRuntime ? miniMaxRegistryProxyLimits(custom, matched) : {}),
     assertAuthorized: assertCustomCoherent,
     ...(authMethod === 'oauth'
       ? {
@@ -798,6 +1061,11 @@ export async function resolveHostModelProxyRoute(
           headers['x-api-key'] = apiKey;
           headers.authorization = `Bearer ${apiKey}`;
           if (!headers['anthropic-version']) headers['anthropic-version'] = '2023-06-01';
+        } else if (protocol === 'google-generative-ai') {
+          for (const key of Object.keys(headers)) {
+            if (key.toLowerCase() === 'x-goog-api-key') delete headers[key];
+          }
+          headers['x-goog-api-key'] = apiKey;
         } else {
           headers.authorization = `Bearer ${apiKey}`;
         }
@@ -819,26 +1087,26 @@ export interface PluginHarnessModelProxyOpenerPorts {
   isBoundaryPending(): boolean;
   routeDeps: Omit<HostModelRouteResolverDeps, 'assertOwnerBoundary'>;
   outboundFetch: typeof fetch;
+  prepareModelRequest?(identity: {
+    sessionId: string;
+    harnessId: string;
+    providerId: string;
+    companionEligible(): boolean;
+  }, request: Record<string, unknown>, signal: AbortSignal): ReturnType<NonNullable<PluginHarnessModelProxyPorts['prepareModelRequest']>>;
   log?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
-/**
- * Shared opener factory used by both Desktop main and Node Host so harness validation,
- * owner-boundary guards, route resolution, and loopback proxy creation stay identical.
- */
 export function createPluginHarnessModelProxyOpener(
   ports: PluginHarnessModelProxyOpenerPorts,
-): (harnessKey: string, route: { providerId: string; model?: string }) => Promise<PluginHarnessModelProxyHandle> {
-  return async (harnessKey, route) => {
+): (harnessKey: string, route: { providerId: string; model?: string }, sessionId?: string) => Promise<PluginHarnessModelProxyHandle> {
+  return async (harnessKey, route, sessionId) => {
     const harness = ports.getHarness(harnessKey);
     if (!harness?.hostModelRouting?.protocols.length) {
       throw new Error(`Task engine ${harness?.name ?? harnessKey} does not declare hostModelRouting`);
     }
-    if (
-      harness.hostModelRouting.providers?.length
-      && !harness.hostModelRouting.providers.some((slug) =>
-        route.providerId === slug || (slug === 'xai' && ports.routeDeps.isXaiSubscriptionProviderId(route.providerId)))
-    ) {
+    if (!matchesHostModelProviderAllowlist(harness.hostModelRouting.providers, route.providerId, {
+      xai: () => ports.routeDeps.isXaiSubscriptionProviderId(route.providerId),
+    })) {
       throw new Error(`Task engine ${harness.name} does not support host provider ${route.providerId}`);
     }
 
@@ -865,6 +1133,12 @@ export function createPluginHarnessModelProxyOpener(
     return openPluginHarnessModelProxy(resolved, {
       outboundFetch: ports.outboundFetch,
       log: ports.log,
+      ...(sessionId && ports.prepareModelRequest ? {
+        prepareModelRequest: (request, signal) => ports.prepareModelRequest!({
+          sessionId, harnessId: harnessKey, providerId: route.providerId,
+          companionEligible: () => !ports.isBoundaryPending() && ports.getOwnerScope() === ownerScope,
+        }, request, signal),
+      } : {}),
     });
   };
 }

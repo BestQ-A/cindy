@@ -7,35 +7,49 @@ type Paragraph = { text: string; runs: Run[] };
 const blocks = new Set('p div section article header footer main blockquote pre li ul ol table tr td th h1 h2 h3 h4 h5 h6'.split(' '));
 const omitted = new Set('head script style template noscript svg math iframe object textarea select'.split(' '));
 
-/** Source offsets let both clients change text without serializing the document:
- * styles, links, CID references and untouched markup retain their original bytes.
- * No HTML is evaluated and preview URLs never enter the saved draft.
- * Plain-text projections can keep line breaks between inline nodes. */
 export function mailTextParagraphs(html: string, { preserveMultilineWhitespace = false } = {}): Paragraph[] {
   const doc = parse(html, { sourceCodeLocationInfo: true });
   const result: Paragraph[] = [];
   let runs: Run[] = [];
+  let text = '';
+  let pendingNewlineWhitespace = false;
   let insertAt = html.length;
   const flush = (force = false) => {
-    const text = runs.map(run => run.text).join('');
-    if (text.trim() || (force && runs.length)) result.push({ text, runs });
+    const paragraphText = preserveMultilineWhitespace ? runs.map(run => run.text).join('') : text;
+    if (paragraphText.trim() || (force && runs.length)) result.push({ text: paragraphText, runs });
     runs = [];
+    text = '';
+    pendingNewlineWhitespace = false;
   };
-  const walk = (node: DefaultTreeAdapterTypes.Node) => {
+  const walk = (node: DefaultTreeAdapterTypes.Node, inPre = false) => {
+    const insidePre = inPre || ('tagName' in node && node.tagName === 'pre');
     if ('tagName' in node) {
       if (omitted.has(node.tagName) || node.attrs.some(a => a.name === 'hidden' || (a.name === 'aria-hidden' && a.value === 'true'))) return;
       if (node.tagName === 'body') insertAt = node.sourceCodeLocation?.endTag?.startOffset ?? html.length;
       if (blocks.has(node.tagName)) flush();
       if (node.tagName === 'br' && node.sourceCodeLocation) {
         runs.push({ start: node.sourceCodeLocation.startOffset, end: node.sourceCodeLocation.endOffset, text: '\n' });
+        text += '\n';
+        pendingNewlineWhitespace = false;
       }
     }
     const count = result.length;
+    if ('value' in node && node.sourceCodeLocation) {
+      if (!preserveMultilineWhitespace) {
+        if (insidePre) text += node.value;
+        else if (/^[\t \r\n]+$/.test(node.value) && /[\r\n]/.test(node.value)) pendingNewlineWhitespace = true;
+        else {
+          if (pendingNewlineWhitespace && /\S$/.test(text) && /^\S/.test(node.value)) text += ' ';
+          text += node.value;
+          pendingNewlineWhitespace = false;
+        }
+      }
+    }
     if ('value' in node && node.sourceCodeLocation
       && (preserveMultilineWhitespace || node.value.trim() || !/[\r\n]/.test(node.value))) {
       runs.push({ start: node.sourceCodeLocation.startOffset, end: node.sourceCodeLocation.endOffset, text: node.value });
     }
-    if ('childNodes' in node) for (const child of node.childNodes) walk(child);
+    if ('childNodes' in node) for (const child of node.childNodes) walk(child, insidePre);
     if ('tagName' in node && blocks.has(node.tagName)) {
       if (!runs.length && result.length === count && node.sourceCodeLocation?.startTag) {
         const at = node.sourceCodeLocation.startTag.endOffset;
@@ -52,7 +66,6 @@ const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;
 
 export const mailInlineRuns = (source: string) => mailTextParagraphs(source).flatMap(p => p.runs);
 
-/** Only text from known source spans is accepted, never HTML from the WebView. */
 export function applyMailInlineEdits(source: string, edits: Record<string, string>): { html: string; text: string } | null {
   const runs = mailInlineRuns(source);
   const patches: { start: number; end: number; value: string }[] = [];
@@ -72,12 +85,11 @@ const attrs = new Set('class id href src alt title width height colspan rowspan 
 const cleanCss = (value: string) => /expression|\\/i.test(value) ? '' : value.replace(/@import[^;]*;?/gi, '').replace(/url\s*\([^)]*\)/gi, 'none');
 export type MailInlineImage = { cid: string; url: string };
 
-/** External mail images are opt-in; relative URLs have no trustworthy base. */
 export function externalMailImageUrl(value: string): string | undefined {
   try {
     const url = new URL(value.startsWith('//') ? `https:${value}` : value);
     if ((url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password) return url.href;
-  } catch { /* Invalid image sources stay blocked. */ }
+  } catch { }
 }
 
 export function hasMailExternalImages(source: string): boolean {
@@ -91,8 +103,6 @@ export function hasMailExternalImages(source: string): boolean {
   return visit(parse(source));
 }
 
-/** Sanitize before creating our markers. Mail-provided editing attributes,
- * scripts, nested contexts and event handlers can never become editor controls. */
 export function safeMailDocument(source: string, inline = false, images: MailInlineImage[] = [], allowExternalImages = false, deferExternalImages = inline): string {
   const doc = parse(source, { sourceCodeLocationInfo: true });
   const runs = inline ? mailInlineRuns(source) : [];
@@ -114,8 +124,6 @@ export function safeMailDocument(source: string, inline = false, images: MailInl
         node.attrs = node.attrs.filter(a => a.name === 'style' || (attrs.has(a.name) &&
           (a.name !== 'href' || /^(https?:|mailto:)/i.test(a.value)) &&
           (a.name !== 'src' || /^(cid:|data:image\/(png|jpeg|gif|webp);base64,)/i.test(a.value))));
-        // Preview hosts start opted-in requests after the document is ready, so
-        // a slow image server cannot hold the entire mail body invisible.
         if (externalImage) node.attrs.push({ name: deferExternalImages ? 'data-cindy-mail-external-src' : 'src', value: externalImage }, { name: 'referrerpolicy', value: 'no-referrer' });
         for (const attr of node.attrs) if (attr.name === 'style') attr.value = cleanCss(attr.value);
         if (node.tagName === 'style') {
@@ -146,7 +154,6 @@ export function safeMailDocument(source: string, inline = false, images: MailInl
     }
   };
   visit(doc);
-  // Image-only documents and fragments still need somewhere to place a caret.
   const root = doc.childNodes.find(n => 'tagName' in n && n.tagName === 'html') as DefaultTreeAdapterTypes.Element;
   const body = root.childNodes.find(n => 'tagName' in n && n.tagName === 'body') as DefaultTreeAdapterTypes.Element;
   runs.forEach((run, id) => { if (run.start === run.end && !used.has(id)) adapter.appendChild(body, span(id)); });
@@ -158,16 +165,12 @@ export const validMailImageUrl = (url: string) => {
   const parsed = parseBase64DataUrl(url, /^data:image\/(png|jpeg|gif|webp);base64$/i);
   return parsed !== null && isLooseBase64Chars(parsed.payload);
 };
-// Intrinsic mail paper, also used by reader chrome so it meets the document
-// without the app theme's warm-white tint. Authored body colors still win.
 export const MAIL_PAPER_COLOR = 'white';
 export const MAIL_INLINE_STYLE = `html{color-scheme:light}body{margin:4px;background:${MAIL_PAPER_COLOR};color:#111;font:16px/1.6 Arial,Helvetica,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}[data-cindy-mail-run]{white-space:pre-wrap;outline:none}[data-cindy-mail-run]:empty{display:inline-block;min-width:1ch;min-height:1em}`;
 export function mailInlineDocument(source: string, images: MailInlineImage[] = [], allowExternalImages = false): string {
   return mailPreviewDocument(source, images, allowExternalImages, true);
 }
 
-/** Reading keeps the sender's text nodes and whitespace collapsing. Editor
- * spans with pre-wrap would expose HTML indentation as visible gaps/newlines. */
 export function mailReadingDocument(source: string, images: MailInlineImage[] = [], allowExternalImages = false): string {
   return mailPreviewDocument(source, images, allowExternalImages, false);
 }
@@ -177,8 +180,6 @@ function mailPreviewDocument(source: string, images: MailInlineImage[], allowExt
   return '<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; img-src data: cindy-media:' + (allowExternalImages ? ' https: http:' : '') + '; style-src \'unsafe-inline\'; form-action \'none\'; base-uri \'none\'"><meta name="viewport" content="width=device-width,initial-scale=1"><style>' + (editable ? MAIL_INLINE_STYLE : MAIL_READING_STYLE) + '</style>' + safeMailDocument(source, editable, images, allowExternalImages, true);
 }
 
-/** Executed only by the native WebView injection API. The document CSP allows
- * no page scripts. The sole bridge message contains a run index and plain text. */
 export function mailInlineBindingScript(documentId: number): string {
   return `(function(){
     if(document.documentElement.dataset.cindyMailBound==='1')return;

@@ -1,21 +1,3 @@
-/**
- * Unified, restrained Global Memory & Skill Tidy coordinator.
- *
- * Replaces N per-teammate daily `teammate-memory-review` automations with ONE host-managed,
- * user-controllable maintenance pass per computer (default cadence: weekly, NOT daily):
- *
- *  - Only evaluates teammates whose main computer (home) is THIS computer (skips demoted copies).
- *  - Strictly respects each teammate's `memory` switch (`memoryEnabled === false` never scans
- *    or writes its memory or conversations).
- *  - Deterministic host pre-check gates every automatic run: zero backlog => zero LLM call,
- *    zero session created.
- *  - Caps each run to the top 4 teammates by backlog urgency so token spend stays bounded.
- *  - Pre-feeds a compact global reference (other buddies' MEMORY.md outlines + global/personal
- *    skills) so the pass can spot cross-buddy duplication or redundant rules overlapping built-in
- *    or global skills.
- *  - Runs in a stateless one-shot maintenance session that is auto-archived on completion,
- *    leaving no lingering task in the active sidebar.
- */
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { CompanionModelRoute, ModelRoute } from '@cindy/maker-shared/model-route';
@@ -35,6 +17,7 @@ export const TIDY_FILE_CHANGE_MIN_AGE_MS = 14 * DAY_MS;
 export const TIDY_CORE_INDEX_SOFT_BYTES = 2048;
 export const TIDY_MAX_BOTS_PER_RUN = 4;
 export const TIDY_ERROR_RETRY_BACKOFF_MS = 6 * 60 * 60 * 1000;
+export const TIDY_HISTORY_LIMIT = 20;
 const WALK_ENTRY_BUDGET = 1500;
 const SKIPPED_DIRS = new Set(['node_modules', '__pycache__', 'venv', '.venv']);
 const NON_RECORD_MEMORY_FILES = new Set(['README.md', 'USER.md']);
@@ -57,23 +40,29 @@ export interface GlobalTidyBotWatermark {
   filesSince: number;
 }
 
+export const TIDY_FAILURE_REASONS = ['usage-limited', 'timeout', 'not-ready', 'no-model', 'failed'] as const;
+export type TidyFailureReason = (typeof TIDY_FAILURE_REASONS)[number];
+
+export interface GlobalMemoryTidyRunRecord {
+  trigger: 'manual' | 'scheduled';
+  startedAt: number;
+  finishedAt: number;
+  outcome: 'idle' | 'updated' | 'error';
+  reason?: TidyFailureReason;
+}
+
 export interface GlobalMemoryTidyState {
   version: 1;
-  /**
-   * Explicit user cadence override only. Omitted when the user has not customized cadence,
-   * so uncustomized users automatically follow `DEFAULT_MEMORY_TIDY_CADENCE` across upgrades.
-   */
   cadenceOverride?: MemoryTidyCadence;
-  /** Stable starting timestamp for buddies that have never been tidied yet (never slides forward on skips). */
   baselineAt: number;
   lastRunAt: number;
-  /** Timestamp of the most recent failed tidy run (cleared on success); gates short backoff retries without shifting cadence. */
   lastErrorAt: number;
   lastOutcome: 'idle' | 'updated' | 'skipped' | 'error' | null;
   lastSummary: string;
   lastTouchedBots: string[];
   bots: Record<string, GlobalTidyBotWatermark>;
   globalSkillsReviewedAt: number;
+  recentRuns: GlobalMemoryTidyRunRecord[];
 }
 
 export function resolveEffectiveCadence(state: Pick<GlobalMemoryTidyState, 'cadenceOverride'>): MemoryTidyCadence {
@@ -89,6 +78,7 @@ export interface GlobalMemoryTidyStatus {
   lastSummary: string;
   lastTouchedBots: string[];
   nextEligibleAt: number | null;
+  recentRuns?: GlobalMemoryTidyRunRecord[];
 }
 
 export interface TidyTeammateInput {
@@ -134,7 +124,29 @@ export function defaultTidyState(): GlobalMemoryTidyState {
     lastTouchedBots: [],
     bots: {},
     globalSkillsReviewedAt: 0,
+    recentRuns: [],
   };
+}
+
+function toFailureReason(value: unknown): TidyFailureReason {
+  return TIDY_FAILURE_REASONS.find((reason) => reason === value) ?? 'failed';
+}
+
+function isDisplayableTime(value: unknown): value is number {
+  return typeof value === 'number' && !Number.isNaN(new Date(value).getTime());
+}
+
+function parseRecentRuns(value: unknown): GlobalMemoryTidyRunRecord[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry: unknown): GlobalMemoryTidyRunRecord[] => {
+    if (!entry || typeof entry !== 'object') return [];
+    const { trigger, startedAt, finishedAt, outcome, reason } = entry as Record<string, unknown>;
+    if (trigger !== 'manual' && trigger !== 'scheduled') return [];
+    if (outcome !== 'idle' && outcome !== 'updated' && outcome !== 'error') return [];
+    if (!isDisplayableTime(startedAt)) return [];
+    if (!isDisplayableTime(finishedAt)) return [];
+    return [{ trigger, startedAt, finishedAt, outcome, ...(outcome === 'error' ? { reason: toFailureReason(reason) } : {}) }];
+  }).slice(0, TIDY_HISTORY_LIMIT);
 }
 
 export async function readGlobalMemoryTidyState(ownerRoot: string): Promise<GlobalMemoryTidyState> {
@@ -142,8 +154,6 @@ export async function readGlobalMemoryTidyState(ownerRoot: string): Promise<Glob
   try {
     const raw = await fs.readFile(file, 'utf8');
     const parsed = JSON.parse(raw) as Partial<GlobalMemoryTidyState> & { cadence?: unknown };
-    // Backward compatibility: older state files persisted `cadence`; only treat non-default
-    // legacy values as an explicit override so default users keep following future defaults.
     const cadenceOverride = isMemoryTidyCadence(parsed.cadenceOverride)
       ? parsed.cadenceOverride
       : (isMemoryTidyCadence(parsed.cadence) && parsed.cadence !== DEFAULT_MEMORY_TIDY_CADENCE
@@ -171,6 +181,7 @@ export async function readGlobalMemoryTidyState(ownerRoot: string): Promise<Glob
         typeof parsed.globalSkillsReviewedAt === 'number' && Number.isFinite(parsed.globalSkillsReviewedAt)
           ? parsed.globalSkillsReviewedAt
           : 0,
+      recentRuns: parseRecentRuns(parsed.recentRuns),
     };
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT' || error instanceof SyntaxError) {
@@ -183,10 +194,12 @@ export async function readGlobalMemoryTidyState(ownerRoot: string): Promise<Glob
 export async function writeGlobalMemoryTidyState(
   ownerRoot: string,
   state: GlobalMemoryTidyState,
+  assertWritable?: () => void,
 ): Promise<void> {
+  assertWritable?.();
   await fs.mkdir(ownerRoot, { recursive: true });
   const file = path.join(ownerRoot, GLOBAL_MEMORY_TIDY_STATE_FILE);
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${file}.${crypto.randomUUID()}.tmp`;
   const persisted: GlobalMemoryTidyState = {
     version: 1,
     ...(state.cadenceOverride !== undefined ? { cadenceOverride: state.cadenceOverride } : {}),
@@ -198,12 +211,25 @@ export async function writeGlobalMemoryTidyState(
     lastTouchedBots: state.lastTouchedBots,
     bots: state.bots,
     globalSkillsReviewedAt: state.globalSkillsReviewedAt,
+    recentRuns: state.recentRuns,
   };
-  await fs.writeFile(tmp, `${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
-  await fs.rename(tmp, file);
+  assertWritable?.();
+  const handle = await fs.open(tmp, 'wx');
+  try {
+    try {
+      assertWritable?.();
+      await handle.writeFile(`${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
+    } finally {
+      await handle.close();
+    }
+    assertWritable?.();
+    await fs.rename(tmp, file);
+  } catch (error) {
+    await fs.rm(tmp, { force: true });
+    throw error;
+  }
 }
 
-/** Bounded breadth-first walk collecting changed files after `baselineMs`. */
 async function collectChangedFiles(
   root: string,
   relativePrefix: string,
@@ -265,10 +291,6 @@ export interface EvaluateTidyPlanInput {
   countHumanMessages(botId: string, sinceMs: number, untilMs: number): Promise<number>;
 }
 
-/**
- * Deterministic host pre-check. Zero LLM calls. Returns `shouldRun: false` on automatic ticks
- * whenever no teammate has substantive backlog.
- */
 export async function evaluateGlobalMemoryTidyPlan(
   input: EvaluateTidyPlanInput,
 ): Promise<GlobalMemoryTidyPlan> {
@@ -370,8 +392,6 @@ export async function evaluateGlobalMemoryTidyPlan(
   const selected = eligible.slice(0, TIDY_MAX_BOTS_PER_RUN);
   const omittedCount = Math.max(0, eligible.length - selected.length);
 
-  // Automatic runs only fire when at least one teammate actually has real memory/skill backlog.
-  // Global skills serve as read-only cross-reference context and never trigger an empty run alone.
   if (selected.length === 0) {
     return {
       shouldRun: false,
@@ -397,7 +417,6 @@ export async function evaluateGlobalMemoryTidyPlan(
   };
 }
 
-/** Build a compact, bounded prompt with global visibility and strict restraint rules. */
 export function buildGlobalMemoryTidyPrompt(plan: GlobalMemoryTidyPlan): string {
   const lines: string[] = [
     '# Unified Memory & Skill Tidy (Restrained Maintenance Pass)',
@@ -466,7 +485,7 @@ export function buildGlobalMemoryTidyPrompt(plan: GlobalMemoryTidyPlan): string 
 export interface GlobalMemoryTidyExecutionResult {
   ok: boolean;
   output: string;
-  /** Temporary maintenance session id (if created) so coordinator ensures it is archived. */
+  reason?: TidyFailureReason;
   sessionId?: string | null;
 }
 
@@ -483,11 +502,6 @@ export interface GlobalMemoryTidyCoordinatorDeps {
   }): Promise<GlobalMemoryTidyExecutionResult>;
   archiveSession?(sessionId: string): Promise<void>;
   snapshotTeammate?(botId: string, workspace: string, label: string): Promise<void>;
-  /**
-   * Returns true if another task of this teammate had message activity while the tidy ran.
-   * When true (or when this check fails), `filesSince` stays at `startedAt` so concurrent edits
-   * are not swallowed by the tidy's finish timestamp.
-   */
   hasConcurrentActivity?(
     botId: string,
     workspace: string,
@@ -496,6 +510,7 @@ export interface GlobalMemoryTidyCoordinatorDeps {
     tidySessionId?: string | null,
   ): Promise<boolean>;
   globalSkillsDir?: string;
+  scheduled?<T>(run: () => Promise<T>): Promise<T>;
   now?: () => number;
   log?: { info(msg: string, meta?: Record<string, unknown>): void; warn(msg: string, meta?: Record<string, unknown>): void };
 }
@@ -510,14 +525,13 @@ export function createGlobalMemoryTidyCoordinator(deps: GlobalMemoryTidyCoordina
   let periodicTimer: ReturnType<typeof setInterval> | null = null;
   let stateWriteChain: Promise<unknown> = Promise.resolve();
 
-  /** Serializes all state read-modify-write mutations so setCadence() and run() never clobber each other. */
   function mutateState<T>(ownerRoot: string, fn: (state: GlobalMemoryTidyState) => Promise<T> | T): Promise<T> {
     const next = stateWriteChain.catch(() => undefined).then(async () => {
       deps.assertCurrent(ownerRoot);
       const latest = await readGlobalMemoryTidyState(ownerRoot);
       const result = await fn(latest);
       deps.assertCurrent(ownerRoot);
-      await writeGlobalMemoryTidyState(ownerRoot, latest);
+      await writeGlobalMemoryTidyState(ownerRoot, latest, () => deps.assertCurrent(ownerRoot));
       return result;
     });
     stateWriteChain = next.catch(() => undefined);
@@ -543,6 +557,7 @@ export function createGlobalMemoryTidyCoordinator(deps: GlobalMemoryTidyCoordina
       lastSummary: state.lastSummary,
       lastTouchedBots: state.lastTouchedBots,
       nextEligibleAt,
+      recentRuns: state.recentRuns,
     };
   }
 
@@ -575,12 +590,21 @@ export function createGlobalMemoryTidyCoordinator(deps: GlobalMemoryTidyCoordina
       return { outcome: 'skipped', summary: 'owner-unavailable', touchedBots: [] };
     }
     running = true;
+    let executionStartedAt: number | null = null;
+    const recordRun = (
+      state: GlobalMemoryTidyState,
+      startedAt: number,
+      result: Pick<GlobalMemoryTidyRunRecord, 'finishedAt' | 'outcome' | 'reason'>,
+    ) => {
+      state.recentRuns = [
+        { trigger: opts.manual ? 'manual' as const : 'scheduled' as const, startedAt, ...result },
+        ...state.recentRuns,
+      ].slice(0, TIDY_HISTORY_LIMIT);
+    };
     try {
       deps.assertCurrent(ownerRoot);
       const startedAt = now();
       let state = await readGlobalMemoryTidyState(ownerRoot);
-      // Persist a stable first-seen baseline once so low-frequency buddies accumulate messages
-      // across skipped cycles instead of facing a sliding 14-day window forever.
       if (state.baselineAt <= 0) {
         const stableBaseline = Math.max(0, startedAt - 14 * DAY_MS);
         state = await mutateState(ownerRoot, (latest) => {
@@ -626,6 +650,7 @@ export function createGlobalMemoryTidyCoordinator(deps: GlobalMemoryTidyCoordina
       const writableDirs = [...workspaces];
       const prompt = buildGlobalMemoryTidyPrompt(plan);
 
+      executionStartedAt = startedAt;
       const result = await deps.executeTidyPrompt({
         prompt,
         workingDir,
@@ -633,7 +658,6 @@ export function createGlobalMemoryTidyCoordinator(deps: GlobalMemoryTidyCoordina
         writableDirs,
       });
 
-      // Always auto-archive the temporary maintenance session so it never clutters the sidebar.
       if (result.sessionId && deps.archiveSession) {
         await deps.archiveSession(result.sessionId).catch((error) => {
           deps.log?.warn('failed to auto-archive global tidy session', { sessionId: result.sessionId, error: String(error) });
@@ -646,11 +670,10 @@ export function createGlobalMemoryTidyCoordinator(deps: GlobalMemoryTidyCoordina
       if (!result.ok) {
         const errSummary = result.output.trim().slice(0, 500) || 'Tidy run failed';
         await mutateState(ownerRoot, (latest) => {
-          // Do not advance `lastRunAt` on error so transient failures retry after the
-          // short error backoff instead of stalling for a full cadence interval (e.g. 7 days).
           latest.lastErrorAt = finishedAt;
           latest.lastOutcome = 'error';
           latest.lastSummary = errSummary;
+          recordRun(latest, startedAt, { finishedAt, outcome: 'error', reason: result.reason ?? 'failed' });
         });
         return { outcome: 'error', summary: errSummary, touchedBots: [] };
       }
@@ -670,8 +693,6 @@ export function createGlobalMemoryTidyCoordinator(deps: GlobalMemoryTidyCoordina
         }
       }
 
-      // Preserve concurrent file edits made by other tasks of a teammate while this tidy ran:
-      // only advance `filesSince` to `finishedAt` when no concurrent activity occurred.
       const nextBotWatermarks = new Map<string, GlobalTidyBotWatermark>();
       for (const bot of plan.candidates) {
         let concurrent = true;
@@ -706,6 +727,7 @@ export function createGlobalMemoryTidyCoordinator(deps: GlobalMemoryTidyCoordina
         latest.lastOutcome = nextOutcome;
         latest.lastSummary = nextSummary;
         latest.lastTouchedBots = touchedBots;
+        recordRun(latest, startedAt, { finishedAt, outcome: nextOutcome });
       });
 
       return {
@@ -715,22 +737,34 @@ export function createGlobalMemoryTidyCoordinator(deps: GlobalMemoryTidyCoordina
       };
     } catch (error) {
       deps.log?.warn('global memory tidy failed', { error: String(error) });
+      if (executionStartedAt !== null) {
+        const startedAt = executionStartedAt;
+        const finishedAt = now();
+        await mutateState(ownerRoot, (latest) => {
+          recordRun(latest, startedAt, { finishedAt, outcome: 'error', reason: 'failed' });
+        }).catch((historyError) => {
+          deps.log?.warn('failed to record global memory tidy run', { error: String(historyError) });
+        });
+      }
       return { outcome: 'error', summary: error instanceof Error ? error.message : String(error), touchedBots: [] };
     } finally {
       running = false;
     }
   }
 
+  function scheduledRun(): void {
+    const tick = () => run({ manual: false });
+    void (deps.scheduled ? deps.scheduled(tick) : tick()).catch(() => {});
+  }
+
   function start(): void {
     stop();
     startupTimer = setTimeout(() => {
       startupTimer = null;
-      void run({ manual: false }).catch(() => {});
+      scheduledRun();
     }, STARTUP_CHECK_DELAY_MS);
     startupTimer.unref?.();
-    periodicTimer = setInterval(() => {
-      void run({ manual: false }).catch(() => {});
-    }, PERIODIC_CHECK_INTERVAL_MS);
+    periodicTimer = setInterval(scheduledRun, PERIODIC_CHECK_INTERVAL_MS);
     periodicTimer.unref?.();
   }
 
@@ -750,19 +784,27 @@ export function createGlobalMemoryTidyCoordinator(deps: GlobalMemoryTidyCoordina
 
 export type GlobalMemoryTidyCoordinator = ReturnType<typeof createGlobalMemoryTidyCoordinator>;
 
-/**
- * Pick a local built-in route for background memory tidy without switching providers when an ACP
- * or remote default is active: match the user's saved local built-in fallback first, then fall back
- * to the first available local built-in catalog entry.
- */
-export function selectLocalTidyRoute(
-  inspected: {
-    current: CompanionModelRoute | null;
-    available: readonly { route: CompanionModelRoute }[];
-  } | null,
+export interface LocalTidyRoute {
+  agentKind: 'claude-code' | 'codex' | 'pi';
+  model: string;
+  providerId?: string;
+}
+
+export type LocalTidyInspection = {
+  current: CompanionModelRoute | null;
+  available: readonly { route: CompanionModelRoute }[];
+};
+
+export type TidyModelAvailabilityReader = (
+  providerId: string,
+  model: string,
+) => Promise<boolean | null> | boolean | null;
+
+export function selectLocalTidyRoutes(
+  inspected: LocalTidyInspection | null,
   savedLocalFallback?: ModelRoute | null,
-): { agentKind: 'claude-code' | 'codex' | 'pi'; model: string; providerId?: string } | null {
-  if (!inspected) return null;
+): LocalTidyRoute[] {
+  if (!inspected) return [];
   const localBuiltinAvailable = inspected.available.filter(
     (option): option is { route: ModelRoute } =>
       option.route.harness !== 'acp' && !option.route.agentDeviceId,
@@ -778,14 +820,84 @@ export function selectLocalTidyRoute(
       option.route.harness === preferredLocal.harness
       && option.route.model === preferredLocal.model
       && (preferredLocal.providerId == null || option.route.providerId === preferredLocal.providerId),
-    )?.route
+    )?.route ?? null
     : null;
-  const route = matchedSavedLocal ?? localBuiltinAvailable[0]?.route ?? null;
-  if (!route) return null;
-  const agentKind = route.harness === 'claude' ? 'claude-code' as const : route.harness;
-  return {
-    agentKind,
-    model: route.model,
-    ...(route.providerId ? { providerId: route.providerId } : {}),
-  };
+  const ordered = matchedSavedLocal
+    ? [matchedSavedLocal, ...localBuiltinAvailable.map((option) => option.route)]
+    : localBuiltinAvailable.map((option) => option.route);
+  const seen = new Set<string>();
+  const routes: LocalTidyRoute[] = [];
+  for (const route of ordered) {
+    const agentKind = route.harness === 'claude' ? 'claude-code' as const : route.harness;
+    const key = `${agentKind}\0${route.providerId ?? ''}\0${route.model}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    routes.push({
+      agentKind,
+      model: route.model,
+      ...(route.providerId ? { providerId: route.providerId } : {}),
+    });
+  }
+  return routes;
+}
+
+export async function prioritizeLocalTidyRoutes(
+  routes: readonly LocalTidyRoute[],
+  readPoolModelAvailability: TidyModelAvailabilityReader,
+  assertCurrent?: () => void,
+): Promise<LocalTidyRoute[]> {
+  if (routes.length <= 1) {
+    assertCurrent?.();
+    return [...routes];
+  }
+  const cache = new Map<string, boolean | null>();
+  const preferred: LocalTidyRoute[] = [];
+  const limited: LocalTidyRoute[] = [];
+  for (const route of routes) {
+    assertCurrent?.();
+    if (!route.providerId) {
+      preferred.push(route);
+      continue;
+    }
+    const cacheKey = `${route.providerId}\0${route.model}`;
+    let available: boolean | null;
+    if (cache.has(cacheKey)) {
+      available = cache.get(cacheKey)!;
+    } else {
+      try {
+        available = await readPoolModelAvailability(route.providerId, route.model);
+      } catch {
+        assertCurrent?.();
+        available = null;
+      }
+      assertCurrent?.();
+      cache.set(cacheKey, available);
+    }
+    if (available === false) {
+      limited.push(route);
+    } else {
+      preferred.push(route);
+    }
+  }
+  return [...preferred, ...limited];
+}
+
+export async function resolveLocalTidyRoutes(
+  inspected: LocalTidyInspection | null,
+  savedLocalFallback: ModelRoute | null | undefined,
+  readPoolModelAvailability: TidyModelAvailabilityReader,
+  assertCurrent?: () => void,
+): Promise<LocalTidyRoute[]> {
+  return prioritizeLocalTidyRoutes(
+    selectLocalTidyRoutes(inspected, savedLocalFallback),
+    readPoolModelAvailability,
+    assertCurrent,
+  );
+}
+
+export function selectLocalTidyRoute(
+  inspected: LocalTidyInspection | null,
+  savedLocalFallback?: ModelRoute | null,
+): LocalTidyRoute | null {
+  return selectLocalTidyRoutes(inspected, savedLocalFallback)[0] ?? null;
 }

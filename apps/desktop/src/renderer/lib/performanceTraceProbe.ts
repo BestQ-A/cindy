@@ -1,6 +1,7 @@
 import type { PerformanceTraceEvent } from '../../shared/performanceTrace';
 
-/** No key values, DOM target/text, URLs or composition data are read. */
+const wallClockAt = (startTime: number) => Date.now() - (performance.now() - startTime);
+
 export function installPerformanceTraceProbe(
   send: (events: PerformanceTraceEvent[]) => void,
 ): () => void {
@@ -23,13 +24,12 @@ export function installPerformanceTraceProbe(
       observer.observe({ type, buffered: false, durationThreshold: 16 } as PerformanceObserverInit);
       observers.push(observer);
     } catch {
-      /* Unsupported entry types do not disable the other probes. */
     }
   };
   observe('longtask', (entries) => {
     for (const entry of entries)
       record({
-        at: performance.timeOrigin + entry.startTime,
+        at: wallClockAt(entry.startTime),
         kind: 'long-task',
         label: 'main-thread',
         durationMs: entry.duration,
@@ -40,7 +40,7 @@ export function installPerformanceTraceProbe(
       if (['click', 'pointerdown', 'keydown'].includes(entry.name)) {
         const timing = entry as PerformanceEventTiming;
         record({
-          at: performance.timeOrigin + entry.startTime,
+          at: wallClockAt(entry.startTime),
           kind: 'input',
           label: entry.name,
           durationMs: entry.duration,

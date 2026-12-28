@@ -1,13 +1,5 @@
-/**
- * 落定中判定的纯函数测试。
- *
- * 这份判定原来内联在会话页的 layout effect 里,只能事后 setState 补气泡——那要多走一次
- * render 才落地,队列减少的同一帧屏幕上就没有气泡了(实测 trace:queue=0 settling=0 先
- * 亮一帧,新建会话必然命中)。抽成纯函数后 render 阶段与 effect 共用同一份判据,这里锁住
- * 判据本身,防止两边漂移。
- */
 import { describe, expect, it } from 'vitest';
-import { computeVanishedQueueItems, mergeSettlingItems } from '@/session/queueSettling';
+import { computeVanishedQueueItems, mergeSettlingItems, settleEnqueueResult } from '@/session/queueSettling';
 
 const NO_IDS: ReadonlySet<string> = new Set();
 
@@ -28,6 +20,31 @@ function build(overrides: Partial<Parameters<typeof computeVanishedQueueItems>[0
 }
 
 describe('computeVanishedQueueItems', () => {
+  const paused = { clientId: 'p', held: true as const };
+  const sent = item('sent');
+
+  it('settles an accepted send that dispatched behind a paused head before acknowledgement', () => {
+    const input = { ...build(), previous: [paused, sent], current: [paused], queueHoldPerMessage: true };
+    expect(settleEnqueueResult([], sent, true, input)).toEqual([sent]);
+  });
+
+  it('skips paused rows until the first remaining sendable row', () => {
+    const middle = { ...paused, clientId: 'middle' };
+    const input = {
+      ...build(),
+      previous: [paused, sent, middle, item('second'), item('waiting'), item('removed')],
+      current: [paused, middle, item('waiting')],
+      queueHoldPerMessage: true,
+    };
+    expect(computeVanishedQueueItems(input)).toEqual([sent, item('second')]);
+    expect(computeVanishedQueueItems({
+      ...input,
+      hiddenClientIds: new Set(['sent']),
+      locallyRemovedClientIds: new Set(['second']),
+    })).toEqual([]);
+    expect(computeVanishedQueueItems(build({ previous: input.previous, current: input.current }))).toEqual([]);
+  });
+
   it('treats the vanished head prefix as settling (drain 恒从队首连续消费)', () => {
     const vanished = computeVanishedQueueItems(build({
       previous: [item('a'), item('b'), item('c')],

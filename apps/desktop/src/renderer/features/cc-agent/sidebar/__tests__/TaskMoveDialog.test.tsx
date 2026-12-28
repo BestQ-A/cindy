@@ -9,6 +9,7 @@ import {
   setDeviceCustomIcon,
 } from '@/features/remote-device/deviceIconStore';
 import { TaskMoveDialog } from '../TaskMoveDialog';
+import { openMovedTask } from '../taskMoveClient';
 
 const h = vi.hoisted(() => ({ request: vi.fn(), list: vi.fn(), dismiss: vi.fn() }));
 vi.mock('react-i18next', () => ({
@@ -92,6 +93,7 @@ beforeEach(() => {
       device('codexOnly'),
       device('broken'),
       device('phone', { platform: 'ios' }),
+      device('harmony', { platform: 'harmonyos', remoteControlEnabled: false }),
       device('local', { isSelf: true }),
     ],
   });
@@ -124,9 +126,9 @@ const startButton = () => screen.getByRole('button', { name: /^taskMove\.dialog\
 it('lists the other computers with the reason each one cannot take the task', async () => {
   mount();
   await waitFor(() => expect(radio('B').getAttribute('aria-checked')).toBe('true'));
-  // The source computer and phones are not destinations.
   expect(screen.queryByRole('radio', { name: /^A/ })).toBeNull();
   expect(screen.queryByRole('radio', { name: /^phone/ })).toBeNull();
+  expect(screen.queryByRole('radio', { name: /^harmony/ })).toBeNull();
   await waitFor(() => expect(radio('broken').textContent).toContain('unavailable.unreachable'));
   expect(radio('offline').textContent).toContain('taskMove.dialog.unavailable.offline');
   expect(radio('noControl').textContent).toContain('taskMove.dialog.unavailable.remoteControl');
@@ -134,7 +136,6 @@ it('lists the other computers with the reason each one cannot take the task', as
   expect(radio('codexOnly').textContent).toContain('taskMove.dialog.unavailable.model');
   for (const name of ['offline', 'noControl', 'old', 'codexOnly', 'broken'])
     expect((radio(name) as HTMLButtonElement).disabled).toBe(true);
-  // The controller itself is a destination too, asked over the local channel.
   expect(radio('local').textContent).toContain('settings.devices.thisDevice');
   expect(h.request).toHaveBeenCalledWith(null, { action: 'caps' });
   expect(startButton().textContent).toBe('taskMove.dialog.start:B');
@@ -220,11 +221,9 @@ it('follows the task while the dialog is open: the running choice shows only whi
     await flush();
     expect((startButton() as HTMLButtonElement).disabled).toBe(false);
     expect(stop()).toBeNull();
-    // A turn starts after the dialog opened.
     moveInfo = { running: true, bindings: [] };
     await flush(2000);
     fireEvent.click(stop()!);
-    // The turn ends before the user moves it: nothing left to stop or wait for.
     moveInfo = { running: false, bindings: [] };
     await flush(2000);
     expect(stop()).toBeNull();
@@ -295,7 +294,6 @@ it('counts only the code changes for a computer that rebuilds the rest from the 
   });
   await waitFor(() => expect(location()).toBe('taskMigration.sameRepository'));
   expect(screen.getByText('taskMigration.sameRepositoryHint')).toBeTruthy();
-  // This computer would receive the whole folder: counted and labelled that way, asked once.
   fireEvent.click(radio('local'));
   await waitFor(() => expect(screen.getByText(/taskMigration\.fileSummary/)).toBeTruthy());
   expect(location()).toBe('taskMigration.newProject');
@@ -311,9 +309,26 @@ it('counts only the code changes for a computer that rebuilds the rest from the 
   ]);
 });
 
-it('keeps the dialog open with the reason when the source refuses the move', async () => {
+it('shows a capability refusal separately from offline and outdated destinations', async () => {
+  caps.broken = new Error('[PRECONDITION_FAILED] MIGRATION_PEER_REJECTED');
+  mount();
+  await waitFor(() =>
+    expect(radio('broken').textContent).toContain('taskMigration.errors.MIGRATION_PEER_REJECTED'),
+  );
+  expect((radio('broken') as HTMLButtonElement).disabled).toBe(true);
+});
+
+it.each([
+  'MIGRATION_TASK_QUEUED',
+  'MIGRATION_PEER_REJECTED',
+  'MIGRATION_RELAY_BLOCKED',
+  'MIGRATION_NO_SPACE',
+  'MIGRATION_UNSUPPORTED',
+  'MIGRATION_TARGET_UNREACHABLE',
+  'MIGRATION_OUTCOME_UNKNOWN',
+])('keeps the dialog open with the move failure %s', async (code) => {
   h.request.mockImplementation(async (deviceId: string | null, command: { action: string }) => {
-    if (command.action === 'start') throw new Error('[PRECONDITION_FAILED] MIGRATION_TASK_QUEUED');
+    if (command.action === 'start') throw new Error('[PRECONDITION_FAILED] ' + code);
     const id = deviceId ?? 'local';
     return command.action === 'move-info'
       ? { supported: true, deviceId: id, moveInfo }
@@ -322,9 +337,7 @@ it('keeps the dialog open with the reason when the source refuses the move', asy
   mount();
   await waitFor(() => expect((startButton() as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(startButton());
-  expect((await screen.findByRole('alert')).textContent).toBe(
-    'taskMigration.errors.MIGRATION_TASK_QUEUED',
-  );
+  expect((await screen.findByRole('alert')).textContent).toBe('taskMigration.errors.' + code);
   expect(h.dismiss).not.toHaveBeenCalled();
 });
 
@@ -361,7 +374,6 @@ it('keeps the computer chosen for a retry when it can still take the task', asyn
 it('keeps a computer picked in the Move menu chosen when it cannot take the task, showing why', async () => {
   mount(session, 'old');
   await waitFor(() => expect(radio('old').textContent).toContain('taskMove.dialog.unavailable.upgrade'));
-  // B could take it, but the user picked another computer: nothing starts until they choose.
   expect(radio('B').getAttribute('aria-checked')).toBe('false');
   expect((startButton() as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(radio('B'));
@@ -389,4 +401,31 @@ it('renders each computer with its own device icon', async () => {
   expect(icon('Dash的Mac Studio')?.querySelector('svg')).not.toBeNull();
   expect(icon('硅谷 Host')?.querySelectorAll('svg path').length).toBeGreaterThanOrEqual(2);
   expect(icon('MacBook 16')?.querySelector('.lucide-rocket')).not.toBeNull();
+});
+
+it('skips listDevices when Device Link is stopped and keeps source capability errors visible', async () => {
+  const getState = vi.fn().mockResolvedValue({ linkStatus: 'stopped' });
+  Object.assign(window, {
+    electronAPI: { deviceLink: { getState, taskMigration: h.request, listDevices: h.list } },
+  });
+  const first = mount();
+  await screen.findByText('taskMigration.noDevices');
+  expect(h.list).not.toHaveBeenCalled();
+  first.unmount();
+
+  const navigate = vi.fn();
+  await expect(openMovedTask(navigate, 'B', 'task')).rejects.toThrow('MIGRATION_TARGET_NOT_READY');
+  expect(h.list).not.toHaveBeenCalled();
+
+  getState.mockResolvedValue({ linkStatus: 'online' });
+  h.list.mockRejectedValueOnce(new Error('[PERMISSION_DENIED] Device Link requires a Cindy account.'));
+  const second = mount();
+  await screen.findByText('taskMigration.noDevices');
+  expect(screen.queryByRole('alert')).toBeNull();
+  second.unmount();
+
+  h.list.mockResolvedValueOnce({ devices: [device('B')] });
+  caps.A = new Error('[PERMISSION_DENIED] source denied');
+  mount();
+  await screen.findByRole('alert');
 });

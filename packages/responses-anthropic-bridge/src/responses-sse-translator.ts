@@ -26,10 +26,15 @@ interface BlockState {
   startInput: string;
   visibleSummary: boolean;
   done: boolean;
+  sourceIndex?: number;
 }
 
 function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function closedAtIndex(state: BlockState | undefined, index: unknown): boolean {
+  return state?.done === true && state.sourceIndex !== undefined && state.sourceIndex === index;
 }
 
 function text(value: unknown): string {
@@ -76,7 +81,6 @@ function customToolInputFromArguments(argumentsText: string): string {
     const parsed = JSON.parse(argumentsText) as unknown;
     if (isObject(parsed) && typeof parsed.input === 'string') return parsed.input;
   } catch {
-    // Anthropic-compatible providers may emit free-form arguments rather than JSON.
   }
   return argumentsText;
 }
@@ -87,7 +91,6 @@ function toolSearchArgumentsFromText(argumentsText: string): JsonObject {
     const parsed = JSON.parse(argumentsText) as unknown;
     if (isObject(parsed)) return parsed;
   } catch {
-    // Preserve free-form search text from permissive Anthropic-compatible gateways.
   }
   return { query: argumentsText };
 }
@@ -97,8 +100,6 @@ function sanitizeToolArguments(
   mapping: ToolCallMapping,
 ): string {
   const fallback = argumentsText.trim().length > 0 ? argumentsText : '{}';
-  // Claude OAuth exposes its built-in Read tool on the reserved custom_Read wire
-  // identity. User-defined tools may share the display name without this identity.
   if (mapping.kind !== 'function' || mapping.wireName !== 'custom_Read') return fallback;
   try {
     const parsed = JSON.parse(fallback) as unknown;
@@ -198,15 +199,15 @@ export class AnthropicSseTranslator {
   pushJson(message: unknown): unknown[] {
     if (!isObject(message)) return this.fail('Anthropic returned an invalid JSON response');
     if (message.type === 'error' || message.error) return this.fail(this.errorMessage(message));
+    if ((message.type !== undefined && message.type !== 'message') || !Array.isArray(message.content)) {
+      return this.fail('Anthropic returned an invalid JSON response');
+    }
     const output: unknown[] = [];
     const start = { type: 'message_start', message: { ...message, content: [] } };
     output.push(...this.push(start));
-    const content = Array.isArray(message.content) ? message.content : [];
+    const content = message.content;
     content.forEach((block, index) => {
       if (!isObject(block)) return;
-      // A JSON Messages response is converted into the same delta sequence as SSE.
-      // Do not seed blockStart with text/thinking/signature, otherwise the synthetic
-      // deltas below would be accumulated a second time.
       const startBlock = { ...block };
       delete startBlock.text;
       delete startBlock.thinking;
@@ -313,6 +314,7 @@ export class AnthropicSseTranslator {
 
   private blockStart(raw: JsonObject): unknown[] {
     const index = number(raw.index);
+    if (closedAtIndex(this.blocks.get(index), raw.index)) return [];
     const block = isObject(raw.content_block) ? raw.content_block : {};
     const kind = text(block.type);
     const reasoning = kind === 'thinking' || kind === 'reasoning';
@@ -356,6 +358,7 @@ export class AnthropicSseTranslator {
       startInput: isObject(block.input) ? JSON.stringify(block.input) : '',
       visibleSummary: reasoning,
       done: false,
+      sourceIndex: Number.isSafeInteger(raw.index) && index >= 0 ? index : undefined,
     };
     this.blocks.set(index, state);
     const out: unknown[] = [];
@@ -405,7 +408,7 @@ export class AnthropicSseTranslator {
 
   private blockDelta(raw: JsonObject): unknown[] {
     const state = this.blocks.get(number(raw.index));
-    if (!state) return [];
+    if (!state || closedAtIndex(state, raw.index)) return [];
     const delta = isObject(raw.delta) ? raw.delta : {};
     const type = text(delta.type);
     if (type === 'text_delta') {
@@ -444,9 +447,6 @@ export class AnthropicSseTranslator {
       const value = text(delta.partial_json);
       state.args += value;
       const mapping = mappingFor(this.toolContext, state.wireName);
-      // Anthropic represents custom-tool free-form input as a compatibility JSON
-      // object. Read also needs its arguments sanitized after the complete JSON has
-      // arrived. Emitting either partial form would poison Codex before the done event.
       if (
         mapping.kind === 'custom'
         || mapping.kind === 'tool_search'
@@ -467,6 +467,7 @@ export class AnthropicSseTranslator {
     const state = this.blocks.get(number(raw.index));
     if (!state || state.done) return [];
     state.done = true;
+    if (state.sourceIndex !== raw.index) state.sourceIndex = undefined;
     if (state.kind === 'tool_use' && state.args.length === 0) state.args = state.startInput || '{}';
     const out: unknown[] = [];
     if (state.kind === 'text') {

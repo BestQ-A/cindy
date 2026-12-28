@@ -1,12 +1,10 @@
 import { isOpenAiSubscriptionProvider } from '@cindy/model-providers/provider-identity';
 import { isCodexGatewayWireModel } from '@cindy/model-providers/classification';
 import type { Provider } from '@cindy/model-providers/types';
-import { isMobileSourceRouteProviderId } from './sourceRouteProviders';
+import { isMobileSourceRouteProviderId } from './pluginEngineIdentity';
 
 export type OpenAiAccountProvider = Pick<Provider, 'id' | 'auth' | 'subscriptionPool'>;
 export function isSessionOpenAiAccount(providerId: string | null | undefined, provider?: OpenAiAccountProvider): boolean {
-  // Synthetic source-route entries and created subscription pools (`subscriptionPool`) do not
-  // own per-provider `maker:usage:codex-rate-limits` / `maker:usage:account` endpoints.
   if (isMobileSourceRouteProviderId(providerId)) return false;
   return (
     providerId === 'openai' ||
@@ -25,7 +23,6 @@ export {
   summarizeSessionSpend,
 } from '@cindy/maker-shared/session-controls';
 
-/** Local ChatGPT quota controls are only relevant to local Codex subscription sessions. */
 export function canUseLocalCodexRateLimitControl(
   session: Pick<RemoteSession, 'agentKind' | 'model' | 'providerId' | 'remoteHostId'> | null,
   provider?: OpenAiAccountProvider,
@@ -39,9 +36,22 @@ export function canUseLocalCodexRateLimitControl(
     && !model.startsWith('xai/');
 }
 
-/** Legacy usage is safe only when the authoritative read failed for a non-identity reason. */
 export function shouldFallbackToLegacyCodexUsage(error: unknown): boolean {
   return !isPreconditionFailedRemoteError(error);
+}
+
+export function sessionMenuUsageScope(session: RemoteSession): string {
+  return [
+    session.deviceLinkDeviceId,
+    session.id,
+    session.model,
+    session.providerId,
+    session.agentKind,
+    session.remoteHostId,
+    session.agentDeviceId,
+    session.clearedAt,
+    session.runtimeGeneration,
+  ].join("\0");
 }
 
 export function buildContextUsageCreateOpts(session: RemoteSession): Record<string, unknown> {

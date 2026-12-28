@@ -1,14 +1,7 @@
-/**
- * Generic Agent Client Protocol (ACP v1) engine.
- *
- * See docs/plans/acp-plugin-bridge.md. Hosts register AcpAgent under the
- * 'acp' engine kind only while at least one plugin provides an ACP harness;
- * the built-in engines never import this module.
- */
-
 export {
   ACP_ELICITATION_CREATE_METHOD,
   ACP_PROTOCOL_VERSION,
+  ACP_SET_MCP_SERVERS_METHOD,
   readAcpCindyRequestUsage,
   type AcpAuthMethod,
   type AcpCindyRequestUsage,
@@ -44,6 +37,7 @@ export {
 export { ACP_PERMISSION_MODES, buildAcpCapabilities, describeAcpModels, supportsAcpAutoReview } from './capabilities.js';
 export {
   AcpAccountError,
+  AcpActionRequiredError,
   AcpAuthRequiredError,
   AcpModelCatalogUnavailableError,
   AcpNetworkError,
@@ -52,12 +46,18 @@ export {
   AcpResumeUnavailableError,
   AcpSession,
   openAcpSession,
+  type AcpBriefingResult,
+  type AcpBriefingWithFootprint,
   type AcpClientInfo,
+  type AcpContextSnapshot,
+  type AcpContextSnapshotNegotiation,
   type AcpContextWatermarkState,
   type AcpContextWatermarkStore,
   type AcpDurableBriefingRefreshResult,
+  type AcpMcpSyncResolution,
   type AcpResumeOutcome,
   type AcpReportedModelDetails,
+  type AcpStartupFootprintBlocks,
   type OpenAcpSessionOptions,
 } from './session.js';
 export {
@@ -85,10 +85,18 @@ export {
   formatPluginEngineSkillList,
   isLeadingSlashCommand,
   renderPluginEngineCapabilityBriefing,
+  renderPluginEngineCapabilityBriefingWithFootprint,
+  renderPluginEngineSkillList,
   type PluginEngineBriefingSkill,
+  type PluginEngineCapabilityBriefingRender,
+  type PluginEngineSkillListRender,
   type PluginEngineDirectoryGrantFormatOptions,
   type PluginEngineWireMessage,
 } from './briefing.js';
+export {
+  expandMessageContentSlashInvocation,
+  expandPluginEngineSkillInvocation,
+} from './skill-invocation.js';
 export {
   ACP_MCP_RECEIPT_MAX_TEXT_CHARS,
   canonicalizeMcpToolInput,

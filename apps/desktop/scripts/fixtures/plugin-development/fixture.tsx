@@ -11,6 +11,7 @@ import { MyPluginsPage } from '../../../src/renderer/features/plugin/MyPluginsPa
 import type { PluginContributionsApi, MyPluginDetailView, PreparedPluginContribution } from '../../../src/shared/pluginContributions';
 import type { GhostPluginListItem } from '../../../src/renderer/features/plugin/lib/ghostPluginViewModel';
 import duneWallpaper from '../../../src/renderer/assets/wallpapers/thumbnails/dune-dawn.webp';
+import { RetiredFeatureDetail } from '../../../src/renderer/features/plugin/RetiredFeatureDetail';
 
 const ghost: InstalledGhost = {
   manifest: { schemaVersion: 3, id: 'browser-dev', name: 'Browser developer', description: 'Development copy with its own accounts and browser pairing.',
@@ -145,6 +146,12 @@ mountPage({
   route: '/plugins?myPlugins=1&contribution=fixture-plugin',
   host: ctx => ({
     getFullscreenState: async () => false, onFullscreenChange: subscription('fullscreen'),
+    pluginMarket: {
+      authorUsage: async () => null,
+      reviewTarget: async () => ({ pluginId: authorDetail.plugin.pluginId, serverRoot: 'https://example.test',
+        ownerKey: 'fixture-user', installedVersion: null }),
+      reviews: async () => ({ items: [], nextCursor: null, summary: { count: 0, average: null } }),
+    },
     ghosts: { activateBrowser: async () => ({ ok: true }), listSync: () => ({ ghosts: [ghost] }),
       libraryOverview: async () => ctx.case === 'storage-custom' ? unavailableStorageOverview : storageOverview,
       errandPrefsSync: () => ({ config: {}, auxiliaryModelLabel: null }),
@@ -154,9 +161,14 @@ mountPage({
       handoffList: async () => [], handoffFolder: async () => null },
   }),
   render: ctx => {
-    if (ctx.case === 'surface-alignment') {
+    if (ctx.case === 'surface-alignment' || ctx.case === 'retired-wallpaper') {
       document.documentElement.style.setProperty('--app-wallpaper-image', `url("${duneWallpaper}")`);
       document.documentElement.style.setProperty('--app-wallpaper-veil', '35%');
+    }
+    if (ctx.case === 'retired-wallpaper') {
+      const simulator = { ...ghost, manifest: { ...ghost.manifest, id: 'ios-simulator', name: 'iOS Simulator' },
+        retirement: { id: 'embedded-ios-simulator', eligible: true, unread: true } };
+      return <RetiredFeatureDetail ghost={simulator} busy={false} onBack={noop} onDismiss={noop} onReplace={noop} onUninstall={noop} />;
     }
     const installed = ctx.case === 'mcp-app-permissions' ? promptGhost : ctx.case === 'market' ? marketGhost : ctx.case === 'host-tools' ? hostToolsGhost
       : ctx.case === 'surface-alignment' ? surfaceGhost

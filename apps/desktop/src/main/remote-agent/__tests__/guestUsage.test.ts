@@ -35,8 +35,6 @@ describe('guest usage meter', () => {
       .toEqual([{ model: 'sonnet', turns: 1, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, sdkCostUsd: 0 }]);
   });
 
-  // Native Claude bypasses the HTTP proxy: streaming usage must settle before a long turn ends.
-  // The SDK result may additionally include child-only usage; neither source may double-charge. Unit.
   it('reconciles live Claude model receipts with cumulative root and child totals', () => {
     const meter = createGuestUsageMeter('claude-code');
     const requestUsage = { epoch: 'native', models: [{ model: 'future-model', inputTokens: 100, outputTokens: 20 }] };
@@ -51,8 +49,6 @@ describe('guest usage meter', () => {
     expect(meter.observe(done(result), 'root').every(row => row.inputTokens === 0 && row.outputTokens === 0)).toBe(true);
   });
 
-  // The acp row is the contract with maker-core's acp `done.data.usage` (2026-11-23: plugin engine
-  // usage pages showed turns but no tokens). It fails if either side renames a field.
   it('reads Codex, Pi and plugin engine (acp) per-turn usage against the current model', () => {
     expect(createGuestUsageMeter('codex').observe(done({ usage: { promptTokens: 9, completionTokens: 4, cachedTokens: 3, cacheCreationTokens: 1 } }), 'gpt-5.5'))
       .toEqual([{ model: 'gpt-5.5', turns: 1, inputTokens: 9, outputTokens: 4, cacheReadTokens: 3, cacheCreateTokens: 1, sdkCostUsd: 0 }]);
@@ -62,8 +58,6 @@ describe('guest usage meter', () => {
       .toEqual([{ model: 'gemini', turns: 1, inputTokens: 2161, outputTokens: 15, cacheReadTokens: 9459, cacheCreateTokens: 2, sdkCostUsd: 0 }]);
   });
 
-  // Unit regression: the first resumed SDK total establishes a baseline. Live
-  // receipts covered by that total must not consume the following turn's delta.
   it('settles live receipts when a resumed Claude process establishes its baseline', () => {
     const meter = createGuestUsageMeter('claude-code');
     const requestUsage = { epoch: 'resumed', models: [{ model: 'model-a', inputTokens: 10, outputTokens: 5 }] };
@@ -74,7 +68,6 @@ describe('guest usage meter', () => {
     expect(next[0]).toMatchObject({ inputTokens: 10, outputTokens: 5 });
   });
 
-  // A long shared turn must settle model receipts before done, without charging retries twice.
   it.each(['codex', 'pi'])('meters %s request receipts by actual model across turns and runtime restarts', kind => {
     const meter = createGuestUsageMeter(kind);
     const snapshot = (epoch: string, outputTokens: number) => ({ type: 'status', data: { requestUsage: {
@@ -94,4 +87,36 @@ describe('guest usage meter', () => {
     expect(meter.observe(done({ usage: { promptTokens: -5, completionTokens: 'x' } }), '')[0])
       .toMatchObject({ model: 'unknown', inputTokens: 0, outputTokens: 0 });
   });
+});
+
+it('retains Codex cumulative mode through empty, repeated and changed snapshots', () => {
+  const meter = createGuestUsageMeter('codex');
+  const usage = { promptTokens: 900 };
+  expect(meter.observe(done({ requestUsage: { epoch: 'a', models: [] }, usage }), 'codex'))
+    .toMatchObject([{ inputTokens: 0, turns: 1 }]);
+  const cumulative = (epoch: string, inputTokens: number) => done({
+    requestUsage: { epoch, models: [{ model: 'codex', inputTokens }] }, usage,
+  });
+  expect(meter.observe(cumulative('a', 10), 'codex')).toMatchObject([{ inputTokens: 10 }, { inputTokens: 0, turns: 1 }]);
+  expect(meter.observe(cumulative('a', 10), 'codex')).toMatchObject([{ inputTokens: 0, turns: 1 }]);
+  expect(meter.observe(cumulative('b', 7), 'codex')).toMatchObject([{ inputTokens: 7 }, { inputTokens: 0, turns: 1 }]);
+});
+
+it('deduplicates all four Claude counters across a terminal [1m] alias', () => {
+  const meter = createGuestUsageMeter('claude-code');
+  const requestUsage = { epoch: 'a', models: [{
+    model: 'claude-opus[1m]', inputTokens: 4, outputTokens: 5, cacheReadTokens: 6, cacheCreateTokens: 7,
+  }] };
+  const live = { type: 'status', data: { requestUsage } } as AgentEvent;
+  expect(meter.observe(live, 'claude-opus')).toMatchObject(requestUsage.models);
+  const result = done({
+    requestUsage, modelUsageCumulativeStartsAtZero: true,
+    modelUsage: { 'claude-opus': { inputTokens: 5, outputTokens: 7, cacheReadInputTokens: 9, cacheCreationInputTokens: 11 } },
+  });
+  expect(meter.observe(result, 'claude-opus')).toMatchObject([
+    { inputTokens: 1, outputTokens: 2, cacheReadTokens: 3, cacheCreateTokens: 4, turns: 1 },
+  ]);
+  expect(meter.observe(result, 'claude-opus')).toMatchObject([
+    { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, turns: 1 },
+  ]);
 });

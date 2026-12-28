@@ -1,8 +1,9 @@
 /** @vitest-environment jsdom */
 
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { __ingestGhostBadgeForTest, __resetGhostUnreadForTest } from '@/cindy-brain/ghostUnreadStore';
 
 const items = [
   {
@@ -15,7 +16,7 @@ const items = [
   },
   {
     ghostId: 'workspace',
-    instanceId: 'workspace',
+    instanceId: '_ns__team__workspace',
     title: 'Workspace',
     icon: 'globe',
     manifest: { id: 'workspace', name: 'Workspace Plugin' },
@@ -57,6 +58,8 @@ vi.mock('react-i18next', () => ({
 
 import { GhostMainViewNavEntries } from '../GhostMainViewNavEntries';
 
+afterEach(__resetGhostUnreadForTest);
+
 function LocationProbe() {
   const location = useLocation();
   return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
@@ -91,7 +94,7 @@ describe('GhostMainViewNavEntries', () => {
     expect(alphaButton.querySelector('img')).toBeNull();
 
     fireEvent.click(workspaceButton);
-    expect(screen.getByTestId('location').textContent).toBe('/apps/workspace');
+    expect(screen.getByTestId('location').textContent).toBe('/apps/_ns__team__workspace');
 
     const manageAlphaButton = screen.getByRole('button', { name: 'Manage Alpha Plugin' });
     expect(manageAlphaButton.querySelector('.lucide-sliders-horizontal')).toBeTruthy();
@@ -99,7 +102,40 @@ describe('GhostMainViewNavEntries', () => {
     expect(screen.getByTestId('location').textContent).toBe('/settings?tab=ghosts&ghost=alpha');
   });
 
-  // 右键菜单:在页面 / 侧边栏 / 独立窗口中打开;有放置记忆时多一项「恢复默认位置」。
+  it.each(['row', 'rail'] as const)('tracks the exact plugin instance badge in the %s', (variant) => {
+    render(
+      <MemoryRouter initialEntries={['/apps/alpha']}>
+        <GhostMainViewNavEntries variant={variant} />
+      </MemoryRouter>,
+    );
+    const workspace = screen.getByRole('button', { name: 'Workspace' });
+    const alpha = screen.getByRole('button', { name: 'Alpha' });
+    const dot = '[class*="--card-status-done"]';
+    expect(workspace.querySelector(dot)).toBeNull();
+
+    act(() => {
+      __ingestGhostBadgeForTest(items[1].ghostId, { unread: true, summary: 'Wrong instance' });
+    });
+    expect(workspace.querySelector(dot)).toBeNull();
+
+    act(() => {
+      __ingestGhostBadgeForTest(items[1].instanceId, { unread: true, summary: 'Two new updates' });
+    });
+    expect(workspace.querySelector(dot)).toBeTruthy();
+    expect(alpha.querySelector(dot)).toBeNull();
+    expect(workspace.getAttribute('aria-description')).toBe('bots.avatarStatus.unread');
+    if (variant === 'row') expect(workspace.getAttribute('title')).toBe('Workspace');
+
+    fireEvent.click(workspace);
+    expect(workspace.querySelector(dot)).toBeTruthy();
+
+    act(() => {
+      __ingestGhostBadgeForTest(items[1].instanceId, { unread: false });
+    });
+    expect(workspace.querySelector(dot)).toBeNull();
+    expect(workspace.getAttribute('aria-description')).toBeNull();
+  });
+
   it('offers page / sidebar / window from the context menu and resets placement when remembered', () => {
     placementMock.hasMemory = true;
     render(
@@ -122,13 +158,6 @@ describe('GhostMainViewNavEntries', () => {
     placementMock.hasMemory = false;
   });
 
-  // 测试价值
-  // - 生产入口与可观察结果:左侧栏入口点击;可观察的是按放置记忆 / 插件声明解析出的目标
-  //   分流到页面路由、侧边栏或独立窗口,已有页签时只聚焦不重开。
-  // - Bug / 规则依据:插件可声明默认打开方式,用户放置记忆优先(页签组模型第三阶段)。
-  // - 现有覆盖缺口:此前点击只会导航到页面。
-  // - 最小失败输入:resolvePluginOpenTarget 返回 'window'。
-  // - tier:unit(jsdom + MemoryRouter)。
   it('routes a click by the resolved open target and focuses an existing tab instead of reopening', () => {
     const view = render(
       <MemoryRouter initialEntries={['/apps/alpha']}>
@@ -162,7 +191,7 @@ describe('GhostMainViewNavEntries', () => {
 
     placementMock.target = 'page';
     fireEvent.click(entry());
-    expect(screen.getByTestId('location').textContent).toBe('/apps/workspace');
+    expect(screen.getByTestId('location').textContent).toBe('/apps/_ns__team__workspace');
     view.unmount();
   });
 

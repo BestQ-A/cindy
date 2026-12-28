@@ -21,7 +21,6 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 vi.mock('@/features/device-link/remoteProjectsStore', () => ({ remoteProjectsStore: {} }));
-// The retry dialog has its own tests; here it only has to open with the failed computer.
 vi.mock('../sidebar/TaskMoveDialog', () => ({
   TaskMoveDialog: (props: { initialDeviceId?: string; onDismiss(): void }) => (
     <div role="dialog" aria-label={`move dialog ${props.initialDeviceId}`}>
@@ -101,7 +100,6 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-// #5546: the mounted task view queried task-copy every 10s even in local mode.
 it.each(['stopped', 'connecting'] as const)(
   'does not query task-copy while the relay is %s',
   async (linkStatus) => {
@@ -293,6 +291,9 @@ it.each<[string, Partial<Session>, TaskMigrationView | null, ReturnType<typeof t
   ['a waiting move', {}, move({ stage: 'preparing', waitingForTurn: true }), 'waiting'],
   ['a running move', {}, move({ stage: 'transferring', running: true }), 'moving'],
   ['an unconfirmed move', {}, move({ stage: 'transferring', confirming: true }), 'confirming'],
+  ['a refused move', {}, move({ stage: 'transferring', error: 'MIGRATION_PEER_REJECTED' }), 'interrupted'],
+  ['a full destination', {}, move({ stage: 'transferring', error: 'MIGRATION_NO_SPACE' }), 'interrupted'],
+  ['a lost receipt', {}, move({ stage: 'transferring', error: 'MIGRATION_OUTCOME_UNKNOWN' }), 'confirming'],
   ['an interrupted move', {}, move({ stage: 'preparing' }), 'interrupted'],
   ['a completed move', {}, move({ stage: 'complete' }), 'moved'],
   ['a failed move', {}, move({ stage: 'cancelled', error: 'MIGRATION_NO_SPACE' }), 'failed'],
@@ -316,7 +317,6 @@ it('shows a move started from the task menu at once, not at the next idle poll',
   await advance(0);
   expect(screen.queryByRole('status')).toBeNull();
   taskMigration.mockResolvedValue(move({ stage: 'preparing', waitingForTurn: true }));
-  // Another task's move leaves this banner alone.
   await act(() => requestTaskMove({}, { action: 'start', sessionId: 'other', targetDeviceId: 'B' }));
   await advance(0);
   expect(screen.queryByRole('status')).toBeNull();
@@ -334,11 +334,25 @@ it('lets the user keep a waiting task here', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'taskMove.banner.keepHere' }));
   await advance(0);
   expect(taskMigration).toHaveBeenCalledWith(null, { action: 'cancel', sessionId: 'task' });
-  // Kept here by the user: say so, with no retry, and let it be dismissed.
   expect(screen.getByRole('alert').textContent).toContain(
     'taskMigration.errors.MIGRATION_KEPT_HERE',
   );
   expect(screen.queryByRole('button', { name: 'taskMove.banner.retry' })).toBeNull();
+});
+
+it('shows why a move stopped after the turn and lets the user retry or keep it here', async () => {
+  taskMigration.mockResolvedValue(move({ stage: 'preparing', waitingForTurn: true }));
+  mountBanner();
+  await advance(0);
+  taskMigration.mockResolvedValue(move({ stage: 'preparing', error: 'MIGRATION_HOST_NOT_READY' }));
+  await advance(2_000);
+  const banner = screen.getByRole('status');
+  expect(banner.textContent).toContain('taskMove.banner.interrupted(Studio)');
+  expect(banner.textContent).toContain('taskMigration.errors.MIGRATION_HOST_NOT_READY');
+  expect(screen.getByRole('button', { name: 'taskMove.banner.keepHere' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'taskMove.banner.retry' }));
+  await advance(0);
+  expect(taskMigration).toHaveBeenCalledWith(null, { action: 'retry', sessionId: 'task' });
 });
 
 it('shows progress while moving and offers cancel only while it can still stop', async () => {
@@ -385,7 +399,6 @@ it('points a moved task to where it continues, with what went along and what was
   expect(banner.textContent).toContain(
     'taskMove.banner.movedBindings(Studio|taskMove.bindings.scheduleNamed(Nightly)taskMove.banner.listSeparatortaskMove.bindings.goal)',
   );
-  // Each entry once, with why it stayed, joined with the locale's separator.
   expect(banner.textContent).toContain(
     'taskMove.banner.pausedBindings(Studio|taskMove.bindings.withReason(taskMove.bindings.scheduleNamed(Hook)|taskMove.bindingReasons.webhook)taskMove.banner.listSeparatortaskMove.bindings.scheduleNamed(Group report)taskMove.banner.listSeparatortaskMove.bindings.withReason(taskMove.bindings.scheduleNamed(Daily)|taskMove.bindingReasons.failed)taskMove.banner.listSeparatortaskMove.bindings.share)',
   );

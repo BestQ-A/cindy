@@ -1,13 +1,19 @@
 import { createHash } from 'node:crypto';
 import { and, eq, isNull } from 'drizzle-orm';
 import type { Schedule } from '@cindy/maker-scheduler';
+import {
+  evaluateCapabilityPolicy,
+  resolveHostExecutionSubject,
+} from '@cindy/maker-shared/execution-policy';
 import type { ScheduleGroupDeliveryTarget } from '@cindy/maker-shared/schedule-types';
 import { isBotGroupNoReplyText, parseBotGroupThreadRouteKey, type BotGroupSummary } from '../../shared/botGroupChat.js';
 import { activeOwnerScopeKey, isAppSessionBoundaryPending } from '../appSessionState.js';
+import { readChannelToolScope } from '../im/shared/channelToolScope.js';
 import { imText } from '../im/shared/imText.js';
 import { getCurrentDbClientSnapshot } from '../localDb/client/current.js';
 import { botProfiles, botSessionLinks, schedules, sessions } from '../localDb/schema.js';
 import { createLogger } from '../logger.js';
+import { isSharedGuestTurnActive } from '../maker-host/sharedGuestTurnRegistry.js';
 import type { GroupChatAgentService } from '../maker-ipc/chatServerAgentTools.js';
 import {
   advanceGroupGrantFingerprint,
@@ -87,7 +93,6 @@ function confirmationToken(fingerprint: string): string {
     .digest('hex');
 }
 
-/** Persistent group and thread lanes are delivery targets. Plan, talk and digest lanes are not. */
 export function parseBotGroupRouteKey(routeKey: string | null | undefined): { groupId: string; threadRootId: string | null } | null {
   if (!routeKey) return null;
   const thread = parseBotGroupThreadRouteKey(routeKey);
@@ -96,11 +101,6 @@ export function parseBotGroupRouteKey(routeKey: string | null | undefined): { gr
   return match && UUID_RE.test(match[1]!) ? { groupId: match[1]!, threadRootId: null } : null;
 }
 
-/**
- * Resolves the Cindy group route for a schedule:
- * 1) Explicit `schedule.groupDelivery` (works for companion DMs, ordinary tasks, and bound sessions).
- * 2) Implicit bound group session (`targetSessionId` mapped to a group `@Cindy` task or companion group lane).
- */
 export async function resolveScheduledCindyGroupRoute(
   schedule: Schedule,
   getService: GroupServiceGetter,
@@ -126,8 +126,6 @@ export async function resolveScheduledCindyGroupRoute(
       throw new Error('GROUP_ACCOUNT_CHANGED');
     }
   };
-  // Do not interpret an unopened actor-scoped binding store as an unbound task.
-  // An unavailable Chat Server must not prevent the local companion fallback.
   const assistantBinding = await getService()?.resolveScheduledAssistantBinding(targetId).catch(() => undefined);
   assertCurrent();
   if (assistantBinding) {
@@ -251,23 +249,21 @@ export async function confirmCindyGroupDelivery(
   await writeGroupScheduleGrant(schedule.id, fingerprint, account.check, canonicalRoute, { assertWritable });
 }
 
-/**
- * Invoked only around an explicit local desktop UI mutation or a verified owner-authored MCP turn.
- * Engine bookkeeping and untrusted group/guest turns never grant group delivery.
- */
 export async function authorizeSavedCindyGroupSchedule(
   schedule: Schedule,
   actor: CindyGroupPlanActor,
   getService: GroupServiceGetter,
   assertWritable?: () => void,
-): Promise<void> {
-  if (!actor || (actor !== 'desktop' && !actor.check())) return;
+): Promise<'authorized' | 'confirm' | undefined> {
+  if (!actor || (actor !== 'desktop' && !actor.check())) return schedule.groupDelivery ? 'confirm' : undefined;
+  let groupTargetKnown = Boolean(schedule.groupDelivery);
   try {
     const account = currentAccount();
     const route = await resolveScheduledCindyGroupRoute(schedule, getService);
     account.check();
-    if (actor !== 'desktop' && !actor.check()) return;
     if (!route) return;
+    groupTargetKnown = true;
+    if (actor !== 'desktop' && !actor.check()) return 'confirm';
     const canonicalRoute = toCanonicalRoute(route);
     const fingerprint = groupDeliveryFingerprint(schedule, canonicalRoute);
     await writeGroupScheduleGrant(
@@ -280,8 +276,10 @@ export async function authorizeSavedCindyGroupSchedule(
       canonicalRoute,
       { assertWritable },
     );
+    return 'authorized';
   } catch {
     log.warn('Scheduled Cindy group delivery could not be authorized; confirmation remains available in plan details.');
+    return groupTargetKnown ? 'confirm' : undefined;
   }
 }
 
@@ -301,27 +299,21 @@ export async function resolveActiveCompanionBotIdForSession(sessionId: string | 
 export interface CindyGroupOwnerCaptureDeps {
   getService: GroupServiceGetter;
   readLiveGroupSource?: (sessionId: string) => { groupId: string } | undefined;
-  getInputState?: (sessionId: string) => { ownerInput: boolean; boundary: unknown };
+  getInputState?: (sessionId: string) => { ownerInput: boolean; accountScoped?: boolean; key: string; boundary: unknown };
   getSessionInstanceId?: (sessionId: string) => string | undefined;
   isCurrent?: () => boolean;
 }
 
-/**
- * Captures verified owner authority before an explicit MCP `schedule_create` / `schedule_update`.
- * Only owner-authored turns (live owner group turn or owner-authored local/DM turn) may auto-grant
- * Cindy group delivery; untrusted group members, shared guests, and unattended scheduler runs cannot.
- */
 export function captureCindyGroupPlanOwner(
   context: { sessionId?: string; sessionInstanceId?: string },
   deps: CindyGroupOwnerCaptureDeps,
-): ((plan: Schedule) => Promise<void>) | undefined {
+): ((plan: Schedule) => ReturnType<typeof authorizeSavedCindyGroupSchedule>) | undefined {
   const { sessionId, sessionInstanceId } = context;
   const isCurrent = deps.isCurrent ?? (() => true);
   if (!isCurrent() || !sessionId) return undefined;
   const snapshot = getCurrentDbClientSnapshot();
   if (!snapshot || isAppSessionBoundaryPending()) return undefined;
 
-  // Case 1: live owner-mode group turn (@Cindy or companion group lane where owner spoke directly).
   const liveGroupSource = deps.readLiveGroupSource?.(sessionId);
   if (liveGroupSource) {
     const actor: CindyGroupPlanActor = {
@@ -336,17 +328,62 @@ export function captureCindyGroupPlanOwner(
     return (plan: Schedule) => authorizeSavedCindyGroupSchedule(plan, actor, deps.getService);
   }
 
-  // Case 2: owner-authored local / companion DM turn.
+  const resolvedInstanceId = sessionInstanceId ?? deps.getSessionInstanceId?.(sessionId);
+  const readLiveScope = () =>
+    readChannelToolScope({
+      sessionId,
+      sessionInstanceId: deps.getSessionInstanceId?.(sessionId) ?? resolvedInstanceId,
+    });
+  const initialScope = readLiveScope();
+  const isChannelScopeCurrent = () => {
+    const liveScope = readLiveScope();
+    if (liveScope !== initialScope) return false;
+    if (!initialScope) return true;
+    if (!initialScope.requesterIsOwner) return false;
+    if (initialScope.assertCurrent) {
+      try {
+        initialScope.assertCurrent();
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  };
+  const isSelfZoneInput = (state: { ownerInput: boolean; accountScoped?: boolean } | undefined) =>
+    Boolean(
+      state &&
+        evaluateCapabilityPolicy(
+          resolveHostExecutionSubject({
+            accountScopeActive:
+              initialScope !== null
+                ? initialScope.requesterIsOwner === true
+                : state.ownerInput || state.accountScoped === true,
+            outlet: initialScope !== null ? 'im-owner' : state.ownerInput ? 'desktop' : 'companion',
+            sessionId,
+            channelNonOwner: initialScope !== null && !initialScope.requesterIsOwner,
+            sharedTaskGuest: isSharedGuestTurnActive(sessionId),
+          }),
+          'taskActions',
+        ).allowed,
+    );
   const initialInput = deps.getInputState?.(sessionId);
-  if (!initialInput?.ownerInput) return undefined;
-  const initialBoundary = initialInput.boundary;
+  if (!isChannelScopeCurrent() || !isSelfZoneInput(initialInput)) return undefined;
+  const initialBoundary = initialInput!.boundary;
+  const initialKey = initialInput!.key;
   const actor: CindyGroupPlanActor = {
     sessionId,
     check: () => {
       if (!isCurrent() || snapshot !== getCurrentDbClientSnapshot() || isAppSessionBoundaryPending()) return false;
-      const nowInput = deps.getInputState?.(sessionId);
-      if (!nowInput?.ownerInput || nowInput.boundary !== initialBoundary) return false;
       if (sessionInstanceId && deps.getSessionInstanceId?.(sessionId) !== sessionInstanceId) return false;
+      if (!isChannelScopeCurrent()) return false;
+      const nowInput = deps.getInputState?.(sessionId);
+      if (
+        !isSelfZoneInput(nowInput) ||
+        nowInput!.boundary !== initialBoundary ||
+        nowInput!.key !== initialKey
+      ) {
+        return false;
+      }
       return true;
     },
   };
@@ -358,6 +395,20 @@ export async function scheduledCindyGroupTarget(
   getService: GroupServiceGetter,
 ): Promise<ResolvedScheduledGroupRoute | null> {
   return resolveScheduledCindyGroupRoute(schedule, getService);
+}
+
+function isAllowedDialogueWorkspaceNormalization(previous: Schedule, next: Schedule): boolean {
+  return (
+    previous.workspaceKind !== 'dialogue' &&
+    next.workspaceKind === 'dialogue' &&
+    !next.targetSessionId &&
+    !previous.useWorktree &&
+    !next.useWorktree &&
+    !(previous.workingDir ?? '').trim() &&
+    !(next.workingDir ?? '').trim() &&
+    (previous.executionMode ?? 'agent') !== 'script' &&
+    (next.executionMode ?? 'agent') !== 'script'
+  );
 }
 
 export async function beginScheduledCindyGroupDelivery(
@@ -448,22 +499,36 @@ export async function beginScheduledCindyGroupDelivery(
 
   return {
     targetRoute: route,
-    async advancePersistentBinding(previous: Schedule, next: Schedule): Promise<void> {
-      if (!approved || !grant || !canonicalRoute || !expectedFingerprint
-        || !previous.persistentSession || !previous.groupDelivery
-        || previous.id !== schedule.id || next.id !== schedule.id
-        || previous.targetSessionId === next.targetSessionId
-        || groupDeliveryFingerprint(previous, canonicalRoute) !== expectedFingerprint
-        || groupDeliveryFingerprint({ ...next, targetSessionId: previous.targetSessionId }, canonicalRoute) !== expectedFingerprint) {
+    async advanceHostScheduleUpdate(previous: Schedule, next: Schedule): Promise<void> {
+      if (
+        !approved ||
+        !grant ||
+        !canonicalRoute ||
+        !expectedFingerprint ||
+        !previous.groupDelivery ||
+        previous.id !== schedule.id ||
+        next.id !== schedule.id
+      ) {
         return;
       }
+      const changesPersistentTarget =
+        Boolean(previous.persistentSession) && previous.targetSessionId !== next.targetSessionId;
+      const normalizesDialogueWorkspace = isAllowedDialogueWorkspaceNormalization(previous, next);
+      if (!changesPersistentTarget && !normalizesDialogueWorkspace) return;
+      if (groupDeliveryFingerprint(previous, canonicalRoute) !== expectedFingerprint) return;
+      const reverted: Schedule = {
+        ...next,
+        ...(changesPersistentTarget ? { targetSessionId: previous.targetSessionId } : {}),
+        ...(normalizesDialogueWorkspace ? { workspaceKind: previous.workspaceKind } : {}),
+      };
+      if (groupDeliveryFingerprint(reverted, canonicalRoute) !== expectedFingerprint) return;
       const fingerprint = groupDeliveryFingerprint(next, canonicalRoute);
       if (await advanceGroupGrantFingerprint(schedule.id, { ...grant, fingerprint: expectedFingerprint }, fingerprint, owner)) {
         expectedFingerprint = fingerprint;
         persistedTarget = next.targetSessionId;
       }
     },
-    async finish(text: string, silent = false): Promise<string | undefined> {
+    async finish(text: string, silent = false): Promise<string | { needsConfirmation: true } | undefined> {
       if (!route && !prepareError) return undefined;
       if (silent || isBotGroupNoReplyText(text)) {
         report.text = 'SILENT';
@@ -509,6 +574,9 @@ export async function beginScheduledCindyGroupDelivery(
       }
       if (!report.text) return undefined;
       await record();
+      if (report.text === 'CONFIRM' && snapshot && snapshot === getCurrentDbClientSnapshot() && !isAppSessionBoundaryPending()) {
+        return { needsConfirmation: true };
+      }
       if (approved && report.text !== 'sent') return groupDeliverySummary(report);
       return undefined;
     },

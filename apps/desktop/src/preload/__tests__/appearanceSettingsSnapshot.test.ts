@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { MCP_APP_RETENTION_V2_ARGUMENT } from '../../shared/mcpAppRetentionFlag';
 import { DEFAULT_APPEARANCE_SETTINGS, type AppearanceSettings } from '../../shared/appearanceSettings';
 
 const mocks = vi.hoisted(() => ({
@@ -59,7 +60,7 @@ describe.each(['main', 'sidebar'] as const)('%s preload appearance snapshot', (k
 
     expect(bridge.getSync()).toEqual(DEFAULT_APPEARANCE_SETTINGS);
     const changed = { ...DEFAULT_APPEARANCE_SETTINGS, terminalFamily: 'Menlo', terminalSize: 18 };
-    emit(changed); // No renderer subscription exists yet.
+    emit(changed);
     expect(bridge.getSync()).toEqual(changed);
 
     const callback = vi.fn((settings: AppearanceSettings) => {
@@ -78,7 +79,7 @@ describe.each(['main', 'sidebar'] as const)('%s preload appearance snapshot', (k
     expect(mocks.invoke).not.toHaveBeenCalled();
 
     unsubscribe();
-    bridge.onChanged.__reset?.(); // HMR may dispose every renderer listener.
+    bridge.onChanged.__reset?.();
     emit({ ...next, terminalSize: 13 });
     expect(callback).toHaveBeenCalledOnce();
     expect(bridge.getSync()?.terminalSize).toBe(13);
@@ -90,9 +91,6 @@ describe.each(['main', 'sidebar'] as const)('%s preload appearance snapshot', (k
         'ensureWallpaperImage', 'ensureWallpaperVideo', 'getSync', 'loadPluginFont', 'onChanged',
         'onWallpaperDownloadProgress',
       ]);
-      // Plugin picker regression: a parallel profile without a migration-complete marker needs
-      // Main's owner lease to publish the catalog (localCatalogSnapshot shared-profile cases).
-      // Exercise the real exposed sidebar IPC methods, not a hand-written renderer stub. Tier: unit.
       const claim = { dataOwnerId: 'owner-a', ownerGeneration: 7, canWriteOwnerScoped: true,
         claimed: true, claimedByOtherOwner: false, canInitialize: false, profileOrigin: 'existing' };
       mocks.sendSync.mockReturnValueOnce(claim);
@@ -110,8 +108,6 @@ describe.each(['main', 'sidebar'] as const)('%s preload appearance snapshot', (k
         'onChanged', 'onWallpaperDownloadProgress', 'onWallpaperPlaylistChanged', 'removeWallpaper',
         'reset', 'resetFields', 'selectTheme', 'setPatch', 'wallpaperPlaylist',
       ]);
-      // Full themes add only trusted app-content mutations; sidebar above stays
-      // read-only. Exercise the real preload routing, not a handwritten bridge.
       await exposed.appearanceSettings.wallpaperPlaylist({ type: 'next' });
       expect(mocks.invoke).toHaveBeenLastCalledWith('appearance-settings:wallpaper-playlist', { type: 'next' });
       const changedPlaylist = vi.fn();
@@ -134,3 +130,25 @@ describe.each(['main', 'sidebar'] as const)('%s preload appearance snapshot', (k
     }
   });
 });
+
+it.each((['main', 'sidebar'] as const).flatMap(kind => [false, true].map(enabled => ({ kind, enabled }))))(
+  'exposes the startup retention flag as a boolean in the $kind preload (enabled=$enabled)', async ({ kind, enabled }) => {
+    // reset-modules: simulate a fresh preload process for each startup argument.
+    vi.resetModules();
+    mocks.listeners.clear();
+    mocks.expose.mockClear();
+    mocks.sendSync.mockReset().mockReturnValue({});
+    const argv = process.argv;
+    const startupArgs = argv.filter(arg => arg !== MCP_APP_RETENTION_V2_ARGUMENT);
+    process.argv = enabled ? [...startupArgs, MCP_APP_RETENTION_V2_ARGUMENT] : startupArgs;
+    try {
+      if (kind === 'main') await import('../preload');
+      else await import('../sidebarWindowPreload');
+    } finally {
+      process.argv = argv;
+    }
+    const exposed = mocks.expose.mock.calls.filter(([name]) => name === 'electronAPI');
+    expect(exposed).toHaveLength(1);
+    expect(exposed[0][1].mcpAppRetentionV2).toBe(enabled);
+  },
+);

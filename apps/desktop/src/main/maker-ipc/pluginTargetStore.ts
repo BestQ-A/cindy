@@ -4,7 +4,6 @@ import type { DbClient } from '../localDb/client/DbClient.js';
 import { pluginTaskRequests } from '../localDb/schema.js';
 import type { PluginTargetReceipt, PluginTargetStore, PluginTargetTerminal } from '../cindy-brain/pluginTargetSlot.js';
 
-/** Reuse the receipt table and unique request index; target rows confer no task ownership. */
 export function createPluginTargetStore(db: DbClient, assertCurrent: () => void): PluginTargetStore & { settle(id: string, taskId: string, terminal: PluginTargetTerminal): Promise<void> } {
   const table = pluginTaskRequests;
   const read = async (where: ReturnType<typeof and>) => {
@@ -51,10 +50,11 @@ export function createPluginTargetStore(db: DbClient, assertCurrent: () => void)
       assertCurrent();
       return { ...JSON.parse(row!.payload), id: row!.id, pluginId, requestKey };
     },
-    accept: async (id, delivery) => {
+    accept: async (id, delivery, worktreeBaseStaleReason) => {
       assertCurrent();
+      const accepted = JSON.stringify({ status: 'accepted', delivery, worktreeBaseStaleReason });
       await db.drizzle.update(table).set({
-        payload: sql`json_set(${table.payload}, '$.status', 'accepted', '$.delivery', ${delivery})`,
+        payload: sql`json_patch(${table.payload}, ${accepted})`,
         revision: sql`${table.revision} + 1`,
       }).where(and(eq(table.id, id), eq(table.operation, 'target'), sql`json_extract(${table.payload}, '$.status') != 'cancelled'`));
       assertCurrent();

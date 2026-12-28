@@ -29,7 +29,7 @@ import {
 import { ScrollView, View } from "react-native";
 import { useState } from "react";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { radius, spacing, useTheme } from "@/theme";
+import { iconSize, iconStroke, radius, spacing, useTheme } from "@/theme";
 import type {
   SessionDetailsAction,
   SessionDetailsNativeProps,
@@ -91,13 +91,9 @@ export function SessionDetailsNative({
             modifiers={[frame({ maxWidth: Infinity, maxHeight: Infinity })]}
           >
             <SessionDetailsNativeHeading title={title} backLabel={backLabel} onBack={onBack} />
-            {/* Extend the viewport through the sheet's bottom safe area. Keep the
-                inset inside scroll content, not as an empty strip below its clip. */}
             <Group modifiers={[
               padding({ bottom: footer ? 0 : -bottomInset }),
               onGeometryChange(({ height }) => {
-                // Native medium sheets can lay out their content at the large detent's
-                // height and clip it at the window edge. Give the list the visible viewport.
                 const viewport = Math.round(height);
                 if (viewport > 0) setScrollViewport(viewport);
               }),
@@ -124,9 +120,6 @@ export function SessionDetailsNative({
                 </View>
               </RNHostView>
             </Group>
-            {/* Let SwiftUI reserve the footer's intrinsic height above its keyboard
-                safe area. A footer inside the filling RN host can overflow the
-                native viewport when the sheet changes detents. */}
             {footer ? (
               <RNHostView matchContents>
                 <View style={{ padding: spacing.lg }}>{footer}</View>
@@ -172,7 +165,7 @@ export function SessionDetailsNativeActions({
             {actions.map((action, index) => (
               <Group key={action.testID}>
                 {index > 0 ? (
-                  <Divider modifiers={[padding({ leading: spacing.lg })]} />
+                  <Divider modifiers={[padding({ leading: spacing.lg + (action.icon ? iconSize.lg + spacing.md : 0) })]} />
                 ) : null}
                 {action.trailingAction ? (
                   <HStack
@@ -198,7 +191,6 @@ export function SessionDetailsNativeActions({
                             alignment: "leading",
                           }),
                           padding({ leading: spacing.lg, trailing: spacing.xs }),
-                          // Apply after sizing the label so empty row space receives taps too.
                           contentShape(shapes.rectangle()),
                         ]}
                       >
@@ -233,23 +225,26 @@ export function SessionDetailsNativeActions({
                       disabled(!!action.disabled),
                     ]}
                   >
-                    <Text
-                      modifiers={[
-                        foregroundStyle(
-                          action.danger ? colors.destructive : colors.textPrimary,
-                        ),
-                        frame({ minHeight: 48 }),
-                        frame({
-                          width: Math.max(0, width - spacing.lg * 2),
-                          alignment: "leading",
-                        }),
-                        padding({ leading: spacing.lg, trailing: spacing.lg }),
-                        // Apply after sizing the label so empty row space receives taps too.
-                        contentShape(shapes.rectangle()),
-                      ]}
-                    >
-                      {action.label}
-                    </Text>
+                    <HStack spacing={spacing.md} modifiers={[
+                      frame({ minHeight: 48 }),
+                      frame({ width: Math.max(0, width - spacing.lg * 2), alignment: "leading" }),
+                      padding({ leading: spacing.lg, trailing: spacing.lg }),
+                      contentShape(shapes.rectangle()),
+                    ]}>
+                      {action.icon ? (
+                        <VStack modifiers={[frame({ width: iconSize.lg, height: iconSize.lg })]}>
+                          <RNHostView>
+                            <View pointerEvents="none" accessibilityElementsHidden>
+                              <action.icon size={iconSize.lg} strokeWidth={iconStroke.regular}
+                                color={action.danger ? colors.destructive : colors.textPrimary} />
+                            </View>
+                          </RNHostView>
+                        </VStack>
+                      ) : null}
+                      <Text modifiers={[foregroundStyle(action.danger ? colors.destructive : colors.textPrimary)]}>
+                        {action.label}
+                      </Text>
+                    </HStack>
                   </Button>
                 )}
               </Group>

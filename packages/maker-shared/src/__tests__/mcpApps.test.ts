@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { McpAppSdkCache } from '../mcpApps.js';
+import { McpAppSdkCache, MCP_APP_HTML_CACHE_MIN_CHARS } from '../mcpApps.js';
 import { mcpAppSdkCacheText } from '../mcpAppSdkCache.js';
 const parserLoads = vi.hoisted(() => ({ count: 0 }));
 vi.mock('parse5', async original => { parserLoads.count++; return original(); });
@@ -15,9 +15,6 @@ beforeAll(async () => {
 });
 it('keeps the HTML parser out of the core MCP Apps import', () => { expect(coreParserLoads).toBe(0); });
 describe('MCP Apps cross-platform document contract', () => {
-  // #10433 / unit: the generated top-level document must tell mobile WebKit
-  // to use CSS pixels at the card's width. Existing RPC tests never parse its head.
-  // An inner App's viewport cannot fix this missing outer-document contract.
   it('declares a device-width viewport for both inline and served App documents', async () => {
     const { parse } = await import('parse5');
     for (const resource of [undefined, 'http://127.0.0.1:5001/resource.html']) {
@@ -66,7 +63,6 @@ describe('MCP Apps cross-platform document contract', () => {
     expect(result.mounted).toBe(true);
     expect(result.frame.src).toBe('http://127.0.0.1:5001/resource.html');
     expect(result.frame.srcdoc).toBe('');
-    // G5: submit events must reach page code without relaxing top-navigation.
     expect(result.attributes.sandbox).toBe('allow-scripts allow-same-origin allow-forms');
   });
   it.each(['http://127.0.0.1:5002/app.html', 'javascript:alert(1)', 'file:///private'])(
@@ -223,8 +219,6 @@ describe('MCP Apps cross-platform document contract', () => {
   });
 });
 
-// Unit: actual HTML preparation preserves a page's own SDK mapping and doctype;
-// comments/template heads must not swallow the host importmap before module scripts.
 it('adds a host importmap without overriding authored SDKs or parsing comments as the head', async () => {
   const authored = '<!doctype html><head><script type="importmap">{"imports":{"@modelcontextprotocol/ext-apps":"/bundled.js"}}</script></head>';
   expect(withoutRuntime(withHostAppSdk(authored, sdkUrl))).toBe(authored);
@@ -235,8 +229,6 @@ it('adds a host importmap without overriding authored SDKs or parsing comments a
   expect(prepared.indexOf('type="importmap"')).toBeLessThan(prepared.indexOf('type="module"'));
 });
 
-// Unit: WebViews supporting one importmap must keep an existing unrelated mapping.
-// Minimal input is one authored map; SDK preparation must merge without creating a second.
 it('keeps other imports in one importmap when adding the host SDK', () => {
   const html = '<head><base href="https://assets.example/"><script type="importmap">{"imports":{"chart":"/chart.js"},"scopes":{"/chart/":{"text":"/text.js"}}}</script>' + sdkModule + '</head>';
   const prepared = withHostAppSdk(html, 'https://view.example/__cindy/sdk/ext-apps/app.js');
@@ -245,7 +237,6 @@ it('keeps other imports in one importmap when adding the host SDK', () => {
   expect(map).toEqual({ imports: { chart: '/chart.js', '@modelcontextprotocol/ext-apps': 'https://view.example/__cindy/sdk/ext-apps/app.js' }, scopes: { '/chart/': { text: '/text.js' } } });
 });
 
-// Lead R4/R5/R9: production HTML preparation must preserve ordinary bytes/standards mode.
 const withoutRuntime = (html: string) => html.replace(/<script data-cindy-runtime>[\s\S]*?<\/script>/, '');
 const sdkUrl = 'https://view.example/__cindy/sdk/ext-apps/app.js';
 const sdkModule = '<script type="module">import { App } from "@modelcontextprotocol/ext-apps";</script>';
@@ -290,19 +281,14 @@ it.each([undefined, '/relative.js'])('requires an absolute SDK URL: %s', url => 
   expect(() => Reflect.apply(withHostAppSdk, undefined, [sdkModule, url])).toThrow();
 });
 
-// Unit: the initial HTML cannot predict generated documents or external modules.
-// The host runtime is available independently of source text or script MIME types.
 it.each([
   '<head><script type="module">import(["@modelcontextprotocol", "ext-apps"].join("/"))</script></head>',
   '<head><script type="module" src="https://assets.example/app.js"></script></head>',
-  // Codex 4429721129: inline event handlers can import the SDK without a script element.
   '<button onclick="import(\'@modelcontextprotocol/ext-apps\')">Load</button>',
 ])('prepares the host mapping without inspecting JavaScript: %s', html => {
   expect(withHostAppSdk(html, sdkUrl)).toContain(sdkUrl);
 });
 
-// Codex 4428250526: the browser accepts prefix importmap entries; overriding one
-// changes an installed page's SDK. Unit / production preparation, exact bytes.
 it.each([
   { '@modelcontextprotocol/': 'https://vendor.example/mcp/' },
   { '@modelcontextprotocol/': null },
@@ -312,8 +298,6 @@ it.each([
   expect(withoutRuntime(withHostAppSdk(html, sdkUrl))).toBe(html);
 });
 
-// Unit: authored prefix/null/scopes mappings for addons must remain effective;
-// adding Cindy mappings is independent of the author's official SDK choice.
 it.each([
   { '@cindy/': 'https://own.example/cindy/' },
   { '@cindy/ext-apps': null, '@cindy/ext-apps/': null },
@@ -324,8 +308,6 @@ it.each([
   expect(withoutRuntime(withHostAppSdk(html, sdkUrl, { coreUrl: 'https://view.example/core.js', reactUrl: 'https://view.example/react.js' }))).toBe(html);
 });
 
-// Optional theme placement reuses SDK parsing. Removing the marker must leave
-// the default (including Mobile) document bytes unchanged, even after map edits.
 it.each([
   '<!doctype html><head><script type="importmap">{"imports":{"chart":"/chart.js"}}</script><script>const tpl="</head><head>";</script></head><body>App',
   '<!doctype html><head><style>:root{--text:"</head>"}</style><body>App',
@@ -346,8 +328,6 @@ it.each([
     .toMatchObject({ nodeName: '#comment', data: 'test-head-end' });
 });
 
-// SDK reference negotiation is optional. Real cache entry + controlled transport:
-// no new parser/operation in legacy clients, and no tool replay on a cache miss.
 describe('remote SDK cache negotiation', () => {
   const sdk = { source: 'export const App = 1;', addons: { 'cindy/view-state': { source: 'core', reactSource: 'react' } } };
   const doc = { viewId: 'view', html: '<p>App', csp: '', prefersBorder: true };
@@ -412,6 +392,82 @@ describe('remote SDK cache negotiation', () => {
   });
 });
 
+describe('page HTML reuse', () => {
+  const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+  const page = (seed: string) => `<p>${seed}</p>`.padEnd(MCP_APP_HTML_CACHE_MIN_CHARS, ' ');
+  const reply = (html: string, extra: Record<string, unknown> = {}) => ({ viewId: 'one', html, csp: '', prefersBorder: true, ...extra });
+  const input = { op: 'open', clientId: 'card' };
+
+  it('downloads a page once per host and restores it from the reference', async () => {
+    const cache = new McpAppSdkCache(hash);
+    const owner = {};
+    const html = page('mivo');
+    const first = vi.fn(async (_request: Record<string, unknown>) => reply(html));
+    await cache.open(owner, 'host', input, first, () => {});
+    expect(first).toHaveBeenCalledExactlyOnceWith({ ...input, sdkCacheHashes: [] });
+    const second = vi.fn(async (_request: Record<string, unknown>) => reply('', { viewId: 'two', htmlRef: hash(html) }));
+    await expect(cache.open(owner, 'host', { ...input, clientId: 'other' }, second, () => {})).resolves.toEqual(reply(html, { viewId: 'two' }));
+    expect(second.mock.calls[0][0].htmlCacheHashes).toEqual([hash(html)]);
+    const elsewhere = vi.fn(async (_request: Record<string, unknown>) => reply(html));
+    await cache.open(owner, 'other-host', input, elsewhere, () => {});
+    expect(elsewhere.mock.calls[0][0]).not.toHaveProperty('htmlCacheHashes');
+    await cache.open({}, 'host', input, elsewhere, () => {});
+    expect(elsewhere.mock.calls[1][0]).not.toHaveProperty('htmlCacheHashes');
+  });
+
+  it('restores the page and the SDK together', async () => {
+    const cache = new McpAppSdkCache(hash);
+    const owner = {};
+    const html = page('both');
+    const sdk = { source: 'sdk' };
+    await cache.open(owner, 'host', input, async () => reply(html, { sdk }), () => {});
+    await expect(cache.open(owner, 'host', input, async request => reply('', {
+      htmlRef: (request.htmlCacheHashes as string[])[0], sdkRef: (request.sdkCacheHashes as string[])[0],
+    }), () => {})).resolves.toEqual(reply(html, { sdk }));
+  });
+
+  it('never offers page hashes to the strict session operation or for small pages', async () => {
+    const cache = new McpAppSdkCache(hash);
+    const owner = {};
+    await cache.open(owner, 'host', input, async () => reply('<p>small'), () => {});
+    const send = vi.fn(async (_request: Record<string, unknown>) => reply(page('large')));
+    await cache.open(owner, 'host', input, send, () => {});
+    expect(send.mock.calls[0][0]).not.toHaveProperty('htmlCacheHashes');
+    await cache.open(owner, 'host', { op: 'open-session' }, send, () => {});
+    expect(send.mock.calls[1][0]).toEqual({ op: 'open-session', sdkCacheHashes: [] });
+  });
+
+  it('reopens once without offers when the host returns an unknown page reference', async () => {
+    const cache = new McpAppSdkCache(hash);
+    const owner = {};
+    const html = page('known');
+    await cache.open(owner, 'host', input, async () => reply(html), () => {});
+    let opens = 0;
+    const send = vi.fn(async (request: Record<string, unknown>) => request.op === 'teardown' ? {} :
+      ++opens === 1 ? reply('', { htmlRef: 'f'.repeat(64) }) : reply(page('fresh'), { viewId: 'two' }));
+    await expect(cache.open(owner, 'host', { ...input, htmlCacheHashes: ['0'.repeat(64)] }, send, () => {}))
+      .resolves.toEqual(reply(page('fresh'), { viewId: 'two' }));
+    expect(send.mock.calls.map(([request]) => request.op)).toEqual(['open', 'teardown', 'open']);
+    expect(send.mock.calls[0][0].htmlCacheHashes).toEqual([hash(html)]);
+    expect(send.mock.calls[2][0]).toEqual({ ...input, sdkCacheHashes: [] });
+    const stubborn = vi.fn(async (request: Record<string, unknown>) => request.op === 'teardown' ? {} : reply('', { htmlRef: 'f'.repeat(64) }));
+    await expect(cache.open(owner, 'host', input, stubborn, () => {})).rejects.toThrow('MCP_APP_INVALID_DOCUMENT');
+    expect(stubborn.mock.calls.map(([request]) => request.op)).toEqual(['open', 'teardown', 'open', 'teardown']);
+  });
+
+  it('bounds retained pages by total size and keeps the most recently used', async () => {
+    const cache = new McpAppSdkCache(hash);
+    const owner = {};
+    const large = (seed: string) => seed.padEnd(1.5 * 1024 * 1024, ' ');
+    for (const seed of ['a', 'b']) await cache.open(owner, 'host', input, async () => reply(large(seed)), () => {});
+    await cache.open(owner, 'host', input, async () => reply('', { htmlRef: hash(large('a')) }), () => {});
+    await cache.open(owner, 'host', input, async () => reply(large('c')), () => {});
+    const send = vi.fn(async (_request: Record<string, unknown>) => reply('<p>end'));
+    await cache.open(owner, 'host', input, send, () => {});
+    expect(send.mock.calls[0][0].htmlCacheHashes).toEqual([hash(large('a')), hash(large('c'))]);
+  });
+});
+
 it('starts with an empty SDK declaration after process-local cache replacement', async () => {
   const hash = (text: string) => createHash('sha256').update(text).digest('hex');
   const doc = { viewId: 'one', html: '<p>App', csp: '', prefersBorder: true, sdk: { source: 'sdk' } };
@@ -424,8 +480,6 @@ it('starts with an empty SDK declaration after process-local cache replacement',
   expect(send).toHaveBeenCalledExactlyOnceWith({ ...input, sdkCacheHashes: [] });
 });
 
-// Public card provenance / unit: legacy readers retain title/text and private
-// plugin metadata never escapes; unknown future source must keep its warning.
 it('preserves optional source snapshots and normalizes unknown provenance without private fields', () => {
   const content = { mcpAppHistory: { version: 1, title: 'Planner · Local installation', text: 'Saved',
     plugin: { name: 'Planner', source: { kind: 'future-market', token: 'private' }, trust: 'private' } } };
@@ -435,7 +489,6 @@ it('preserves optional source snapshots and normalizes unknown provenance withou
     .toEqual({ title: 'Planner', text: 'Saved', plugin: { name: 'Planner' } });
 });
 
-// R3 / unit: public source parsing must not weaken installation-fact validation.
 it('strips organization namespace from history while retaining strict Host source validation', () => {
   for (const source of [{ kind: 'organization', namespace: 'acme' }, { kind: 'organization' }]) {
     const value = { mcpAppHistory: { version: 1, title: 'Planner', text: '', plugin: { name: 'Planner', source } } };
@@ -450,7 +503,6 @@ it.each([true, {}, { name: 42 }, { name: 'Team reports', serverId: 'private' }])
   expect(parsed).toEqual({ title: 'Tool title', text: '', customMcp: typeof customMcp === 'object' && customMcp.name === 'Team reports' ? { name: 'Team reports' } : true });
 });
 
-// Unit: replay the public history a new viewer actually receives, including tolerant old/new readers.
 it('preserves a bounded declared card height through repeated public history projection', () => {
   for (const [input, expected] of [[240, 240], [42, 80], [1000, 720], ['240', undefined]] as const) {
     const content = { mcpAppHistory: { version: 1, title: 'Page', text: '', plugin: { name: 'Page' }, initialHeight: input } };

@@ -10,9 +10,6 @@ import type { TabKindBodyProps } from '../../types';
 
 type Card = { callId: string; ghostId: string; html: string; height: number };
 
-/** Resolve only within this task. Persisted tab state contains an ID, never mail text.
- * A remote task's cards are read through its computer (ghostCardStore), and the editor's actions
- * go there as well. */
 export function MailCardBody({ state, ctx }: TabKindBodyProps<{ callId: string }>) {
   const { t } = useTranslation();
   const snapshot = useSyncExternalStore(subscribeGhostCards, getGhostCardSnapshot);
@@ -50,15 +47,18 @@ export function MailCardBody({ state, ctx }: TabKindBodyProps<{ callId: string }
   }, [remoteDevice, ctx.sessionId, state.callId, missing, attempt]);
   useEffect(() => {
     let active = true;
-    // Never resolve a remote task's ID among this computer's cards.
     if (ctx.deviceLinkDeviceId === undefined || remoteDevice) return;
-    void window.electronAPI.ghosts.listCardsBySession(ctx.sessionId).then(({ cards }) => {
+    const { ghosts } = window.electronAPI;
+    if (typeof ghosts.listCardsBySession !== 'function') {
+      setResult({ binding, cards: [], requested: missing, error: true });
+      return;
+    }
+    void ghosts.listCardsBySession(ctx.sessionId).then(({ cards }) => {
       if (active && isDataOwnerGenerationCurrent(owner)) setResult({ binding, cards, requested: missing });
     }).catch(() => { if (active && isDataOwnerGenerationCurrent(owner)) setResult({ binding, cards: [], requested: missing, error: true }); });
     return () => { active = false; };
   }, [binding, missing, attempt]);
   const remoteFailed = (callId: string) => snapshot.byCallId.get(callId)?.status === 'missing';
-  // Remote: the newest card could not be read, or the card that was read is not a usable mail card.
   const failed = !current && (remoteDevice
     ? missing ? remoteFailed(missing) : rows.some(c => c.callId === state.callId) || remoteFailed(state.callId)
     : result?.binding === binding && (!missing || result.requested === missing));

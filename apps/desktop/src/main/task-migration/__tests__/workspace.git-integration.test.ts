@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
+import Database from 'better-sqlite3';
+import { captureExistingProject } from '../existingProjectCore';
+import type { DbClient } from '../../localDb/client/DbClient';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -10,7 +13,6 @@ vi.mock('../../worktree/recoveryArchiveWorkerClient', async () => {
   const { executeRecoveryArchiveTask } = await import('../../worktree/recoveryArchiveTask');
   return {
     runRecoveryArchiveTask: async (...args: Parameters<typeof executeRecoveryArchiveTask>) => {
-      // Other tasks keep working in the source while its files are archived.
       if (args[0].operation === 'create') await state.duringArchive?.();
       return executeRecoveryArchiveTask(...args);
     },
@@ -22,7 +24,6 @@ vi.mock('../../logger', () => ({
 const state = vi.hoisted(() => ({
   root: '',
   duringArchive: undefined as (() => Promise<void>) | undefined,
-  /** Runs right after the capture publishes its snapshot ref, before its consistency check. */
   duringCapture: undefined as (() => Promise<void>) | undefined,
 }));
 vi.mock('../../worktree/gitExec', async (original) => {
@@ -89,6 +90,97 @@ describe('cross-machine project snapshots', () => {
     await fs.rm(state.root, { recursive: true, force: true });
   });
 
+  it('extracts an explicit project snapshot through the pinned destination', async () => {
+    const db = new Database(path.join(state.root, 'recent.db'));
+    try {
+      db.exec('CREATE TABLE recent_workdirs(path TEXT PRIMARY KEY, last_used_at INTEGER NOT NULL)');
+      db.prepare('INSERT INTO recent_workdirs VALUES (?, 1)').run(target);
+      const client: Pick<DbClient, 'withMemberDatabase'> = { withMemberDatabase: read => read(db) };
+      const selection = captureExistingProject({ db: client, assertCurrent() {} }, target);
+      const child = path.join(target, 'task');
+      selection.create(child);
+      await fs.writeFile(path.join(target, 'draft'), 'project');
+      await fs.writeFile(path.join(source, 'draft'), 'from source');
+      const snapshot = await snapshotWorkspace(source, artifacts, randomUUID());
+      await selection.restore(child, dir => restoreWorkspace(snapshot, artifacts, dir));
+      expect(await fs.readFile(path.join(child, 'draft'), 'utf8')).toBe('from source');
+      expect(await fs.readFile(path.join(target, 'draft'), 'utf8')).toBe('project');
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each(['empty', 'untracked', 'committed'])('copies a newly initialized repository (%s)', async kind => {
+    await git(source, 'init', '-b', 'feature/start');
+    if (kind !== 'empty') await fs.writeFile(path.join(source, 'draft'), 'first draft');
+    if (kind === 'committed') {
+      await git(source, 'add', 'draft');
+      await git(source, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m', 'first');
+    }
+    const before = await inventoryWorktree(source);
+    const snapshot = await snapshotWorkspace(source, artifacts, randomUUID());
+    await restoreWorkspace(snapshot, artifacts, target);
+    expect(await inventoryWorktree(target)).toEqual(before);
+    expect(await inventoryWorktree(source)).toEqual(before);
+    expect(await git(source, 'for-each-ref', 'refs/cindy/migration')).toBe('');
+    if (kind !== 'empty') expect(await fs.readFile(path.join(target, 'draft'), 'utf8')).toBe('first draft');
+    expect(await git(target, 'symbolic-ref', 'HEAD')).toBe('refs/heads/feature/start\n');
+    if (kind === 'committed') {
+      expect(await git(target, 'rev-parse', 'HEAD')).toBe(await git(source, 'rev-parse', 'HEAD'));
+    } else {
+      expect(await fs.readdir(artifacts)).not.toContain('repository.bundle');
+      for (const dir of [source, target]) {
+        expect(await git(dir, 'for-each-ref')).toBe('');
+        expect(await git(dir, 'ls-files')).toBe('');
+        expect(await git(dir, 'status', '--porcelain')).toBe(kind === 'empty' ? '' : '?? draft\n');
+      }
+    }
+  });
+
+  it.each(['staged', 'missing object', 'invalid ref', 'broken HEAD', 'broken index'] as const)(
+    'rejects a newly initialized repository with %s',
+    async kind => {
+      await git(source, 'init', '-b', 'main');
+      await fs.writeFile(path.join(source, 'draft'), 'first draft');
+      const dotGit = path.join(source, '.git');
+      if (kind === 'staged') await git(source, 'add', 'draft');
+      if (kind === 'missing object') await fs.writeFile(path.join(dotGit, 'refs/heads/main'), 'd'.repeat(40) + '\n');
+      if (kind === 'invalid ref') await fs.writeFile(path.join(dotGit, 'refs/heads/main'), 'broken\n');
+      if (kind === 'broken HEAD') await fs.writeFile(path.join(dotGit, 'HEAD'), 'broken\n');
+      if (kind === 'broken index') await fs.writeFile(path.join(dotGit, 'index'), 'broken\n');
+      await expect(snapshotWorkspace(source, artifacts, randomUUID())).rejects.toThrow();
+      expect(await fs.readFile(path.join(source, 'draft'), 'utf8')).toBe('first draft');
+      if (kind === 'staged') expect(await git(source, 'show', ':draft')).toBe('first draft');
+    },
+  );
+
+  it.each(['stage', 'commit', 'switch'])('rejects a newly initialized repository changed during packing (%s)', async kind => {
+    await git(source, 'init', '-b', 'main');
+    await fs.writeFile(path.join(source, 'draft'), 'first draft');
+    state.duringArchive = async () => {
+      if (kind === 'stage') await git(source, 'add', 'draft');
+      if (kind === 'commit') await git(source, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '--allow-empty', '-m', 'first');
+      if (kind === 'switch') await git(source, 'symbolic-ref', 'HEAD', 'refs/heads/next');
+    };
+    await expect(snapshotWorkspace(source, artifacts, randomUUID())).rejects.toThrow('MIGRATION_WORKSPACE_CHANGED');
+  });
+
+  it('rejects a newly initialized repository that disappears during packing', async () => {
+    await git(source, 'init', '-b', 'main');
+    state.duringArchive = () => fs.rename(path.join(source, '.git'), path.join(state.root, 'saved-git'));
+    await expect(snapshotWorkspace(source, artifacts, randomUUID())).rejects.toThrow();
+  });
+
+  it.each(['refs/tags/other', 'refs/heads/bad..branch'])(
+    'rejects a newly initialized repository with an invalid destination branch (%s) before extracting',
+    async unbornHeadRef => {
+      await fs.writeFile(path.join(source, 'draft'), 'first draft');
+      const snapshot = await snapshotWorkspace(source, artifacts, randomUUID());
+      await expect(restoreWorkspace({ ...snapshot, unbornHeadRef }, artifacts, target)).rejects.toThrow();
+      expect(await fs.readdir(target)).toEqual([]);
+    },
+  );
+
   it('copies ordinary directory bytes without consuming the shared source', async () => {
     await fs.mkdir(path.join(source, 'ignored'));
     await fs.writeFile(path.join(source, 'ignored', 'local.env'), 'not tracked\n');
@@ -102,17 +194,14 @@ describe('cross-machine project snapshots', () => {
     expect(await fs.readFile(path.join(source, 'draft'), 'utf8')).toBe('uncommitted\n');
   });
   it('copies link chains, dangling links and modes, leaving external links behind', async () => {
-    // The CocoaPods / framework layout that used to block the whole copy.
     await fs.mkdir(path.join(source, 'Fw', 'Versions', 'A', 'Headers'), { recursive: true });
     await fs.writeFile(path.join(source, 'Fw', 'Versions', 'A', 'Headers', 'x.h'), 'x');
     await fs.symlink('A', path.join(source, 'Fw', 'Versions', 'Current'), 'dir');
     await fs.symlink('Versions/Current/Headers', path.join(source, 'Fw', 'Headers'), 'dir');
     await fs.mkdir(path.join(source, 'Pods'));
     await fs.symlink('../build/generated/gen.h', path.join(source, 'Pods', 'gen.h'));
-    // Archived after the link it passes through, which tar alone refuses to extract.
     await fs.symlink('Fw/Versions', path.join(source, 'alias'), 'dir');
     await fs.symlink('alias/Current/Headers/x.h', path.join(source, 'via'));
-    // Xcode leaves world-writable folders; the restore must not narrow them by the local umask.
     await fs.mkdir(path.join(source, 'shared'));
     await fs.writeFile(path.join(source, 'shared', 'open'), 'x');
     await fs.chmod(path.join(source, 'shared'), 0o777);
@@ -223,7 +312,6 @@ describe('cross-machine project snapshots', () => {
     await fs.writeFile(path.join(source, '.cindy-worktrees', 'notes', 'n'), 'xy');
     await fs.mkdir(path.join(source, '.xdt-worktrees', 'stale'), { recursive: true });
     await fs.writeFile(path.join(source, '.xdt-worktrees', 'stale', 'old'), 'zzz');
-    // A plain directory excludes nothing, even with stray `.git` metadata at its root.
     await fs.mkdir(path.join(source, '.git'));
     expect(await estimateWorkspace(source, () => {})).toEqual({ fileCount: 3, bytes: 6 });
     await fs.rm(path.join(source, '.git'), { recursive: true });
@@ -240,11 +328,7 @@ describe('cross-machine project snapshots', () => {
       'other',
       path.join('.cindy-worktrees', 'other-task'),
     );
-    // Only the registered worktree is skipped; user folders beside it and an unregistered
-    // folder in a managed container are still project content.
     expect(await estimateWorkspace(source, () => {})).toEqual({ fileCount: 3, bytes: 6 });
-    // Deleted outside Git and its path reused for ordinary files: the stale (prunable)
-    // registration must not hide them.
     const reused = path.join(source, '.cindy-worktrees', 'other-task');
     await fs.rm(reused, { recursive: true });
     await fs.mkdir(reused);
@@ -280,7 +364,6 @@ describe('cross-machine project snapshots', () => {
     await git(source, 'commit', '-m', 'fixture');
     const index = path.join(source, '.git', 'index');
     state.duringArchive = async () => {
-      // A `git status` from another task refreshes stat data and rewrites the index bytes.
       const before = await fs.readFile(index);
       const later = new Date(Date.now() + 60_000);
       await fs.utimes(path.join(source, 'tracked'), later, later);
@@ -308,7 +391,6 @@ describe('cross-machine project snapshots', () => {
     await git(source, 'commit', '-m', 'fixture');
     let later = Date.now();
     const refreshIndex = async () => {
-      // `git status` from another task rewrites the index bytes without changing its content.
       later += 60_000;
       await fs.utimes(path.join(source, 'tracked'), new Date(later), new Date(later));
       await git(source, 'status', '--porcelain');
@@ -316,7 +398,6 @@ describe('cross-machine project snapshots', () => {
 
     state.duringCapture = refreshIndex;
     await snapshotWorkspace(source, artifacts, randomUUID());
-    // Recycling deletes worktrees, so its default capture stays conservative.
     await expect(
       captureWorktreeContent(source, 'refs/cindy/worktree-recovery/test'),
     ).rejects.toBeInstanceOf(WorktreeChangedDuringSnapshotError);
@@ -379,7 +460,6 @@ describe('cross-machine project snapshots', () => {
         return error instanceof MigrationPathError ? [error.code, error.relPath] : error;
       }
     };
-    // A Windows-style path once created as a relative folder by a macOS test run.
     expect(blamed({ apps: dir, 'apps/C:': dir })).toEqual([
       'MIGRATION_NONPORTABLE_PATH',
       'apps/C:',

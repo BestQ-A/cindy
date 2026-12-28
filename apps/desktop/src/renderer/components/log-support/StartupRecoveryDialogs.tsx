@@ -12,20 +12,11 @@ import { createLogger } from '@/lib/logger';
 import type { CrashDiagnosisSummary } from '../../../shared/crashDiagnosis';
 
 const log = createLogger('crash-diagnosis');
+let notifiedServiceConnection = false;
 const _notifiedStartupAutoResumeOwners = new Set<string | null>();
 
-/**
- * The startup notice only explains why tasks start by themselves; each task's own sidebar row shows
- * "waiting to continue" → running. Long enough to read, unlike the 1.2s info default.
- */
 export const STARTUP_AUTO_RESUME_NOTICE_MS = 5_000;
 
-/**
- * Startup notices: unattended interrupted tasks auto-resume with a lightweight toast; the batch
- * resume dialog still offers every interrupted task auto-resume does not continue (remote Leads,
- * Orca Workers it cannot continue, skipped or failed ones — main filters the candidates), or all
- * of them when auto-resume is disabled. Crash diagnosis comes last.
- */
 export function StartupRecoveryDialogs({ suspended = false }: { suspended?: boolean }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -38,7 +29,6 @@ export function StartupRecoveryDialogs({ suspended = false }: { suspended?: bool
     typeof window.electronAPI.consumeStartupResumeInterruptedTasks === 'function' ? null : false
   ));
   const [autoResumeDisabled, setAutoResumeDisabled] = useState(false);
-  /** Main's startup auto-resume pass has answered; the dialog then offers what it left behind. */
   const [autoResumeSettled, setAutoResumeSettled] = useState(false);
   const [pendingAutoResumeToast, setPendingAutoResumeToast] = useState<{
     mode: 'resumed' | 'waiting-network';
@@ -48,6 +38,14 @@ export function StartupRecoveryDialogs({ suspended = false }: { suspended?: bool
   const busy = useRef(false);
   const alive = useRef(true);
   const hidden = suspended || coverHeld || brandStageMounted || localDbGateStatus !== 'ready';
+
+  useEffect(() => {
+    if (hidden || notifiedServiceConnection || !window.electronAPI.firstServiceConnection) return;
+    notifiedServiceConnection = true;
+    toast.info(t('profileHandover.SERVICE_HISTORY'), {
+      title: t('profileHandover.SERVICE_CONNECTED'), duration: 12_000, pauseOnHover: true, placement: 'top-right',
+    });
+  }, [hidden, t]);
 
   useEffect(() => {
     alive.current = true;
@@ -78,7 +76,6 @@ export function StartupRecoveryDialogs({ suspended = false }: { suspended?: bool
     let active = true;
     const reader = window.electronAPI.localDb?.sessions?.startupAutoResumeSummary;
     if (!reader) {
-      // Legacy/test preload without main startup auto-resume falls back to the manual dialog.
       setAutoResumeDisabled(true);
       setPendingAutoResumeToast(null);
       return;
@@ -95,7 +92,6 @@ export function StartupRecoveryDialogs({ suspended = false }: { suspended?: bool
           return;
         }
         setAutoResumeDisabled(false);
-        // The leftover dialog now owns resumePending and releases it once settled.
         setAutoResumeSettled(true);
         if (
           summary.count > 0 &&
@@ -132,6 +128,31 @@ export function StartupRecoveryDialogs({ suspended = false }: { suspended?: bool
     setPendingAutoResumeToast(null);
   }, [dataOwnerId, hidden, pendingAutoResumeToast, t]);
 
+  const diagnosisCopy = (summary: CrashDiagnosisSummary | null) => {
+    switch (summary?.cause) {
+      case 'window-process-killed':
+        return {
+          title: t('crashDiagnosis.windowProcessKilled.title'),
+          description: t('crashDiagnosis.windowProcessKilled.description'),
+        };
+      case 'renderer-crashed':
+        return {
+          title: t('crashDiagnosis.rendererCrashed.title'),
+          description: t('crashDiagnosis.rendererCrashed.description'),
+        };
+      case 'renderer-oom':
+        return {
+          title: t('crashDiagnosis.rendererOom.title'),
+          description: t('crashDiagnosis.rendererOom.description'),
+        };
+      default:
+        return {
+          title: t('crashDiagnosis.title'),
+          description: t('crashDiagnosis.description'),
+        };
+    }
+  };
+
   const dismiss = () => {
     setPending(null);
     void window.electronAPI.dismissCrashDiagnosis().catch(() => {
@@ -146,12 +167,12 @@ export function StartupRecoveryDialogs({ suspended = false }: { suspended?: bool
       const evidence = await window.electronAPI.prepareCrashDiagnosis();
       if (!alive.current) return;
       if (!evidence) { dismiss(); return; }
-      prefillErrorDiagnosisDraft(buildErrorDiagnosisPrompt(t, null, {
-        message: t('crashDiagnosis.title'),
+      const state = prefillErrorDiagnosisDraft(buildErrorDiagnosisPrompt(t, null, {
+        message: diagnosisCopy(pending).title,
         details: `${evidence.details}\n\n${t('crashDiagnosis.logExcerpt')}\n${evidence.logsUnavailable ? t('crashDiagnosis.logsUnavailable') : evidence.logs}`,
       }));
       dismiss();
-      navigate('/cc-agent/new');
+      navigate('/cc-agent/new', { state });
     } catch {
       if (alive.current) toast.error(t('crashDiagnosis.failed'));
     } finally {
@@ -160,12 +181,13 @@ export function StartupRecoveryDialogs({ suspended = false }: { suspended?: bool
     }
   };
 
+  const copy = diagnosisCopy(pending);
   return <>
     <ConfirmDialog
       open={Boolean(pending) && !hidden && !resumePending}
       onOpenChange={(open) => { if (!open && !busy.current) dismiss(); }}
-      title={t('crashDiagnosis.title')}
-      description={t('crashDiagnosis.description')}
+      title={copy.title}
+      description={copy.description}
       confirmText={t('crashDiagnosis.diagnose')}
       cancelText={t('crashDiagnosis.later')}
       loading={loading}
@@ -174,7 +196,6 @@ export function StartupRecoveryDialogs({ suspended = false }: { suspended?: bool
     {autoResumeDisabled ? (
       <InterruptedTasksResumeDialog suspended={hidden} autoContinue={autoContinueInterrupted} onPendingChange={setResumePending} />
     ) : autoResumeSettled && (
-      // Leftovers include Orca Workers, which must never be continued without a person choosing.
       <InterruptedTasksResumeDialog suspended={hidden} autoContinue={false} onPendingChange={setResumePending} />
     )}
   </>;

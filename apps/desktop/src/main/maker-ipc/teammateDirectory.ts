@@ -1,4 +1,5 @@
 import { REMOTE_RESOURCE_LIST_CHANNEL } from '@cindy/device-link';
+import { isMobilePlatform } from '@cindy/maker-shared/device-list';
 import type {
   RemoteCollectionItem,
   RemoteCollectionListResponse,
@@ -17,7 +18,6 @@ function conversationSession(item: RemoteCollectionItem): string | undefined {
   return link?.target.kind === 'session' ? link.target.sessionId : undefined;
 }
 
-/** Uses the same directory, resource projection and authenticated IPC tunnel as the clients. */
 export function createTeammateDirectory(deps: {
   listDevices(): Promise<{ devices: DeviceLinkDeviceView[] }>;
   invoke(deviceId: string, channel: string, args: unknown[]): Promise<InvokeResultPayload>;
@@ -36,13 +36,12 @@ export function createTeammateDirectory(deps: {
   return {
     async list() {
       const devices = (await deps.listDevices()).devices.filter(
-        (row) => !row.isSelf && !['ios', 'android'].includes(row.platform ?? ''),
+        (row) => !row.isSelf && !isMobilePlatform(row.platform),
       );
       const agents: Awaited<ReturnType<TeammateDirectory['list']>>['agents'] = [];
       const unavailableDevices: Awaited<
         ReturnType<TeammateDirectory['list']>
       >['unavailableDevices'] = [];
-      // Bound fanout independently of how many devices an account has registered.
       for (let offset = 0; offset < devices.length; offset += 3) {
         await Promise.all(
           devices.slice(offset, offset + 3).map(async (row) => {

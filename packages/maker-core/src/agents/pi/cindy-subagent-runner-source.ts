@@ -1,39 +1,27 @@
-/*
- * Cindy-owned durable PI Subagent runner.
- *
- * The generated CommonJS file runs outside the parent PI process. It owns every
- * child process handle, writes bounded durable status/transcript artifacts, and
- * accepts stop/steer control requests through an atomic file protocol.
- *
- * **PID signalling rule.** The host does not signal a PID read from disk: only
- * this runner terminates the *children* it actually spawned, because a recycled
- * pid would otherwise let a stale record kill an unrelated process.
- *
- * **Account-boundary exception (deliberate).** Logout and account switch are a
- * credential-safety boundary: a durable child inherits direct BYOM credentials
- * through its spawn env, and those cannot be revoked the way a proxy token can.
- * A runner that stops consuming its stop mailbox therefore has to be killable
- * from the host. That is allowed for *this runner's own pid* only, and only
- * after strong identity verification: `runnerScript` below records the absolute
- * path of this generated file, which lives inside the run's UUID directory, and
- * the host must confirm the live process's command line still contains it
- * before signalling. Identity mismatch, or any inability to read the command
- * line, means the host does not signal (fail conservative). See
- * `verifyPiSubagentRunnerIdentity` in `pi-subagent-runs.ts`.
- */
-
+import { PI_SUBAGENT_THINKING_LEVELS } from '@cindy/maker-shared/agent-task';
 import { createPiCacheInputTracker } from './cache-input.js';
+import { CINDY_PI_WINDOW_STATUS } from './context-estimate.js';
+import { CONTROL_MARKER_KEY_FILENAME, createControlRequestMarker, isControlMarkerKey } from './control-request-marker.js';
+import { fitPiSubagentApprovalPayload, PI_SUBAGENT_APPROVAL_BUDGET_BYTES, PI_SUBAGENT_APPROVAL_TOO_LARGE } from './permission-payload.js';
 
 export const CINDY_SUBAGENT_RUNNER_FILENAME = 'cindy-subagent-runner.cjs';
 
 export const CINDY_SUBAGENT_RUNNER_SOURCE = String.raw`'use strict';
 
 const { spawn, spawnSync } = require('node:child_process');
-const { createHash, createHmac, randomUUID } = require('node:crypto');
+const { createHash, createHmac, randomBytes, randomUUID } = require('node:crypto');
 const createPiCacheInputTracker = ${createPiCacheInputTracker.toString()};
+const fitApprovalPayload = ${fitPiSubagentApprovalPayload.toString()};
+let controlMarkerKey = '';
+const controlRequestMarker = ${createControlRequestMarker.toString()}({
+  key: () => controlMarkerKey || undefined,
+  sign: (key, requestId) => createHmac('sha256', key).update(requestId).digest('hex').slice(0, 16),
+});
 const fs = require('node:fs');
+const { createRequire } = require('node:module');
 const path = require('node:path');
 
+const thinkingLevels = new Set(${JSON.stringify(PI_SUBAGENT_THINKING_LEVELS)});
 const STATUS_VERSION = 1;
 // Absolute path of this generated runner file, as the OS sees it in argv.
 const runnerScriptPath = typeof process.argv[1] === 'string' ? process.argv[1] : '';
@@ -225,6 +213,7 @@ function terminateOwnedTree(child, signal) {
         const killed = spawnSync('taskkill', args, {
           windowsHide: true,
           stdio: 'ignore',
+          timeout: 5_000,
         });
         // taskkill fails by exit status, not by throwing, so without this check
         // the fallback below is unreachable on Windows.
@@ -239,7 +228,7 @@ function terminateOwnedTree(child, signal) {
 }
 
 function safeAppendTranscript(state, record) {
-  if (state.transcriptTruncated) return;
+  if (state.transcriptTruncated) return false;
   const line = JSON.stringify(record) + '\n';
   const bytes = Buffer.byteLength(line, 'utf8');
   if (state.transcriptBytes + bytes > MAX_TRANSCRIPT_BYTES) {
@@ -253,12 +242,15 @@ function safeAppendTranscript(state, record) {
       state.transcriptBytes += markerBytes;
     }
     state.transcriptTruncated = true;
-    return;
+    return false;
   }
   try {
     fs.appendFileSync(state.transcriptPath, line, { encoding: 'utf8', mode: 0o600 });
     state.transcriptBytes += bytes;
-  } catch (_) {}
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 function main() {
@@ -293,12 +285,30 @@ function main() {
   const controlReceiptDir = path.join(config.runDir, 'control-receipts');
   fs.mkdirSync(controlDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(controlReceiptDir, { recursive: true, mode: 0o700 });
+  const controlMarkerKeyPath = path.join(config.runDir, ${JSON.stringify(CONTROL_MARKER_KEY_FILENAME)});
+  const readControlMarkerKey = () => {
+    try {
+      return ${isControlMarkerKey.toString()}(fs.readFileSync(controlMarkerKeyPath, 'utf8').trim());
+    } catch (_) {
+      return undefined;
+    }
+  };
+  controlMarkerKey = readControlMarkerKey() || '';
+  if (!controlMarkerKey) {
+    try {
+      fs.writeFileSync(controlMarkerKeyPath, randomBytes(16).toString('hex'), { mode: 0o600, flag: 'wx' });
+    } catch (_) {}
+    controlMarkerKey = readControlMarkerKey() || '';
+  }
   const startedAt = Date.now();
   const runnerInstanceId = randomUUID();
   const timeoutMs = Number.isFinite(config.timeoutMs) && config.timeoutMs > 0
     ? Math.floor(config.timeoutMs)
     : 30 * 60 * 1000;
   const concurrency = Math.max(1, Math.min(8, Number.isFinite(config.concurrency) ? Math.floor(config.concurrency) : 4));
+  // Every running child can publish one request, and the Host refuses a
+  // status.json over 2 MiB, so the lanes share one budget.
+  const approvalBudgetBytes = Math.floor(${PI_SUBAGENT_APPROVAL_BUDGET_BYTES} / Math.max(1, Math.min(concurrency, config.tasks.length)));
   const resultBudgetBytes = Math.max(4096, Math.floor(MAX_RESULT_BYTES / Math.max(1, config.tasks.length)));
   const tasks = config.tasks.map(function (task, index) {
     return {
@@ -358,6 +368,7 @@ function main() {
     lastControlSeq: 0,
     lastLegacyControlRequestId: '',
     processedControlIds: new Map(),
+    recordedControlRequests: new Set(),
     receiptCount: 0,
     lastReceiptSweepAt: 0,
     statusTimer: undefined,
@@ -368,6 +379,38 @@ function main() {
     terminal: false,
     resultWritten: false,
   };
+
+  function readRecordedControlRequestIds() {
+    const ids = new Set();
+    let raw = '';
+    try { raw = fs.readFileSync(transcriptPath, 'utf8'); } catch (_) { return ids; }
+    for (const line of raw.split('\n')) {
+      if (!line) continue;
+      let record = null;
+      try { record = JSON.parse(line); } catch (_) { continue; }
+      if (!record || record.type !== 'cindy.subagent.control') continue;
+      const requestId = record.control && typeof record.control.requestId === 'string'
+        ? record.control.requestId
+        : '';
+      if (!requestId) continue;
+      ids.add(requestId);
+      while (ids.size > MAX_PROCESSED_CONTROL_IDS) {
+        const oldest = ids.values().next().value;
+        if (typeof oldest !== 'string') break;
+        ids.delete(oldest);
+      }
+    }
+    return ids;
+  }
+  state.recordedControlRequests = readRecordedControlRequestIds();
+
+  const bridgeKnowsMarker = (() => {
+    try {
+      return fs.readFileSync(config.bridgeExtension, 'utf8').includes(controlRequestMarker.token);
+    } catch (_) {
+      return false;
+    }
+  })();
 
   function statusPayload() {
     const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
@@ -417,6 +460,7 @@ function main() {
           status: task.status,
           model: task.displayModel || task.model,
           thinking: task.thinking,
+          observedThinking: task.observedThinking,
           toolUses: task.toolUses,
           usage: task.usage,
           usageSegments: task.usageSegments,
@@ -583,7 +627,15 @@ function main() {
       }
       return outcome;
     };
-    safeAppendTranscript(state, { type: 'cindy.subagent.control', at: Date.now(), control: control });
+    const recorded = safeAppendTranscript(state, { type: 'cindy.subagent.control', at: Date.now(), control: control });
+    if (recorded && requestId) {
+      state.recordedControlRequests.add(requestId);
+      while (state.recordedControlRequests.size > MAX_PROCESSED_CONTROL_IDS) {
+        const oldest = state.recordedControlRequests.values().next().value;
+        if (typeof oldest !== 'string') break;
+        state.recordedControlRequests.delete(oldest);
+      }
+    }
     const target = typeof control.childId === 'string' ? control.childId : undefined;
     const selected = target ? tasks.filter(function (task) { return task.childId === target; }) : tasks;
     if (control.action === 'stop') {
@@ -657,7 +709,9 @@ function main() {
         const command = {
           id: control.action + '-' + randomUUID(),
           type: control.action === 'steer' ? 'steer' : 'follow_up',
-          message: control.message,
+          message: recorded && bridgeKnowsMarker
+            ? controlRequestMarker.append(control.message, requestId)
+            : control.message,
         };
         if (send(task, command)) accepted = true;
         else if (task.status === 'queued') {
@@ -922,6 +976,7 @@ function main() {
       let settled = false;
       let agentSettled = false;
       let terminalError = '';
+      let windowError = '';
       const cacheInputTracker = createPiCacheInputTracker(text => createHash('sha256').update(text).digest('hex'));
 
       function settle(code, signal, spawnError) {
@@ -943,9 +998,9 @@ function main() {
         } else if (spawnError) {
           task.status = 'failed';
           task.error = String(spawnError && spawnError.message ? spawnError.message : spawnError);
-        } else if (terminalError) {
+        } else if (windowError || terminalError) {
           task.status = 'failed';
-          task.error = terminalError;
+          task.error = windowError || terminalError;
         } else if (agentSettled && code === 0) {
           task.status = 'completed';
         } else if (code === 0) {
@@ -959,12 +1014,24 @@ function main() {
         resolve();
       }
 
+      const stateRequestId = 'thinking-' + randomUUID();
       function handleLine(line) {
         if (!line.trim()) return;
         let event;
         try { event = JSON.parse(line); } catch (_) {
           safeAppendTranscript(state, { type: 'cindy.subagent.stdout', at: Date.now(), childId: task.childId, line: line });
           return;
+        }
+        if (event.type === 'response' && event.id === stateRequestId) {
+          const level = event.success && event.command === 'get_state' && event.data && event.data.thinkingLevel;
+          if (thinkingLevels.has(level)) task.observedThinking = level;
+          scheduleStatus();
+          return;
+        }
+        if (event.type === 'thinking_level_changed') {
+          const level = event.thinkingLevel ?? event.level;
+          task.observedThinking = thinkingLevels.has(level) ? level : undefined;
+          scheduleStatus();
         }
         cacheInputTracker.observe(event);
         if (event.type === 'extension_ui_request' && event.method === 'input' && event.title === 'cindy:cache-input') {
@@ -974,8 +1041,40 @@ function main() {
           send(task, { type: 'extension_ui_response', id: event.id, value: JSON.stringify(receipt || {}) });
           return;
         }
+        const echoRequestId = controlRequestMarker.takeFromEvent(event);
+        if (echoRequestId && state.recordedControlRequests.has(echoRequestId)) return;
+        if (event.type === 'queue_update') {
+          for (const key of ['steering', 'followUp']) {
+            if (Array.isArray(event[key])) event[key] = event[key].map(function (text) { return controlRequestMarker.strip(text); });
+          }
+        }
         safeAppendTranscript(state, { type: 'cindy.subagent.child_event', at: Date.now(), childId: task.childId, event: event });
         if (event.type === 'extension_ui_request') {
+          if (event.method === 'setStatus' && event.statusKey === ${JSON.stringify(CINDY_PI_WINDOW_STATUS)}) {
+            if (event.statusText === 'overflow') {
+              windowError = 'The subagent request may exceed the context window even after shortening tool results. Retry with smaller inputs.';
+            }
+            return;
+          }
+          // The Host decides from this payload, so it must stay valid JSON:
+          // pass it whole, or shorten only the long text inside it.
+          const permission = event.title === 'cindy:permission';
+          const payloadKey = event.method === 'input' ? 'placeholder' : 'message';
+          let payload;
+          if ((permission || event.title === 'cindy:turn-change-capture') && typeof event[payloadKey] === 'string') {
+            payload = fitApprovalPayload(event[payloadKey], approvalBudgetBytes);
+            if (payload === null && permission) {
+              send(task, {
+                type: 'extension_ui_response',
+                id: event.id,
+                ...(event.method === 'input'
+                  ? { value: 'system-deny:' + ${JSON.stringify(PI_SUBAGENT_APPROVAL_TOO_LARGE)} }
+                  : { confirmed: false }),
+              });
+              return;
+            }
+            if (payload === null) payload = '{}';
+          }
           const pending = {
             id: typeof event.id === 'string' ? event.id : 'approval-' + randomUUID(),
             method: typeof event.method === 'string' ? event.method : 'confirm',
@@ -983,6 +1082,7 @@ function main() {
             message: typeof event.message === 'string' ? event.message.slice(0, 32000) : undefined,
             placeholder: typeof event.placeholder === 'string' ? event.placeholder.slice(0, 32000) : undefined,
           };
+          if (payload !== undefined) pending[payloadKey] = payload;
           // Parallel tool calls raise their approvals in the same turn, so a
           // single replacement slot silently orphaned every request but the
           // last. Queue them instead; the child is blocked on all of them.
@@ -1006,9 +1106,17 @@ function main() {
           scheduleStatus();
           return;
         }
+        if (event.type === 'message_start' && (!event.message || event.message.role === 'assistant')) {
+          const ts = event.message && typeof event.message.timestamp === 'number'
+            && Number.isFinite(event.message.timestamp) && event.message.timestamp > 0
+            ? event.message.timestamp
+            : Date.now();
+          task.lastRequestStartedAt = ts;
+          return;
+        }
         if (event.type === 'message_end' && event.message && event.message.role === 'assistant') {
           const text = textOf(event.message);
-          task.resultReady = event.message.stopReason !== 'toolUse'
+          task.resultReady = !windowError && event.message.stopReason !== 'toolUse'
             && !(Array.isArray(event.message.content) && event.message.content.some(function (block) {
               return block && block.type === 'toolCall';
             }));
@@ -1016,13 +1124,18 @@ function main() {
             terminalError = typeof event.message.errorMessage === 'string' && event.message.errorMessage.trim()
               ? event.message.errorMessage.trim().slice(0, 4000)
               : 'PI child model request failed.';
-          } else if (text.trim()) {
+          } else if (!windowError && text.trim()) {
             terminalError = '';
             const bounded = truncateUtf8(text, resultBudgetBytes);
             task.output = bounded.value;
             task.outputTruncated = bounded.truncated;
           }
           const requestUsage = usageOf(event.message);
+          const requestedAt = typeof task.lastRequestStartedAt === 'number'
+            && Number.isFinite(task.lastRequestStartedAt) && task.lastRequestStartedAt > 0
+            ? task.lastRequestStartedAt
+            : undefined;
+          task.lastRequestStartedAt = undefined;
           addUsage(task.usage, requestUsage);
           task.usageSegments.push({
             id: task.childId + ':' + String(task.usageSegments.length + 1),
@@ -1034,6 +1147,7 @@ function main() {
             cacheRead: requestUsage.cacheRead,
             cacheWrite: requestUsage.cacheWrite,
             cost: requestUsage.cost,
+            ...(requestedAt !== undefined ? { requestedAt: requestedAt } : {}),
           });
           scheduleStatus();
           return;
@@ -1080,6 +1194,7 @@ function main() {
       });
       child.on('error', function (error) { settle(null, null, error); });
       child.on('close', function (code, signal) { settle(code, signal); });
+      send(task, { id: stateRequestId, type: 'get_state' });
       send(task, { id: 'prompt-' + randomUUID(), type: 'prompt', message: task.task });
       for (const command of task.pendingControls.splice(0)) send(task, command);
     });
@@ -1170,10 +1285,83 @@ function main() {
     return days * 86400 + hours * 3600 + minutes * 60 + seconds;
   }
 
+  let windowsStartTimeProbeLoaded = false;
+  let windowsStartTimeProbe = null;
+  let lastFallbackStartProbeAt = 0;
+  const FALLBACK_START_TIME_PROBE_INTERVAL_MS = 30000;
+
+  function tryRequireFromRunner(specifier) {
+    try { return require(specifier); } catch (_) {}
+    const anchors = [];
+    if (require.main && typeof require.main.filename === 'string') anchors.push(require.main.filename);
+    anchors.push(path.join(path.dirname(process.execPath), '..', 'package.json'));
+    anchors.push(path.join(path.dirname(process.execPath), 'resources', 'app', 'package.json'));
+    anchors.push(path.join(process.cwd(), 'package.json'));
+    for (let i = 0; i < anchors.length; i += 1) {
+      try { return createRequire(anchors[i])(specifier); } catch (_) {}
+    }
+    return null;
+  }
+
+  function loadWindowsStartTimeProbe() {
+    if (windowsStartTimeProbeLoaded) return windowsStartTimeProbe;
+    windowsStartTimeProbeLoaded = true;
+    if (process.platform !== 'win32') return null;
+    try {
+      const koffi = tryRequireFromRunner('koffi');
+      if (koffi) {
+        const kernel32 = koffi.load('kernel32.dll');
+        const openProcess = kernel32.func('uintptr_t OpenProcess(uint32_t, int, uint32_t)');
+        const getProcessTimes = kernel32.func('int GetProcessTimes(uintptr_t, void *, void *, void *, void *)');
+        const closeHandle = kernel32.func('int CloseHandle(uintptr_t)');
+        windowsStartTimeProbe = function (pid) {
+          if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 4294967295) return null;
+          const handle = openProcess(0x1000, 0, pid);
+          if (BigInt(handle) === 0n) return null;
+          try {
+            const creation = Buffer.alloc(8);
+            const exit = Buffer.alloc(8);
+            const kernel = Buffer.alloc(8);
+            const user = Buffer.alloc(8);
+            if (!getProcessTimes(handle, creation, exit, kernel, user)) return null;
+            if (exit.readBigUInt64LE(0) !== 0n) return null;
+            const filetime = creation.readBigUInt64LE(0);
+            if (filetime <= 116444736000000000n) return null;
+            const seconds = Number((filetime - 116444736000000000n + 5000000n) / 10000000n);
+            return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
+          } finally {
+            closeHandle(handle);
+          }
+        };
+        return windowsStartTimeProbe;
+      }
+    } catch (_) {}
+    try {
+      const addon = tryRequireFromRunner('napi-windows-process-start-time');
+      if (addon && typeof addon.getProcessStartTime === 'function') {
+        windowsStartTimeProbe = function (pid) {
+          if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 4294967295) return null;
+          const raw = addon.getProcessStartTime(pid);
+          if (typeof raw !== 'string') return null;
+          const match = /^win32:(\d+)$/.exec(raw);
+          if (!match) return null;
+          const ticks = BigInt(match[1]);
+          if (ticks <= 621355968000000000n) return null;
+          const seconds = Number((ticks - 621355968000000000n + 5000000n) / 10000000n);
+          return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
+        };
+        return windowsStartTimeProbe;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   function probeProcessStartTimeSec(pid) {
     const now = Date.now();
     try {
       if (process.platform === 'win32') {
+        const nativeProbe = loadWindowsStartTimeProbe();
+        if (nativeProbe) return nativeProbe(pid);
         const probe = spawnSync('powershell.exe', [
           '-NoProfile', '-NonInteractive', '-Command',
           '[int64]((Get-Process -Id ' + pid + ').StartTime.ToUniversalTime() - [datetime]\'1970-01-01\').TotalSeconds',
@@ -1196,6 +1384,13 @@ function main() {
     try { process.kill(config.parentPid, 0); } catch (error) { alive = error && error.code === 'EPERM'; }
     if (!alive) return false;
     if (typeof config.parentStartTimeSec !== 'number') return true;
+    if (process.platform === 'win32' && !loadWindowsStartTimeProbe()) {
+      const now = Date.now();
+      if (lastFallbackStartProbeAt > 0 && now - lastFallbackStartProbeAt < FALLBACK_START_TIME_PROBE_INTERVAL_MS) {
+        return true;
+      }
+      lastFallbackStartProbeAt = now;
+    }
     const liveStart = probeProcessStartTimeSec(config.parentPid);
     if (liveStart === null) return true;
     return Math.abs(liveStart - config.parentStartTimeSec) <= 5;

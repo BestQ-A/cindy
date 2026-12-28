@@ -1,5 +1,3 @@
-// Test-only framework doubles. SDP/ICE completions are explicitly controlled;
-// production Timer and DispatchQueue behavior is exercised using the run loop.
 final class UIApplication {
   enum State { case active, background }
   static let shared = UIApplication()
@@ -77,7 +75,6 @@ final class RTCRtpCodecCapability {
 final class RTCRtpCapabilities { var codecs: [RTCRtpCodecCapability] = [] }
 let kRTCMediaStreamTrackKindVideo = "video"
 extension RTCPeerConnectionFactory {
-  // A VP8-first engine order, as in browsers; the viewer must still offer H.264 first.
   static let capabilities = [RTCRtpCodecCapability("VP8"), RTCRtpCodecCapability("rtx"),
     RTCRtpCodecCapability("H264", ["packetization-mode": "0"]), RTCRtpCodecCapability("H264", ["packetization-mode": "1"]),
     RTCRtpCodecCapability("VP9"), RTCRtpCodecCapability("red")]
@@ -86,7 +83,10 @@ extension RTCPeerConnectionFactory {
   }
 }
 final class RTCMediaStream {}
-final class RTCDataChannelConfiguration {}
+final class RTCDataChannelConfiguration {
+  var isOrdered = true
+  var maxRetransmits: Int32 = -1
+}
 final class RTCDataBuffer {
   let data: Data; let isBinary: Bool
   init(data: Data, isBinary: Bool) { self.data = data; self.isBinary = isBinary }
@@ -119,6 +119,8 @@ final class RTCPeerConnection {
   var iceGatheringState = RTCIceGatheringState.complete
   var connectionState = RTCPeerConnectionState.new
   let channel = RTCDataChannel()
+  let moveChannel = RTCDataChannel()
+  var lastMoveConfig: RTCDataChannelConfiguration?
   var offerCallback: ((RTCSessionDescription?, Error?) -> Void)?
   var answerCallback: ((Error?) -> Void)?
   var candidateCallbacks: [(Error?) -> Void] = []
@@ -128,7 +130,10 @@ final class RTCPeerConnection {
   func addTransceiver(of media: Media, init: RTCRtpTransceiverInit) -> RTCRtpTransceiver? {
     let value = RTCRtpTransceiver(); transceivers[media] = value; return value
   }
-  func dataChannel(forLabel: String, configuration: RTCDataChannelConfiguration) -> RTCDataChannel? { channel }
+  func dataChannel(forLabel label: String, configuration: RTCDataChannelConfiguration) -> RTCDataChannel? {
+    if label == "input-move-v1" { lastMoveConfig = configuration; return moveChannel }
+    return channel
+  }
   func offer(for: RTCMediaConstraints, completionHandler: @escaping (RTCSessionDescription?, Error?) -> Void) { offerCallback = completionHandler }
   func setLocalDescription(_ description: RTCSessionDescription, completionHandler: @escaping (Error?) -> Void) { localDescription = description; completionHandler(nil) }
   func setRemoteDescription(_ description: RTCSessionDescription, completionHandler: @escaping (Error?) -> Void) { answers += 1; remoteDescription = description; answerCallback = completionHandler }
@@ -138,6 +143,11 @@ final class RTCPeerConnection {
   func close() { closes += 1; connectionState = .closed }
 }
 
+private extension RemoteDesktopReceiver {
+  var pendingDeadline: Timer? { timer }
+  var pendingFirstFrame: Timer? { firstFrameTimer }
+}
+
 @main
 struct ReceiverTests {
   static func drain(_ seconds: Double = 0.02) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
@@ -145,13 +155,50 @@ struct ReceiverTests {
     func message(_ receiver: RemoteDesktopReceiver, _ type: String, _ data: [String: Any] = [:]) -> [String: Any] {
       data.merging(["type": type, "epoch": receiver.epoch, "attemptId": receiver.attempt]) { _, value in value }
     }
-    func start() -> (RemoteDesktopReceiver, RTCPeerConnection) {
-      let receiver = RemoteDesktopReceiver(epoch: "lease", audio: false, trickle: true, net: ["disconnectedMs": 30.0])
+    func start(privacyActive: Bool = false) -> (RemoteDesktopReceiver, RTCPeerConnection) {
+      let receiver = RemoteDesktopReceiver(epoch: "lease", audio: false, trickle: true,
+                                           net: ["disconnectedMs": 30.0], privacyActive: privacyActive)
       receiver.receive(message(receiver, "iceConfig"))
       return (receiver, RTCPeerConnectionFactory.latest)
     }
-    // The native receiver consumes the selected group through its existing array bridge.
-    // Two selected nodes, including turns TCP, must reach the actual receiver's RTCConfiguration.
+    for round in 0..<60 {
+      let (receiver, peer) = start(privacyActive: true)
+      var events: [[String: Any]] = []
+      receiver.emit = { [weak receiver] event in
+        events.append(event)
+        if event["type"] as? String == "channelClosed" { receiver?.stop() }
+      }
+      receiver.peerConnection(peer, didChange: RTCPeerConnectionState.connected)
+      peer.moveChannel.readyState = .closed
+      receiver.dataChannelDidChangeState(peer.moveChannel)
+      receiver.dataChannelDidChangeState(peer.channel)
+      drain(0.002)
+      assert(events.isEmpty && peer.closes == 0)
+      let states: [RTCPeerConnectionState] = [.failed, .disconnected, .closed]
+      let state = states[round % states.count]
+      if round.isMultiple(of: 2) { receiver.peerConnection(peer, didChange: state) }
+      peer.channel.readyState = .closed
+      receiver.dataChannelDidChangeState(peer.channel)
+      receiver.dataChannelDidChangeState(peer.channel)
+      receiver.peerConnection(peer, didChange: state)
+      drain(0.005)
+      assert(events.count == 1 && events.first?["type"] as? String == "channelClosed")
+      assert(events.first?["attemptId"] as? String == receiver.attempt)
+      assert(events.first?["epoch"] as? String == receiver.epoch)
+      assert(peer.closes == 1 && peer.channel.closes == 1 && peer.moveChannel.closes == 1)
+    }
+    let (retired, retiredPeer) = start(privacyActive: true)
+    retired.emit = { _ in assertionFailure("retired receiver posted an event") }
+    retiredPeer.channel.readyState = .closed
+    retired.dataChannelDidChangeState(retiredPeer.channel)
+    retired.stop()
+    let (ordinary, ordinaryPeer) = start()
+    ordinary.emit = { _ in assertionFailure("ordinary receiver posted a protected event") }
+    ordinaryPeer.channel.readyState = .closed
+    ordinary.dataChannelDidChangeState(ordinaryPeer.channel)
+    drain()
+    assert(ordinaryPeer.closes == 0)
+    ordinary.stop()
     let bridge = RemoteDesktopReceiver(epoch: "lease", audio: false, trickle: true, net: [:])
     bridge.receive(message(bridge, "iceConfig", ["iceServers": [
       ["urls": ["turn:first.test:3478"], "username": "unit", "credential": "placeholder"],
@@ -169,11 +216,64 @@ struct ReceiverTests {
       "iceServers": [["urls": ["turn:first.test:3478"], "username": "unit", "credential": "placeholder"]],
     ]))
     assert(RTCPeerConnectionFactory.latestConfig!.iceTransportPolicy == .relay)
+    let delays = [1000.0, 3000.0, 8000.0]
+    var used = 1
+    assert(relayBridge.retryDelay(reason: "connect-timeout", delays: delays, retries: &used) == 3)
+    assert(used == 2)
     relayBridge.stop()
-    // A replacement attempt must reject SDP and ICE from its predecessor.
+    let probe = RemoteDesktopReceiver(epoch: "lease", audio: false, trickle: true, net: [:])
+    probe.receive(message(probe, "iceConfig", ["relayAfterDirect": true]))
+    used = 1
+    assert(probe.retryDelay(reason: "host", delays: delays, retries: &used) == 3)
+    assert(probe.retryDelay(reason: "connect-timeout", delays: delays, retries: &used) == 1)
+    assert(used == 1)
+    probe.stop()
+    let (direct, directPeer) = start()
+    direct.receive(message(direct, "iceConfig", ["relayAfterDirect": true]))
+    assert(direct.retryDelay(reason: "connect-timeout", delays: delays, retries: &used) == nil)
+    var directFailure: String?
+    direct.emit = { if $0["type"] as? String == "fallback" { directFailure = $0["reason"] as? String } }
+    direct.receive(message(direct, "answer", ["sdp": "answer", "directConnectMs": NSNumber(value: 4000)]))
+    assert(direct.pendingDeadline == nil)
+    directPeer.answerCallback?(nil); drain()
+    assert((3...4).contains(direct.pendingDeadline!.fireDate.timeIntervalSinceNow))
+    direct.pendingDeadline?.fire()
+    assert(directFailure == "connect-timeout" && directPeer.closes == 1)
+    let (lateConfig, latePeer) = start()
+    lateConfig.receive(message(lateConfig, "answer", ["sdp": "answer", "relayAfterDirect": true]))
+    latePeer.answerCallback?(nil); drain()
+    assert(lateConfig.retryDelay(reason: "connect-timeout", delays: delays, retries: &used) == 1)
+    lateConfig.stop()
+    let (relay, relayPeer) = start()
+    relay.receive(message(relay, "answer", ["sdp": "answer"]))
+    relayPeer.answerCallback?(nil); drain()
+    assert((14...15).contains(relay.pendingDeadline!.fireDate.timeIntervalSinceNow))
+    relayPeer.connectionState = .connected
+    relay.peerConnection(relayPeer, didChange: RTCPeerConnectionState.connected); drain()
+    assert(relay.pendingDeadline?.isValid != true && relayPeer.closes == 0)
+    let initialWait = relay.pendingFirstFrame!
+    assert((4...5).contains(initialWait.fireDate.timeIntervalSinceNow))
+    relay.peerConnection(relayPeer, didChange: RTCPeerConnectionState.connected); drain()
+    assert(relay.pendingFirstFrame === initialWait)
+    relay.updateFirstFrameDeadline(active: false)
+    assert(!initialWait.isValid && relay.pendingFirstFrame == nil)
+    relay.updateFirstFrameDeadline(active: true)
+    let resumedWait = relay.pendingFirstFrame!
+    relayPeer.connectionState = .disconnected
+    relay.peerConnection(relayPeer, didChange: RTCPeerConnectionState.disconnected); drain(0.005)
+    assert(!resumedWait.isValid && relay.pendingFirstFrame == nil)
+    relayPeer.connectionState = .connected
+    relay.peerConnection(relayPeer, didChange: RTCPeerConnectionState.connected); drain()
+    var frameFailures: [String] = []
+    relay.emit = { if $0["type"] as? String == "fallback" { frameFailures.append($0["reason"] as! String) } }
+    let expiredWait = relay.pendingFirstFrame!
+    expiredWait.fire(); expiredWait.fire()
+    assert(frameFailures == ["first-frame-timeout"] && relayPeer.closes == 1)
+    used = 1
+    assert(relay.retryDelay(reason: frameFailures.first, delays: delays, retries: &used) == 3)
+    assert(relay.retryDelay(reason: frameFailures.first, delays: delays, retries: &used) == 8)
+    assert(relay.retryDelay(reason: frameFailures.first, delays: delays, retries: &used) == nil)
     let (old, oldPeer) = start()
-    // Hosts answer in offer order: hardware-decoded H.264 (mode 1 first) leads, and every
-    // other codec keeps its relative order so hosts without H.264 negotiate as before.
     assert(oldPeer.transceivers[.video]!.codecPreferences.map { "\($0.name)\($0.parameters["packetization-mode"] ?? "")" }
       == ["H2641", "H2640", "VP8", "rtx", "VP9", "red"])
     assert(oldPeer.transceivers[.audio]!.codecPreferences.isEmpty)
@@ -188,13 +288,26 @@ struct ReceiverTests {
     oldPeer.offerCallback?(RTCSessionDescription(type: .offer, sdp: "late"), nil)
     drain()
     assert(events.isEmpty && oldPeer.localDescription == nil)
-    // Late answer completion and disconnect timer cannot revive stopped media.
     current.receive(message(current, "answer", ["sdp": "answer"]))
     current.peerConnection(peer, didChange: RTCPeerConnectionState.disconnected)
     drain()
     current.stop(); let count = events.count
     peer.answerCallback?(nil); drain(0.06)
     assert(events.count == count && peer.closes == 1)
+
+    for ready in [true, false] {
+      let direct = RemoteDesktopReceiver(epoch: "lease", audio: false, trickle: true,
+        net: ["autoDirectConnectMs": 30.0, "connectMs": 15_000.0])
+      var timedOut = false
+      direct.emit = { if $0["reason"] as? String == "connect-timeout" { timedOut = true } }
+      direct.receive(message(direct, "iceConfig"))
+      let connection = RTCPeerConnectionFactory.latest!
+      direct.receive(message(direct, "answer", ["sdp": "answer", "directFallbackReady": ready]))
+      connection.answerCallback?(nil)
+      drain(0.1)
+      assert(timedOut == ready)
+      direct.stop()
+    }
 
     let (ice, icePeer) = start()
     var iceEvents: [[String: Any]] = []
@@ -207,7 +320,6 @@ struct ReceiverTests {
     assert(icePeer.candidateCallbacks.isEmpty)
     ice.receive(message(ice, "ice", ["exchangeId": exchange + 1, "candidates": [candidate], "next": 1]))
     assert(icePeer.candidateCallbacks.isEmpty)
-    // Expo's untyped dictionaries carry Double for all JS numbers.
     ice.receive(message(ice, "ice", ["exchangeId": Double(exchange), "candidates": [candidate], "next": Double(1)]))
     assert(icePeer.candidateCallbacks.count == 1)
     ice.stop(); let iceCount = iceEvents.count
@@ -235,8 +347,6 @@ struct ReceiverTests {
     assert(!numeric.sendInput(["sequence": 1.5, "events": [["type": "move"]]]))
     numeric.stop()
 
-    // The native wait must cover a configuration that arrives after the old
-    // 3.5-second fallback, while independent receivers remain usable.
     let slowConfig = RemoteDesktopReceiver(epoch: "slow", audio: false, trickle: true, net: ["iceConfigMs": 8_000.0])
     let beforeConfig = RTCPeerConnectionFactory.latest
     slowConfig.begin(fallbackServers: [])
@@ -246,22 +356,69 @@ struct ReceiverTests {
     assert(RTCPeerConnectionFactory.latest !== beforeConfig)
     slowConfig.stop()
 
-    // A decoder frame already queued when stop occurs must not announce readiness.
+    for relay in [true, false] {
+      let expired = RemoteDesktopReceiver(epoch: "late", audio: false, trickle: true, net: [:])
+      expired.begin(fallbackServers: [])
+      expired.pendingDeadline?.fire()
+      expired.receive(message(expired, "answer", ["sdp": "answer", "retryRelay": relay]))
+      RTCPeerConnectionFactory.latest.answerCallback?(nil); drain()
+      var consumed = 1
+      let wait = expired.retryDelay(reason: "connect-timeout", delays: delays, retries: &consumed)
+      assert(wait == (relay ? 3 : nil))
+      expired.stop()
+    }
+
     let (frames, framePeer) = start()
     let transceiver = RTCRtpTransceiver()
     let track = RTCVideoTrack()
     transceiver.receiver.track = track
     var rendered = 0
-    frames.onFrame = { _ in rendered += 1; return true }
+    framePeer.connectionState = .connected
+    frames.peerConnection(framePeer, didChange: RTCPeerConnectionState.connected)
+    frames.onFrame = { _ in false }
     frames.peerConnection(framePeer, didStartReceivingOn: transceiver); drain()
     let sink = track.sink!
+    let firstFrameWait = frames.pendingFirstFrame!
     sink.renderFrame(RTCVideoFrame()); drain()
+    assert(firstFrameWait.isValid)
+    frames.onFrame = { _ in rendered += 1; return true }
+    sink.renderFrame(RTCVideoFrame()); drain()
+    assert(!firstFrameWait.isValid && frames.pendingFirstFrame == nil)
+    frames.updateFirstFrameDeadline(active: true)
+    assert(frames.pendingFirstFrame == nil && framePeer.closes == 0)
     assert(rendered == 1)
     sink.renderFrame(RTCVideoFrame())
     frames.stop(); drain()
     assert(rendered == 1 && track.sink == nil)
 
-    // Challenges require BOTH actual PiP and current authorization; stop clears it.
+    let (busy, busyPeer) = start()
+    busy.peerConnection(busyPeer, didStartReceivingOn: transceiver); drain()
+    let busySink = track.sink!
+    let skipped = RTCVideoFrame(), final = RTCVideoFrame(), newer = RTCVideoFrame()
+    var attempts: [RTCVideoFrame] = []
+    busy.onFrame = { frame in
+      attempts.append(frame)
+      return attempts.count == 2
+    }
+    busySink.renderFrame(skipped)
+    busySink.renderFrame(final); drain(0.09)
+    assert(attempts.count == 2 && attempts.allSatisfy { $0 === final })
+    attempts.removeAll()
+    busy.onFrame = { frame in
+      attempts.append(frame)
+      if frame === final { busySink.renderFrame(newer) }
+      return frame === newer
+    }
+    busySink.renderFrame(final); drain(0.09)
+    assert(attempts.count == 2 && attempts[0] === final && attempts[1] === newer)
+    attempts.removeAll()
+    busy.onFrame = { frame in attempts.append(frame); return false }
+    busySink.renderFrame(final); drain(0.12)
+    assert(attempts.count == 3)
+    busy.onFrame = { frame in attempts.append(frame); busy.stop(); return false }
+    busySink.renderFrame(newer); drain(0.09)
+    assert(attempts.count == 4 && track.sink == nil)
+
     let (view, viewPeer) = start()
     var presenting = false; var authorized = false
     view.isPresenting = { presenting }; view.isPresentationAuthorized = { authorized }
@@ -279,20 +436,19 @@ struct ReceiverTests {
     assert(viewPeer.channel.sent.count == 1)
     UIApplication.shared.applicationState = .active
 
-    // Recovery cancels the disconnect deadline; an unrecovered disconnect fails once.
     let (recovered, recoveredPeer) = start()
     recovered.peerConnection(recoveredPeer, didChange: RTCPeerConnectionState.disconnected)
     recoveredPeer.connectionState = .connected
     recovered.peerConnection(recoveredPeer, didChange: RTCPeerConnectionState.connected); drain(0.06)
+    let stoppedWait = recovered.pendingFirstFrame!
     assert(recoveredPeer.closes == 0); recovered.stop()
+    assert(!stoppedWait.isValid)
     let (failed, failedPeer) = start()
     var failures = 0
     failed.emit = { if $0["type"] as? String == "fallback" { failures += 1 } }
     failed.peerConnection(failedPeer, didChange: RTCPeerConnectionState.disconnected); drain(0.08)
     assert(failures == 1 && failedPeer.closes == 1)
     failed.stop(); assert(failedPeer.closes == 1)
-    // Native integration (§3.2), real receiver timer + SDK report double.
-    // Unlike the lifecycle fixture above this covers the emitted network values.
     let (measured, measuredPeer) = start()
     measuredPeer.connectionState = .connected
     var samples: [[String: Any]] = []
@@ -305,7 +461,6 @@ struct ReceiverTests {
       transport.values = ["selectedCandidatePairId": "pair"]
       let pair = RTCStatistics(); pair.id = "pair"; pair.type = "candidate-pair"
       measuredPeer.statsReport.statistics = ["stream": rtp, "transport": transport, "pair": pair]
-      // real-wait: validate the production one-second receiver timer and callback queue.
       drain(1.04)
     }
     sample(1_000_000, 13, 0, -2)
@@ -320,8 +475,6 @@ struct ReceiverTests {
     assert(samples.last?["decodedFps"] == nil && samples.last?["packetLossPercent"] == nil)
     measured.stop()
 
-    // Link-local host candidates are skipped, excess local candidates cap at 128 without
-    // killing the attempt, and selected-pair reports privacy-safe network/protocol enums.
     let filtered = RemoteDesktopReceiver(epoch: "lease", audio: false, trickle: true, net: ["pollMs": 20.0], diagnostics: true)
     var filteredEvents: [[String: Any]] = []
     filtered.emit = { filteredEvents.append($0) }
@@ -404,6 +557,50 @@ struct ReceiverTests {
     assert(pairDiag["protocol"] as? String == "udp")
     assert(pairDiag["relayProtocol"] as? String == "udp")
     filtered.stop()
+
+    let (fastMove, fastPeer) = start()
+    fastPeer.connectionState = .connected
+    assert(fastPeer.lastMoveConfig?.isOrdered == false)
+    assert(fastPeer.lastMoveConfig?.maxRetransmits == 0)
+    assert(fastMove.sendInput(["sequence": 1, "events": [["kind": "move", "x": 0.25, "y": 0.5]]]))
+    assert(fastPeer.moveChannel.sent.count == 1 && fastPeer.channel.sent.isEmpty)
+    assert(fastMove.sendInput(["sequence": 2, "events": [["kind": "button", "button": 0, "down": true, "x": 0.25, "y": 0.5]]]))
+    assert(fastPeer.channel.sent.count == 1)
+    fastPeer.moveChannel.readyState = .closed
+    assert(fastMove.sendInput(["sequence": 3, "events": [["kind": "move", "x": 0.3, "y": 0.5]]]))
+    assert(fastPeer.channel.sent.count == 2)
+    fastMove.stop()
+    assert(fastPeer.moveChannel.closes == 1)
+    let (resumed, resumedPeer) = start()
+    resumedPeer.connectionState = .connected
+    assert(resumed.epoch == fastMove.epoch)
+    assert(resumed.sendInput(["sequence": 4, "events": [["kind": "move", "x": 0.4, "y": 0.5]]]))
+    let firstMove = try! JSONSerialization.jsonObject(with: resumedPeer.moveChannel.sent[0]) as! [String: Any]
+    assert(firstMove["sequence"] as? Int == 4 && firstMove["after"] as? Int == 0)
+    assert(resumed.sendInput(["sequence": 5, "events": [["kind": "release"]]]))
+    assert(resumed.sendInput(["sequence": 6, "events": [["kind": "move", "x": 0.5, "y": 0.5]]]))
+    let followingMove = try! JSONSerialization.jsonObject(with: resumedPeer.moveChannel.sent[1]) as! [String: Any]
+    assert(followingMove["sequence"] as? Int == 6 && followingMove["after"] as? Int == 5)
+    resumedPeer.channel.bufferedAmount = 16384
+    assert(!resumed.sendInput(["sequence": 7, "events": [["kind": "move", "x": 0.6, "y": 0.5]]]))
+    assert(!resumed.sendInput(["sequence": 8, "events": [["kind": "release"]]]))
+    assert(resumedPeer.moveChannel.sent.count == 2 && resumedPeer.channel.sent.count == 1)
+    resumedPeer.moveChannel.bufferedAmount = 16384
+    assert(!resumed.sendInput(["sequence": 9, "events": [["kind": "move", "x": 0.7, "y": 0.5]]]))
+    resumedPeer.channel.bufferedAmount = 0
+    resumedPeer.moveChannel.bufferedAmount = 0
+    assert(resumed.sendInput(["sequence": 10, "events": [["kind": "button", "button": 0, "down": true, "x": 0.7, "y": 0.5]]]))
+    assert(resumed.sendInput(["sequence": 11, "events": [["kind": "move", "x": 0.8, "y": 0.5]]]))
+    let resumedMove = try! JSONSerialization.jsonObject(with: resumedPeer.moveChannel.sent[2]) as! [String: Any]
+    assert(resumedMove["sequence"] as? Int == 11 && resumedMove["after"] as? Int == 10)
+    assert(resumedPeer.moveChannel.sent.count == 3 && resumedPeer.channel.sent.count == 2)
+    resumed.stop()
+    let hevcOrder = RemoteDesktopCodecPreference.hardwareFirst([
+      RTCRtpCodecCapability("VP8"),
+      RTCRtpCodecCapability("H264", ["packetization-mode": "1"]),
+      RTCRtpCodecCapability("H265"),
+    ])
+    assert(hevcOrder.map(\.name) == ["H265", "H264", "VP8"])
     print("Receiver lifecycle and network sampling tests passed")
   }
 }

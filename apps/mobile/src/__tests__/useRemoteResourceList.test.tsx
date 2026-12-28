@@ -97,8 +97,6 @@ describe('shared real resource list', () => {
     expect(result.items.map(row => row.item.ref.id)).toEqual(['saved-pc']);
     expect(result.isOnline(targets[1])).toBe(false);
   });
-  // Regression: one sleeping computer raised a section-wide warning on a healthy phone.
-  // Unit: real roster hook, cached offline shard + a successful online shard.
   it('keeps known offline computers without reporting a failed refresh and reads them on return', async () => {
     h.cached = [cached(targets[1], 'sleeping')];
     h.link.getPresenceAvailability.mockImplementation(id => id !== 'pc');
@@ -127,8 +125,6 @@ describe('shared real resource list', () => {
     expect(result.error).toContain('host unavailable');
     expect(h.persist).toHaveBeenCalledWith('owner', 'teammates', result.items);
   });
-  // Regression: a legacy host's CHANNEL_NOT_ALLOWED appeared as the selected empty host's error.
-  // Unit: real roster hook; one empty success and one distinct failed transport peer.
   it('attributes a partial resource-list failure to its source device', async () => {
     h.list.mockImplementation(async (_invoke, host) => {
       if (host.deviceId === 'pc') throw new Error('[CHANNEL_NOT_ALLOWED] legacy host');
@@ -216,7 +212,6 @@ it.each([false, true])('coalesces generation invalidations while reading and dra
   await render();
   const notify = h.link.onRemoteResourceChanged.mock.calls.at(-1)![0];
   await act(async () => { for (let n = 0; n < 20; n++) notify('mac', { collectionId: 'teammates' }); });
-  // Each host has one request, with just one follow-up roster read queued.
   expect(h.list).toHaveBeenCalledTimes(2);
   h.list.mockResolvedValue({ items: [item('latest-final')] });
   await act(async () => failed ? reject(new Error('stale read failed')) : settle({ items: [item('old-phase')] }));
@@ -347,8 +342,6 @@ it('keeps current-epoch evidence through a failed refresh, retries only failures
   expect(h.list).toHaveBeenCalledTimes(before + 1);
 });
 
-// Regression: a retry of one transient peer must not erase an unrelated old peer's refusal.
-// Unit: real roster hook, one non-retryable error and one retryable timeout.
 it('retains an unselected computer error across a retry of another computer', async () => {
   vi.useFakeTimers();
   await render();
@@ -365,7 +358,6 @@ it('retains an unselected computer error across a retry of another computer', as
   expect(result.errorForDevice('mac')).toContain('CHANNEL_NOT_ALLOWED');
   expect(result.error).toContain('CHANNEL_NOT_ALLOWED');
   expect(result.errorForDevice('pc')).toBeNull();
-  // The retry reached only PC. A later focus must recheck the still-failed Mac.
   const macReads = h.list.mock.calls.filter(([, host]) => host.deviceId === 'mac').length;
   await render(false);
   await render(true);
@@ -402,7 +394,58 @@ it('cancels foreground retries and late replies in the background and resumes on
   expect(result.items.map(row => row.item.ref.id)).toEqual(['foreground-fresh', 'foreground-fresh']);
 });
 
-// Real hook regression: repeated switches reuse only validated, unexpired reads.
+it('resumes list reads when effective foreground recovers while raw AppState stays background', async () => {
+  vi.useFakeTimers();
+  const { getEffectiveAppState, noteUserForegroundInteraction, resetAppForegroundStateForTests } = await import('@/platform/appForegroundState');
+  try {
+    h.list.mockResolvedValue({ items: [item('before')] });
+    await render();
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(result.items.map(row => row.item.ref.id)).toEqual(['before', 'before']);
+    const readsBefore = h.list.mock.calls.length;
+    h.list.mockResolvedValue({ items: [item('after')] });
+    await act(async () => {
+      h.app.currentState = 'background';
+      for (const listener of [...h.app.listeners]) listener('background');
+      expect(getEffectiveAppState()).toBe('background');
+      vi.advanceTimersByTime(600);
+      expect(noteUserForegroundInteraction('touch')).toBe(true);
+    });
+    expect(h.app.currentState).toBe('background');
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(h.list.mock.calls.length).toBeGreaterThan(readsBefore);
+    expect(result.items.map(row => row.item.ref.id)).toEqual(['after', 'after']);
+  } finally {
+    h.app.currentState = 'active';
+    h.app.listeners.clear();
+    resetAppForegroundStateForTests();
+  }
+});
+
+it('resubscribes group topics when effective foreground recovers while raw AppState stays background', async () => {
+  vi.useFakeTimers();
+  const { getEffectiveAppState, noteUserForegroundInteraction, resetAppForegroundStateForTests } = await import('@/platform/appForegroundState');
+  const topic = botGroupViewTopic();
+  const groupSubscriptions = () => h.link.subscribe.mock.calls.filter(call => (call[2] as string[]).includes(topic));
+  try {
+    await render(true, 'bot-groups');
+    expect(groupSubscriptions()).toHaveLength(2);
+    await act(async () => {
+      h.app.currentState = 'background';
+      for (const listener of [...h.app.listeners]) listener('background');
+      expect(getEffectiveAppState()).toBe('background');
+      vi.advanceTimersByTime(600);
+      expect(noteUserForegroundInteraction('touch')).toBe(true);
+    });
+    expect(h.app.currentState).toBe('background');
+    expect(groupSubscriptions()).toHaveLength(4);
+  } finally {
+    h.app.currentState = 'active';
+    h.app.listeners.clear();
+    resetAppForegroundStateForTests();
+  }
+});
+
 it('does no roster RPC for 20 quick returns, but refreshes an expired hidden subscription gap', async () => {
   vi.useFakeTimers(); await render();
   for (let n = 0; n < 20; n++) { await render(false); await render(true); }
@@ -480,7 +523,6 @@ it('re-reads only failed hosts on Home focus return while reusing validated heal
   expect(result.isOnline(targets[0])).toBe(true);
   expect(result.errorForDevice('pc')).toContain('CHANNEL_NOT_ALLOWED');
 
-  // Blur and refocus within REMOTE_DISPLAY_REUSE_MS: only failed `pc` is re-read, healthy `mac` is reused.
   h.focused = false;
   await render();
   await act(async () => vi.advanceTimersByTimeAsync(2_000));
@@ -491,8 +533,133 @@ it('re-reads only failed hosts on Home focus return while reusing validated heal
   expect(result.items.map(row => row.item.ref.id)).toEqual(['healthy-mac']);
   expect(result.isOnline(targets[0])).toBe(true);
 
-  // Explicit pull-to-refresh still reads all hosts.
   await act(async () => { await result.refresh(); });
   expect(h.list.mock.calls.filter(([, host]) => host.deviceId === 'mac')).toHaveLength(2);
   expect(h.list.mock.calls.filter(([, host]) => host.deviceId === 'pc')).toHaveLength(3);
+});
+
+it('reuses focused topic subscriptions across brief drawer close and reopen, then releases after grace or background', async () => {
+  vi.useFakeTimers();
+  await render(true, 'bot-groups');
+  expect(h.link.subscribe).toHaveBeenCalledTimes(4);
+  expect(h.link.unsubscribe).not.toHaveBeenCalled();
+
+  await render(false, 'bot-groups');
+  await act(async () => vi.advanceTimersByTimeAsync(3_000));
+  expect(h.link.unsubscribe).not.toHaveBeenCalled();
+
+  await render(true, 'bot-groups');
+  expect(h.link.subscribe).toHaveBeenCalledTimes(4);
+  expect(h.link.unsubscribe).not.toHaveBeenCalled();
+
+  await render(false, 'bot-groups');
+  await act(async () => vi.advanceTimersByTimeAsync(10_000));
+  expect(h.link.unsubscribe).toHaveBeenCalledTimes(4);
+
+  await render(true, 'bot-groups');
+  expect(h.link.subscribe).toHaveBeenCalledTimes(8);
+  await render(false, 'bot-groups');
+  await act(async () => { h.app.currentState = 'background'; h.app.listeners.forEach(fn => fn('background')); });
+  expect(h.link.unsubscribe).toHaveBeenCalledTimes(8);
+});
+
+it('marks a host pending during initial sync and reconnect, but not when explicitly offline or failed', async () => {
+  vi.useFakeTimers();
+  let resolveMac!: (value: unknown) => void;
+  h.list.mockImplementation((_invoke, host) => host.deviceId === 'mac'
+    ? new Promise(resolve => { resolveMac = resolve; })
+    : Promise.resolve({ items: [item('pc-live')] }));
+  await render();
+  expect(result.isOnline(targets[0])).toBe(false);
+  expect(result.isHostPending(targets[0])).toBe(true);
+  expect(result.isOnline(targets[1])).toBe(true);
+  expect(result.isHostPending(targets[1])).toBe(false);
+
+  await act(async () => resolveMac({ items: [item('mac-live')] }));
+  expect(result.isOnline(targets[0])).toBe(true);
+  expect(result.isHostPending(targets[0])).toBe(false);
+
+  h.link.connectionEpoch += 1;
+  let resolveMacReconnect!: (value: unknown) => void;
+  h.list.mockImplementation((_invoke, host) => host.deviceId === 'mac'
+    ? new Promise(resolve => { resolveMacReconnect = resolve; })
+    : Promise.reject(new Error('CHANNEL_NOT_ALLOWED')));
+  await render();
+  expect(result.isOnline(targets[0])).toBe(false);
+  expect(result.isHostPending(targets[0])).toBe(true);
+
+  await act(async () => resolveMacReconnect({ items: [item('mac-live-2')] }));
+  expect(result.isOnline(targets[0])).toBe(true);
+  expect(result.isHostPending(targets[0])).toBe(false);
+  expect(result.isOnline(targets[1])).toBe(false);
+  expect(result.isHostPending(targets[1])).toBe(false);
+
+  h.link.getPresenceAvailability.mockImplementation((deviceId) => deviceId !== 'mac');
+  h.link.presenceVersion += 1;
+  h.link.connectionEpoch += 1;
+  h.list.mockReturnValue(new Promise(() => {}));
+  await render();
+  expect(result.isHostPending(targets[0])).toBe(false);
+  expect(result.isHostPending(targets[1])).toBe(true);
+});
+
+it('keeps hosts pending while connecting until the startup timeout expires', async () => {
+  vi.useFakeTimers();
+  h.link.status = 'connecting';
+  await render();
+  expect(result.isOnline(targets[0])).toBe(false);
+  expect(result.isHostPending(targets[0])).toBe(true);
+  await act(async () => vi.advanceTimersByTimeAsync(REMOTE_RESOURCE_STARTUP_TIMEOUT_MS));
+  expect(result.isHostPending(targets[0])).toBe(false);
+});
+
+
+it('skips host refresh attempts while link is connecting or stopped after roster is settled and refreshes once online', async () => {
+  h.list.mockImplementation(async (_invoke, host) => ({ items: [item(`${host.deviceId}-settled`)] }));
+  await render();
+  expect(result.items.map(row => row.item.ref.id)).toEqual(['mac-settled', 'pc-settled']);
+  const readsBefore = h.list.mock.calls.length;
+  const openBefore = h.link.openLink.mock.calls.length;
+
+  h.link.status = 'connecting';
+  await render();
+  h.app.currentState = 'background';
+  await act(async () => h.app.listeners.forEach(listener => listener('background')));
+  h.app.currentState = 'active';
+  await act(async () => h.app.listeners.forEach(listener => listener('active')));
+  await render();
+
+  expect(h.list).toHaveBeenCalledTimes(readsBefore);
+  expect(h.link.openLink).toHaveBeenCalledTimes(openBefore);
+  expect(result.error).toBeNull();
+  expect(result.items.map(row => row.item.ref.id)).toEqual(['mac-settled', 'pc-settled']);
+
+  h.link.status = 'stopped';
+  await render();
+  expect(h.list).toHaveBeenCalledTimes(readsBefore);
+  expect(result.error).toBeNull();
+
+  h.link.status = 'online';
+  h.link.connectionEpoch++;
+  h.list.mockImplementation(async (_invoke, host) => ({ items: [item(`${host.deviceId}-resumed`)] }));
+  await render();
+  expect(h.list.mock.calls.length).toBeGreaterThan(readsBefore);
+  expect(result.items.map(row => row.item.ref.id)).toEqual(['mac-resumed', 'pc-resumed']);
+});
+
+it('reuses healthy online hosts across focus returns even when another host is offline without a subscription', async () => {
+  vi.useFakeTimers();
+  h.link.getPresenceAvailability.mockImplementation(id => id !== 'pc');
+  h.link.getSubscriptionIdentity.mockImplementation((id?: string) => (id === 'pc' ? null : 1));
+  h.list.mockImplementation(async (_invoke, host) => ({ items: [item(`${host.deviceId}-fresh`)] }));
+  await render();
+  expect(h.list.mock.calls.map(([, host]) => host.deviceId)).toEqual(['mac']);
+
+  for (let i = 0; i < 5; i += 1) {
+    h.focused = false;
+    await render();
+    h.focused = true;
+    await render();
+  }
+  expect(h.list).toHaveBeenCalledTimes(1);
 });

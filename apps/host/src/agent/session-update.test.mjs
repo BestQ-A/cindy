@@ -1,16 +1,3 @@
-/**
- * The Host's /sessions/update with the desktop's set-model (session-update.ts, runtime-selection.ts).
- * - Rule: a user's model or provider pick is the desktop's (sessionRuntimeSelectionApply.ts, the user
- *   branch of handleSetModel): an intent until the next send, returned as
- *   { deferred: true, superseded: false, pendingUntilSend: true } and published as the task's
- *   agentSwitchIntent; the task row and the running Agent keep their route. Picking the current
- *   model again replaces the intent with one for the current route, as the desktop registers it. The window gate and a rebuild run when the intent lands at the
- *   send (input-queue.test.mjs, model change at send).
- * - Gap: the Host applied a model change at once and refused a shrink at danger outright (its own
- *   window gate), where the desktop rebuilds at the send.
- * - Tier: unit, through the real entries over a migrated profile database; providers and windows come
- *   from fixture ports.
- */
 import { test } from 'node:test';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -42,7 +29,9 @@ import { setSessionProvider, getSessionProvider, clearSessionProvider } from '..
 import { createHostSessionUpdate } from './session-update.ts';
 import { TASK_BUSY_ARCHIVE_BLOCKED_MESSAGE } from '../../../desktop/src/main/localDb/archiveBusyGuard.ts';
 import { createHostService } from '../service.mjs';
+import { HOST_CONTRACT_CHANNELS } from '@cindy/maker-shared/host-channel-contract';
 import { createInputQueue } from './input-queue.mjs';
+import { runHostRequest } from './profile-hold.ts';
 import { createFakeMaker } from '../test-support/input-queue-maker.mjs';
 import { createEventHub } from '../events.mjs';
 import { createHostDeviceLink } from '../device-link.ts';
@@ -61,25 +50,26 @@ import { appliedContextWindowBudgets, pendingSessionContextWindowBudgetReconcile
 import { setModelWithWindowConfirmation } from '../../../desktop/src/renderer/features/cc-agent/lib/modelWindowConfirmation.ts';
 import { bindTaskRestoreRetention, createHostTaskRestore } from './task-restore.ts';
 import { taskManagementStore } from '../../../desktop/src/main/task-management/store.ts';
-import { ARCHIVE_CANDIDATE_SELECT, taskArchiveKeepReason } from '../../../desktop/src/main/task-management/eligibility.ts';
+import { ARCHIVE_CANDIDATE_SELECT, IDLE_ARCHIVE_GUARD_SQL, taskArchiveKeepReason } from '../../../desktop/src/main/task-management/eligibility.ts';
 import { setSessionRouteLockImplementation } from '../../../desktop/src/main/localDb/sessionRouteLock.ts';
 import { withSendToSessionLock, withSessionRestartLock } from '../../../desktop/src/main/maker-ipc/sendToSessionLock.ts';
 import { botProfiles, botSessionLinks } from '../../../desktop/src/main/localDb/schema.ts';
+import { bindModelGroupSession } from '../../../desktop/src/main/model-groups/sessionBindings.ts';
 import { createHostRuntimeSelection } from './runtime-selection.ts';
-import { Maker } from '@cindy/maker-core';
+import { readAcpSessionRuntimeProfiles } from '../../../desktop/src/main/maker-ipc/sessionRuntimeSelectionLanding.ts';
+import { Maker, PiByomRouteAbsentError } from '@cindy/maker-core';
+import { createMainI18n } from '../../../desktop/src/main/i18n.ts';
+import { ColdPiRehydrationError } from '../../../desktop/src/main/maker-ipc/coldPiRehydrationFailure.ts';
+import { createCustomProvider, deleteCustomProvider } from '../../../desktop/src/main/maker-host/custom-provider-store.ts';
 import { getSessionLastLiveUsage, _resetSessionLastLiveUsageForTests } from '../../../desktop/src/main/maker-ipc/sessionLastLiveUsage.ts';
 
-// Route windows of the fixture providers; a model they do not list has no verified window.
 const WINDOWS = { big: 200_000, small: 100_000, huge: 300_000 };
-// Each model offers two efforts, so an effort change has a value to keep (resolveSessionRuntimeAxes).
 const model = id => ({ id, efforts: ['low', 'high'], defaultEffort: 'high', supportsFastMode: false });
 const VIEWS = ['prov-a', 'prov-b'].map(id => ({ id, connected: true, agents: ['claude-code'], source: 'user',
   routing: { 'claude-code': {} }, models: { 'claude-code': Object.keys(WINDOWS).map(model) } }));
 const quiet = { debug() {}, info() {}, warn() {}, error() {} };
 
 async function fixture(t, opts = {}) {
-  // The development build refuses to migrate what it takes for the official shared profile
-  // (XDT_OFFICIAL_SHARED_PROFILE=1 inside a Cindy task); this is a fixture profile.
   const sharedProfile = process.env.XDT_OFFICIAL_SHARED_PROFILE;
   delete process.env.XDT_OFFICIAL_SHARED_PROFILE;
   t.after(() => { if (sharedProfile !== undefined) process.env.XDT_OFFICIAL_SHARED_PROFILE = sharedProfile; });
@@ -110,34 +100,29 @@ async function fixture(t, opts = {}) {
     getCapabilities: opts.getCapabilities,
     getSessionMeta: id => live.get(id) ? { id, agentKind: live.get(id).agentKind } : null,
     closeSession: async id => { live.delete(id); },
-    // As Maker (maker.ts): the runtimes it holds; a budget rebuild reads them.
     listActiveSessions: () => [...live.values()],
   };
   const selection = createHostRuntimeSelection({
     getMaker: () => maker, getMakerIfReady: () => maker,
     modelGroups: opts.modelGroups?.(async id => (await database.drizzle.select().from(sessions).where(eq(sessions.id, id)))[0]),
     publish: event => events.push(event),
-    createDbMessage: async () => {},
+    createDbMessage: opts.createDbMessage ?? (async () => {}),
     pendingHandoff: { set() {}, readGeneration: () => 0 },
     listProviderViews: async () => opts.providerViews ?? VIEWS,
     resolveConfiguredContextWindow: (_catalog, _agentKind, _providerId, modelId, budget) => {
       const window = WINDOWS[modelId] ?? null;
       return window !== null && budget ? Math.min(window, budget) : window;
     },
-    // The fixture's budgets first, then the task's stored preference (what /sessions/update writes).
     readStoredSessionContextWindowBudget: async id => budgets.has(id) ? budgets.get(id) : readSessionContextWindowBudget(id),
-    // As the budget core: a change matters when the route's configured window differs.
     contextWindowBudgetChangesEffectiveWindow: ({ modelId, previous, next }) => {
       const window = budget => (WINDOWS[modelId] ?? null) !== null && budget ? Math.min(WINDOWS[modelId], budget) : WINDOWS[modelId] ?? null;
       return window(previous) !== window(next);
     },
     codexProxyAuthInjectionState: () => null,
-    inputQueue: { contextRecoveryRollover: () => null, sessionDbAgentKind: () => 'cc', isTurnRunning: () => false,
+    inputQueue: { contextRecoveryRollover: () => null, accountSelectionReplay: () => undefined, scheduledQuotaOrigin: opts.scheduledQuotaOrigin ?? (() => undefined), sessionDbAgentKind: () => 'cc', isTurnRunning: () => false,
       isHeldForDesktop: () => false, profileRouteStartupSignal: () => new AbortController().signal, wakeSession() {}, refreshQueuedRoute() {}, cancelUsageLimitWait() {} },
     log: quiet,
   });
-  // The move's ports as main.ts binds them; the executor is the fixture's: its turns still settling, and
-  // its close of an idle runtime (recorded).
   const settling = new Set();
   const closedByExecutor = [];
   const closeGate = { current: null };
@@ -155,6 +140,7 @@ async function fixture(t, opts = {}) {
     restoreTaskToActive,
     persistSessionFields: (...args) => selection.persistSessionFields(...args),
     publish: event => events.push(event),
+    onPinned: opts.onPinned ?? (() => {}),
     setModel: (...args) => selection.setModel(...args),
     move: sessionMove.move,
     ...(opts.onSoftDelete ? { onSoftDelete: opts.onSoftDelete } : {}),
@@ -192,7 +178,6 @@ for (const inTurn of [false, true]) {
   test(`model change ${inTurn ? 'during a turn' : 'while idle'}: a user's pick is an intent until the next send`, { timeout: 30_000 }, async t => {
     const f = await fixture(t);
     const id = `intent-${inTurn ? 'turn' : 'idle'}`;
-    // Usage at danger for the smaller window: the gate runs at the send, not here.
     await f.task(id, { contextTokens: 95_000 });
     const session = f.runtime(id, { inTurn });
     const answer = await f.update(id, { model: 'small' });
@@ -205,9 +190,6 @@ for (const inTurn of [false, true]) {
   });
 }
 
-// As the desktop's user branch (sessionRuntimeSelectionApply.ts, the picker records intent only): a
-// pick of the task's current model is an intent too, replacing the earlier one; it lands at the send
-// with no route change.
 test('model change: picking the current model again replaces the intent with the current route', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   await f.task('intent-back');
@@ -232,34 +214,19 @@ test('model change: other fields are written at once, and a provider-only pick i
   assert.equal(intentOf(f)?.providerId, 'prov-b');
 });
 
-// A missing task is NOT_FOUND, typed as updateSessionInDb answers it (it was a plain error, HTTP 500).
 const notFound = { code: 'NOT_FOUND', message: '[NOT_FOUND] Session 不存在' };
 test('model change: a task that does not exist is NOT_FOUND, and a runtime left without its row is not changed', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   await assert.rejects(f.update('window-missing', { model: 'small' }), notFound);
   await assert.rejects(f.update('window-missing', { title: 'Renamed' }), notFound);
-  // Before the gate, the running Agent was switched and then the missing row reported.
   const orphan = f.runtime('window-orphan');
   await assert.rejects(f.update('window-orphan', { model: 'small' }), notFound);
   assert.deepEqual(orphan.setModelCalls, []);
 });
 
-/**
- * The old path for runtime settings (A8): /sessions/update refuses them and names their entry.
- * - Rule: effort, fast mode, permission mode and Plan mode each have an entry that runs the desktop's
- *   handler (runtime-selection.ts); a second path here would be a second implementation. Refused as
- *   the desktop's updateSessionInDb refuses directory grants: UNSUPPORTED_CAPABILITY naming the entry.
- *   A field this entry does not write (an engine switch included) is INVALID_PARAMS naming it. The
- *   patch is checked before anything is read or changed, and refused whole.
- * - Gap: the Host wrote these fields to the row and the running Agent directly, beside their entries,
- *   and an unknown field answered a plain error (500).
- * - Minimal failing input: one field each; a field with a user's pick pending; a mixed patch.
- * - Tier: unit, through the real entries over a migrated profile database.
- */
 const DEDICATED = [['effort', 'low', /set-effort/], ['fastMode', true, /set-fast-mode/],
   ['permissionMode', 'bypassPermissions', /set-permission-mode/], ['planModeEnabled', true, /set-plan-mode/]];
 const sessionPatchEvents = (f, id) => f.events.filter(event => event.type === 'session_changed' && event.sessionId === id);
-// A runtime that records every setting call made on it.
 function recordingRuntime(f, id) {
   const session = f.runtime(id);
   session.calls = [];
@@ -267,6 +234,46 @@ function recordingRuntime(f, id) {
     session[name] = async value => { session.calls.push([name, value]); };
   }
   return session;
+}
+
+for (const during of [true, false]) {
+  test(`task changes that waited for the task lock ${during ? 'into' : 'across'} a hold are refused, and new ones are saved`, { timeout: 30_000 }, async t => {
+    const f = await fixture(t, { providerViews: [...VIEWS, { ...VIEWS[0], id: 'prov-codex', agents: ['codex'],
+      routing: { codex: {} }, models: { codex: [model('gpt-x')] } }] });
+    const queue = createInputQueue({ getMaker: () => null, hub: { publish() {} } });
+    t.after(() => queue.dispose());
+    const deleted = [];
+    const changes = {
+      title: id => f.update(id, { title: 'waited' }),
+      pin: id => f.update(id, { pinnedAt: new Date().toISOString() }),
+      archive: id => f.update(id, { status: 'archived' }),
+      fast: id => f.selection.setFastMode(id, true),
+      scheduled: id => f.selection.setEffort(id, 'low'),
+      agent: id => f.selection.switchAgent({ sessionId: id, targetAgentKind: 'codex', model: 'gpt-x', providerId: 'prov-codex' }),
+      delete: lockSessionRoute(async id => { deleted.push(id); }),
+    };
+    for (const id of Object.keys(changes)) await f.task(id);
+    await f.database.drizzle.update(sessions).set({ scheduledModelBaseline: JSON.stringify({ scopeId: 'schedule', agentKind: 'claude-code',
+      model: 'big', providerId: 'prov-a', effort: 'high', fastMode: false }) }).where(eq(sessions.id, 'scheduled'));
+    const before = Object.fromEntries(await Promise.all(Object.keys(changes).map(async id => [id, await f.row(id)])));
+    const unlock = Promise.withResolvers();
+    const locks = Object.keys(changes).map(id => withSendToSessionLock(id, () => unlock.promise));
+    const waiting = Promise.allSettled(Object.entries(changes).map(([id, change]) => runHostRequest(() => change(id))));
+    queue.holdForDesktop('desktop owns the profile');
+    if (!during) assert.equal(await queue.releaseDesktopHold(), true);
+    unlock.resolve();
+    await Promise.all(locks);
+    assert.deepEqual((await waiting).map(result => result.reason?.reason), Object.keys(changes).map(() => 'HOST_REQUEST_INTERRUPTED'));
+    for (const id of Object.keys(changes)) assert.deepEqual(await f.row(id), before[id], id);
+    assert.deepEqual([deleted, f.selection.projectIntent('agent') ?? null], [[], null]);
+
+    if (during) assert.equal(await queue.releaseDesktopHold(), true);
+    for (const [id, change] of Object.entries(changes)) await runHostRequest(() => change(id));
+    const after = Object.fromEntries(await Promise.all(Object.keys(changes).map(async id => [id, await f.row(id)])));
+    assert.deepEqual([after.title.title, after.archive.status, after.fast.fastMode, after.pin.pinnedAt !== null, deleted],
+      ['waited', 'archived', true, true, ['delete']]);
+    assert.deepEqual([JSON.parse(after.scheduled.scheduledModelBaseline).effort, f.selection.projectIntent('agent')?.model], ['low', 'gpt-x']);
+  });
 }
 
 test('runtime settings: /sessions/update refuses each one, naming its entry, and changes nothing', { timeout: 30_000 }, async t => {
@@ -302,7 +309,6 @@ test('/sessions/update: an engine switch or an unknown field is INVALID_PARAMS n
   const before = await f.row('old-path-unknown');
   await assert.rejects(f.update('old-path-unknown', { agentKind: 'codex' }), error =>
     error.code === 'INVALID_PARAMS' && /agentKind/.test(error.message));
-  // The working directory is written here since A5 (the move tests below); only the unknown field is named.
   await assert.rejects(f.update('old-path-unknown', { title: 'Renamed', workingDir: '/tmp', colour: 'red' }), error =>
     error.code === 'INVALID_PARAMS' && /: colour$/.test(error.message));
   assert.deepEqual(await f.row('old-path-unknown'), before);
@@ -322,16 +328,9 @@ test('/sessions/update: a mixed patch is refused whole, before any read or model
   assert.equal(intentOf(f), undefined);
   assert.deepEqual(session.calls, []);
   assert.deepEqual(sessionPatchEvents(f, 'old-path-mixed'), []);
-  // Nothing is read first either: a task that does not exist is refused for its fields, not "not found".
   await assert.rejects(f.update('old-path-missing', { model: 'small', effort: 'low' }), { code: 'UNSUPPORTED_CAPABILITY' });
 });
 
-// The renderer's switch to the Claude subscription (CCAgentSessionView handleSwitchToClaudeSubscription)
-// writes the route with sessionService.update({ model, providerId }) only when the switch answers
-// 'applied' (setModelWithWindowConfirmation). On the Host a user's pick always answers pendingUntilSend
-// (or superseded, or an error), so that write never runs and no second intent follows; were it called,
-// /sessions/update would register the pick again (the "picking the current model again" test above).
-// This pins today's answer, in and out of a turn, through the renderer's own helper.
 for (const inTurn of [false, true]) {
   test(`model change: the Claude subscription switch answers 'pending' on the Host ${inTurn ? 'during a turn' : 'while idle'}, so the renderer writes no route`, { timeout: 30_000 }, async t => {
     const f = await fixture(t);
@@ -347,19 +346,6 @@ for (const inTurn of [false, true]) {
   });
 }
 
-/**
- * A task's context window budget through /sessions/update (checkpoint 3b-2).
- * - Rule: the desktop's budget chip saves through local-db:sessions:update (updateSessionInDb): the same
- *   range check (assertSessionContextWindowBudgetPatch, INVALID_PARAMS with the desktop's text), a missing
- *   task NOT_FOUND before anything is written, the budget kept in the task's preference file (no row
- *   write), broadcast, and handed to the runtime hook (the shared budget reconcile). A budget that cannot
- *   be saved fails a budget-only update and is dropped from a mixed one.
- * - Gap: the field was not accepted (a plain error, then INVALID_PARAMS after A8): the web client's
- *   budget never saved on the Host.
- * - Minimal failing input: one budget; each refused value; a missing task; an unreadable preference
- *   file alone and beside a title; a restart waiting on the task.
- * - Tier: unit, through the real entry over a migrated profile database and the real preference store.
- */
 const budgetEvents = (f, id) => f.events.filter(event => event.type === 'session_changed' && event.sessionId === id);
 
 test('window budget: /sessions/update keeps it in the preference file and broadcasts it, writing no row', { timeout: 30_000 }, async t => {
@@ -382,7 +368,6 @@ test('window budget: an idle live runtime is rebuilt for a budget that changes i
   const live = f.runtime('budget-live');
   t.after(() => { appliedContextWindowBudgets.delete('budget-live'); pendingSessionContextWindowBudgetReconciles.delete('budget-live'); });
   await withSendToSessionLock('budget-live', () => f.update('budget-live', { contextWindowBudget: 100_000 }));
-  // The applier re-entered the send lock /sessions/update holds and rebuilt the runtime (closed it).
   assert.equal(f.selection.pendingSwitches.get('budget-live'), undefined);
   assert.notEqual(f.liveSession('budget-live'), live, 'the runtime is closed for its rebuild');
   assert.equal(appliedContextWindowBudgets.get('budget-live'), 100_000);
@@ -412,7 +397,6 @@ test('window budget: a task that does not exist is NOT_FOUND and its preference 
 test('window budget: an unreadable preference file fails a budget-only update and spares the title of a mixed one', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   await f.task('budget-unreadable');
-  // The store refuses to write over a preference file it cannot read (it keeps it for a person to fix).
   const prefs = ownerScopedPath('session-context-budget-prefs.json');
   mkdirSync(path.dirname(prefs), { recursive: true });
   writeFileSync(prefs, '{ not json');
@@ -431,27 +415,15 @@ test('window budget: with a restart waiting on the task, the budget is saved wit
   t.after(() => { appliedContextWindowBudgets.delete('budget-restart'); pendingSessionContextWindowBudgetReconciles.delete('budget-restart'); });
   let restart;
   await f.update('budget-restart', { contextWindowBudget: 100_000 }, undefined, () => {
-    // The profile check runs after /sessions/update acquires the route lock.
     restart = withSessionRestartLock('budget-restart', async () => { await f.closeRuntime('budget-restart'); });
   });
   await restart;
   assert.equal(readSessionContextWindowBudget('budget-restart'), 100_000, 'the budget is saved');
   assert.equal(appliedContextWindowBudgets.has('budget-restart'), false, 'not recorded as applied to the old runtime');
-  // The next start reads the task's stored budget (start-options, the budget core's reader).
   const budget = createSessionContextBudget({ resolveContextProviderId: () => null, readSessionContextWindowBudget, logger: quiet });
   assert.equal(await budget.readStoredSessionContextWindowBudget('budget-restart'), 100_000);
 });
 
-/**
- * Making an archived task active (task-restore.ts): the task list's restore and a send to the task
- * go through the same writer, the shared transaction `sessions.setStatus`.
- * - Rule: the desktop restores through patchSessionMetaInDb's active branch, whose result is decided
- *   by that transaction: a deleted task stays deleted, a teammate's own task is managed by the
- *   teammate, a group lane is detached in the same transaction. A send also refuses a managed task
- *   the desktop's send refuses (archivedTaskRestore.ts).
- * - Gap: the Host wrote the status column directly, and a send left an archived task archived.
- * - Tier: unit, through the real entries over a migrated profile database.
- */
 async function archivedTask(f, id, { status = 'archived', source, lane } = {}) {
   await f.task(id);
   await f.database.drizzle.update(sessions).set({ status, ...(source ? { source } : {}), updatedAt: 1 })
@@ -476,29 +448,33 @@ test('restore: the task list and a send make an archived task active through the
     assert.equal(row.status, 'active');
     assert.ok(row.updatedAt > 1, 'the transaction stamps updated_at');
   }
-  // One event per route: the task list's carries its whole patch, a send's the new status.
   assert.deepEqual(f.events.map(e => [e.sessionId, e.patch]), [
-    ['restore-list', { status: 'active', title: 'Back', archivedAt: null, snoozedUntil: null, snoozedAt: null }],
-    ['restore-send', { status: 'active', archivedAt: null, snoozedUntil: null, snoozedAt: null }],
+    ['restore-list', { status: 'active', title: 'Back', archivedAt: null, snoozedUntil: null, snoozedAt: null, lastTurnInboxPolicy: null }],
+    ['restore-send', { status: 'active', archivedAt: null, snoozedUntil: null, snoozedAt: null, lastTurnInboxPolicy: null }],
   ]);
   assert.deepEqual(f.restoreCalls, [['task list', 'restore-list']]);
-  // An active task is left as it is by a send.
   await f.taskRestore.restoreArchivedSessionForSend('restore-send');
   assert.equal(f.events.length, 2);
 });
 
-/**
- * The restore is recorded for idle archiving (task-restore.ts bindTaskRestoreRetention).
- * - Rule: the desktop's task management installs the restore observer (task-management/service.ts):
- *   a restored task is kept for its retention days ('restored', eligibility.ts) before idle archiving
- *   may archive it again (release table 甲 22).
- * - Gap: the Host installed none, so a task restored on the Host carried no restoredAt. The Host runs
- *   no idle archiving; the desktop does when it opens the same profile itself, and archived the task
- *   straight away.
- * - Minimal failing input: an archived, long-unused task restored through the task list or a send.
- * - Tier: unit, through the Host's restore entries over a migrated profile database, then the
- *   desktop's own retention decision on the row the desktop's archiving reads.
- */
+test('restore: clearing a silent turn policy is announced to clients', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  await archivedTask(f, 'restore-silent');
+  await f.database.drizzle.update(sessions).set({ lastTurnInboxPolicy: 'silent' }).where(eq(sessions.id, 'restore-silent'));
+  await f.update('restore-silent', { status: 'active' });
+  assert.equal((await f.row('restore-silent')).lastTurnInboxPolicy, null);
+  assert.deepEqual(f.events.filter(e => e.type === 'session_changed' && e.sessionId === 'restore-silent').map(e => e.patch),
+    [{ status: 'active', archivedAt: null, snoozedUntil: null, snoozedAt: null, lastTurnInboxPolicy: null }]);
+
+  await archivedTask(f, 'restore-send-silent');
+  await f.database.drizzle.update(sessions).set({ lastTurnInboxPolicy: 'silent' }).where(eq(sessions.id, 'restore-send-silent'));
+  f.events.length = 0;
+  await f.taskRestore.restoreArchivedSessionForSend('restore-send-silent');
+  assert.equal((await f.row('restore-send-silent')).lastTurnInboxPolicy, null);
+  assert.deepEqual(f.events.filter(e => e.type === 'session_changed' && e.sessionId === 'restore-send-silent').map(e => e.patch),
+    [{ status: 'active', snoozedUntil: null, snoozedAt: null, archivedAt: null, lastTurnInboxPolicy: null }]);
+});
+
 test('restore: both routes record the restore, so later idle archiving keeps the task', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   t.after(bindTaskRestoreRetention());
@@ -510,7 +486,6 @@ test('restore: both routes record the restore, so later idle archiving keeps the
   const idle = { ready: true, viewed: new Set(), drafts: new Set(), remoteUnknown: false };
   for (const id of ['restore-kept-list', 'restore-kept-send']) {
     assert.ok(restoredAt[id] > Date.now() - 60_000, `${id} has its restore time`);
-    // Unused for a long time: without the record the desktop's archiving would pick it at once.
     await f.database.drizzle.update(sessions).set({ lastActivityAt: 1, userSendAt: null, updatedAt: 1 })
       .where(eq(sessions.id, id));
     const row = await f.database.queryOne(`${ARCHIVE_CANDIDATE_SELECT} WHERE s.id = ?`, [id]);
@@ -544,15 +519,11 @@ test('restore: a teammate\'s own task is refused, a group lane is restored and d
   }
 });
 
-// Unit: the route lock a restore takes. The Host installs the task's send lock as the shared route
-// lock bridge (main.ts, as the desktop's registerAll does). Rule: a send already holding the lock
-// restores re-entrantly; a restore from outside it (context recovery's replay) waits for the holder.
 test('restore: a send holding the task lock restores re-entrantly, and a restore outside it waits for the lock', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   setSessionRouteLockImplementation(withSendToSessionLock);
   t.after(() => setSessionRouteLockImplementation(null));
   await archivedTask(f, 'restore-locked');
-  // Re-entrant: the send path already holds the task's lock.
   await withSendToSessionLock('restore-locked', () => f.taskRestore.restoreArchivedSessionForSend('restore-locked'));
   assert.equal((await f.row('restore-locked')).status, 'active');
 
@@ -571,14 +542,6 @@ test('restore: a send holding the task lock restores re-entrantly, and a restore
   assert.equal((await f.row('restore-locked')).status, 'active');
 });
 
-// Close convergence (runtime-selection.ts attachMaker):
-// - Rule: as the desktop's per-session status listener finalizes every closed runtime
-//   (sessionBindingLifecycle.ts → finalizeClosedSession → rememberSessionLastLiveUsage), each close of a
-//   task's runtime is seen exactly once, whichever path closed it, and its usage is read from the closed
-//   session at that moment (a cold Pi model change's window check reads it, sessionLastLiveUsage.ts).
-// - Gap: the Host kept no last live usage.
-// - Tier: unit, through a real Maker and its sessions; the agent is a fixture handle. Each Host path
-//   reaches the Maker through the entry named in its test.
 const closeAgent = handles => ({
   capabilities: Object.fromEntries(['switchModel', 'effort', 'setPermissionModeMidSession', 'rewind', 'memory']
     .map(key => [key, { supported: false, reason: 'not-implemented' }]).concat([['permissionModes', []]])),
@@ -587,10 +550,8 @@ const closeAgent = handles => ({
     let closing = false;
     const handle = { id: `native-${handles.length}`, agentKind: 'claude-code', model: opts.model, closedReads: 0,
       send: async () => {}, steer: async () => {}, abort: async () => {},
-      // The usage is gone one macrotask after the close: only a read at the close itself sees it.
       close: async () => { closing = true; setImmediate(() => { usage = undefined; }); },
       events: async function* () { await new Promise(() => {}); },
-      // Maker reads no usage on a close; each read after it began is the convergence's.
       getUsageSnapshot: () => { if (closing) handle.closedReads += 1; return usage; },
       setInteractionResolver: () => {} };
     handles.push(handle);
@@ -618,22 +579,19 @@ function closeFixture(t) {
     resolveConfiguredContextWindow: () => null, readStoredSessionContextWindowBudget: () => null,
     contextWindowBudgetChangesEffectiveWindow: () => false,
     codexProxyAuthInjectionState: () => null,
-    inputQueue: { contextRecoveryRollover: () => null, sessionDbAgentKind: () => 'cc', isTurnRunning: () => false,
+    inputQueue: { contextRecoveryRollover: () => null, accountSelectionReplay: () => undefined, scheduledQuotaOrigin: () => undefined, sessionDbAgentKind: () => 'cc', isTurnRunning: () => false,
       isHeldForDesktop: () => false, profileRouteStartupSignal: () => new AbortController().signal, wakeSession() {}, refreshQueuedRoute() {}, cancelUsageLimitWait() {} },
     log: quiet,
   });
-  // Called detached, as a caller may destructure it: the subscription does not depend on `this`.
   const { attachMaker } = selection;
   const off = attachMaker(maker);
   t.after(async () => { off(); await maker.shutdown(); _resetSessionLastLiveUsageForTests(); });
-  // Which task each fixture runtime belongs to, in start order.
   const runtimes = [];
   const start = async id => {
     const session = await maker.createSession({ id, agentKind: 'claude-code', model: 'big', providerId: 'prov-a', workingDir: os.tmpdir() });
     runtimes.push([id, handles.at(-1)]);
     return session;
   };
-  // The closes the convergence saw: one entry per read of a closing runtime's usage.
   const seen = () => runtimes.flatMap(([id, handle]) => Array(handle.closedReads).fill(id));
   const settle = async () => { for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve)); };
   const remembered = id => {
@@ -644,16 +602,11 @@ function closeFixture(t) {
 }
 
 const CLOSE_PATHS = [
-  // turn-executor.mjs closeRuntime: an idle release, and a refresh of the runtime it still holds.
   ['idle release', (maker, id) => maker.closeSession(id)],
   ['idle release of the current runtime', (maker, id, session) => maker.closeSessionIfCurrent(session, 'runtime-refresh')],
-  // runtime-selection.ts agentSwitchDeps.closeSession (performSessionAgentSwitch).
   ['engine switch', (maker, id) => maker.closeSession(id, 'agent-switch')],
-  // context-recovery-assembly.ts rollover closeSession (a context rebuild).
   ['rebuild', (maker, id) => maker.closeSession(id, 'runtime-refresh')],
-  // main.ts deleteSession → inputQueue.disposeSession → executor.close → closeRuntime.
   ['delete', (maker, id) => maker.closeSession(id)],
-  // main.ts disposeOwnerRuntime: inputQueue.dispose closes each runtime, then maker.shutdown.
   ['shutdown', (maker, id) => maker.shutdown()],
 ];
 for (const [name, close] of CLOSE_PATHS) {
@@ -693,10 +646,6 @@ test('close convergence: after the owner runtime unsubscribes, a close is not se
   assert.equal(f.remembered(session.id), undefined);
 });
 
-// Rule: the Host refuses non-scheduled tasks whose Agent runs on another computer
-// (send-preflight.ts assertHostTaskExecutionSupported: UNSUPPORTED_CAPABILITY), where the desktop hands
-// the change to that computer (handleSetModel → applyAgentDeviceRuntimeSelection). Gap: the Host's
-// binding threw a plain error, answered as an untyped 500. Such a row reaches the Host by migration.
 test('model change: a non-scheduled task on another computer is refused as remote execution, with nothing changed', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   await f.task('on-device');
@@ -707,13 +656,157 @@ test('model change: a non-scheduled task on another computer is refused as remot
   assert.equal(intentOf(f), undefined);
 });
 
-// Effort and thinking changes (checkpoint 3b, the desktop's SET_EFFORT and SET_THINKING_ENABLED bodies
-// from sessionRuntimeAxisSettings.ts):
-// - Rule: with no pick pending, an effort change applies to the task's runtime and row at once; with a
-//   user's pick pending, it goes into that pick (stagePendingUserRuntimeAxis) and the running model is
-//   left alone. A thinking change applies to the runtime, after the Review check.
-// - Gap: the Host applied an effort change to the running model and row even with a pick pending, and
-//   had no thinking entry.
+test('deleted custom provider: Node Host recovers explicit user switch on cold Pi with real SQLite customProviders table', { timeout: 30_000 }, async t => {
+  const oldProviderId = 'host-deleted-conn';
+  const nextProviderId = 'host-healthy-conn';
+  const providerViews = [{
+    id: nextProviderId,
+    name: 'Healthy Host Provider',
+    source: 'user',
+    connected: true,
+    agents: ['pi'],
+    routing: { pi: {} },
+    models: {
+      pi: [{
+        id: 'small',
+        name: 'Small Pi',
+        contextWindow: 100_000,
+        contextWindowVerified: true,
+        efforts: [],
+        defaultEffort: null,
+        piApi: 'openai-responses',
+      }],
+    },
+  }];
+  const f = await fixture(t, { providerViews });
+  await createCustomProvider({
+    id: oldProviderId,
+    name: 'Old Host Provider',
+    runtimes: { pi: { baseUrl: 'https://old.example.invalid/v1', models: [{ id: 'big', name: 'Big' }] } },
+  });
+  await createCustomProvider({
+    id: nextProviderId,
+    name: 'Healthy Host Provider',
+    runtimes: { pi: { baseUrl: 'https://new.example.invalid/v1', models: [{ id: 'small', name: 'Small', contextWindow: 100_000 }] } },
+  });
+  await deleteCustomProvider(oldProviderId);
+
+  const id = 'host-pi-deleted-conn';
+  await f.task(id, { agentKind: 'pi', model: 'big', contextTokens: 0 });
+  await f.database.drizzle.update(sessions).set({
+    providerId: oldProviderId,
+    sdkSessionId: 'pi-native-1',
+    contextTokens: 0,
+    contextWindow: 200_000,
+    lastTurnEndedAt: Date.now(),
+  }).where(eq(sessions.id, id));
+  setSessionProvider(id, oldProviderId);
+
+  const handoffs = [];
+  let rehydrateCalls = 0;
+  const rollover = createContextOverflowRollover({
+    getSessionRow: async sid => f.row(sid),
+    listMessages: async () => [{ role: 'user', content: 'Resume task on host', clientId: 'u1', createdAt: 1 }],
+    findLatestRebuildMeta: async () => null,
+    getLiveSession: () => undefined,
+    rehydrateColdPiRuntimeForWindowVerification: async sid => {
+      rehydrateCalls += 1;
+      throw new ColdPiRehydrationError('bootstrap-failed', `session ${sid} bootstrap failed`, {
+        cause: new PiByomRouteAbsentError(oldProviderId, 'route absent'),
+      });
+    },
+    closeSession: async () => {},
+    drainPersistQueue: async () => {},
+    commitRebuild: async (sid, handoff) => {
+      handoffs.push(handoff);
+      await f.database.drizzle.update(sessions).set({ sdkSessionId: null, contextTokens: 0 }).where(eq(sessions.id, sid));
+    },
+    setPendingHandoff: () => {},
+    replayUserMessage: async () => ({ accepted: true }),
+    withCloseSuppressed: async (_sid, fn) => fn(),
+    log: quiet,
+  });
+
+  const published = [];
+  const selection = createHostRuntimeSelection({
+    getMaker: () => ({
+      getSession: () => undefined,
+      getSessionMeta: async () => ({ id, agentKind: 'pi', model: 'big' }),
+      closeSession: async () => {},
+      listActiveSessions: () => [],
+    }),
+    getMakerIfReady: () => ({ getSession: () => undefined }),
+    publish: event => published.push(event),
+    createDbMessage: async () => {},
+    pendingHandoff: { set() {}, readGeneration: () => 0 },
+    listProviderViews: async () => providerViews,
+    resolveConfiguredContextWindow: (_catalog, _agentKind, pid, modelId) =>
+      pid === nextProviderId && modelId === 'small' ? 100_000 : null,
+    readStoredSessionContextWindowBudget: async () => null,
+    contextWindowBudgetChangesEffectiveWindow: () => false,
+    codexProxyAuthInjectionState: () => null,
+    inputQueue: {
+      contextRecoveryRollover: () => rollover,
+      accountSelectionReplay: () => undefined, scheduledQuotaOrigin: () => undefined,
+      sessionDbAgentKind: () => 'pi',
+      isTurnRunning: () => false,
+      isHeldForDesktop: () => false,
+      profileRouteStartupSignal: () => new AbortController().signal,
+      wakeSession() {},
+      refreshQueuedRoute() {},
+      cancelUsageLimitWait() {},
+      startPorts: () => ({
+        buildCreateOptsWithStderr: opts => opts,
+        checkWorkDirExists: async () => true,
+        synthesizeOrcaVendorOptionsFromDb: async () => {},
+        readSessionExtraDirsFromDb: async () => [],
+        bootstrapSession: async () => {
+          rehydrateCalls += 1;
+          throw new PiByomRouteAbsentError(oldProviderId, 'route absent');
+        },
+      }),
+    },
+    log: quiet,
+  });
+
+  const staged = await selection.setModel(id, 'small', nextProviderId, undefined, undefined);
+  assert.equal(staged.pendingUntilSend, true);
+  await selection.applyPendingAgentSwitch(id, { bootstrapAfterSwitch: false });
+  assert.equal(rehydrateCalls, 1);
+  assert.equal(handoffs.length, 1);
+  assert.match(handoffs[0], /Resume task on host/);
+  const updated = await f.row(id);
+  assert.equal(updated.providerId, nextProviderId);
+  assert.equal(updated.model, 'small');
+  assert.equal(updated.sdkSessionId, null);
+  assert.ok(published.some(event =>
+    event.type === 'session_changed' && event.sessionId === id &&
+    event.patch?.contextTokens === 0 && event.patch?.contextWindow === 100_000));
+
+  const storedId = 'host-still-stored-conn';
+  await createCustomProvider({
+    id: storedId,
+    name: 'Still Stored Provider',
+    runtimes: { pi: { baseUrl: 'https://stored.example.invalid/v1', models: [{ id: 'big', name: 'Big' }] } },
+  });
+  const blockedId = 'host-pi-stored-conn';
+  await f.task(blockedId, { agentKind: 'pi', model: 'big', contextTokens: 0 });
+  await f.database.drizzle.update(sessions).set({
+    providerId: storedId,
+    sdkSessionId: 'pi-native-2',
+    contextTokens: 0,
+    contextWindow: 200_000,
+    lastTurnEndedAt: Date.now(),
+  }).where(eq(sessions.id, blockedId));
+  setSessionProvider(blockedId, storedId);
+  await selection.setModel(blockedId, 'small', nextProviderId, undefined, undefined);
+  await assert.rejects(
+    selection.applyPendingAgentSwitch(blockedId, { bootstrapAfterSwitch: false }),
+    error => error.code === 'MODEL_CONTEXT_USAGE_UNKNOWN',
+  );
+  assert.equal((await f.row(blockedId)).providerId, storedId);
+});
+
 test('effort: with no pick pending, the change applies to the task\'s runtime and row at once', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   await f.task('effort-live');
@@ -754,20 +847,7 @@ test('thinking: a change applies to the runtime, and a Review task is refused be
   assert.deepEqual(changes, [false], 'the Review task\'s runtime is not touched');
 });
 
-// Working-directory move (A5: session-update.ts with the desktop's move steps, sessionWorkingDirMove.ts;
-// the Host's ports, session-move.ts):
-// - Rule: moving a task to another directory or a dialogue is the desktop's updateSessionInDb (its move
-//   steps run as they were moved): the stored form of the directory, the mapper dropping the explicit
-//   project, the worktree ownership guard (the desktop's registry, worktrees.json in the profile root),
-//   an idle Pi/Codex runtime closed and a running one refused, a Claude task's transcripts copied to the
-//   new directory's key, the recent project record, and the patch the steps changed in place published.
-// - Gap: /sessions/update refused workingDir and workspaceKind (INVALID_PARAMS): the web client's "move
-//   to project" failed and its folder pick changed nothing.
-// - Minimal failing input: one move of each kind below; the lock's holder; each registry state.
-// - Tier: unit, through the real entry over a migrated profile database, the real registry file and the
-//   real transcript copy in an isolated Claude config directory; the runtime is a fixture.
 const moveDir = (f, name) => { const dir = path.join(f.root, name); mkdirSync(dir, { recursive: true }); return dir; };
-// Host rows and events use forward slashes even when the caller supplies a native Windows path.
 const storedDir = dir => dir.split(path.sep).join('/');
 const movedEvents = (f, id) => f.events.filter(event => event.type === 'session_changed' && event.sessionId === id);
 const recentPushes = f => f.events.filter(event => event.type === 'plugin_push' && event.channel === 'local-db:recent-workdirs:changed');
@@ -776,7 +856,6 @@ test('move: an idle Codex task moves to a project; its runtime is closed, and th
   const f = await fixture(t);
   const from = moveDir(f, 'from');
   const to = moveDir(f, 'to');
-  // df520e3564: moving a task advances an existing project's usage time.
   await upsertRecentWorkdir(to, 1_000);
   await f.task('move-codex', { agentKind: 'codex', workDir: from });
   await f.database.drizzle.update(sessions).set({ projectDir: from }).where(eq(sessions.id, 'move-codex'));
@@ -788,15 +867,45 @@ test('move: an idle Codex task moves to a project; its runtime is closed, and th
   assert.deepEqual(f.closedByExecutor, ['move-codex'], 'the idle runtime is closed before the new directory is written');
   assert.equal(f.liveSession('move-codex'), undefined);
   assert.deepEqual(movedEvents(f, 'move-codex').at(-1).patch, { workingDir: storedDir(to), workspaceKind: 'project', projectDir: null });
-  // Protocol: the desktop's own push (sessions.ts broadcastRecentWorkdirsChanged sends this channel with
-  // { path }); its renderer listens on it (preload localDb.recentWorkdirs.onChanged), reached here through
-  // the web shim and the client-mode window. Another channel or payload and the recent list goes stale.
   assert.deepEqual(recentPushes(f), [{ type: 'plugin_push', channel: 'local-db:recent-workdirs:changed', payload: { path: storedDir(to) } }]);
   assert.ok((await listRecentWorkdirs()).find(entry => entry.path === storedDir(to))?.lastUsedAt > new Date(1_000).toISOString());
 });
 
-// L338, unit: preserve the executor cleanup for cold Pi/Codex tasks even when Maker
-// has already released its live session but executor bindings can still exist.
+test('move: a legacy SSH project cannot mint a saved directory through the generic update', async t => {
+  const f = await fixture(t);
+  const id = 'legacy-ssh-project';
+  await f.task(id, { agentKind: 'codex', workDir: '/project' });
+  await f.database.drizzle.update(sessions).set({
+    remoteHostId: 'fixture', workspaceKind: 'project', projectDir: null,
+  }).where(eq(sessions.id, id));
+  const service = createHostService({ updateSession: f.update });
+  await assert.rejects(service('/api/sessions/update', {
+    sessionId: id, patch: { workingDir: '/project/.worktrees/topic', workspaceKind: 'project' },
+  }), { code: 'PERMISSION_DENIED' });
+  const row = await f.row(id);
+  assert.deepEqual([row.remoteHostId, row.workingDir, row.projectDir], ['fixture', '/project', null]);
+  assert.equal(movedEvents(f, id).length, 0);
+  await f.update(id, { title: 'Still editable' });
+  assert.equal((await f.row(id)).title, 'Still editable');
+  await f.update(id, { workingDir: '/project', workspaceKind: 'project' });
+  assert.equal((await f.row(id)).projectDir, null);
+  assert.deepEqual(movedEvents(f, id).at(-1).patch, { workingDir: '/project', workspaceKind: 'project', projectDir: null });
+});
+
+test('move: saving the same SSH project preserves its confirmed directory', async t => {
+  const project = await fixture(t);
+  const id = 'confirmed-ssh-project';
+  await project.task(id, { agentKind: 'codex', workDir: '/project' });
+  await project.database.drizzle.update(sessions).set({
+    remoteHostId: 'fixture', workspaceKind: 'project', projectDir: '/project',
+  }).where(eq(sessions.id, id));
+  const updated = await project.update(id, { workingDir: '/project', workspaceKind: 'project' });
+  assert.equal(updated.projectDir, '/project');
+  const row = await project.row(id);
+  assert.deepEqual([row.remoteHostId, row.workingDir, row.projectDir], ['fixture', '/project', '/project']);
+  assert.deepEqual(movedEvents(project, id).at(-1).patch, { workingDir: '/project', workspaceKind: 'project', projectDir: '/project' });
+});
+
 test('move: cold Pi and Codex tasks still release their executor state', async t => {
   const f = await fixture(t);
   for (const agentKind of ['pi', 'codex']) {
@@ -828,7 +937,6 @@ test('move: a Claude task\'s transcripts follow it, and the resume id the move p
   await f.update(coldId, { workingDir: to });
   assert.equal((await f.row(coldId)).workingDir, storedDir(to));
   assert.deepEqual(f.closedByExecutor, [], 'no idle runtime close is needed for a cold task');
-  // The live runtime is ahead of the row (a fork whose rows are not written yet); its transcript is on disk.
   const session = f.runtime('move-claude');
   session.sdkSessionId = liveId;
   const source = path.join(claudeConfig, 'projects', 'old-key');
@@ -860,11 +968,9 @@ test('move: inside the task lock the move re-enters it; another holder of the lo
   t.after(() => setSessionRouteLockImplementation(null));
   const to = moveDir(f, 'locked-to');
   await f.task('move-locked', { agentKind: 'codex', workDir: moveDir(f, 'locked-from') });
-  // As main.ts: the entry runs in the task's send lock, and the move takes the route lock again.
   await lockSessionRoute(f.update)('move-locked', { workingDir: to, workspaceKind: 'project' });
   assert.equal((await f.row('move-locked')).workingDir, storedDir(to));
 
-  // The move holds the lock while it closes the runtime; another holder (a send) waits behind it.
   f.runtime('move-locked', { agentKind: 'codex' });
   f.closedByExecutor.length = 0;
   let open;
@@ -882,7 +988,6 @@ test('move: inside the task lock the move re-enters it; another holder of the lo
   assert.equal(await other, storedDir(back), 'runs after the move and reads the moved directory');
 });
 
-// The desktop's registry: `{ worktrees: { <task>: { path } } }` in the profile root (worktreeStore.ts).
 const writeRegistry = (f, text) => writeFileSync(path.join(f.profile, 'worktrees.json'), text);
 
 test('move: the worktree registry decides ownership; no registry is no binding, an unreadable one refuses the move', { timeout: 30_000 }, async t => {
@@ -903,7 +1008,6 @@ test('move: the worktree registry decides ownership; no registry is no binding, 
     ['an entry without a path', JSON.stringify({ worktrees: { 'wt-entry': {} } }), 'failed'],
   ]) {
     const id = { bound: 'wt-bound', 'an entry without a path': 'wt-entry' }[name] ?? `wt-${name.replaceAll(/\W+/g, '-')}`;
-    // The task's directory is a managed worktree path either way: a recycled worktree keeps it (no binding).
     await f.task(id, { agentKind: 'codex', workDir: worktree });
     rmSync(path.join(f.profile, 'worktrees.json'), { force: true });
     if (registry !== null) writeRegistry(f, registry);
@@ -924,7 +1028,6 @@ test('move: the worktree registry decides ownership; no registry is no binding, 
       await unchanged(id, patch, error => error instanceof Error && !error.message.includes('cannot be moved outside'));
     }
   }
-  // A move inside the bound worktree, and a move to a dialogue, stay allowed.
   writeRegistry(f, JSON.stringify({ worktrees: { 'wt-bound': { path: worktree } } }));
   await f.update('wt-bound', { workingDir: moveDir(f, path.join('repo', '.cindy-worktrees', 'feature', 'sub')) });
   await f.update('wt-bound', { workspaceKind: 'dialogue' });
@@ -967,15 +1070,6 @@ test('move and window budget: a Review task refuses both, before anything is wri
   assert.deepEqual(movedEvents(f, 'review-move'), []);
 });
 
-// updatedAt and the send's recent project (A18, A19: the desktop's isSessionSettingsOnlyPatch and
-// recordRecentWorkdirForSend, moved out of updateSessionInDb and touchUserSendInDb):
-// - Rule: a patch of settings only (title, pin, mute, move) leaves updatedAt alone and a status change
-//   moves it (the sidebar orders by it); a user's send records the project it was made in as recent,
-//   announced while the owner holds; a stamp that changes nothing records and announces nothing.
-// - Gap: the Host bumped updatedAt on every /sessions/update, and its send recorded no recent project.
-// - Minimal failing input: each patch below on a task stamped updatedAt = 1; one send, the same send
-//   again, a send after the owner changed.
-// - Tier: unit, through the real entries over a migrated profile database.
 test('updatedAt: settings-only patches leave it, a status change moves it', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   const to = moveDir(f, 'stamp-to');
@@ -997,12 +1091,6 @@ test('updatedAt: settings-only patches leave it, a status change moves it', { ti
   }
 });
 
-// §3.2 DB: the upstream Inbox writes through /api/sessions/update in client mode.
-// This entry rejected snoozedUntil. A valid future deadline must save and publish both
-// timestamps without changing the task status or activity. ccda86c776 also reserves
-// one ISO value past the one-year limit. A regular date alone misses that branch.
-// Minimal failing input: the reserved value through the same service, with no other patch.
-// Invalid input must still write nothing. This DB case reuses the existing migrated fixture.
 test('task snooze: the Host update saves, rejects and clears the date like the desktop', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   const id = 'snoozed-task';
@@ -1060,12 +1148,6 @@ test('task snooze: the Host update saves, rejects and clears the date like the d
   });
 });
 
-// §3.2 DB: 2026-12-05 user decision, inbox Done is the only thing that settles a task that stays open.
-// - Production entry: /api/sessions/update with { inboxHandled: activityAt }, what desktop and phone send.
-// - Gap: this entry rejected the flag, so Done on a Node Host task could never leave Pending.
-// - Minimal failing input: retry an earlier activity timestamp after lastActivityAt changes.
-// - Contract: the Host stamps its own clock (no controller skew), publishes inboxHandledAt rather than
-//   the request flag, leaves updatedAt alone (the sidebar order), and writes nothing for invalid input.
 test('inbox Done: the Host update stamps its own time and publishes it instead of the flag', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   const id = 'handled-task';
@@ -1096,15 +1178,11 @@ test('inbox Done: the Host update stamps its own time and publishes it instead o
   assert.equal(f.events.length, pushes);
 });
 
-// df520e3564: a send in an unregistered directory must neither add a project nor push a project refresh.
-// The existing fixture covered recency and owner checks, but not the registered/unregistered boundary.
 test('send: only a registered project becomes recent and is announced; an unchanged stamp or another owner announces nothing', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   const project = moveDir(f, 'sent-project');
   await f.task('sent', { workDir: project });
   const owner = { client: f.database };
-  // The owner the entry reads first, then the one current when it announces (an account switch during
-  // the write when they differ).
   let after = owner;
   let reads = 0;
   const touch = createHostTouchUserSend({ getOwner: () => (reads++ === 0 ? owner : after), publish: event => f.events.push(event),
@@ -1155,9 +1233,30 @@ test('archive and soft-delete use terminal transaction, guard deleteTarget, stop
   assert.equal((await f.row('del')).status, 'deleted');
 });
 
-// PR 12316, SQLite integration: a queued send needs the route lock while parent cleanup
-// fails. Both committed deletions must reach observers and the child must still stop.
-// The diagnostic must retain a known code while keeping path/SQL text out of the log.
+test('desktop contract deletes a follow-up and its independent task, and refuses the wrong target', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const invoke = createHostService({ updateSession: f.update });
+  const contract = HOST_CONTRACT_CHANNELS.find(channel => channel.desktopChannel === 'local-db:sessions:update');
+  const remove = (id, deleteTarget) => invoke(contract.hostPath,
+    JSON.parse(JSON.stringify(contract.body([id, { status: 'deleted', deleteTarget }]))));
+  for (const id of ['parent', 'follow-up', 'promoted']) await f.task(id);
+  await f.database.drizzle.update(sessions).set({ parentSessionId: 'parent', source: 'side-chat', sideChatPromoted: false }).where(eq(sessions.id, 'follow-up'));
+  await f.database.drizzle.update(sessions).set({ parentSessionId: 'parent', source: 'side-chat', sideChatPromoted: true }).where(eq(sessions.id, 'promoted'));
+
+  await assert.rejects(remove('parent', 'side-chat'), { code: 'PRECONDITION_FAILED' });
+  await assert.rejects(remove('promoted', 'side-chat'), { code: 'PRECONDITION_FAILED' });
+  await assert.rejects(remove('parent', 'other'), { code: 'INVALID_PARAMS' });
+  for (const id of ['parent', 'follow-up', 'promoted']) assert.equal((await f.row(id)).status, 'active');
+
+  for (const [id, target] of [['follow-up', 'side-chat'], ['promoted', 'task']]) {
+    const { status, body } = await remove(id, target);
+    assert.equal(status, 200);
+    assert.equal(body.status, 'deleted');
+    assert.equal((await f.row(id)).status, 'deleted');
+  }
+  assert.equal((await f.row('parent')).status, 'active');
+});
+
 test('soft delete releases the route lock before draining and isolates parent cleanup failure', { timeout: 10_000 }, async t => {
   const cleaned = [];
   const diagnostics = [];
@@ -1196,8 +1295,6 @@ test('soft delete releases the route lock before draining and isolates parent cl
   ]);
 });
 
-// Busy archive guard: archiving a running or settling task must fail with the canonical
-// PRECONDITION_FAILED before any move, model intent, title write, or terminal DB transition.
 test('archive refuses busy tasks without side effects while allowing idle archive and busy delete', { timeout: 10_000 }, async t => {
   const f = await fixture(t);
   const movedDir = mkdtempSync(path.join(os.tmpdir(), 'cindy-host-busy-archive-move-'));
@@ -1234,10 +1331,6 @@ test('archive refuses busy tasks without side effects while allowing idle archiv
   assert.equal((await f.row('busy-turn')).status, 'deleted');
 });
 
-// SQLite and Device Link integration: the real patch-meta transaction on a
-// migrated profile used to write a Stop marker after deletion and leave live
-// tasks open. Cold ordinary tasks, an active turn with queued work, and a Worker
-// mirror use the same production handler. Only the relay, models and data are fixtures.
 test('soft delete receipts settle through the Host and Device Link without replay', { timeout: 15_000 }, async t => {
   const hub = createEventHub();
   let input;
@@ -1356,8 +1449,6 @@ test('soft delete receipts settle through the Host and Device Link without repla
     const invoke = async (channel, args) => {
       trace.push({ target, channel, args });
       const result = await client.invoke(target, { channel, args }, timeout, { preSend: assertCurrent });
-      // Drop a real response at the controller boundary after the reliable
-      // delivery window has received it. The read is a fresh production RPC.
       if (loseReceipt && channel === patch) {
         lostWriteReply = result;
         throw Object.assign(new DeviceLinkError('INVOKE_TIMEOUT', 'Fixture lost the write receipt'), { inFlight: true });
@@ -1407,7 +1498,6 @@ test('soft delete receipts settle through the Host and Device Link without repla
   assert.equal((await f.row('invalid-delete')).status, 'active');
   assert.deepEqual(trace.map(request => request.channel), [patch]);
 
-  // These specific PRECONDITION_FAILED responses prove a refusal before the transaction.
   for (const [client, id, deleteTarget, status, reason] of [
     [ios, 'pending-follow-up-close', 'task', 'archived', /Finish closing the follow-up before deleting it/],
     [desktop, 'pending-follow-up-close', 'side-chat', 'archived', /This follow-up is now an independent task/],
@@ -1420,7 +1510,6 @@ test('soft delete receipts settle through the Host and Device Link without repla
     assert.deepEqual(trace.map(request => request.channel), [patch]);
   }
 
-  // A generic PRECONDITION_FAILED proves no such thing. An exact tombstone can still confirm it.
   trace.length = 0;
   assert.deepEqual(await remove(desktop, 'cold-delete'), { id: 'cold-delete', status: 'deleted' });
   assert.deepEqual(trace.map(request => request.channel), [patch, SESSION_DELETE_STATUS_CHANNEL]);
@@ -1440,7 +1529,7 @@ test('soft delete receipts settle through the Host and Device Link without repla
   old.onFrame(frame => {
     if (frame.kind === 'link-open') old.sendLinkAccept(frame.src, frame.id, { appVersion: 'old', allowlistHash: '' });
     if (frame.kind !== 'invoke') return;
-    if (frame.payload.channel === patch) return; // This reply was lost.
+    if (frame.payload.channel === patch) return;
     old.sendInvokeResult(frame.src, frame.id, { ok: false,
       error: { code: 'CHANNEL_NOT_ALLOWED', message: 'unknown channel on the legacy peer' } });
   });
@@ -1453,8 +1542,6 @@ test('soft delete receipts settle through the Host and Device Link without repla
     { target: 'legacy', channel: SESSION_DELETE_STATUS_CHANNEL, args: ['legacy-task'] },
   ]);
 
-  // A delete already waiting for its route lock cannot cross a revoke or a
-  // data-owner generation change. An attempted read-back cannot send under it.
   const assertBlockedAfterBoundary = async (client, id, boundary) => {
     let entered;
     const ready = new Promise(resolve => { entered = resolve; });
@@ -1482,12 +1569,32 @@ test('soft delete receipts settle through the Host and Device Link without repla
   });
 });
 
-// 2026-12-03 regression (Host parity, architecture-invariants.md §5): runtime-selection.ts wraps
-// broadcastSessionRuntimeProjection and previously forwarded only (id, baseline), dropping
-// opts ({ publishRowRoute: true }) when updateScheduledPreference(id, null) cleared a remote
-// scheduledModelBaseline. Production entry: createHostRuntimeSelection + createHostSessionUpdate.
-test('scheduled baseline clear on Host forwards publishRowRoute and publishes explicit local agentDeviceId', { timeout: 30_000 }, async t => {
+test('Host reports a failed reset projection without exposing database details', async t => {
   const f = await fixture(t);
+  const id = 'host-reset-projection';
+  await f.task(id);
+  assert.equal(bindModelGroupSession(id, { type: 'route', id: 'fixture-route' }, 'fixture-model'), true);
+  const warn = t.mock.method(quiet, 'warn');
+  t.mock.method(f.database.drizzle, 'select', () => {
+    throw new Error('private database details');
+  }, { times: 1 });
+  f.selection.publishPendingSwitchCleared(id);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(warn.mock.calls.map(call => call.arguments), [
+    ['IM lane reset runtime projection failed', { code: 'RUNTIME_PROJECTION_FAILED' }],
+  ]);
+});
+
+test('scheduled baseline clear on Host forwards publishRowRoute and publishes explicit local agentDeviceId', { timeout: 30_000 }, async t => {
+  const binding = { selection: { type: 'route', id: 'fixture' }, routeName: 'Fixture', autoSwitch: true };
+  let projectedBinding = binding;
+  const f = await fixture(t, {
+    modelGroups: readTask => ({
+      projectBinding: () => projectedBinding,
+      readBeforeSendSessionRow: readTask,
+      evaluateTurnRouting: async () => ({ action: 'keep', reason: 'no-alternative' }),
+    }),
+  });
   const id = 'host-sched-clear';
   await f.task(id);
   f.runtime(id, { usage: { contextWindow: 200_000 } });
@@ -1501,10 +1608,12 @@ test('scheduled baseline clear on Host forwards publishRowRoute and publishes ex
     fastMode: false,
   });
   await f.database.drizzle.update(sessions).set({ scheduledModelBaseline: remoteBaseline }).where(eq(sessions.id, id));
+  assert.deepEqual(f.selection.sessionRuntimeProjector(await f.row(id)).modelGroupBinding, binding);
 
   await f.update(id, { model: 'small' });
   assert.equal(intentOf(f)?.agentDeviceId, null, 'staged intent overrides the projected remote device');
 
+  projectedBinding = null;
   f.events.length = 0;
   await f.selection.applyPendingAgentSwitch(id);
   assert.equal((await f.row(id)).scheduledModelBaseline, null, 'landing clears scheduledModelBaseline');
@@ -1513,6 +1622,47 @@ test('scheduled baseline clear on Host forwards publishRowRoute and publishes ex
   const serialized = JSON.parse(JSON.stringify(routePatches.at(-1).patch));
   assert.equal(serialized.agentDeviceId, null);
   assert.equal(serialized.model, 'small');
+  assert.equal(serialized.modelGroupBinding, null);
+  assert.equal(serialized.modelGroupCurrentBinding, null);
+  assert.equal(Object.hasOwn(f.selection.sessionRuntimeProjector(await f.row(id)), 'modelGroupBinding'), false);
+});
+
+test('a task an automation left on another model returns to its own before a person sends, unless they picked one', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, { scheduledQuotaOrigin: (_id, clientId) => clientId === 'automation-resumed' ? { kind: 'scheduler' } : undefined });
+  const baseline = JSON.stringify({ scopeId: 'automation', agentKind: 'claude-code', agentDeviceId: null, model: 'big',
+    providerId: 'prov-a', effort: 'high', fastMode: false });
+  for (const [id, inputs, pick, expected] of [
+    ['automation-input', [{ scheduled: true, clientId: 'automation' }, { clientId: 'automation-resumed' }], undefined, ['small', 'prov-b', baseline]],
+    ['person-input', [{ clientId: 'person' }], undefined, ['big', 'prov-a', null]],
+    ['person-input-without-id', [undefined], undefined, ['big', 'prov-a', null]],
+    ['person-pick', [{ clientId: 'person' }], { model: 'huge', providerId: 'prov-b' }, ['huge', 'prov-b', null]],
+    ['person-pick-saved-first', [{ clientId: 'person' }], { model: 'huge', providerId: 'prov-b' }, ['huge', 'prov-b', null]],
+  ]) {
+    await f.task(id, { model: 'small' });
+    if (id === 'person-pick-saved-first') {
+      await f.update(id, pick);
+      assert.ok((await f.row(id)).pendingModelChoice, 'the pick is saved to the task');
+    }
+    await f.database.drizzle.update(sessions).set({ providerId: 'prov-b', effort: 'high', scheduledModelBaseline: baseline }).where(eq(sessions.id, id));
+    setSessionProvider(id, 'prov-b');
+    f.runtime(id, { model: 'small', usage: { contextTokens: 0, contextWindow: 100_000 } });
+    if (pick && id === 'person-pick') await f.update(id, pick);
+    for (const input of inputs) await f.selection.applyPendingAgentSwitch(id, input);
+    const row = await f.row(id);
+    assert.deepEqual([row.model, row.providerId, row.scheduledModelBaseline], expected, id);
+    assert.equal(getSessionProvider(id), expected[1], id);
+  }
+});
+
+test('an automation cannot move a plugin-engine companion to another model', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const id = 'plugin-companion';
+  await f.task(id);
+  await f.database.drizzle.update(sessions).set({ source: 'bot', agentKind: 'acp', providerId: 'acp-plugin:fixture:engine' }).where(eq(sessions.id, id));
+  const before = await f.row(id);
+  await assert.rejects(f.selection.useScheduledModel(id, { agentKind: 'claude-code', model: 'small', providerId: 'prov-b', effort: 'low', fastMode: false },
+    { check() {} }), { message: createMainI18n(() => [Intl.DateTimeFormat().resolvedOptions().locale]).t('logic.errors.scheduleBoundModelPluginCompanion') });
+  assert.deepEqual(await f.row(id), before);
 });
 
 test('Host smart-route recovery normalizes an offline scheduled baseline permission for the landed engine', { timeout: 30_000 }, async t => {
@@ -1529,8 +1679,9 @@ test('Host smart-route recovery normalizes an offline scheduled baseline permiss
     modelGroups: readTask => ({
       projectBinding: () => null,
       readBeforeSendSessionRow: readTask,
-      evaluateTurnRouting: async (_sessionId, current) => {
+      evaluateTurnRouting: async (_sessionId, current, turn) => {
         assert.equal(current.agentDeviceId, 'remote-mac');
+        if (turn?.hardDisabledOnly) return { action: 'keep', reason: 'no-alternative' };
         return { action: 'switch', cause: 'preflight-unavailable', selection: { type: 'route', id: 'recover' },
           groupName: 'Recover', fromLabel: 'Claude', toLabel: 'Codex', crossEngine: true, crossLocation: true,
           target: { agentKind: 'codex', providerId: 'prov-a', model: 'big', agentDeviceId: null } };
@@ -1551,4 +1702,160 @@ test('Host smart-route recovery normalizes an offline scheduled baseline permiss
   assert.equal(row.permissionMode, 'ask');
   assert.equal(runtime.stablePermissionModeState.mode, 'ask');
   assert.equal(sessionPatchEvents(f, id).findLast(event => Object.hasOwn(event.patch, 'permissionMode'))?.patch.permissionMode, 'ask');
+});
+
+test('Host moves a task off a source turned off in an auto route, counts the pick, explains it, and stays quiet when nothing else can take over', { timeout: 30_000 }, async t => {
+  const id = 'host-source-disabled';
+  const notes = [];
+  const committed = [];
+  let decision = {
+    action: 'switch', cause: 'source-disabled', selection: { type: 'route', id: 'src:auto' },
+    groupName: 'OpenAI Auto', fromLabel: 'Big · prov-a', toLabel: 'Big · prov-b', fromSource: 'Provider A', decisionId: 'pick-1',
+    crossEngine: false, crossLocation: false,
+    target: { agentKind: 'cc', providerId: 'prov-b', model: 'big', agentDeviceId: null },
+  };
+  const f = await fixture(t, {
+    createDbMessage: async (sessionId, message) => { notes.push([sessionId, message.agentMeta?.pluginModelRoute]); },
+    modelGroups: readTask => ({
+      projectBinding: () => null,
+      readBeforeSendSessionRow: readTask,
+      describeTurnSwitchCause: (cause, detail) => `${cause}:${detail?.source}`,
+      commitTurnRoutePick: decisionId => { committed.push(decisionId); },
+      evaluateTurnRouting: async () => decision,
+    }),
+  });
+  await f.task(id);
+
+  await f.selection.applyPendingAgentSwitch(id);
+  assert.equal((await f.row(id)).providerId, 'prov-b');
+  assert.deepEqual(committed, ['pick-1']);
+  assert.deepEqual(notes.at(-1), [id, {
+    pluginName: 'OpenAI Auto', outcome: 'routed', modelName: 'Big · prov-b',
+    reason: 'source-disabled:Provider A', source: 'model-group',
+  }]);
+
+  const notesBeforeKeep = notes.length;
+  decision = { action: 'keep', reason: 'no-alternative' };
+  await f.selection.applyPendingAgentSwitch(id);
+  assert.equal((await f.row(id)).providerId, 'prov-b');
+  assert.deepEqual(committed, ['pick-1']);
+  assert.equal(notes.length, notesBeforeKeep);
+});
+
+test('Host can recover an ACP companion task to a built-in engine without enabling ACP automation targets', { timeout: 30_000 }, async t => {
+  const id = 'companion-acp-recovery';
+  let target = { agentKind: 'acp', providerId: 'acp-plugin:fixture:healthy', model: 'online-model', agentDeviceId: null };
+  const f = await fixture(t, {
+    modelGroups: readTask => ({
+      projectBinding: () => null,
+      readBeforeSendSessionRow: readTask,
+      describeTurnSwitchCause: () => 'Current source unavailable',
+      evaluateTurnRouting: async (_sessionId, _current, turn) => ({
+        action: 'switch', cause: 'preflight-unavailable', selection: turn.overrideSelection,
+        groupName: 'Recover', fromLabel: 'Offline', toLabel: 'Healthy', crossEngine: true, crossLocation: false,
+        target,
+      }),
+    }),
+  });
+  await f.task(id, { agentKind: 'acp', model: 'offline-model' });
+  await f.database.drizzle.update(sessions).set({ source: 'bot', providerId: 'acp-plugin:fixture:offline' }).where(eq(sessions.id, id));
+
+  const profiles = await readAcpSessionRuntimeProfiles(id, f.liveSession);
+  assert.equal(profiles?.effective.agentKind, 'acp');
+  assert.equal(await f.selection.recoverBoundScheduleModelGroup(id, 'recover', { assertCurrent() {} }), false);
+  assert.equal((await f.row(id)).model, 'offline-model');
+  target = { agentKind: 'cc', providerId: 'prov-a', model: 'big', agentDeviceId: null };
+  assert.equal(await f.selection.recoverBoundScheduleModelGroup(id, 'recover', { assertCurrent() {} }), true);
+  const row = await f.row(id);
+  assert.equal(row.agentKind, 'cc');
+  assert.equal(row.providerId, 'prov-a');
+  assert.equal(row.model, 'big');
+  assert.equal(row.agentDeviceId, null);
+});
+
+test('Host Worker runtime writes cannot stage a switch from an ACP source observed after admission', { timeout: 30_000 }, async t => {
+  const id = 'worker-source-changed';
+  const f = await fixture(t);
+  await f.task(id, { agentKind: 'acp', model: 'offline-model' });
+  await f.database.drizzle.update(sessions).set({ providerId: 'acp-plugin:fixture:offline' }).where(eq(sessions.id, id));
+  const input = { targetSessionId: id, expectedGeneration: 0,
+    patch: { harness: 'claude-code', agentDeviceId: null, model: 'big', providerId: 'prov-a' } };
+
+  const rejected = await f.selection.setOrcaWorkerRuntime(input, () => {});
+  assert.equal(rejected.ok, false);
+  assert.equal(f.selection.pendingSwitches.get(id), undefined);
+  assert.equal((await f.row(id)).model, 'offline-model');
+
+  const accepted = await f.selection.setSessionRuntimeForControl(input, () => {});
+  assert.equal(accepted.ok, true, JSON.stringify(accepted));
+  assert.equal(accepted.effectiveProfile.agentKind, 'acp');
+  assert.equal(accepted.pendingMutation?.profile.agentKind, 'claude-code');
+});
+
+test('pin: pinning through /sessions/update asks for the card summary once, unpinning does not, and a failing request leaves the update applied', { timeout: 30_000 }, async t => {
+  const pinned = [];
+  let failNext = false;
+  const f = await fixture(t, { onPinned: id => {
+    pinned.push(id);
+    if (failNext) throw new Error('summary trigger failed');
+  } });
+  await f.task('pin-a');
+  await f.update('pin-a', { pinnedAt: new Date(5000).toISOString() });
+  assert.deepEqual(pinned, ['pin-a']);
+  await f.update('pin-a', { title: 'Renamed while pinned' });
+  await f.update('pin-a', { pinnedAt: null });
+  assert.deepEqual(pinned, ['pin-a']);
+  failNext = true;
+  await f.update('pin-a', { pinnedAt: new Date(6000).toISOString() });
+  assert.deepEqual(pinned, ['pin-a', 'pin-a']);
+  assert.equal((await f.row('pin-a')).pinnedAt, 6000);
+});
+
+
+test('idle archive protects Slack Hook sessions with a desktop source at scan and commit', async t => {
+  const f = await fixture(t);
+  const id = 'idle-slack-hook';
+  await archivedTask(f, id, { status: 'active' });
+  await f.database.drizzle.update(sessions).set({ lastActivityAt: 1, source: 'desktop', imChannel: null })
+    .where(eq(sessions.id, id));
+  const guard = () => {
+    const now = Date.now();
+    return f.database.queryOne(IDLE_ARCHIVE_GUARD_SQL, [id, now, now]);
+  };
+  assert.ok(await guard());
+  await f.database.drizzle.update(sessions).set({ imChannel: 'slack' }).where(eq(sessions.id, id));
+  const row = await f.database.queryOne(`${ARCHIVE_CANDIDATE_SELECT} WHERE s.id = ?`, [id]);
+  assert.ok(row.attached);
+  assert.ok(!await guard());
+});
+
+test('idle archive protects active snoozed sessions at scan and commit while allowing expired snoozes', async t => {
+  const f = await fixture(t);
+  const id = 'idle-snoozed';
+  await archivedTask(f, id, { status: 'active' });
+  const idle = { ready: true, viewed: new Set(), drafts: new Set(), remoteUnknown: false };
+  const indefinite = Date.parse('9999-12-31T23:59:59.999Z');
+  const guard = now => f.database.queryOne(IDLE_ARCHIVE_GUARD_SQL, [id, now, now]);
+
+  await f.database.drizzle.update(sessions)
+    .set({ lastActivityAt: 1, snoozedUntil: indefinite, snoozedAt: 100, userSendAt: 50, source: 'desktop' })
+    .where(eq(sessions.id, id));
+  const now = Date.now();
+  const indefiniteRow = await f.database.queryOne(`${ARCHIVE_CANDIDATE_SELECT} WHERE s.id = ?`, [id]);
+  assert.equal(taskArchiveKeepReason(indefiniteRow, { now, days: 7, protection: idle, busy: false }), 'snoozed');
+  assert.ok(!await guard(now));
+
+  await f.database.drizzle.update(sessions)
+    .set({ snoozedUntil: now + 60_000, snoozedAt: 100, userSendAt: null })
+    .where(eq(sessions.id, id));
+  const timedRow = await f.database.queryOne(`${ARCHIVE_CANDIDATE_SELECT} WHERE s.id = ?`, [id]);
+  assert.equal(taskArchiveKeepReason(timedRow, { now, days: 7, protection: idle, busy: false }), 'snoozed');
+  assert.ok(!await guard(now));
+
+  await f.database.drizzle.update(sessions)
+    .set({ snoozedUntil: now - 1, snoozedAt: 100, userSendAt: null })
+    .where(eq(sessions.id, id));
+  const expiredRow = await f.database.queryOne(`${ARCHIVE_CANDIDATE_SELECT} WHERE s.id = ?`, [id]);
+  assert.equal(taskArchiveKeepReason(expiredRow, { now, days: 7, protection: idle, busy: false }), null);
+  assert.ok(await guard(now));
 });

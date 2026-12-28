@@ -1,13 +1,3 @@
-/**
- * WorkflowProgressTree —— 后台任务详情页里的 workflow 逐 agent 进度树(纯展示)。
- *
- * 约束:
- * - 数据由上层用 buildWorkflowTreeModel 合并好后传入;本组件不拉数据、不轮询、无状态;
- * - 无列表动画(DESIGN.md §14.4:静态渲染;唯一动效是 Spinner 的 compositor-only 转圈);
- * - 颜色全走语义 token,Light/Dark 同源;
- * - 状态图标/词表覆盖两套词表:wf 文件词表 + 事件流词表(start/progress → 转圈)。
- */
-
 import {
   AlertCircle,
   CheckCircle2,
@@ -59,12 +49,10 @@ function agentStateIcon(state: string) {
     case 'start':
       return CircleDashed;
     default:
-      return LoaderCircle; // running / progress / 未知 → 转圈
+      return LoaderCircle;
   }
 }
 
-/** 非终态且非等待态(running/progress/未知)才转圈。'start' 对齐官方 CLI 与
- *  方块条:已入队未跑,不转圈(避免同屏「树行转圈 vs 方块灰」自相矛盾)。 */
 function isSpinning(state: string): boolean {
   switch (state) {
     case 'done':
@@ -84,9 +72,6 @@ function isSpinning(state: string): boolean {
 
 export function WorkflowProgressTree({ model }: WorkflowProgressTreeProps) {
   const { t } = useTranslation();
-  // agent 行与 logs 都空(刚启动 / 未 spawn agent 就结束的 workflow)也照渲染:
-  // 聚合行至少有 status,不能返回 null —— 上层按 model 有无选组件,这里再空手
-  // 而归会让详情正文整个空白。
 
   const { aggregate } = model;
   const metaParts: string[] = [];
@@ -128,7 +113,6 @@ export function WorkflowProgressTree({ model }: WorkflowProgressTreeProps) {
       <div className="text-12 leading-4 text-[var(--text-secondary)]">
         {metaParts.join(' · ')}
       </div>
-      {/* 逐 agent 状态方块条:详情页不截断,大编队一眼总览。 */}
       {stripCells.length > 0 && <WorkflowAgentStrip cells={stripCells} />}
       {titledGroupCount > 1 && (
         <div
@@ -150,7 +134,6 @@ export function WorkflowProgressTree({ model }: WorkflowProgressTreeProps) {
       {model.logs.length > 0 && (
         <div className="space-y-0.5">
           {model.logs.map((line, index) => (
-            // logs 是只读快照,快照内顺序稳定,index key 足够。
             <div key={index} className="truncate text-12 leading-4 text-[var(--text-tertiary)]">
               {line}
             </div>
@@ -189,8 +172,6 @@ function AgentRow({
   const stateLabel = t(`chat.workflowTree.state.${row.state}`, { defaultValue: row.state });
   const isErrorState = row.state === 'failed' || row.state === 'error';
   const isDoneState = row.state === 'done' || row.state === 'completed';
-  // 行尾动态文本:error/failed → error(缺失用 i18n 兜底);done → resultPreview;
-  // 进行中(running/start/progress/未知)→ lastToolName · lastToolSummary。
   const trailing = isErrorState
     ? (row.error ?? t('chat.workflowTree.endedEarly'))
     : isDoneState

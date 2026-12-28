@@ -1,9 +1,3 @@
-/**
- * The requester's own group-Cindy requests held until they choose a computer (bot-group-chat.md
- * 第 9 节), docked above the composer like Desktop's card. Only this member sees it; the rest of
- * the group sees no notice or running state for it. Continue sets the computer, which releases
- * every held request; cancel ends them.
- */
 import { useEffect, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { EyeOff } from 'lucide-react-native';
@@ -33,17 +27,21 @@ export function BotGroupAssistantDeviceCard({ group, online, act }: {
   const [deviceId, setDeviceId] = useState('');
   const [pending, setPending] = useState<'continue' | 'cancel' | null>(null);
   const [error, setError] = useState('');
-  const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; }, []);
+  const activeAction = useRef<symbol | null>(null);
+  useEffect(() => () => { activeAction.current = null; }, []);
   const chosen = computers.find(computer => computer.id === deviceId) ?? computers[0];
   if (!waits.length) return null;
 
   const run = async (kind: 'continue' | 'cancel', calls: Array<[BotGroupRemoteActionId, Record<string, unknown>]>) => {
-    if (pending) return;
+    if (activeAction.current !== null) return;
+    const actionToken = Symbol();
+    activeAction.current = actionToken;
     setPending(kind); setError('');
     try { for (const [action, input] of calls) await act(action, input); }
-    catch (failure) { if (mounted.current) setError(botGroupActionErrorText(t, failure, 'groupChat.groupSettings.saveFailed')); }
-    finally { if (mounted.current) setPending(null); }
+    catch (failure) { if (activeAction.current === actionToken) setError(botGroupActionErrorText(t, failure, 'groupChat.groupSettings.saveFailed')); }
+    finally {
+      if (activeAction.current === actionToken) { activeAction.current = null; setPending(null); }
+    }
   };
   const [first] = waits;
   const request = waits.length > 1 ? t('groupChat.assistantDevice.requests', { count: waits.length })
@@ -59,7 +57,6 @@ export function BotGroupAssistantDeviceCard({ group, online, act }: {
           <Text style={styles.privateText}>{t('groupChat.assistantDevice.onlyYou')}</Text>
         </View>
       </View>
-      {/* Two sentences, two lines: languages join sentences differently (no space in Chinese or Japanese). */}
       <View>
         <Text style={styles.body}>{request}</Text>
         {chosen ? <Text style={styles.body}>{t('groupChat.assistantDevice.remember')}</Text> : null}

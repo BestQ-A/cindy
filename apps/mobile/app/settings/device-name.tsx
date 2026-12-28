@@ -1,5 +1,5 @@
 import Constants from 'expo-constants';
-import { useNavigation, useRouter } from 'expo-router';
+import { useRouter } from 'expo-router';
 import { usePreventRemove } from 'expo-router/react-navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Platform, Pressable, StyleSheet, View } from 'react-native';
@@ -28,18 +28,9 @@ const MAX_SELF_DEVICE_NAME_LENGTH = 64;
 type PendingWrite = 'rename' | 'reset' | null;
 type EditorMessage = { kind: 'info' | 'error'; text: string } | null;
 
-/**
- * 本机名称编辑页(设置的二级页,独立 stack 路由)。
- *
- * - 明确的「保存」:只有名称有改动且不为空时可点;保存成功后返回设置。
- * - 返回即放弃:有未保存改动时,点返回、iOS 边缘右滑、Android 返回键都先确认放弃,
- *   不再在离开时静默保存。
- * - 「恢复默认名称」把服务端的手动名称清掉(name: null),由服务端给回默认名。
- */
 export default function RenameSelfDeviceScreen() {
   const auth = useAuth();
   const router = useRouter();
-  const navigation = useNavigation();
   const styles = useThemedStyles(makeStyles);
   const { colors } = useTheme();
   const { t } = useTranslation();
@@ -57,7 +48,6 @@ export default function RenameSelfDeviceScreen() {
   const mountedRef = useRef(true);
   useEffect(() => () => { mountedRef.current = false; }, []);
 
-  // 服务端名称晚于页面到达时,用户还没动过输入框就跟上最新值。
   useEffect(() => {
     if (!touchedRef.current) setDraft(currentName);
   }, [currentName]);
@@ -115,7 +105,6 @@ export default function RenameSelfDeviceScreen() {
 
   const back = useCallback(() => goBackGuarded(router, '/settings'), [router]);
 
-  // 保存成功后:草稿已与新名称一致(不再 dirty),此时返回不会触发放弃确认。
   useEffect(() => {
     if (leaveAfterSave && !dirty) {
       setLeaveAfterSave(false);
@@ -123,9 +112,7 @@ export default function RenameSelfDeviceScreen() {
     }
   }, [back, dirty, leaveAfterSave]);
 
-  // 有未保存改动时拦截所有离开方式(顶栏返回、iOS 边缘右滑、Android 返回键)。
-  // 写入进行中也不能离开:已发出的请求无法可靠撤回,此时「放弃」并不能真的放弃。
-  usePreventRemove(saving || (dirty && !leaveAfterSave), ({ data }) => {
+  usePreventRemove(saving || (dirty && !leaveAfterSave), ({ repeat }) => {
     if (saving) return;
     Alert.alert(
       t('settings.deviceNameEditor.discardTitle'),
@@ -135,7 +122,11 @@ export default function RenameSelfDeviceScreen() {
         {
           text: t('settings.deviceNameEditor.discardConfirm'),
           style: 'destructive',
-          onPress: () => navigation.dispatch(data.action),
+          onPress: () => {
+            touchedRef.current = false;
+            setDraft(currentName);
+            repeat();
+          },
         },
       ],
     );
@@ -231,7 +222,6 @@ const makeStyles = (colors: ThemeColors) => StyleSheet.create({
     paddingLeft: spacing.lg,
     paddingRight: spacing.md,
   },
-  // 单行输入框不设行高:iOS 上会让占位字与光标偏位。
   input: {
     color: colors.textPrimary,
     flex: 1,

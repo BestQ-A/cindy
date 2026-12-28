@@ -1,7 +1,6 @@
 import { useCallback, type Dispatch, type SetStateAction } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { NavigateFunction } from 'react-router-dom';
-import type { ConfirmOptions } from '@/components/ui/confirm-dialog-provider';
 import type { Session } from '@/lib/ccAgent.types';
 import * as sessionService from '@/lib/sessionService';
 import { makerChatStore } from '@/lib/makerChatStore';
@@ -10,6 +9,8 @@ import { summarizeWorktreesForRemoval } from '@/lib/worktreeRemovalWarning';
 import { archiveScheduleWarningMany } from '@/features/scheduler/lib/archiveScheduleWarning';
 import { toast } from '@/lib/toast';
 import { createLogger } from '@/lib/logger';
+import { beginBulkSessionAction, type BulkSessionConfirm } from '../lib/bulkSessionAction';
+import { readBindingActionState } from '../lib/sessionBindingAction';
 import { isRemoteSessionWriteBlocked } from '../lib/remoteSessionWriteGuard';
 import {
   canQueueOfflineSessionArchive,
@@ -21,7 +22,7 @@ interface Options {
   bulkActionPending: 'archive' | 'delete' | null;
   selectedSessions: readonly Session[];
   runningSessionIds: ReadonlySet<string>;
-  confirmDialog: (options: ConfirmOptions) => Promise<boolean>;
+  confirmDialog: BulkSessionConfirm;
   patchLocal: (id: string, patch: Partial<Session>) => void;
   refreshSessions: () => Promise<unknown>;
   viewedSessionId: string | null | undefined;
@@ -31,8 +32,6 @@ interface Options {
   setSelectionAnchorSessionId: Dispatch<SetStateAction<string | null>>;
 }
 
-/** Sidebar selection archive; kept separate so its commit/cleanup path is tested
- * with the same confirmation, target routing and partial-failure behavior as UI. */
 export function useBulkSessionArchive({
   bulkActionPending, selectedSessions, runningSessionIds, confirmDialog,
   patchLocal, refreshSessions, viewedSessionId, navigate, setBulkActionPending,
@@ -41,7 +40,7 @@ export function useBulkSessionArchive({
   const { t } = useTranslation();
   return useCallback(async () => {
     if (bulkActionPending !== null) return;
-    // Tasks on an offline computer of this account are queued and archived on reconnect.
+    const action = beginBulkSessionAction(confirmDialog);
     if (selectedSessions.some((session) =>
       isRemoteSessionWriteBlocked(session) && !canQueueOfflineSessionArchive(session))) {
       toast.warning(t('ccAgent.remoteSession.actionsUnavailable'));
@@ -56,39 +55,29 @@ export function useBulkSessionArchive({
     const preflightCandidates = selectedSessions.filter(
       (session) => session.status === 'active' && !runningSessionIds.has(session.id),
     );
-    const attachedIds = new Set(
-      (
-        await Promise.all(
-          preflightCandidates.map(async (session) => {
-            try {
-              const binding = await window.electronAPI.binding.resolveSession(session.id);
-              return binding.attached ? session.id : null;
-            } catch {
-              // resolveSession 失败时与单条归档一致:不阻断归档。
-              return null;
-            }
-          }),
-        )
-      ).filter((id): id is string => id != null),
-    );
-    const candidates = preflightCandidates.filter((session) => !attachedIds.has(session.id));
+    const bindings = await Promise.all(preflightCandidates.map(session => readBindingActionState(session.id, session)));
+    if (!action.isCurrent()) return;
+    const candidates = preflightCandidates.filter((_session, index) => bindings[index] === 'unbound');
+    const skippedAttached = bindings.filter(state => state === 'attached').length;
+    const skippedUnavailable = bindings.includes('unavailable');
 
     if (candidates.length === 0) {
-      toast.warning(t('ccAgent.sidebar.bulkSelection.archiveNone'));
+      toast.warning(t(skippedUnavailable ? 'newChat.takeoverMask.bindingUnavailable' : 'ccAgent.sidebar.bulkSelection.archiveNone'));
       return;
     }
 
-    // The offline computer cannot answer these preflights; its replay re-checks on reconnect.
     const onlineCandidates = candidates.filter((session) => !canQueueOfflineSessionArchive(session));
     const scheduleWarning = await archiveScheduleWarningMany(t, onlineCandidates);
+    if (!action.isCurrent()) return;
     const { dirtyCount, gitOperationCount, unverifiedCount } =
-      await summarizeWorktreesForRemoval(onlineCandidates);
+      await summarizeWorktreesForRemoval(onlineCandidates, 'archive');
 
     const skipNotes: string[] = [];
     if (skippedRunning > 0)
       skipNotes.push(t('ccAgent.sidebar.bulkSelection.skipRunning', { count: skippedRunning }));
-    if (attachedIds.size > 0)
-      skipNotes.push(t('ccAgent.sidebar.bulkSelection.skipAttached', { count: attachedIds.size }));
+    if (skippedAttached > 0)
+      skipNotes.push(t('ccAgent.sidebar.bulkSelection.skipAttached', { count: skippedAttached }));
+    if (skippedUnavailable) skipNotes.push(t('newChat.takeoverMask.bindingUnavailable'));
     if (skippedNotActive > 0)
       skipNotes.push(t('ccAgent.sidebar.bulkSelection.skipNotActive', { count: skippedNotActive }));
     const baseDescription =
@@ -122,21 +111,23 @@ export function useBulkSessionArchive({
       .filter(Boolean)
       .join(' ');
 
-    const ok = await confirmDialog({
+    const ok = await action.confirm({
       title: t('ccAgent.sidebar.bulkSelection.confirmArchive.title'),
       description,
       confirmText: t('ccAgent.sidebar.bulkSelection.confirmArchive.confirm'),
       cancelText: t('ccAgent.sidebar.bulkSelection.confirmArchive.cancel'),
     });
-    if (!ok) return;
+    if (!ok || !action.isCurrent()) return;
 
     setBulkActionPending('archive');
     const failed: string[] = [];
     let queuedOffline = 0;
     try {
       for (const session of candidates) {
+        if (!action.isCurrent()) return;
         if (canQueueOfflineSessionArchive(session)) {
           const queued = (await queueOfflineArchiveForSession(session)) === 'queued';
+          if (!action.isCurrent()) return;
           if (queued) {
             queuedOffline += 1;
             makerChatStore.purgeSession(session.id);
@@ -146,12 +137,11 @@ export function useBulkSessionArchive({
           continue;
         }
         try {
-          // 与单条归档共用同一目标判定,避免复制数据库后的 sticky sessionId 冲突
-          // 被误送往已经关闭控制的设备。
           const statusWriteTarget = await sessionService.resolveStatusWriteTarget(session.id);
+          if (!action.isCurrent()) return;
           await sessionService.setStatus(session.id, 'archived', statusWriteTarget);
+          if (!action.isCurrent()) return;
           makerChatStore.closeSessionQuery(session.id, undefined, { onlyIfIdle: true });
-          // 乐观本地 patch 只对本机会话;远程会话由隧道广播 sessions:patched → applyPatch 更新远程分片。
           if (statusWriteTarget.kind === 'local') {
             patchLocal(session.id, { status: 'archived', pinnedAt: null });
           }
@@ -160,19 +150,24 @@ export function useBulkSessionArchive({
             session.id,
             statusWriteTarget.kind === 'device-link' ? statusWriteTarget.deviceId : undefined,
           );
-          // Archive is reversible: retain the unsent draft and staged attachments.
         } catch (err) {
           log.error('[bulk session archive]', err);
           failed.push(session.id);
         }
       }
 
+      if (!action.isCurrent()) return;
       const failedIds = new Set(failed);
       const succeededIds = new Set(
         candidates.filter((session) => !failedIds.has(session.id)).map((session) => session.id),
       );
-      await refreshSessions();
+      try {
+        await refreshSessions();
+      } catch (err) {
+        log.error('[bulk session archive] refresh sessions failed', err);
+      }
 
+      if (!action.isCurrent()) return;
       if (viewedSessionId && succeededIds.has(viewedSessionId)) {
         navigate('/cc-agent');
       }

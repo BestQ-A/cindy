@@ -1,6 +1,7 @@
 import { app, nativeTheme } from 'electron';
 import { APPEARANCE_LIMITS } from '../shared/appearanceSettings';
 import path from 'node:path';
+import { readAttachedFallbackJson } from './attachedClientDataCore.js';
 
 import { desktopMakerLogger } from './maker-host/logger-adapter.js';
 import { createOverrideSettingsFile } from './maker-host/override-settings-file.js';
@@ -8,16 +9,12 @@ import { isAppThemeMode, type AppThemeMode } from './resolved-app-theme.js';
 
 const log = desktopMakerLogger.child('window-theme-mode-store');
 
-// Renderer localStorage remains the source of truth. This small main-side snapshot exists only so
-// Windows can choose the matching Acrylic backing before the first BrowserWindow is created.
-
 export interface WindowThemeSnapshot {
   mode: AppThemeMode;
   resolvedIsDark?: boolean;
   systemIsDark?: boolean;
   familyId?: string;
   systemModeFollowsSystem?: boolean;
-  /** Windows & macOS: the main window last needed `transparent: true` (clear/custom desktop blur). */
   needsTransparentWindow?: boolean;
 }
 
@@ -128,8 +125,13 @@ const store = createOverrideSettingsFile<WindowThemeSnapshot>({
   preserveUnreadableFile: true,
 });
 
-export function readWindowThemeSnapshot(): WindowThemeSnapshot {
-  return resolveSnapshotForSystem(store.read(), nativeTheme.shouldUseDarkColors);
+export function readWindowThemeSnapshot(): WindowThemeSnapshot & { attachedMode?: 'light' | 'dark' } {
+  const fallback = readAttachedFallbackJson(settingsFilePath(), 'window-theme-mode.json', 4 * 1024);
+  const snapshot = fallback !== undefined ? normalize(fallback) : store.read();
+  const resolved = resolveSnapshotForSystem(snapshot, nativeTheme.shouldUseDarkColors);
+  return fallback !== undefined && snapshot.mode !== 'system'
+    ? { ...resolved, attachedMode: snapshot.mode }
+    : resolved;
 }
 
 export function writeWindowThemeSnapshot(
@@ -141,32 +143,28 @@ export function writeWindowThemeSnapshot(
   try {
     const systemIsDark = nativeTheme.shouldUseDarkColors;
     const current = store.read();
+    const persistedFamilyId = process.platform === 'win32' ? familyId : current.familyId;
     if (
       current.mode === mode
       && current.resolvedIsDark === resolvedIsDark
       && current.systemIsDark === systemIsDark
-      && current.familyId === familyId
+      && current.familyId === persistedFamilyId
       && current.systemModeFollowsSystem === systemModeFollowsSystem
     ) return;
     store.writePatch({
       mode,
       resolvedIsDark,
       systemIsDark,
-      familyId,
+      ...(process.platform === 'win32' ? { familyId } : {}),
       systemModeFollowsSystem,
     });
   } catch (error) {
-    // Theme rendering must remain available even if the best-effort restart mirror cannot persist.
     log.warn('window theme mode write failed', {
       error: error instanceof Error ? error.message : String(error),
     });
   }
 }
 
-/**
- * Electron fixes `transparent` when a window is created (Windows DWM & macOS AppKit), so remember
- * whether the main window needed it; the next launch then creates the matching kind of window.
- */
 export function writeWindowTransparencyHint(needsTransparentWindow: boolean): void {
   try {
     if ((store.read().needsTransparentWindow ?? false) === needsTransparentWindow) return;

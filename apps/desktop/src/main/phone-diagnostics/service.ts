@@ -7,9 +7,11 @@ export class PhoneDiagnosticRequests {
   private readonly pending = new Map<string, { deviceId: string; request: PhoneDiagnosticSnapshot }>();
   private readonly finished = new Map<string, string>();
 
-  request(sessionId: string, deviceId: string, purpose: string, computerName: string): PhoneDiagnosticSnapshot {
+  request(sessionId: string, deviceId: string, purpose: string, computerName: string,
+    uploadReceived: (clientId: string) => boolean): PhoneDiagnosticSnapshot {
     const previous = this.pending.get(sessionId);
-    const current = previous?.deviceId === deviceId ? previous.request : undefined;
+    const current = previous?.deviceId === deviceId && !uploadReceived(`phone-diagnostics:${previous.request.requestId}`)
+      ? previous.request : undefined;
     const request: PhoneDiagnosticSnapshot = {
       kind: 'phone_diagnostics', requestId: current?.requestId ?? randomUUID(),
       revision: (current?.revision ?? 0) + 1, purpose, computerName,
@@ -32,7 +34,6 @@ export class PhoneDiagnosticRequests {
     for (const [sessionId, entry] of this.pending) {
       if (entry.request.requestId === requestId && entry.deviceId === deviceId) {
         this.pending.delete(sessionId);
-        // The user may retry a lost end-receipt; no additional upload or card.
         this.finished.set(requestId, deviceId);
         if (this.finished.size > 256) this.finished.delete(this.finished.keys().next().value!);
         return true;

@@ -1,11 +1,12 @@
 import { REMOTE_DISPLAY_REUSE_MS } from '@/device-link/remoteResourceAvailability';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { AppState } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { useTranslation } from 'react-i18next';
+import { getEffectiveAppState, subscribeAppForegroundState } from '@/platform/appForegroundState';
 import { useAuth } from '@/auth/AuthContext';
 import { mobileDebugLog } from '@/debug/mobileDebugLog';
-import { useDeviceLink } from '@/device-link/DeviceLinkContext';
+import { useDeviceLinkTargetsAvailability } from '@/device-link/deviceLinkStateStore';
+import { useDeviceLinkActions } from '@/device-link/useDeviceLinkActions';
 import { useRevokedDevices, revokedDevicesStore } from '@/device-link/revokedDevicesStore';
 import { startFocusedTopicSubscription } from '@/device-link/focusedTopicSubscription';
 import { botGroupViewTopic } from '@cindy/device-link';
@@ -23,7 +24,45 @@ import { retryRemoteSyncRead, type RemoteSyncRun, useRemoteSyncCoordinator } fro
 import { startBoundedStartupRead } from './mobileHomeStartup';
 import { useStableValue } from '@/utils/useStableValue';
 
-/** One roster reader for resource routes, home and the picker. Host shards reconcile independently. */
+const FOCUSED_TOPIC_RELEASE_GRACE_MS = 10_000;
+
+interface HeldTopicSubscriptions {
+  scopeKey: string;
+  releases: Array<() => void>;
+  graceTimer: ReturnType<typeof setTimeout> | null;
+  graceAppListener: { remove(): void } | null;
+}
+
+function releaseHeldTopics(held: HeldTopicSubscriptions): void {
+  if (held.graceTimer !== null) {
+    clearTimeout(held.graceTimer);
+    held.graceTimer = null;
+  }
+  if (held.graceAppListener) {
+    held.graceAppListener.remove();
+    held.graceAppListener = null;
+  }
+  const releases = held.releases;
+  held.releases = [];
+  held.scopeKey = '';
+  for (const release of releases) release();
+}
+
+function scheduleHeldTopicsRelease(held: HeldTopicSubscriptions): void {
+  if (held.releases.length === 0) return;
+  if (getEffectiveAppState() !== 'active') {
+    releaseHeldTopics(held);
+    return;
+  }
+  if (held.graceTimer !== null) return;
+  held.graceAppListener = subscribeAppForegroundState((nextState) => {
+    if (nextState !== 'active') releaseHeldTopics(held);
+  });
+  held.graceTimer = setTimeout(() => {
+    releaseHeldTopics(held);
+  }, FOCUSED_TOPIC_RELEASE_GRACE_MS);
+}
+
 export function useRemoteResourceList(collectionId: string, rawTargets: readonly RemoteResourceHostTarget[], enabled = true) {
   const targets = useStableValue(
     rawTargets,
@@ -34,8 +73,10 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
   const { user, accountGeneration } = useAuth();
   const revoked = useRevokedDevices();
   const { t, i18n } = useTranslation();
-  const { connectionEpoch, status, presenceVersion, getPresenceAvailability, invoke, openLink,
-    onRemoteResourceChanged, subscribe, unsubscribe, getSubscriptionIdentity } = useDeviceLink();
+  const { getPresenceAvailability, invoke, openLink,
+    onRemoteResourceChanged, subscribe, unsubscribe, getSubscriptionIdentity } = useDeviceLinkActions();
+  const targetDeviceIds = useMemo(() => targets.map((target) => target.deviceId), [targets]);
+  const { connectionEpoch, status, availabilityKey: presenceKey } = useDeviceLinkTargetsAvailability(targetDeviceIds);
   useSyncExternalStore(subscribeRemoteResourceCache, remoteResourceCacheRevision);
   const owner = `${user?.id ?? ''}:${accountGeneration}`;
   const binding = JSON.stringify([owner, collectionId]);
@@ -47,10 +88,9 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
   const [hydrated, setHydrated] = useState('');
   const [state, setState] = useState<{
     binding: string; items: HostedRemoteCollectionItem[]; replies: Record<string, number>;
-    settled: boolean; loading: boolean; refreshing: boolean; error: string | null;
-    /** null means a relay-wide failure; otherwise errors belong to individual devices. */
+    settled: boolean; settledEpoch: number | null; loading: boolean; refreshing: boolean; error: string | null;
     deviceErrors: Record<string, string> | null;
-  }>(() => ({ binding, items: localItems(), replies: {}, settled: hasRemoteCollectionCache(owner, collectionId), loading: true, refreshing: false, error: null, deviceErrors: {} }));
+  }>(() => ({ binding, items: localItems(), replies: {}, settled: hasRemoteCollectionCache(owner, collectionId), settledEpoch: null, loading: true, refreshing: false, error: null, deviceErrors: {} }));
   const deviceErrorsRef = useRef<Record<string, string> | null>({});
   const generation = useRef(0);
   const active = useRef(false);
@@ -60,14 +100,16 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
   const changedHosts = useRef(new Map<string, symbol>());
   const settledRef = useRef(false);
   settledRef.current = state.binding === binding && state.settled;
-  const presenceKey = targets.map((target) => `${target.deviceId}:${getPresenceAvailability(target.deviceId)}`).join('|');
   const readKey = JSON.stringify([binding, connectionEpoch, status, presenceKey, targets, i18n.language]);
   const completedFullRead = useRef<string | null>(null);
   const validatedRead = useRef<string | null>(null);
   const subscriptionReader = useRef(getSubscriptionIdentity); subscriptionReader.current = getSubscriptionIdentity;
   const subscriptionStamp = () => {
     if (!targets.length) return 'empty';
-    const stamps = targets.map(host => subscriptionReader.current?.(host.deviceId, ['sessions']) ?? null);
+    const stamps = targets.map(host => {
+      if (getPresenceAvailability(host.deviceId) === false) return 'offline';
+      return subscriptionReader.current?.(host.deviceId, ['sessions']) ?? null;
+    });
     return stamps.some(stamp => stamp === null) ? null : JSON.stringify(stamps);
   };
   const validatedSubscription = useRef<string | null>(null);
@@ -87,10 +129,10 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
     if (entry.hostKey !== hostReadKey(host)) return false;
     if (entry.changes !== changes.current) return false;
     if (now - entry.at >= REMOTE_DISPLAY_REUSE_MS) return false;
+    if (getPresenceAvailability(host.deviceId) === false) return true;
     const currentSub = subscriptionReader.current?.(host.deviceId, ['sessions']) ?? null;
     return entry.subscription !== null && entry.subscription === currentSub;
-  }, [hostReadKey]);
-  void presenceVersion;
+  }, [getPresenceAvailability, hostReadKey]);
   useEffect(() => {
     generation.current += 1;
     deviceErrorsRef.current = {};
@@ -98,14 +140,11 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
     validatedHosts.current.clear();
     let cancelled = false;
     const cached = localItems();
-    setState({ binding, items: cached, replies: {}, settled: hasRemoteCollectionCache(owner, collectionId), loading: true, refreshing: false, error: null, deviceErrors: {} });
+    setState({ binding, items: cached, replies: {}, settled: hasRemoteCollectionCache(owner, collectionId), settledEpoch: null, loading: true, refreshing: false, error: null, deviceErrors: {} });
     const cacheRead = startBoundedStartupRead(readRemoteResourceSnapshot(user?.id ?? ''), { home: [], items: {}, read: {} });
-    // A slow local cache must not hold up live reads. A late cache never replaces a fresh roster.
     const restore = (snapshot: Awaited<ReturnType<typeof readRemoteResourceSnapshot>>) => {
       if (cancelled || bindingRef.current !== binding) return;
       setState(current => {
-        // A fast computer must not suppress the saved rows of a slower one.
-        // Conversely, a fresh empty shard is a deletion and must never be restored.
         const present = new Set(current.items.map(row => row.host.deviceId));
         const missing = (snapshot.items[collectionId] ?? []).filter(row => !revokedDevicesStore.has(row.host.deviceId) && !present.has(row.host.deviceId)
           && !freshHosts.current.ids.has(row.host.deviceId));
@@ -122,28 +161,25 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
   }, [binding, collectionId, owner, user?.id]);
 
   useEffect(() => {
-    if (!enabled || hydrated !== binding || state.settled || (status !== 'stopped' && status !== 'connecting')) return;
+    if (!enabled || hydrated !== binding || (state.settled && !state.loading) || (status !== 'stopped' && status !== 'connecting')) return;
     const timer = setTimeout(() => {
       deviceErrorsRef.current = null;
-      setState((old) => old.binding === binding && !old.settled ? {
-        ...old, settled: true, loading: false, refreshing: false, error: t('devices.resources.hostOffline'), deviceErrors: null,
+      setState((old) => old.binding === binding && (!old.settled || old.loading) ? {
+        ...old, settled: true, settledEpoch: connectionEpoch, loading: false, refreshing: false, error: t('devices.resources.hostOffline'), deviceErrors: null,
       } : old);
     }, REMOTE_RESOURCE_STARTUP_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [binding, enabled, hydrated, state.settled, status, t]);
+  }, [binding, connectionEpoch, enabled, hydrated, state.loading, state.settled, status, t]);
 
   const read = useCallback(async (run: RemoteSyncRun) => {
     if (!enabled || !active.current || hydrated !== binding || !collectionId) return;
-    // The relay starts as stopped/connecting during a cold launch.  Do not
-    // turn that transport startup window into a resource failure; the status
-    // dependency will schedule the same read once the relay is online.
-    if ((status === 'stopped' || status === 'connecting') && !settledRef.current) return;
+    if (status === 'stopped' || status === 'connecting') return;
     const expected = ++generation.current;
     const changeAtStart = changes.current;
     const subscriptionAtStart = subscriptionStamp();
     const signal = focusController.current.signal;
     const current = () => !run.isStale() && !signal.aborted && generation.current === expected
-      && bindingRef.current === binding && active.current && AppState.currentState === 'active';
+      && bindingRef.current === binding && active.current && getEffectiveAppState() === 'active';
     const retryOnly = run.reasons.every(reason => reason === 'retry');
     const focusOnly = run.reasons.every(reason => reason === 'focus' || reason === 'retry') && settledRef.current;
     const readChangedHosts = run.reasons.includes('changed-host')
@@ -181,6 +217,7 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
         items: mergeRemoteCollectionHostShards(old.items, [], new Set(), targets),
         replies: Object.fromEntries(Object.entries(old.replies).filter(([id]) => targetIds.has(id))),
         settled: true,
+        settledEpoch: connectionEpoch,
         loading: false,
         refreshing: false,
         error: Object.values(preservedErrors).slice(0, 2).join('\n') || (targets.length ? null : t('devices.resources.noHosts')),
@@ -195,8 +232,6 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
     });
     const failures: Array<{ deviceId: string; error: unknown }> = [];
     let offset = 0;
-    // Two workers, committing each host as it answers. A slow peer does not
-    // hold successful shards or the next free worker behind a batch barrier.
     const worker = async () => {
       while (offset < selected.length && current()) {
         const host = selected[offset++];
@@ -215,8 +250,6 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
         };
         try {
           if (status !== 'online') throw new Error(t('devices.resources.hostOffline'));
-          // An explicitly offline peer is an expected cached shard, not a failed
-          // refresh of the whole roster. Presence changes already schedule a read.
           if (getPresenceAvailability(host.deviceId) === false) {
             validateHost();
             continue;
@@ -254,7 +287,7 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
       return { ...old, binding,
         items: mergeRemoteCollectionHostShards(old.items, [], new Set(), targets),
         replies: Object.fromEntries(Object.entries(old.replies).filter(([id]) => targetIds.has(id))),
-        settled: true, loading: false, refreshing: false,
+        settled: true, settledEpoch: connectionEpoch, loading: false, refreshing: false,
         error: Object.values(deviceErrors).slice(0, 2).join('\n') || (targets.length ? null : t('devices.resources.noHosts')),
         deviceErrors: targets.length ? deviceErrors : null,
       };
@@ -268,31 +301,26 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
     else failures.forEach(({ error }) => recovery.current?.failed(error));
   }, [binding, collectionId, connectionEpoch, enabled, getPresenceAvailability, hostReadKey, hydrated, i18n.language, invoke, isHostValidated, openLink, presenceKey, readKey, status, t, targets]);
 
-  // Phase pushes can arrive faster than a roster RPC. Keep one active read and
-  // one latest follow-up, using the same coordinator as other remote snapshots.
   const requestRefresh = useRemoteSyncCoordinator(
     read, JSON.stringify([binding, connectionEpoch, status, presenceKey, targets, enabled, hydrated]),
   );
   const refresh = useCallback((visible = true) => requestRefresh({ reason: visible ? 'visible' : 'changed' }), [read, requestRefresh]);
 
-  // Keep invalidation listening while hidden, but do no network work until visible.
   useEffect(() => {
     const off = onRemoteResourceChanged((deviceId, payload) => {
       if (payload.collectionId !== collectionId || !targets.some(host => host.deviceId === deviceId)) return;
       validatedHosts.current.delete(deviceId);
       changedHosts.current.set(deviceId, Symbol());
-      if (active.current && AppState.currentState === 'active') {
+      if (active.current && getEffectiveAppState() === 'active') {
         void requestRefresh({ reason: 'changed-host' });
       } else {
         changes.current++;
       }
     });
-    const app = AppState.addEventListener('change', next => { if (next !== 'active') changes.current++; });
+    const app = subscribeAppForegroundState(next => { if (next !== 'active') changes.current++; });
     return () => { off(); app.remove(); };
   }, [collectionId, onRemoteResourceChanged, requestRefresh, targets]);
 
-  // Persist after commit, never from a React state updater (which may be replayed).
-  // remoteResourceCache coalesces concurrent shard updates onto a single disk write.
   useEffect(() => {
     if (state.binding !== binding || (!state.settled && Object.keys(state.replies).length === 0) || hydrated !== binding) return;
     writeRemoteCollectionCache(owner, collectionId, state.items);
@@ -301,10 +329,10 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
   useFocusEffect(useCallback(() => {
     if (!enabled) return;
     const start = () => {
-      active.current = AppState.currentState === 'active';
+      active.current = getEffectiveAppState() === 'active';
       focusController.current = new AbortController();
       recovery.current = createRemoteReadRecovery(() => { void requestRefresh({ reason: 'retry' }); },
-        () => active.current && status === 'online' && AppState.currentState === 'active');
+        () => active.current && status === 'online' && getEffectiveAppState() === 'active');
       if (active.current && (
         validatedRead.current !== readKey
         || targets.some(host => changedHosts.current.has(host.deviceId))
@@ -317,51 +345,127 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
     const stop = () => { active.current = false; generation.current += 1;
       focusController.current.abort(); recovery.current?.dispose(); };
     start();
-    const foreground = AppState.addEventListener('change', (value) => { stop(); if (value === 'active') start(); });
+    const foreground = subscribeAppForegroundState((value) => { stop(); if (value === 'active') start(); });
     return () => { stop(); foreground.remove(); };
   }, [collectionId, enabled, read, readKey, requestRefresh, status, targets]));
-  // Keep `sessions` topic interest stable across cache hydration and read-key updates.
+  const sessionsTopicsRef = useRef<HeldTopicSubscriptions>({
+    scopeKey: '',
+    releases: [],
+    graceTimer: null,
+    graceAppListener: null,
+  });
+  const groupViewTopicsRef = useRef<HeldTopicSubscriptions>({
+    scopeKey: '',
+    releases: [],
+    graceTimer: null,
+    graceAppListener: null,
+  });
+  useEffect(() => () => {
+    releaseHeldTopics(sessionsTopicsRef.current);
+    releaseHeldTopics(groupViewTopicsRef.current);
+  }, []);
+  const targetsScopeKey = useMemo(
+    () => JSON.stringify([binding, collectionId, targets.map((target) => target.deviceId)]),
+    [binding, collectionId, targets],
+  );
+  useEffect(() => {
+    if (sessionsTopicsRef.current.scopeKey && sessionsTopicsRef.current.scopeKey !== targetsScopeKey) {
+      releaseHeldTopics(sessionsTopicsRef.current);
+    }
+    if (groupViewTopicsRef.current.scopeKey && (
+      groupViewTopicsRef.current.scopeKey !== targetsScopeKey
+      || status !== 'online'
+      || collectionId !== BOT_GROUP_REMOTE_COLLECTION_ID
+    )) {
+      releaseHeldTopics(groupViewTopicsRef.current);
+    }
+  }, [collectionId, status, targetsScopeKey]);
   useFocusEffect(useCallback(() => {
-    if (!enabled) return;
+    const held = sessionsTopicsRef.current;
+    if (!enabled) {
+      scheduleHeldTopicsRelease(held);
+      return;
+    }
+    if (held.graceTimer !== null) {
+      clearTimeout(held.graceTimer);
+      held.graceTimer = null;
+    }
+    if (held.graceAppListener) {
+      held.graceAppListener.remove();
+      held.graceAppListener = null;
+    }
+    if (held.scopeKey !== targetsScopeKey) releaseHeldTopics(held);
     let cancelled = false;
-    let cleanups: Array<() => void> = [];
-    queueMicrotask(() => {
-      if (cancelled) return;
-      cleanups = targets.map((target) => startFocusedTopicSubscription({
-        deviceId: target.deviceId, owner: `remote-collection:${collectionId}:${target.deviceId}`,
-        subscribe, topic: 'sessions', unsubscribe,
-      }));
-    });
-    return () => { cancelled = true; cleanups.forEach((cleanup) => cleanup()); };
-  }, [binding, collectionId, enabled, subscribe, targets, unsubscribe]));
-  // A roster refresh or disk hydration does not change which page the user is viewing.
-  useFocusEffect(useCallback(() => {
-    if (!enabled || status !== 'online' || collectionId !== BOT_GROUP_REMOTE_COLLECTION_ID) return;
-    let releaseViews: Array<() => void> = [];
-    const sync = () => {
-      if (AppState.currentState === 'active') {
-        if (!releaseViews.length) releaseViews = targets.map(target => startFocusedTopicSubscription({
-          deviceId: target.deviceId, owner: 'bot-groups-list-view', topic: botGroupViewTopic(),
-          subscribe, unsubscribe,
+    if (held.releases.length === 0) {
+      queueMicrotask(() => {
+        if (cancelled || held.releases.length > 0) return;
+        held.scopeKey = targetsScopeKey;
+        held.releases = targets.map((target) => startFocusedTopicSubscription({
+          deviceId: target.deviceId, owner: `remote-collection:${collectionId}:${target.deviceId}`,
+          subscribe, topic: 'sessions', unsubscribe,
         }));
-      } else stop();
+      });
+    }
+    return () => {
+      cancelled = true;
+      scheduleHeldTopicsRelease(held);
     };
-    const stop = () => { releaseViews.forEach(release => release()); releaseViews = []; };
+  }, [collectionId, enabled, subscribe, targets, targetsScopeKey, unsubscribe]));
+  useFocusEffect(useCallback(() => {
+    const held = groupViewTopicsRef.current;
+    if (!enabled || status !== 'online' || collectionId !== BOT_GROUP_REMOTE_COLLECTION_ID) {
+      if (status !== 'online' || collectionId !== BOT_GROUP_REMOTE_COLLECTION_ID) releaseHeldTopics(held);
+      else scheduleHeldTopicsRelease(held);
+      return;
+    }
+    if (held.graceTimer !== null) {
+      clearTimeout(held.graceTimer);
+      held.graceTimer = null;
+    }
+    if (held.graceAppListener) {
+      held.graceAppListener.remove();
+      held.graceAppListener = null;
+    }
+    if (held.scopeKey !== targetsScopeKey) releaseHeldTopics(held);
+    const sync = () => {
+      if (getEffectiveAppState() === 'active') {
+        if (!held.releases.length) {
+          held.scopeKey = targetsScopeKey;
+          held.releases = targets.map(target => startFocusedTopicSubscription({
+            deviceId: target.deviceId, owner: 'bot-groups-list-view', topic: botGroupViewTopic(),
+            subscribe, unsubscribe,
+          }));
+        }
+      } else releaseHeldTopics(held);
+    };
     let cancelled = false;
     queueMicrotask(() => { if (!cancelled) sync(); });
-    const foreground = AppState.addEventListener('change', sync);
-    return () => { cancelled = true; foreground.remove(); stop(); };
-  }, [binding, collectionId, enabled, status, subscribe, targets, unsubscribe]));
+    const foreground = subscribeAppForegroundState(sync);
+    return () => {
+      cancelled = true;
+      foreground.remove();
+      scheduleHeldTopicsRelease(held);
+    };
+  }, [collectionId, enabled, status, subscribe, targets, targetsScopeKey, unsubscribe]));
   const ownState = state.binding === binding;
   const visibleItems = useMemo(() => revoked.size ? state.items.filter(row => !revoked.has(row.host.deviceId)) : state.items, [state.items, revoked]);
   const isOnline = useCallback((host: RemoteResourceHostTarget) => ownState && isRemoteResourceHostOnline(
     status, getPresenceAvailability(host.deviceId), state.replies[host.deviceId], connectionEpoch,
   ), [connectionEpoch, getPresenceAvailability, ownState, presenceKey, state.replies, status]);
+  const isHostPending = useCallback((host: RemoteResourceHostTarget) => {
+    if (!ownState || hydrated !== binding) return true;
+    if (status !== 'online' && status !== 'connecting' && status !== 'stopped') return false;
+    if (status === 'online' && getPresenceAvailability(host.deviceId) === false) return false;
+    if (isRemoteResourceHostOnline(status, getPresenceAvailability(host.deviceId), state.replies[host.deviceId], connectionEpoch)) return false;
+    if (state.settledEpoch === connectionEpoch
+      && ((state.deviceErrors === null && Boolean(state.error)) || Boolean(state.deviceErrors?.[host.deviceId]))) {
+      return false;
+    }
+    if (status === 'connecting' || status === 'stopped') return true;
+    return state.loading || !state.settled || state.settledEpoch !== connectionEpoch;
+  }, [binding, connectionEpoch, getPresenceAvailability, hydrated, ownState, presenceKey, state.deviceErrors, state.error, state.loading, state.replies, state.settled, state.settledEpoch, status]);
   return {
     items: ownState ? visibleItems : [],
-    // A disk snapshot is still unverified on a cold mount. Keep the first
-    // screen in its loading state until a live collection read settles; after
-    // that, background refreshes continue to leave the current rows visible.
     loading: !ownState || (!state.settled && (state.loading || hydrated !== binding)),
     syncing: !ownState || state.loading || hydrated !== binding,
     refreshing: ownState && state.refreshing,
@@ -370,7 +474,7 @@ export function useRemoteResourceList(collectionId: string, rawTargets: readonly
       if (!ownState || !state.error) return null;
       return state.deviceErrors === null ? state.error : state.deviceErrors[deviceId] ?? null;
     },
-    isOnline, refresh,
+    isOnline, isHostPending, refresh,
     connectionState: (host: RemoteResourceHostTarget) => ownState ? remoteResourceConnectionState(status, getPresenceAvailability(host.deviceId)) : null,
   };
 }

@@ -1,10 +1,14 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import { WECOM_MAX_MEDIA_BYTES } from "../outboundLimits.js";
 import type { IMHostFileStaging } from "../types.js";
 
-export const MAX_MEDIA_BYTES = 50 * 1024 * 1024;
+export const MAX_MEDIA_BYTES = WECOM_MAX_MEDIA_BYTES;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_FILENAME_CHARS = 160;
+const MAX_FILENAME_BYTES = 255;
+const PRESERVED_EXTENSION_RE = /\.[a-z0-9]{1,16}$/i;
 const WINDOWS_RESERVED_FILENAME_STEMS = new Set([
   "CON",
   "PRN",
@@ -60,11 +64,6 @@ function isPathWithin(base: string, target: string): boolean {
   );
 }
 
-/**
- * Resolve a model-authored attachment only when both its lexical path and
- * canonical target stay under a host-approved root. Returning the canonical
- * path keeps the later stat/read on the same symlink-resolved target.
- */
 export async function resolveAllowedWecomOutboundFile(
   absPath: string,
   allowedRoots: readonly string[],
@@ -82,7 +81,6 @@ export async function resolveAllowedWecomOutboundFile(
       ]);
       if (isPathWithin(rootReal, targetReal)) return targetReal;
     } catch {
-      // Missing, unreadable, or cyclic paths fail closed.
     }
   }
   return null;
@@ -93,15 +91,14 @@ export function mimeTypeForFilename(filename: string | undefined): string {
   return MIME_BY_EXTENSION[extension] ?? "application/octet-stream";
 }
 
-export function safeWecomFilename(
+export function normalizeWecomFilename(
   filename: string | undefined,
   fallbackExtension = "",
 ): string {
   const sanitized = path
     .basename(filename?.trim() || `attachment${fallbackExtension}`)
     // eslint-disable-next-line no-control-regex -- filenames must strip ASCII control characters
-    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
-    .slice(0, 160);
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_");
   let end = sanitized.length;
   while (
     end > 0 &&
@@ -110,20 +107,48 @@ export function safeWecomFilename(
   ) {
     end -= 1;
   }
-  const base = sanitized.slice(0, end);
-  if (!base) return `attachment${fallbackExtension}`;
-
-  const stemEnd = base.indexOf(".");
-  const stem = (stemEnd === -1 ? base : base.slice(0, stemEnd)).toUpperCase();
-  return WINDOWS_RESERVED_FILENAME_STEMS.has(stem)
-    ? `_${base}`.slice(0, 160)
-    : base;
+  return sanitized.slice(0, end) || `attachment${fallbackExtension}`;
 }
 
-/**
- * 入站文件交 host 暂存(路由到任务后由 host 移入任务附件目录)。不写 legacy
- * `cc-agent/wecom-media` 目录 —— 它是冻结的历史兼容层, 只读。
- */
+function shortenWecomFilename(cleaned: string): string {
+  const chars = Array.from(cleaned);
+  if (
+    chars.length <= MAX_FILENAME_CHARS &&
+    Buffer.byteLength(cleaned) <= MAX_FILENAME_BYTES
+  ) {
+    return cleaned;
+  }
+  const matchedExt = PRESERVED_EXTENSION_RE.exec(cleaned)?.[0] ?? "";
+  const extension = matchedExt.length < cleaned.length ? matchedExt : "";
+  const stemSource = extension ? cleaned.slice(0, -extension.length) : cleaned;
+  let stem = "";
+  let charCount = extension.length;
+  let byteCount = Buffer.byteLength(extension);
+  for (const char of stemSource) {
+    const nextBytes = byteCount + Buffer.byteLength(char);
+    if (charCount + 1 > MAX_FILENAME_CHARS || nextBytes > MAX_FILENAME_BYTES) {
+      break;
+    }
+    stem += char;
+    charCount += 1;
+    byteCount = nextBytes;
+  }
+  return (stem.replace(/[. ]+$/, "") || "attachment") + extension;
+}
+
+export function safeWecomFilename(
+  filename: string | undefined,
+  fallbackExtension = "",
+): string {
+  const base = normalizeWecomFilename(filename, fallbackExtension);
+  const stemEnd = base.indexOf(".");
+  const stem = (stemEnd === -1 ? base : base.slice(0, stemEnd)).toUpperCase();
+  const prefixed = WINDOWS_RESERVED_FILENAME_STEMS.has(stem)
+    ? `_${base}`
+    : base;
+  return shortenWecomFilename(prefixed);
+}
+
 export async function stageWecomDownload(args: {
   files: IMHostFileStaging;
   buffer: Buffer;
@@ -140,6 +165,10 @@ export async function stageWecomDownload(args: {
   if (args.buffer.length > MAX_MEDIA_BYTES)
     throw new Error("WECOM_MEDIA_TOO_LARGE");
 
+  const normalizedName = normalizeWecomFilename(
+    args.filename,
+    args.fallbackExtension,
+  );
   const originalName = safeWecomFilename(args.filename, args.fallbackExtension);
   if (args.shouldKeep?.() === false) throw new Error("WECOM_MEDIA_STALE");
   const staged = await args.files.stage({
@@ -154,7 +183,7 @@ export async function stageWecomDownload(args: {
   return {
     absPath: staged.absPath,
     originalName,
-    mimeType: mimeTypeForFilename(originalName),
+    mimeType: mimeTypeForFilename(normalizedName),
     discard: staged.discard,
   };
 }
@@ -172,8 +201,10 @@ export async function readWecomOutboundFile(
   if (stat.size === 0) throw new Error("WECOM_FILE_EMPTY");
   if (stat.size > MAX_MEDIA_BYTES) throw new Error("WECOM_FILE_TOO_LARGE");
 
-  const filename = safeWecomFilename(displayName || path.basename(absPath));
-  const mimeType = mimeTypeForFilename(filename);
+  const rawName = displayName || path.basename(absPath);
+  const normalizedName = normalizeWecomFilename(rawName);
+  const filename = safeWecomFilename(rawName);
+  const mimeType = mimeTypeForFilename(normalizedName);
   const mediaType =
     mimeType.startsWith("image/") && stat.size <= MAX_IMAGE_BYTES
       ? "image"

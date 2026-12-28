@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { isUnsupportedResponsesImageErrorPayload } from '@cindy/responses-chat-bridge';
-import { PROVIDER_MODEL_CATALOG, buildUserProvider } from '@cindy/model-providers';
+import { BUNDLED_CATALOG, PROVIDER_MODEL_CATALOG, buildUserProvider, providerModelRecord } from '@cindy/model-providers';
 import { invocationModelRecord, NATIVE_BRIDGE_SESSION_HEADER } from '../pi-provider-transport.js';
 import { claudeProviderReasoningNamespace, createClaudeProviderBridge } from '../claude-provider-bridge.js';
 
@@ -57,7 +57,115 @@ const chatStream = [
 ].map(frame => `data: ${JSON.stringify(frame)}\r\n\r\n`).join('') + 'data: [DONE]\r\n\r\n';
 
 describe('Claude Code custom provider translation', () => {
-  // #14156: the same Messages request must stop on local rejection but allow SDK retries on transport failure.
+  const message = 'The parameter `input` specified in the request are not valid: Invalid input: Maximum of 1000 items allowed in input. Request id: req-synthetic-1';
+  it.each([
+    JSON.stringify({ code: 'InvalidParameter', message, param: '', type: 'BadRequest' }),
+    JSON.stringify({ message: 'Gateway - ' + JSON.stringify({ error: { message } }) }),
+    JSON.stringify({ error: { message: JSON.stringify({ detail: message }) } }),
+    'InvalidParameter: ' + message,
+  ])('recognizes the gateway input parameter limit without logging the request id (%#)', async body => {
+    const events: unknown[] = [];
+    const messages = Array.from({ length: 1301 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'hello' }));
+    const result = await runBridge('openai-responses', true, '', () => {}, {
+      onDiagnostic: event => events.push(event),
+      fetchImpl: async () => new Response(body, { status: 400 }),
+    }, 'max', false, {}, { model: 'tongyi/deepseek-v4.1-flash-1214', messages });
+    expect(result.status).toBe(400);
+    expect(JSON.parse(result.body).error.message).toBe(body);
+    expect(events).toEqual([{ event: 'upstream-http-error', status: 400, reason: 'input-item-limit', inputItemCount: 1301 }]);
+  });
+
+  it.each([
+    ['limit', 400, { event: 'upstream-http-error', status: 400, reason: 'input-item-limit', inputItemCount: 1 }],
+    ['echo', 400, { event: 'upstream-http-error', status: 400, reason: 'unknown', inputItemCount: 1 }],
+    ['text', 400, { event: 'upstream-http-error', status: 400, reason: 'unknown', inputItemCount: 1 }],
+    ['request', 502, { event: 'upstream-request-failed' }],
+    ['stream', 200, { event: 'upstream-stream-failed' }],
+    ['chat-stream', 200, { event: 'upstream-stream-failed' }],
+  ] as const)('emits only structured diagnostics for %s failures', async (kind, status, expected) => {
+    const events: unknown[][] = [];
+    const secret = 'private upstream echo';
+    const result = await runBridge(kind === 'chat-stream' ? 'openai-chat' : 'openai-responses', true, '', () => {}, {
+      onDiagnostic: (...args: unknown[]) => events.push(args),
+      fetchImpl: async (url, init) => {
+        if (kind === 'request') new Request(url, { ...init, headers: { [secret]: secret } });
+        if (kind === 'stream' || kind === 'chat-stream') {
+          return new Response(new ReadableStream({ pull(controller) { controller.error(new Error(secret)); } }), {
+            headers: { 'content-type': 'text/event-stream' },
+          });
+        }
+        return new Response(kind === 'text' ? secret : JSON.stringify({ error: {
+          type: secret, code: secret,
+          message: kind === 'limit' ? 'Invalid input: Maximum of 2048 items allowed in input.' : secret,
+        } }), { status: 400 });
+      },
+    });
+    expect(result.status).toBe(status);
+    expect(events).toEqual([[expected]]);
+  });
+
+  it.each([
+    ['aliyun-bailian-token-plan-cn', 'low'],
+    ['aliyun-bailian-token-plan-cn', 'high'],
+    ['aliyun-bailian-token-plan-cn', 'max'],
+    ['aliyun-bailian-token-plan-team-cn', 'low'],
+    ['aliyun-bailian-token-plan-team-cn', 'high'],
+    ['aliyun-bailian-token-plan-team-cn', 'max'],
+  ] as const)('preserves %s DeepSeek reasoning and tools at %s through the native Chat bridge', async (providerId, effort) => {
+    const base = 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1';
+    const model = providerModelRecord('deepseek-v4.1-flash', base, 'openai-chat')!;
+    expect(model.execution.pi.compat).toMatchObject({ thinkingFormat: 'qwen', supportsReasoningEffort: true });
+    const extras = {
+      url: base + '/chat/completions', model, providerId, nativeUpstream: base,
+      efforts: model.efforts!, capabilities: { reasoningField: 'enable_thinking' as const },
+    };
+    const frames = (deltas: unknown[], stop: string) => [...deltas.map(delta => ({
+      id: 'bailian-fixture', model: model.id, choices: [{ index: 0, delta }],
+    })), { id: 'bailian-fixture', choices: [{ index: 0, delta: {}, finish_reason: stop }],
+      usage: { prompt_tokens: 12, completion_tokens: 8 } },
+    ].map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n';
+    const sent: Record<string, unknown>[] = [];
+    const capture = (url: string, init?: RequestInit) => {
+      expect(url).toBe(base + '/chat/completions');
+      sent.push(JSON.parse(String(init?.body)));
+    };
+    const user = { role: 'user', content: 'Look up fixture' };
+    const body = {
+      model: model.id, messages: [user], thinking: { type: 'adaptive', display: 'summarized' },
+      tools: [{ name: 'lookup', input_schema: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] } }],
+    };
+    const first = await runBridge('openai-chat', false, frames([
+      { role: 'assistant', reasoning_content: 'fixture thought' },
+      { tool_calls: [{ index: 0, id: 'call_fixture', type: 'function', function: { name: 'lookup', arguments: '{"key":"demo"}' } }] },
+    ], 'tool_calls'), capture, extras, effort, false, {}, body);
+    expect(first.status).toBe(200);
+    const result = JSON.parse(first.body);
+    expect(result).toMatchObject({ stop_reason: 'tool_use', content: expect.arrayContaining([
+      expect.objectContaining({ type: 'thinking', thinking: 'fixture thought' }),
+      expect.objectContaining({ type: 'tool_use', name: 'lookup', input: { key: 'demo' } }),
+      expect.objectContaining({ type: 'redacted_thinking', data: expect.any(String) }),
+    ]) });
+    const tool = result.content.find((block: { type: string }) => block.type === 'tool_use');
+    const second = await runBridge('openai-chat', true, frames([
+      { role: 'assistant', reasoning_content: 'second thought' }, { content: 'done' },
+    ], 'stop'), capture, extras, effort, false, {}, {
+      ...body, messages: [user, { role: 'assistant', content: result.content },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: tool.id, content: 'fixture result' }] }],
+    });
+    expect(second.status).toBe(200);
+    expect(second.body).toContain('second thought');
+    expect(second.body).toContain('done');
+    expect(second.body).toContain('message_stop');
+    expect(sent).toHaveLength(2);
+    for (const request of sent) expect(request).toMatchObject({ model: model.id, stream: true, reasoning_effort: effort, enable_thinking: true });
+    expect(sent[1].messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ role: 'assistant', reasoning_content: 'fixture thought', tool_calls: [
+        expect.objectContaining({ id: tool.id, function: { name: 'lookup', arguments: '{"key":"demo"}' } }),
+      ] }),
+      expect.objectContaining({ role: 'tool', tool_call_id: tool.id, content: 'fixture result' }),
+    ]));
+  });
+
   it('distinguishes local image rejection from a failed gateway connection', async () => {
     let requests = 0;
     const disconnected = () => { requests++; throw new TypeError('fetch failed'); };
@@ -75,15 +183,12 @@ describe('Claude Code custom provider translation', () => {
     expect(requests).toBe(1);
   });
 
-  // #10269, unit: exercise the real Messages bridge and installed Chat adapter;
-  // protocol projection alone did not detect the rejected claude-code identity.
   it('round-trips Carbon tools through the Claude Messages bridge with Copilot IDE identity', async () => {
     const upstream = 'https://api.business.githubcopilot.com';
     const provider = buildUserProvider({ id: 'copilot-carbon', name: 'Copilot', runtimes: { 'claude-code': {
       baseUrl: 'https://api.individual.githubcopilot.com', wireProtocol: 'anthropic-messages', catalogPresetId: 'github-copilot',
       models: [{ id: 'gemini-4-carbon', name: 'Carbon' }],
     } } });
-    // OAuth selects the account host after resolving the stored preset route.
     const model = invocationModelRecord(provider.models['claude-code']![0], 'https://api.individual.githubcopilot.com')!;
     const frames = [
       { choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'carbon-call',
@@ -166,8 +271,6 @@ describe('Claude Code custom provider translation', () => {
   });
 
   it('retries once with the mid-conversation system hoisted when the upstream rejects it', async () => {
-    // Claude Code 的 mid-conversation-system 把 system 投到 user 轮次之后;Google 的
-    // OpenAI 兼容层是会话级限制,不合并就整轮 400 且下一轮复现。
     const sent: unknown[][] = [];
     const googleOrderError = JSON.stringify({
       error: {
@@ -218,13 +321,11 @@ describe('Claude Code custom provider translation', () => {
       expect(await response.text()).toContain('message_stop');
     } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
     expect(sent).toHaveLength(2);
-    // 中段 system 与顶层 system 合成唯一首条 system,user 相对顺序保持。
     expect(sent[1]).toEqual([
       { role: 'system', content: 'You are an interactive agent.\n\nAvailable agent types for the Agent tool' },
       { role: 'user', content: 'system-reminder: context' },
       { role: 'user', content: '继续' },
     ]);
-    // 首包确实带着中段 system —— 复现的是真实链路,不是被提前改写过。
     expect(sent[0]).toContainEqual({ role: 'system', content: 'Available agent types for the Agent tool' });
   });
 
@@ -247,6 +348,34 @@ it.each(['openai-chat', 'openai-responses'] as const)('sends Fast only when enab
   }
 });
 
+it('honors custom Chat output budgets when the model declares none', async () => {
+  const provider = buildUserProvider({ id: 'output-budget-claude', name: 'Custom Chat', runtimes: {
+    'claude-code': { baseUrl: 'https://supplier.example/v1', wireProtocol: 'openai-chat', models: [
+      { id: 'private-chat-alias', name: 'Private Chat', contextWindow: 1_000_000 },
+      { id: 'bounded-chat-alias', name: 'Bounded', contextWindow: 1_000_000, maxOutputTokens: 8_192 },
+    ] },
+  } });
+  for (const model of provider.models['claude-code']!) model.api = 'openai-completions';
+  const unbounded = invocationModelRecord(provider.models['claude-code']![0], 'https://supplier.example/v1')!;
+  const bounded = invocationModelRecord(provider.models['claude-code']![1], 'https://supplier.example/v1')!;
+  expect(unbounded.maxOutput).toBeUndefined();
+  const sent: Record<string, unknown>[] = [];
+  const capture = (_url: string, init?: RequestInit) => { sent.push(JSON.parse(String(init?.body))); };
+  const extras = { model: unbounded, providerId: provider.id, nativeUpstream: 'https://supplier.example/v1' };
+  const withBudget = await runBridge('openai-chat', true, chatStream, capture, extras, 'high', false, {}, { max_tokens: 8192 });
+  expect(withBudget.status).toBe(200);
+  const withoutBudget = await runBridge('openai-chat', true, chatStream, capture, extras, 'high', false, {}, { max_tokens: undefined });
+  expect(withoutBudget.status).toBe(200);
+  const boundedResult = await runBridge('openai-chat', true, chatStream, capture, {
+    model: bounded, providerId: provider.id, nativeUpstream: 'https://supplier.example/v1',
+  }, 'high', false, {}, { max_tokens: 8192 });
+  expect(boundedResult.status).toBe(200);
+  expect(sent[0].max_tokens ?? sent[0].max_completion_tokens).toBe(8192);
+  expect(sent[1]).not.toHaveProperty('max_tokens');
+  expect(sent[1]).not.toHaveProperty('max_completion_tokens');
+  expect(sent[2].max_tokens ?? sent[2].max_completion_tokens).toBe(8192);
+});
+
 describe('OpenCode Go session identity through the native Claude bridge (#5325)', () => {
   const upstream = 'https://opencode.ai/zen/go/v1';
   function goRow() {
@@ -255,7 +384,6 @@ describe('OpenCode Go session identity through the native Claude bridge (#5325)'
     } });
     return invocationModelRecord(provider.models['claude-code']![0], upstream, 'openai-completions')!;
   }
-  /** The SDK's final HTTP request is what the upstream validates, not the handler arguments. */
   function goUpstream(seen: Headers[]) {
     return async (_url: string, init?: RequestInit) => {
       const headers = new Headers(init?.headers as HeadersInit);
@@ -295,5 +423,29 @@ describe('OpenCode Go session identity through the native Claude bridge (#5325)'
     expect(result.status).toBe(200);
     expect(sent?.get(NATIVE_BRIDGE_SESSION_HEADER)).toBeNull();
     expect(sent?.get('x-opencode-session')).toBeNull();
+  });
+
+  it('sets reasoning_effort to none for GPT-6 Luna Chat tool requests in both native and fallback paths', async () => {
+    const provider = buildUserProvider({ id: 'custom-luna', name: 'Custom Luna', runtimes: {
+      'claude-code': { baseUrl: 'https://supplier.example/v1', wireProtocol: 'openai-chat', models: [{ id: 'gpt-6-luna', name: 'GPT-6 Luna' }] },
+    } }, { modelRegistry: BUNDLED_CATALOG.modelRegistry });
+    const row = invocationModelRecord(provider.models['claude-code']![0], 'https://supplier.example/v1', 'openai-completions')!;
+    expect(row.efforts).toContain('max');
+    const requestBody = {
+      model: 'gpt-6-luna',
+      tools: [{ name: 'lookup', input_schema: { type: 'object', properties: { q: { type: 'string' } } } }],
+    };
+    for (const extras of [
+      { model: row, nativeUpstream: 'https://supplier.example/v1', efforts: row.efforts },
+      { efforts: ['low', 'medium', 'high', 'xhigh', 'max'] as const },
+    ]) {
+      let sentBody: Record<string, unknown> | undefined;
+      const result = await runBridge('openai-chat', true, chatStream, (_url, init) => {
+        sentBody = JSON.parse(String(init?.body));
+      }, extras, 'max', false, {}, requestBody);
+      expect(result.status).toBe(200);
+      expect(sentBody?.reasoning_effort).toBe('none');
+      expect(sentBody?.tools).toEqual([expect.objectContaining({ type: 'function' })]);
+    }
   });
 });

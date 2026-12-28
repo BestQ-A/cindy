@@ -124,6 +124,23 @@ it('requires known native protocols or an explicit audio-in/audio-out compatible
 });
 
 it.each([
+  ['https://gateway.example/v1', 'wss://gateway.example/v1/realtime?model=custom-voice'],
+  ['http://127.0.0.1:8080/v1', 'ws://127.0.0.1:8080/v1/realtime?model=custom-voice'],
+  ['http://gateway.example/v1', null],
+])('catalogs and connects a custom realtime audio model according to the URL policy for %s', (base, expectedUrl) => {
+  const modelId = 'custom-voice';
+  const { deps } = fixture(base, { id: modelId, modalities: { input: ['audio'], output: ['audio'] } });
+  const selection = { ...selected, modelId, protocol: 'openai-realtime' } as const;
+  if (expectedUrl === null) {
+    expect(realtimeModels(deps)).toEqual([]);
+    expect(() => resolveRealtimeConnection(deps, selection)).toThrow('realtime_model_unavailable');
+  } else {
+    expect(realtimeModels(deps).map(model => model.id)).toEqual([modelId]);
+    expect(resolveRealtimeConnection(deps, selection).url).toBe(expectedUrl);
+  }
+});
+
+it.each([
   'https://coding.dashscope.aliyuncs.com/v1',
   'https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1',
   'https://dashscope-us.aliyuncs.com/compatible-mode/v1',
@@ -255,7 +272,6 @@ it('keeps Flash on a runtime whose own key was confirmed when another chat route
   expect(realtimeModels(deps)).toMatchObject([{ id, agent: 'codex', protocol: 'glm-realtime' }]);
   expect(resolveRealtimeConnection(deps, { ...selected, modelId: id }).url).toBe('wss://open.bigmodel.cn/api/paas/v4/realtime');
   expect(() => resolveRealtimeConnection(deps, { ...selected, agent: 'claude-code', modelId: id })).toThrow('realtime_model_unavailable');
-  // A recovered sibling route must not invalidate the composer's saved runtime key.
   const provider = deps.catalog.providers[0];
   provider.models['claude-code']![0].userModelConfig!.discoveredMetadata = models[0].discoveredMetadata;
   deps.readKey = (_provider, agent) => 'fixture-' + agent;
@@ -391,7 +407,6 @@ it('provides official BYOK realtime reference models and excludes non-conversati
   expect(isRealtimeModel({ id: 'custom-rt', mode: 'realtime', modalities: { input: ['audio', 'text'], output: ['audio', 'text'] } })).toBe(true);
 });
 
-// Unit: both picker and dialer trust the same explicit V5 rows, not registry names.
 it('admits a new Gateway model ID without a client update and excludes ineligible directory rows', () => {
   const { deps } = gatewayRealtimeFixture([gatewayRow('provider-only')]);
   deps.gatewayModels = [
@@ -415,9 +430,6 @@ it('admits a new Gateway model ID without a client update and excludes ineligibl
     })).toThrow('realtime_model_unavailable');
   }
 
-  // Backward compatibility: pre-#1894 model-access servers emit cindy/realtime*
-  // without modalities or realtimeVoiceDefaults; admit them without admitting
-  // arbitrary missing-modalities realtime rows (such as ASR models).
   deps.gatewayModels = [
     { ...gatewayRow(CINDY_REALTIME_MODEL_ID, 'Cindy Realtime'), modalities: undefined },
     { ...gatewayRow(CINDY_REALTIME_PRO_MODEL_ID, 'Cindy Realtime Pro'), modalities: undefined },
@@ -429,8 +441,6 @@ it('admits a new Gateway model ID without a client update and excludes ineligibl
   ]);
 });
 
-// Unit: the V5 catalog, single-guide fetch and dial resolver must keep the
-// full ID. Two variants of the same prefix expose truncation or double escaping.
 it('keeps distinct colon-qualified routes through V5, guide reads and WebSocket URLs', async () => {
   const ids = ['example/realtime:one', 'example/realtime:two'];
   const parsed = parseModelsSyncPayload({
@@ -654,4 +664,35 @@ it('resolves BYOK Google Gemini Live models over official endpoints with x-goog-
       (m) => m.id,
     ),
   ).toEqual(['gemini-4-live', 'gemini-3.8-live']);
+});
+
+it('selects the native endpoint on the credential-owning gateway, and falls back only when GA is advertised', () => {
+  const { deps } = gatewayRealtimeFixture([], 'https://gateway.test/v1');
+  const modelId = 'cindy/realtime:gpt';
+  const selection = { providerId: 'xd', modelId, protocol: 'openai-realtime' as const };
+  const model = gatewayRow(modelId);
+  const native = { protocol: 'dashscope.realtime', path: '/dashscope/api-ws/v1/realtime', operation: 'realtime.session' } as const;
+  deps.gatewayModels = [{ ...model, realtimePurpose: 'conversation', realtimeEndpoints: [native] }];
+  expect(realtimeModels(deps)[0]).toMatchObject({ protocol: 'openai-realtime' });
+  expect(resolveRealtimeConnection(deps, selection)).toMatchObject({
+    gatewayNative: true,
+    protocol: 'qwen-audio-realtime',
+    url: 'wss://gateway.test/dashscope/api-ws/v1/realtime?model=cindy%2Frealtime%3Agpt',
+  });
+  deps.gatewayModels = [{ ...model, realtimeEndpoints: [{ ...native, path: '//other.test/realtime' }] }];
+  expect(realtimeModels(deps)).toEqual([]);
+  expect(() => resolveRealtimeConnection(deps, selection)).toThrow();
+  deps.gatewayModels = [{
+    ...model,
+    realtimeEndpoints: [
+      { ...native, path: '//other.test/realtime' },
+      { ...native, protocol: 'openai.realtime', path: '/v1/realtime' },
+    ],
+  }];
+  expect(resolveRealtimeConnection(deps, selection)).toMatchObject({
+    protocol: 'openai-realtime',
+    url: 'wss://gateway.test/v1/realtime?model=cindy%2Frealtime%3Agpt',
+  });
+  deps.gatewayModels = [{ ...model, realtimePurpose: 'transcription', realtimeEndpoints: [native] }];
+  expect(realtimeModels(deps)).toEqual([]);
 });

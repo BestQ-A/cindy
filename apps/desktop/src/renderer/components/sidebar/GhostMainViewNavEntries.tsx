@@ -1,3 +1,4 @@
+import { PluginNavIcon } from '@/cindy-brain/PluginNavIcon';
 import { useState } from 'react';
 import {
   AppWindow,
@@ -10,6 +11,7 @@ import { useTranslation } from 'react-i18next';
 import { useMatch, useNavigate } from 'react-router-dom';
 
 import { useGhostMainViews, type GhostMainViewItem } from '@/cindy-brain/ghostMainViews';
+import { useGhostUnread } from '@/cindy-brain/ghostUnreadStore';
 import { pluginViewNavigationState } from '@/cindy-brain/pluginViewUsage';
 import {
   DropdownMenu,
@@ -29,6 +31,7 @@ import { useTabGroupAssignments } from '@/features/right-sidebar/tabGroups';
 import { cn } from '@/lib/utils';
 import { themeDecorRowProps } from '@/themes/decorationHooks';
 
+import { AttentionDot } from './AttentionDot';
 import { SIDEBAR_RAIL_ICON_BUTTON_CLASS } from './SidebarIconButton';
 import { Tip } from '../ui/tooltip';
 
@@ -42,7 +45,6 @@ const RAIL_ACTIVE_CLASS =
 export { MAIN_VIEW_ICONS } from '@/cindy-brain/mainViewIcons';
 import { MAIN_VIEW_ICONS } from '@/cindy-brain/mainViewIcons';
 
-/** Expanded and rail variants consume the exact same sorted visibility projection. */
 export function GhostMainViewNavEntries({ variant }: { variant: 'row' | 'rail' }) {
   const { sidebarVisible } = useGhostMainViews();
   return sidebarVisible.map((item) => (
@@ -50,7 +52,6 @@ export function GhostMainViewNavEntries({ variant }: { variant: 'row' | 'rail' }
   ));
 }
 
-/** One plugin main-view entry; the sidebar navigation places it in the saved order. */
 export function GhostMainViewNavEntry({
   item,
   variant,
@@ -62,10 +63,16 @@ export function GhostMainViewNavEntry({
   const navigate = useNavigate();
   const activeMatch = useMatch('/apps/:ghostId');
   const active = activeMatch?.params.ghostId === item.instanceId;
+  const unread = useGhostUnread(item.instanceId);
+  const unreadDescription = unread ? t('bots.avatarStatus.unread') : undefined;
   const Icon = MAIN_VIEW_ICONS[item.icon];
   const icon = (
-    <Icon
-      aria-hidden="true"
+    <PluginNavIcon
+      fallback={Icon}
+      src={item.navIconDataUrl}
+      staticSrc={item.navIconStaticDataUrl}
+      playbackDurationMs={item.navIconPlaybackDurationMs}
+      selected={active}
       size={variant === 'row' ? 15 : 18}
       strokeWidth={1.8}
       className="shrink-0"
@@ -74,7 +81,6 @@ export function GhostMainViewNavEntry({
   const openPage = () => navigate(`/apps/${encodeURIComponent(item.instanceId)}`, {
     state: pluginViewNavigationState(item.instanceId, 'main-view'),
   });
-  // 点击:已在侧边栏 / 窗口里就聚焦;否则按用户放置记忆 → 插件声明 → 内置默认(页面)。
   const open = () => {
     if (focusExistingPluginTab(item.installedGhost)) return;
     const target = resolvePluginOpenTarget(item.installedGhost);
@@ -84,8 +90,6 @@ export function GhostMainViewNavEntry({
   };
   const openDetails = () =>
     navigate(`/settings?tab=ghosts&ghost=${encodeURIComponent(item.instanceId)}`);
-  // 右键菜单:在页面 / 侧边栏 / 独立窗口中打开;有放置记忆时可恢复默认位置。
-  // 订阅全局页签与组归属,记忆变化时菜单项同步。
   useGlobalTabs();
   useTabGroupAssignments();
   const canReset = hasPluginPlacementMemory(item.instanceId);
@@ -156,12 +160,14 @@ export function GhostMainViewNavEntry({
           <button
             type="button"
             aria-label={item.title}
+            aria-description={unreadDescription}
             aria-current={active ? 'page' : undefined}
             onClick={open}
             onContextMenu={onContextMenu}
-            className={cn(SIDEBAR_RAIL_ICON_BUTTON_CLASS, active && RAIL_ACTIVE_CLASS)}
+            className={cn(SIDEBAR_RAIL_ICON_BUTTON_CLASS, 'relative', active && RAIL_ACTIVE_CLASS)}
           >
             {icon}
+            {unread && <AttentionDot size={6} className="absolute right-1.5 top-1.5" />}
           </button>
         </Tip>
         {contextMenu}
@@ -181,12 +187,14 @@ export function GhostMainViewNavEntry({
         aria-label={item.title}
         title={item.title}
         data-native-title="truncated-text"
+        aria-description={unreadDescription}
         aria-current={active ? 'page' : undefined}
         onClick={open}
         className="flex min-w-0 flex-1 items-center gap-2.5 self-stretch rounded-full pl-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
       >
         {icon}
         <span className="min-w-0 truncate leading-none">{item.title}</span>
+        {unread && <AttentionDot size={6} className="ml-auto" />}
       </button>
       <Tip text={t('settings.ghosts.page.manageAria', { name: item.manifest.name })} side="right">
         <button

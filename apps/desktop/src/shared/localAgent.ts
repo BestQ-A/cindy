@@ -1,9 +1,39 @@
-/** Local settings projection. This does not expose bearer credentials or native session ids. */
+export type LocalAppToolPolicy = 'native' | 'client-only';
+
 export interface LocalAgentConnection {
   id: string;
   name: string;
   clientId?: string;
   createVisibleSessions?: boolean;
+}
+
+export type LocalAgentAuthorizationDecision = {
+  decision: 'deny' | 'once' | 'always';
+};
+
+export type LocalAgentConfirmationAnswer = boolean | LocalAgentAuthorizationDecision;
+
+export function isLocalAgentAuthorizationDecision(
+  value: unknown,
+): value is LocalAgentAuthorizationDecision {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  return (
+    keys.length === 1 &&
+    keys[0] === 'decision' &&
+    (record.decision === 'deny' || record.decision === 'once' || record.decision === 'always')
+  );
+}
+
+export function isLocalAgentConfirmationAnswer(
+  value: unknown,
+): value is LocalAgentConfirmationAnswer {
+  return typeof value === 'boolean' || isLocalAgentAuthorizationDecision(value);
+}
+
+export function isLocalAgentConfirmationApproved(answer: LocalAgentConfirmationAnswer): boolean {
+  return answer === true || (typeof answer === 'object' && answer.decision !== 'deny');
 }
 
 export interface LocalAgentSettingsApi {
@@ -14,10 +44,10 @@ export interface LocalAgentSettingsApi {
   onConnectionsChanged(listener: () => void): () => void;
   onConfirmation(listener: (request: LocalAgentConfirmation) => void): () => void;
   onConfirmationDismissed(listener: (requestId: string) => void): () => void;
-  answerConfirmation(requestId: string, confirmed: boolean): Promise<boolean>;
+  answerConfirmation(requestId: string, answer: LocalAgentConfirmationAnswer): Promise<boolean>;
+  notifyConfirmationReady?(ready: boolean): void;
 }
 
-/** Main-owned display copy. No grant, token or permission decision is sent here. */
 export interface LocalAgentConfirmation {
   requestId: string;
   title: string;
@@ -25,9 +55,9 @@ export interface LocalAgentConfirmation {
   detail: string;
   confirmText: string;
   cancelText: string;
+  tertiaryText?: string;
 }
 
-/** Unauthenticated build self-description; never proof of a publisher or an app grant. */
 export interface LocalAgentInstanceInfo {
   kind: 'installed' | 'development';
   region: 'global' | 'cn' | 'dev';
@@ -37,7 +67,6 @@ export type LocalAgentDeveloperConnection =
   | { state: 'ready'; code: string }
   | { state: 'starting' | 'owner-unavailable' | 'host-in-use' | 'failed' | 'stopped' };
 
-/** A locator for this API generation, not a credential. No persistent mapping is needed. */
 export function formatLocalAgentConnectionCode(rpc: { port: number; instance: string }): string {
   if (
     !Number.isInteger(rpc.port) ||

@@ -3,11 +3,9 @@ import { act, createElement, useImperativeHandle, useState } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 
-const viewportHarness = vi.hoisted(() => ({ list: null as any, finishReveal: null as any, renders: 0, expanded: false, accountGeneration: 1, scrollToEnd: vi.fn(), scrollToIndex: vi.fn() }));
+const viewportHarness = vi.hoisted(() => ({ list: null as any, finishReveal: null as any, renders: 0, expanded: false, accountGeneration: 1, scrollToEnd: vi.fn(), scrollToIndex: vi.fn(), memoizedCells: false }));
 const cardHarness = vi.hoisted(() => ({ read: vi.fn(() => ({})) }));
 
-// Keep site-video's native surface out of this Node message-rendering test.
-// Window geometry is a native boundary; preview placement has its own production-hook suite.
 vi.mock('react-native-reanimated', async () => ({
   default: { View: (await import('react-native')).View },
 }));
@@ -21,24 +19,19 @@ vi.mock('@/platform/gestureHandler', () => {
   return { GestureDetector: ({ children }: { children: unknown }) => children, Gesture: { LongPress: chain } };
 });
 vi.mock('react-native-webview', () => ({ WebView: () => null }));
-// Card previews are covered separately; retain this suite's attachment/message rendering assertions.
 vi.mock('@/plugins/PluginNativeIntent', () => ({ PluginNativeIntent: () => null }));
-// Model selection has its own card regression; keep native catalogs out of this message test.
 vi.mock('@/plugins/PluginModelPicker', () => ({ PluginModelPicker: () => null }));
 vi.mock('expo-modules-core', () => ({
   requireOptionalNativeModule: () => null,
   requireNativeViewManager: () => () => null,
 }));
 vi.mock('@/session/NativeVideoPlayer', () => ({ NativeVideoPlayer: () => null }));
-// Explanation sheet behavior is covered separately; this suite checks message warnings.
 vi.mock('@/session/NoticeExplainSheet', () => ({ NoticeExplainButton: () => null, NoticeExplainSheet: () => null }));
 
-// Keep the production list, bubble gate, invocation header, and message model.
-// Only native surfaces and unrelated heavy viewers are replaced for Node rendering.
 vi.mock('react-native', async () => {
   const React = await import('react');
   const window = { width: 402, height: 874, scale: 3, fontScale: 1 };
-  const view = ({ children, testID, accessibilityLabel, onPress }: any) => React.createElement('div', { 'data-testid': testID, 'aria-label': accessibilityLabel, onClick: onPress }, children);
+  const view = ({ children, testID, accessibilityLabel, accessibilityState, accessibilityRole, 'aria-expanded': ariaExpanded, onPress }: any) => React.createElement('div', { 'data-testid': testID, 'aria-label': accessibilityLabel, 'aria-expanded': ariaExpanded ?? accessibilityState?.expanded, role: accessibilityRole, onClick: onPress }, children);
   class Value { constructor(public value: number) {} interpolate() { return 0; } setValue() {} stopAnimation() {} }
   return {
     View: view, Text: view, Pressable: view, ScrollView: view, Modal: () => null,
@@ -54,17 +47,27 @@ vi.mock('react-native', async () => {
     useWindowDimensions: () => ({ width: 402, height: 874, scale: 3, fontScale: 1 }),
   };
 });
-vi.mock('@legendapp/list/react-native', () => ({
-  LegendList: ({ data, renderItem, ref, ...props }: any) => {
-    viewportHarness.renders += 1;
-    viewportHarness.list = { ...props, data };
-    useImperativeHandle(ref, () => ({ scrollToEnd: viewportHarness.scrollToEnd, scrollToIndex: viewportHarness.scrollToIndex, scrollToOffset() {}, getState() { return undefined; } }));
-    return data.map((item: any, index: number) => createElement('section', { key: item.key }, renderItem({ item, index })));
-  },
-  useRecyclingState: (initial: any) => useState(initial), useViewability: () => {},
-}));
+vi.mock('@legendapp/list/react-native', async () => {
+  const React = await import('react');
+  const MemoizedCell = React.memo(function MemoizedCell({ itemKey, data, extraData, renderItem, index, item }: any) {
+    const rendered = React.useMemo(() => renderItem({ item, index }), [itemKey, data, extraData]);
+    return createElement('section', { key: itemKey }, rendered);
+  });
+  return {
+    LegendList: ({ data, renderItem, ref, ...props }: any) => {
+      viewportHarness.renders += 1;
+      viewportHarness.list = { ...props, data };
+      useImperativeHandle(ref, () => ({ scrollToEnd: viewportHarness.scrollToEnd, scrollToIndex: viewportHarness.scrollToIndex, scrollToOffset() {}, getState() { return undefined; } }));
+      return data.map((item: any, index: number) => viewportHarness.memoizedCells
+        ? createElement(MemoizedCell, { key: item.key, itemKey: item.key, data, extraData: props.extraData, renderItem, index, item })
+        : createElement('section', { key: item.key }, renderItem({ item, index })));
+    },
+    useRecyclingState: (initial: any) => useState(initial), useViewability: () => {},
+    useViewabilityAmount: () => {},
+  };
+});
 vi.mock('lucide-react-native', () => ({
-  Mail: () => null, CalendarDays: () => null, Folder: () => null, ChartColumn: () => null, Info: () => null, Clock: () => null, MapPin: () => null, Coffee: () => null, Image: () => null, Users: () => null, Star: () => null,
+  CornerDownRight: () => null, Mail: () => null, CalendarDays: () => null, Folder: () => null, ChartColumn: () => null, Info: () => null, Clock: () => null, MapPin: () => null, Coffee: () => null, Image: () => null, Users: () => null, Star: () => null,
   Database: () => null, FileArchive: () => null, FileAudio: () => null, FileChartColumn: () => null,
   FileCode: () => null, FileImage: () => null, FileSpreadsheet: () => null, FileText: () => null, FileVideo: () => null,
   ArrowLeftRight: () => null, ArrowUp: () => null, Bot: () => null, Check: () => null, ChevronDown: () => null, ChevronRight: () => null, ChevronUp: () => null, Circle: () => null, CircleAlert: () => null, CircleCheck: () => null, CircleDashed: () => null, CircleMinus: () => null, CircleStop: () => null, CircleX: () => null, Copy: () => null, Ellipsis: () => null, ExternalLink: () => null, File: () => null, Ghost: () => null, Layers: () => null, ListTodo: () => null, LoaderCircle: () => null, PencilLine: () => null, RefreshCw: () => null, Send: () => null, Share: () => null, Sparkles: () => null, Split: () => null, Timer: () => null, Trash2: () => null, TriangleAlert: () => null, Undo2: () => null, X: () => null,
@@ -114,13 +117,146 @@ import {
   installMessageReadingPositionStorage, messageReadingPosition,
 } from '@/session/messageReadingPosition';
 import { buildMobileMessageRenderItems } from '@/session/messageRenderModel';
-import { companionConversationItems, companionProcessItems } from '@/session/companionConversationPresentation';
+import { attachCompanionStartedTasks, companionConversationItems, companionProcessItems } from '@/session/companionConversationPresentation';
 import type { RemoteMessage } from '@/session/types';
+import { collectGarbage, countAlive } from './fixtures/collectGarbage';
 const msg = (id: string, role: RemoteMessage['role'], content: unknown, extra: Partial<RemoteMessage> = {}): RemoteMessage => ({ id, clientId: id, sessionId: 's', role, content, toolUseId: null, agentMeta: null, createdAt: '2026-01-01T00:00:00Z', ...extra });
 
-// #14908, unit: run the production normalizer/model/renderer with a root-only
-// history anchor. Previous content tests already knew each card ID and missed
-// the child mount. Discovery/data lifecycle are covered by usePluginResultCard.
+it('keeps dispatch request text separate from a compact, interactive Worker sentence', async () => {
+  const { createRoot } = await import('react-dom/client');
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const { i18n } = await import('@/i18n');
+  const previous = i18n.language;
+  await i18n.changeLanguage('zh-CN');
+  const long = 'very-long-developer-name-for-truncation';
+  const names = { tester: 'tester', developer: long, designer: 'designer' };
+  const expansion = vi.mocked(useFoldableExpandedState);
+  const previousExpansion = expansion.getMockImplementation()!;
+  expansion.mockImplementation((key, ...args) => {
+    const [expanded, setExpanded] = useState(false);
+    return key?.startsWith('orca-expanded-') || key?.startsWith('orca-dispatch:')
+      ? [expanded, () => setExpanded(value => !value)] : previousExpansion(key, ...args);
+  });
+  try {
+    const rows = [msg('orca-user', 'user', 'Do a review')];
+    for (const [target, title] of [...Object.keys(names).map(id => [id, 'old name']), ['missing', 'reviewer'], ['no-name', undefined]] as const) {
+      rows.push(msg(`tool-${target}`, 'tool_use', { toolName: 'mcp:cindy_orca:send_to_worker', input: { message: 'Read the release notes' }, toolUseId: target }),
+        msg(`result-${target}`, 'tool_result', { ok: true, target_session_id: `id-${target}`, target_title: title }, { toolUseId: target }));
+    }
+    const reply = msg('orca-answer', 'assistant', 'Working on it.', { agentMeta: { turnCompleted: true } });
+    const onOpenOriginSession = vi.fn();
+    const onOpenOrcaWorker = vi.fn();
+    const orcaWorkers = Object.entries(names).map(([id, label]) => ({ workerId: `id-${id}`, sessionId: id, label, role: 'worker' }));
+    function show(inputs: RemoteMessage[]) {
+      const items = attachCompanionStartedTasks(buildMobileMessageRenderItems([...inputs, reply]));
+      act(() => root.render(<MessageRenderer items={items} orcaWorkers={orcaWorkers} onOpenOriginSession={onOpenOriginSession} onOpenOrcaWorker={onOpenOrcaWorker} />));
+      return host.querySelector<HTMLElement>('[data-testid="companion.orcaDispatchLine"]')!;
+    }
+    const history = show([
+      rows[0]!,
+      msg('create', 'tool_use', { toolName: 'mcp:cindy_orca:create_worker', toolUseId: 'create' }),
+      msg('created', 'tool_result', { ok: true, worker_session_id: 'archived', worker_id: 'archived-worker-ref', role: 'archived tester',
+        initial_task_state: 'delivered' }, { toolUseId: 'create' }),
+      msg('send', 'tool_use', { toolName: 'mcp:cindy_orca:send_to_worker', toolUseId: 'send' }),
+      msg('sent', 'tool_result', { ok: true, target_session_id: 'archived' }, { toolUseId: 'send' }),
+      msg('interrupt', 'tool_use', { toolName: 'mcp:cindy_orca:interrupt_worker', toolUseId: 'interrupt' }),
+      msg('interrupted', 'tool_result', { ok: true, target_session_id: 'archived-worker-ref', target_title: 'archived tester' }, { toolUseId: 'interrupt' }),
+    ]);
+    expect(history.textContent).toBe('已交给 archived tester');
+    act(() => history.querySelector<HTMLElement>('[aria-label]')!.click());
+    expect(onOpenOriginSession).toHaveBeenLastCalledWith('archived');
+    onOpenOriginSession.mockClear();
+    const few = show(rows.slice(0, 5));
+    const sentence = (node: HTMLElement) => node.textContent!.replaceAll('\u00a0', ' ');
+    expect(sentence(few)).toBe('已交给 tester、' + long.slice(0, 24) + '…');
+    expect(few.querySelector('[aria-expanded]')).toBeNull();
+    const threeNamed = show([...rows.slice(0, 7), ...rows.slice(-2)]);
+    expect(threeNamed.querySelector('[aria-expanded]')).toBeNull();
+    expect(sentence(threeNamed)).toContain('designer 和 1 位未命名 Worker');
+    const line = show(rows);
+    const dispatch = host.querySelector<HTMLElement>('[data-testid="message.orcaCard.dispatch"]')!;
+    expect(dispatch).toBeTruthy();
+    expect(host.textContent).not.toContain('Read the release notes');
+    act(() => dispatch.click());
+    expect(host.textContent).toContain('Read the release notes');
+
+    const toggle = line.querySelector<HTMLElement>('[aria-expanded]')!;
+    expect(sentence(toggle)).toBe('等 5 位 Worker ›');
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(sentence(line)).toContain('tester、' + long.slice(0, 24) + '…、designer 等 5 位 Worker');
+    expect(line.textContent).not.toContain('\u2060');
+    expect(sentence(line)).not.toContain('未命名 Worker');
+    expect(line.textContent).not.toContain('id-no-name');
+    expect(line.textContent).not.toContain('reviewer');
+    act(() => toggle.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(toggle.textContent).toBe('收起');
+    expect(sentence(line)).toContain('reviewer 和 1 位未命名 Worker 收起');
+    const reviewer = [...line.querySelectorAll<HTMLElement>('[aria-label]')].find(el => el.textContent === 'reviewer');
+    expect(reviewer?.getAttribute('role')).toBeNull();
+    act(() => reviewer!.click());
+    expect(onOpenOriginSession).not.toHaveBeenCalled();
+    const tester = [...line.querySelectorAll<HTMLElement>('[role="link"]')].find(el => el.textContent === 'tester');
+    expect(tester).toBeDefined();
+    act(() => tester!.click());
+    expect(onOpenOrcaWorker).toHaveBeenCalledWith('tester');
+    expect(onOpenOriginSession).not.toHaveBeenCalled();
+    act(() => toggle.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(line.textContent).not.toContain('reviewer');
+    expect(line.querySelector('[data-testid="companion.startedTaskStatus"]')).toBeNull();
+    const historical = show([
+      rows[0],
+      msg('historical-tool', 'tool_use', { toolName: 'mcp:cindy_orca:create_worker', input: {} }, { toolUseId: 'historical' }),
+      msg('historical-result', 'tool_result', { ok: true, worker_session_id: 'archived-session', label: 'archived', initial_task_state: 'delivered' }, { toolUseId: 'historical' }),
+    ]);
+    const archived = historical.querySelector<HTMLElement>('[role="link"]')!;
+    expect(archived.textContent).toBe('archived');
+    act(() => archived.click());
+    expect(onOpenOriginSession).toHaveBeenCalledWith('archived-session');
+    expect(onOpenOrcaWorker).toHaveBeenCalledTimes(1);
+  } finally {
+    act(() => root.unmount());
+    expansion.mockImplementation(previousExpansion);
+    await i18n.changeLanguage(previous);
+  }
+});
+
+it('shows only the two model labels for a change within the same plugin on one device', () => {
+  const provider = 'acp-plugin:_root__example:engine';
+  const items = buildMobileMessageRenderItems([
+    msg('switch', 'assistant', '', { agentMeta: { modelChange: {
+      modelOnly: true, fromModel: 'test-model', toModel: 'claude-sonnet-5-5',
+      fromProviderId: provider, toProviderId: provider, fromProviderDeviceId: 'origin', toProviderDeviceId: 'origin',
+    } } }),
+  ]);
+  const html = renderToStaticMarkup(<MessageRenderer items={items} />);
+  expect(html).toContain('test-model → Sonnet 5.5');
+  expect(html).not.toContain(provider);
+});
+
+it.each([
+  ['origin', 'origin', 'provA · shared-luna → provB · shared-luna'],
+  ['other', 'origin', 'prova · shared-luna → provb · shared-luna'],
+  [undefined, 'origin', 'prova · shared-luna → provb · shared-luna'],
+  ['origin', undefined, 'prova · shared-luna → provb · shared-luna'],
+] as const)('renders configured provider names only for their catalog (%s, %s)', (catalog, origin, label) => {
+  const items = buildMobileMessageRenderItems([
+    msg('old', 'assistant', '', { agentMeta: { modelChange: { modelOnly: true, fromModel: 'previous-model', toModel: 'shared-luna' } } }),
+    msg('switch', 'assistant', '', { agentMeta: { modelChange: {
+      modelOnly: true, fromModel: 'shared-luna', toModel: 'shared-luna', fromProviderId: 'prova', toProviderId: 'provb',
+      fromProviderDeviceId: origin, toProviderDeviceId: origin,
+    } } }),
+  ]);
+  const html = renderToStaticMarkup(<MessageRenderer items={items} modelCatalogDeviceId={catalog} modelProviders={[
+    { id: 'provb', name: 'provB' }, { id: 'prova', name: 'provA' },
+  ]} />);
+  expect(html).toContain(label);
+  expect(html).toContain('previous-model → shared-luna');
+});
+
 it.each([false, true])('renders discovered action results once (child already anchored=%s)', anchored => {
   cardHarness.read.mockImplementation((...args: unknown[]) => args[2] === 'card-root'
     ? { blocks: [{ id: 'text', primitive: 'markdown', fallbackMarkdown: 'Parent card' }], spawnCallIds: ['card-root::sp1'] }
@@ -147,9 +283,6 @@ function render(companion = false, settled = false, withCall = true, kind: 'file
   return renderToStaticMarkup(<MessageRenderer items={items} isSessionStreaming companion={companion} />);
 }
 
-// Unit regression, 2026-11-07: real normalizer/model/renderer; a plugin call
-// must not create a header or an empty user bubble around attachment-only input.
-// Existing expectations incorrectly required the whole-turn calling label.
 describe('attachment-only user plugin bubble', () => {
   it.each(['file', 'image'] as const)('does not turn a %s-only user message into a plugin execution bubble', (kind) => {
     for (const settled of [false, true]) {
@@ -168,8 +301,6 @@ describe('attachment-only user plugin bubble', () => {
 });
 
 describe('partner work feedback', () => {
-  // unit regression: run the real normalizer, message model, and renderer. The existing
-  // failed-reply test checked the notice text but not the stray copy/reply/more bar.
   it.each([false, true])('keeps error notices action-free without hiding ordinary messages (companion=%s)', (companion) => {
     const host = document.createElement('div');
     const errorItems = buildMobileMessageRenderItems([
@@ -228,9 +359,6 @@ describe('partner work feedback', () => {
     expect(completed).toContain('message.workGroupToggle');
   });
 
-  // Row-storm regression (Android: each teammate step re-rendered every visible row). LegendList
-  // re-runs renderItem for all visible rows when extraData changes, so a new progress label must
-  // update the running row without a new extraData. Minimal failure: label A -> B. Tier: unit/jsdom.
   it('updates the live work title without invalidating every row', () => {
     const messages = [msg('u', 'user', 'Remember this'), msg('c', 'tool_use', {
       toolName: 'bot_memory', toolUseId: 'c', input: { action: 'write' },
@@ -255,9 +383,6 @@ describe('partner work feedback', () => {
 });
 
 describe('settled Markdown body reuse', () => {
-  // Reopen/scroll regression (Android: ~108 full parses per 30 s for 371 messages). Production rows
-  // remount on every task reopen; a settled body must reuse its parse, a streaming one must not be
-  // kept. Minimal failure: mount the same settled reply twice. Tier: unit/jsdom.
   it('parses a settled reply once across remounts and does not keep streaming text', async () => {
     const { setMobileDebugSink } = await import('@/debug/mobileDebugLog');
     const metrics = await import('@/session/mobileMarkdownRenderMetrics');
@@ -283,8 +408,6 @@ describe('settled Markdown body reuse', () => {
 });
 
 describe('running work group expansion', () => {
-  // Missing preview regression: actual MessageRenderer must expose raw/old-Host
-  // activity while folded, not just Host-projected lines. Native views are adapters.
   it('shows the latest thinking without Host lines in ordinary and companion tasks', () => {
     const messages = [msg('u', 'user', 'Check this'), ...Array.from({ length: 6 }, (_, n) =>
       msg(`thought-${n}`, 'thinking', { text: `Thinking step ${n}`, durationMs: 1 }))];
@@ -304,7 +427,6 @@ describe('running work group expansion', () => {
       .map(item => ({ ...item, deferred: { owner: {}, key: item.key, expanded: false,
         loading: false, failed: false, lines, setVisible, toggle() {}, retry() {} } }));
     const html = renderClient(<MessageRenderer items={companionConversationItems(items)} companion isSessionStreaming />);
-    // The controller, not this regrouped row, decides from the Host lines whether a tail is read.
     expect(setVisible).toHaveBeenCalledWith(false, true);
     expect(html.includes('Cached thinking')).toBe(lines === undefined);
   });
@@ -338,12 +460,6 @@ describe('running work group expansion', () => {
     expect(loaded).toContain('pnpm test');
   });
 
-  // P4-2, unit: production normalizer/model/renderer. Before, a running turn listed every
-  // finished group and its narration, and the current group drew a second Working header.
-  // Minimal failing input: finished group -> narration -> running group.
-  // The opened fold starts with the step counts that name the ticks (rhythm redesign): before,
-  // nothing on the phone said what a tick height stood for. Same minimal input: the failed
-  // build and the running test are two "acting" steps, one of them failed.
   it('folds finished phases under one header with a rhythm bar and a headless current group', async () => {
     const { i18n } = await import('@/i18n');
     const messages = [msg('u', 'user', 'Fix the build'),
@@ -362,7 +478,6 @@ describe('running work group expansion', () => {
     expect(folded).not.toContain('message.workOverview');
     viewportHarness.expanded = true;
     try {
-      // Opened: both inner groups keep their own headers inside the summary.
       const opened = renderClient(<MessageRenderer items={items} isSessionStreaming />);
       expect(toggles(opened)).toBe(3);
       const overview = opened.slice(opened.indexOf('message.workOverview'));
@@ -463,9 +578,6 @@ describe('partner conversation presentation', () => {
     for (const element of cases) expect(renderClient(element)).not.toContain('companion.taskResult');
   });
 
-  // #8864 regression: one user -> process -> final reply looked like two replies.
-  // Production projection + renderer, unit tier: the entire turn owns one portrait,
-  // including expanded details. The old test explicitly required the duplicate.
   it('shares one portrait between the process and final reply, including expanded details', () => {
     const items = companionConversationItems(buildMobileMessageRenderItems([
       msg('u', 'user', 'Check it'),
@@ -486,8 +598,6 @@ describe('partner conversation presentation', () => {
     }
   });
 
-  // Same production entry as above: seals must reset the portrait even when a
-  // proactive turn has no new user message; a reply-only turn still has a face.
   it.each([true, false])('retains one portrait for each subsequent turn (user boundary=%s)', userBoundary => {
     const items = companionConversationItems(buildMobileMessageRenderItems([
       msg('u', 'user', 'First request'),
@@ -506,10 +616,6 @@ describe('partner conversation presentation', () => {
       row.querySelectorAll('[data-testid="partner-portrait"]').length)).toEqual([0, 0, 1]);
   });
 
-  // PR #8864: an Agent's nested tool work must not inherit the main partner's
-  // portrait. Existing process expansion coverage did not cross SubagentCard.
-  // Production projection + renderer, unit tier; Agent -> tool -> child answer
-  // is the smallest input that exposes the extra process portrait.
   it('keeps the main partner portrait out of expanded subagent work', () => {
     const items = companionConversationItems(buildMobileMessageRenderItems([
       msg('u', 'user', 'Research it'),
@@ -568,7 +674,6 @@ describe('partner conversation presentation', () => {
     const items = buildMobileMessageRenderItems(messages, { isSessionStreaming: false });
     const portrait = <i data-testid="partner-portrait" />;
     const html = renderClient(<MessageRenderer items={items} companion companionAvatar={portrait} />);
-    // 09:00 opens a group, 09:01 joins it, 09:10 opens the next one.
     expect(html.match(/companion\.timeGroup/g)).toHaveLength(2);
     expect(html.match(/companion\.replyRow/g)).toHaveLength(1);
     expect(html.match(/partner-portrait/g)).toHaveLength(1);
@@ -578,9 +683,6 @@ describe('partner conversation presentation', () => {
   });
 });
 
-// Regression (#8379 review): LegendList redraws a kept row only when its item or `extraData` changes.
-// Cross-row companion state (which reply is the last for its message, five-minute stamps) must
-// therefore reach `extraData`, now that the plugin-work map no longer changes on every flush.
 it.each([
   ['a later reply to the same message moves the reply target', (messages: RemoteMessage[]) => [...messages,
     msg('a2', 'assistant', 'Also', { createdAt: '2026-01-01T09:02:00Z', agentMeta: { replyToClientId: 'u1' } })]],
@@ -604,8 +706,6 @@ it.each([
   act(() => root.unmount());
 });
 
-// Regression (#8379 review): copy text is memoized per row, but its attachment prefix is localized.
-// A kept row must copy in the language the UI shows now, not the one it first rendered in.
 it('copies a kept row with the attachment prefix of the current UI language', async () => {
   const [{ createRoot }, { i18n }, { copyMessageText }] = await Promise.all([
     import('react-dom/client'), import('@/i18n'), import('@/session/messageActions')]);
@@ -617,7 +717,6 @@ it('copies a kept row with the attachment prefix of the current UI language', as
   const items = buildMobileMessageRenderItems([msg('u', 'user', JSON.stringify({
     text: 'Look', files: [{ name: 'sample.txt', path: '/tmp/sample.txt' }] }))], { isSessionStreaming: false });
   const copy = async () => {
-    // The copy control is labelled by its state (Copy / Copied / Failed) in the current language.
     const labels = ['copyStateCopy', 'copyStateCopied', 'copyStateFailed'].map((key) => i18n.t(`message.renderer.${key}`));
     const button = [...host.querySelectorAll('[aria-label]')].find((node) => labels.includes(node.getAttribute('aria-label') ?? ''));
     expect(button).toBeTruthy();
@@ -706,7 +805,7 @@ it.each([
     if (scenario !== 'before mount') {
       if (scenario === 'message link') {
         expect(viewportHarness.scrollToEnd).not.toHaveBeenCalled();
-        expect(viewportHarness.scrollToIndex).toHaveBeenCalledExactlyOnceWith({ animated: false, index: 1, viewPosition: 0.45 });
+        expect(viewportHarness.scrollToIndex).toHaveBeenCalledExactlyOnceWith({ animated: false, index: 1, viewOffset: 16, viewPosition: 0 });
         viewportHarness.scrollToIndex.mockClear();
       } else {
         expect(viewportHarness.scrollToEnd).toHaveBeenCalled();
@@ -765,8 +864,63 @@ it.each([
   }
 });
 
-// Unit regression #14561: mount once, deactivate and reactivate the same
-// LegendList. Remount-based tests cannot exercise this native viewport path.
+it.each([false, true])('restores the nearest saved reading row present after reopening (primary present=%s)', async (primaryPresent) => {
+  const { createRoot } = await import('react-dom/client');
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.createElement('div'));
+  const device = 'fallback-bookmark-device';
+  const task = 'fallback-bookmark-task';
+  const account = 'fallback-bookmark-reader';
+  const first = msg('primary', 'user', 'The saved starting row');
+  const neighbor = msg('neighbor', 'assistant', 'Adjacent message');
+  const latest = msg('latest', 'user', 'Most recent message');
+  const allRows = buildMobileMessageRenderItems([first, neighbor, latest]);
+  const visibleRows = primaryPresent ? allRows : allRows.slice(1);
+  let value: string | null = null;
+  installMessageReadingPositionStorage({
+    getItem: async () => value,
+    setItem: async (_key, next) => { value = next; },
+    removeItem: async () => { value = null; },
+    getAllKeys: async () => [],
+  });
+  setMobileAuthOwner(account);
+  clearMessageReadingPositions();
+  messageReadingPosition(device, task).write({
+    anchor: {
+      key: allRows[0].key, viewportOffset: -32,
+      fallbacks: [
+        { key: 'also-absent', viewportOffset: 8 },
+        { key: allRows[1].key, viewportOffset: 24 },
+        { key: allRows[2].key, viewportOffset: 90 },
+      ],
+    },
+    atEnd: false,
+    readingTail: { clientId: latest.clientId },
+  });
+  viewportHarness.scrollToIndex.mockClear();
+  viewportHarness.scrollToEnd.mockClear();
+  try {
+    await flushMessageReadingPositions();
+    setMobileAuthOwner(null);
+    setMobileAuthOwner(account);
+    await hydrateMessageReadingPositions();
+    await act(async () => root.render(<MessageRenderer items={visibleRows}
+      remoteDeviceId={device} scrollResetKey={task}
+      readingTail={{ clientId: latest.clientId }} readingTailFresh />));
+    expect(viewportHarness.scrollToIndex).toHaveBeenCalledExactlyOnceWith({
+      index: 0, animated: false, viewPosition: 0, viewOffset: primaryPresent ? -32 : 24,
+    });
+    expect(viewportHarness.scrollToEnd).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    installMessageReadingPositionStorage(undefined);
+    setMobileAuthOwner(null);
+    clearMessageReadingPositions();
+    viewportHarness.scrollToIndex.mockClear();
+    viewportHarness.scrollToEnd.mockClear();
+  }
+});
+
 it.each([
   'newer', 'unchanged', 'focused', 'before leaving', 'switch task', 'switch device', 'cached entry', 'user took over',
   'native scroll', 'layout scroll', 'initial seek', 'raw refocus',
@@ -816,7 +970,6 @@ it.each([
       nativeEvent: { contentSize: { height: 1600 }, layoutMeasurement: { height: 400 }, contentOffset: { y: 100 } },
     }));
     if (nativeScroll) {
-      // A controller changes the native offset without any touch or drag callbacks.
       const scroll = (y: number, height = 1600) => viewportHarness.list.onScroll({
         nativeEvent: { contentSize: { height }, layoutMeasurement: { height: 400 }, contentOffset: { y } },
       });
@@ -831,7 +984,6 @@ it.each([
       expect(viewportHarness.scrollToEnd).not.toHaveBeenCalled();
     }
     if (rawRefocus) {
-      // On refocus the retained list can still see the first route's props.
       detailGeneration += 1;
       await render(true, items, undefined, firstVisitFresh);
       expect(viewportHarness.scrollToEnd).not.toHaveBeenCalled();
@@ -855,7 +1007,151 @@ it.each([
   }
 });
 
+const requestedTasks = [{ agent: 'worker', task: 'alpha-body', title: 'ALPHA' }, { agent: 'worker', task: 'beta-body', title: 'BETA' }];
+type RequestCountCase = {
+  input?: unknown; toolName?: string; provider?: 'pi' | 'claude-code' | 'codex' | 'acp' | null;
+  content?: Record<string, unknown>; agentMeta?: Record<string, unknown>; streaming?: boolean;
+  sessionAgentKind?: 'cc' | 'codex' | 'pi' | 'acp';
+};
+
+async function subagentCardText({ input = { tasks: requestedTasks }, toolName = 'subagent', provider = 'pi', content, agentMeta, streaming = true, sessionAgentKind }: RequestCountCase) {
+  const { i18n } = await import('@/i18n');
+  const previous = i18n.language;
+  await i18n.changeLanguage('zh-CN');
+  viewportHarness.expanded = true;
+  try {
+    const updates = provider ? new Map([['x', { provider, taskId: 'x', parentToolUseId: 'x', status: 'running' as const,
+      title: 'ALPHA · BETA', description: '2 delegated tasks' }]]) : undefined;
+    const rows = [msg('u', 'user', 'go'),
+      msg('c', 'tool_use', { toolName, input, toolUseId: 'x', ...content }, { toolUseId: 'x', agentMeta: agentMeta ?? null }),
+      ...(streaming ? [] : [msg('r', 'tool_result', 'done', { toolUseId: 'x' })])];
+    const items = buildMobileMessageRenderItems(rows, { isSessionStreaming: streaming }, updates);
+    const host = document.createElement('div');
+    const { createRoot } = await import('react-dom/client');
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const root = createRoot(host);
+    await act(async () => root.render(<MessageRenderer items={items} isSessionStreaming={streaming} sessionAgentKind={sessionAgentKind} />));
+    expect(host.querySelector('[data-testid="message.agentTaskToggle"], [data-testid="message.subagentToggle"]')).not.toBeNull();
+    const text = host.textContent!;
+    act(() => root.unmount());
+    return text;
+  } finally {
+    viewportHarness.expanded = false;
+    await i18n.changeLanguage(previous);
+  }
+}
+
+describe('Pi subagent requested task count', () => {
+  it.each<[string, RequestCountCase]>([
+    ['live', {}],
+    ['retained history', { streaming: false }],
+    ['explicit run action', { input: { action: 'run', tasks: requestedTasks } }],
+    ['ignored top-level task', { input: { agent: 'worker', task: 'top-body', tasks: requestedTasks } }],
+  ])('adds the count without replacing title or description: %s', async (_name, options) => {
+    const text = await subagentCardText(options);
+    expect(text).toContain('请求 2 项');
+    expect(text).toContain('ALPHA · BETA');
+    expect(text).toContain('2 delegated tasks');
+  });
+
+  it('adds the count to reloaded Pi history without live updates', async () => {
+    const text = await subagentCardText({ provider: null, streaming: false, sessionAgentKind: 'pi' });
+    expect(text).toContain('请求 2 项');
+  });
+
+  it('updates a mounted historical Pi card when the session agent kind arrives late or changes', async () => {
+    const { i18n } = await import('@/i18n');
+    const previous = i18n.language;
+    await i18n.changeLanguage('zh-CN');
+    viewportHarness.expanded = true;
+    viewportHarness.memoizedCells = true;
+    const { createRoot } = await import('react-dom/client');
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const host = document.createElement('div');
+    const root = createRoot(host);
+    try {
+      const items = buildMobileMessageRenderItems([
+        msg('u', 'user', 'go'),
+        msg('c', 'tool_use', { toolName: 'subagent', input: { tasks: requestedTasks }, toolUseId: 'x' }, { toolUseId: 'x' }),
+        msg('r', 'tool_result', 'done', { toolUseId: 'x' }),
+      ], { isSessionStreaming: false });
+      await act(async () => root.render(<MessageRenderer items={items} isSessionStreaming={false} />));
+      expect(host.textContent).not.toMatch(/请求 \d+ 项/);
+      await act(async () => root.render(<MessageRenderer items={items} isSessionStreaming={false} sessionAgentKind="pi" />));
+      expect(host.textContent).toContain('请求 2 项');
+      await act(async () => root.render(<MessageRenderer items={items} isSessionStreaming={false} sessionAgentKind="codex" />));
+      expect(host.textContent).not.toMatch(/请求 \d+ 项/);
+    } finally {
+      act(() => root.unmount());
+      viewportHarness.expanded = false;
+      viewportHarness.memoizedCells = false;
+      await i18n.changeLanguage(previous);
+    }
+  });
+
+  it.each<[string, RequestCountCase]>([
+    ['no live provider', { provider: null, streaming: false }],
+    ['a Codex session without live updates', { provider: null, streaming: false, sessionAgentKind: 'codex' }],
+    ['an ACP session without live updates', { provider: null, streaming: false, sessionAgentKind: 'acp' }],
+    ['a Claude session without live updates', { provider: null, streaming: false, sessionAgentKind: 'cc' }],
+    ['a live Codex update in a Pi session', { provider: 'codex', sessionAgentKind: 'pi' }],
+    ['claude provider', { provider: 'claude-code' }],
+    ['codex provider', { provider: 'codex' }],
+    ['acp provider', { provider: 'acp' }],
+    ['native tool', { toolName: 'dynamic:subagent' }],
+    ['unrenamed runtime tool without a paired card', { toolName: 'cindy_subagent' }],
+    ['other tool', { toolName: 'Agent' }],
+    ['ACP signature', { content: { acpKind: 'other' } }],
+    ['MCP signature', { content: { mcpToolName: 'subagent' } }],
+    ['other action', { input: { action: 'wait', tasks: requestedTasks } }],
+    ['single task', { input: { agent: 'worker', task: 'alpha-body' } }],
+    ['one listed task', { input: { agent: 'worker', task: 'top-body', tasks: requestedTasks.slice(0, 1) } }],
+    ['placeholder tasks', { input: { tasks: '[remote content truncated: payload too large]' } }],
+    ['incomplete entry', { input: { tasks: [requestedTasks[0], { agent: 'worker' }] } }],
+    ['placeholder entry', { input: { tasks: [requestedTasks[0], '[device-link truncated]'] } }],
+    ['truncated push', { content: { __deviceLinkTruncated: true } }],
+    ['truncated input', { input: { tasks: requestedTasks, __deviceLinkTruncated: true } }],
+    ['truncated entry', { input: { tasks: [requestedTasks[0], { ...requestedTasks[1], __deviceLinkTruncated: true }] } }],
+    ['truncated history', { agentMeta: { remoteContentTruncated: true } }],
+  ])('shows no count for an uncertain source: %s', async (_name, options) => {
+    expect(await subagentCardText(options)).not.toMatch(/请求 \d+ 项/);
+  });
+});
+
+describe('Pi subagent requested task count limit', () => {
+  const listed = (count: number) => ({ tasks: Array.from({ length: count }, (_, index) => (
+    { agent: 'worker', task: `body-${index}` })) });
+
+  it('shows the count at the per-call limit of 8', async () => {
+    expect(await subagentCardText({ input: listed(8) })).toContain('请求 8 项');
+  });
+
+  it.each([9, 80])('shows no count for %i tasks', async (count) => {
+    expect(await subagentCardText({ input: listed(count) })).not.toMatch(/请求 \d+ 项/);
+  });
+});
+
 describe('companion native read position', () => {
+  it.each([
+    ['ios', false, false],
+    ['ios', true, false],
+    ['android', false, true],
+    ['android', true, false],
+  ] as const)('tracks row visibility on %s with companion=%s when expected', async (os, companion, tracked) => {
+    const { Platform } = await import('react-native');
+    const previous = Platform.OS;
+    try {
+      Object.assign(Platform, { OS: os });
+      const items = buildMobileMessageRenderItems([msg('a', 'assistant', 'Task reply')], { isSessionStreaming: false });
+      renderClient(<MessageRenderer items={items} companion={companion} />);
+      const observers = viewportHarness.list.viewabilityConfigCallbackPairs ?? [];
+      expect(observers.some((pair: { viewabilityConfig: { id: string } }) =>
+        pair.viewabilityConfig.id === 'table-body-viewport')).toBe(tracked);
+    } finally {
+      Object.assign(Platform, { OS: previous });
+    }
+  });
+
   it('leaves ordinary task lists without the companion viewability observer', () => {
     const acknowledge = vi.fn();
     const items = buildMobileMessageRenderItems([msg('a', 'assistant', 'Task reply')], { isSessionStreaming: false });
@@ -890,7 +1186,6 @@ describe('companion native read position', () => {
       expect(acknowledge).not.toHaveBeenCalled();
       await act(async () => { visible(); scroll(0); });
       expect(acknowledge).not.toHaveBeenCalled();
-      // Even the native opacity fallback completing is not proof of reaching the tail.
       await act(async () => { viewportHarness.finishReveal?.({ finished: true }); });
       await act(async () => { await vi.advanceTimersByTimeAsync(32); });
       expect(acknowledge).not.toHaveBeenCalled();
@@ -906,7 +1201,6 @@ describe('companion native read position', () => {
       const rendersBeforeVisibility = viewportHarness.renders;
       await act(async () => visible());
       expect(acknowledge).toHaveBeenLastCalledWith(Date.parse(messages[1].createdAt));
-      // A receipt must not broadcast visible keys and rerender the mounted message window.
       expect(viewportHarness.renders).toBe(rendersBeforeVisibility);
       acknowledge.mockClear();
       await act(async () => root.render(<MessageRenderer items={items} companion scrollResetKey="another-chat"
@@ -931,5 +1225,32 @@ describe('companion native read position', () => {
 
 vi.mock('@/session/RemoteAttachmentPreview', () => ({ RemoteAttachmentPreview: () => null }));
 
-// Native blur rendering is outside the attachment layout contract.
 vi.mock('expo-blur', () => ({ BlurView: () => null }));
+
+it('lets earlier renders of the message list go while a reply and the page around it keep changing', async () => {
+  const { createRoot } = await import('react-dom/client');
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.createElement('div'));
+  const pages: WeakRef<object>[] = [];
+  const replies: WeakRef<object>[] = [];
+  const props: Parameters<typeof MessageRenderer>[0] = { items: [] };
+  const refreshOneInput = [
+    (turn: number) => {
+      props.items = buildMobileMessageRenderItems([msg('ask', 'user', 'Hi'), msg('reply', 'assistant', `Part ${turn}`)]);
+      replies.push(new WeakRef(props.items));
+    },
+    (turn: number) => {
+      const page = { turn };
+      pages.push(new WeakRef(page));
+      props.readingTailFresh = () => page.turn >= 0;
+    },
+  ];
+  for (let turn = 0; turn < 24; turn += 1) {
+    refreshOneInput[turn % refreshOneInput.length]!(turn);
+    await act(async () => root.render(<MessageRenderer {...props} />));
+  }
+  await collectGarbage();
+  expect(countAlive(pages)).toBeLessThanOrEqual(4);
+  expect(countAlive(replies)).toBeLessThanOrEqual(4);
+  act(() => root.unmount());
+});

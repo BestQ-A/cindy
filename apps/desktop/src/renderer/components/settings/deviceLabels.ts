@@ -1,26 +1,19 @@
-/**
- * deviceLabels —— 「远程连接」页设备文案的共用小函数(列表页与拓扑页同口径)。
- */
-
 import appI18n from 'i18next';
 import { deviceDisplayName, isCindyApp } from '@cindy/maker-shared/device-list';
 
 type T = (key: string, options?: Record<string, unknown>) => string;
 
-/** The account display name takes precedence over the hostname reported by this computer. */
 export function selfDeviceName(device: Pick<DeviceLinkDeviceView, 'deviceId' | 'name' | 'selfName'>): string {
   const hostname = device.selfName?.trim() || '';
   return deviceDisplayName(device.deviceId, device.name, hostname === device.deviceId ? '' : hostname);
 }
 
-/** Known App names are localized; unknown self-reported identifiers remain literal. */
 export function appLabel(app: string | undefined, t: T): string {
   if (isCindyApp(app)) return t('settings.devices.apps.cindy');
   if (app === 'cindy-friend') return t('settings.devices.apps.cindyFriend');
   return app!;
 }
 
-/** Preserve Cindy/legacy names, including the raw hostname used when renaming. */
 export function deviceLabel(device: { name: string; app?: string }, t: T): string {
   return isCindyApp(device.app) ? device.name : `${appLabel(device.app, t)} · ${device.name}`;
 }
@@ -42,7 +35,29 @@ export function platformLabel(platform: string | null): string {
   }
 }
 
-/** lastSeenAt 相对时间(分钟粒度,超过 7 天显示日期)。 */
+const VERSIONED_PLATFORMS: ReadonlySet<string | null> = new Set(['darwin', 'ios', 'android']);
+const WINDOWS_11_BUILD = 22_000;
+
+export function systemLabel(platform: string | null, osVersion: string | null | undefined): string {
+  const name = platformLabel(platform);
+  const version = osVersion?.trim() ?? '';
+  if (platform === 'win32') {
+    const build = Number(/^10\.0\.(\d+)/.exec(version)?.[1]);
+    return Number.isFinite(build) ? `${name} ${build >= WINDOWS_11_BUILD ? 11 : 10}` : name;
+  }
+  return VERSIONED_PLATFORMS.has(platform) && /^\d+(\.\d+)*$/.test(version) ? `${name} ${version}` : name;
+}
+
+export function hardwareLabel(deviceInfo: DeviceLinkDeviceInfo | null | undefined): string | null {
+  return deviceInfo?.modelLabel?.trim() || deviceInfo?.cpuLabel?.trim() || null;
+}
+
+export function memoryLabel(memoryGb: number | null | undefined): string | null {
+  if (typeof memoryGb !== 'number' || !Number.isFinite(memoryGb) || memoryGb <= 0) return null;
+  const formatted = new Intl.NumberFormat(appI18n.language, { maximumFractionDigits: 1 }).format(memoryGb);
+  return `${formatted} GB`;
+}
+
 export function relativeTime(iso: string | null, t: T, now = Date.now()): string {
   if (!iso) return '—';
   const ts = Date.parse(iso);

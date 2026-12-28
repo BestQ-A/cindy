@@ -53,9 +53,190 @@ describe('normalizeMathDelimiters', () => {
     expect(normalizeMathDelimiters(src)).toBe(src);
   });
 
+  it('引用块内不同符号或更短的围栏不结束代码示例', () => {
+    const src = [
+      '> ~~~',
+      String.raw`> \(tilde\)`,
+      '> ````',
+      String.raw`> \(still code\)`,
+      '> ~~~~',
+      String.raw`> 正文 \(math\)`,
+      '> ```',
+      String.raw`> \(backtick\)`,
+      '> ~~~~',
+      String.raw`> \(still code\)`,
+      '> ````',
+      String.raw`> 正文 \(more math\)`,
+    ].join('\n');
+    expect(normalizeMathDelimiters(src)).toBe([
+      '> ~~~',
+      String.raw`> \(tilde\)`,
+      '> ````',
+      String.raw`> \(still code\)`,
+      '> ~~~~',
+      '> 正文 $math$',
+      '> ```',
+      String.raw`> \(backtick\)`,
+      '> ~~~~',
+      String.raw`> \(still code\)`,
+      '> ````',
+      '> 正文 $more math$',
+    ].join('\n'));
+  });
+
+  it('嵌套引用围栏按层级识别,退出引用后继续转换公式', () => {
+    const src = [
+      '> 引用正文 \\(before\\)',
+      '> > ~~~~',
+      '> > ~~~',
+      String.raw`> > \(nested code\)`,
+      '> > ~~~~',
+      String.raw`> > 正文 \(nested math\)`,
+      String.raw`> 引用正文 \(after\)`,
+      String.raw`普通正文 \(outside\)`,
+    ].join('\n');
+    expect(normalizeMathDelimiters(src)).toBe([
+      '> 引用正文 $before$',
+      '> > ~~~~',
+      '> > ~~~',
+      String.raw`> > \(nested code\)`,
+      '> > ~~~~',
+      '> > 正文 $nested math$',
+      '> 引用正文 $after$',
+      '普通正文 $outside$',
+    ].join('\n'));
+  });
+
+  it('引用列表项围栏关闭后继续转换引用正文', () => {
+    const src = [
+      '> - ~~~tex',
+      String.raw`>   \(x\)`,
+      '>   ~~~',
+      '>',
+      String.raw`> next \(x\)`,
+    ].join('\n');
+    expect(normalizeMathDelimiters(src)).toBe([
+      '> - ~~~tex',
+      String.raw`>   \(x\)`,
+      '>   ~~~',
+      '>',
+      '> next $x$',
+    ].join('\n'));
+  });
+
+  it.each([
+    ['- ', 2],
+    ['-   ', 4],
+    ['* ', 2],
+    ['+  ', 3],
+    ['1. ', 3],
+    ['10. ', 4],
+    ['321) ', 5],
+    ['  10. ', 6],
+  ] as const)('引用列表前缀 %j 保留围栏内容缩进', (listPrefix, contentIndent) => {
+    for (const [open, close] of [['~~~', '~~~~'], ['```', '````']]) {
+      const codeLine = `> ${' '.repeat(contentIndent)}\\(inside\\)`;
+      const source = [
+        `> ${listPrefix}${open}tex`,
+        codeLine,
+        `> ${' '.repeat(contentIndent)}${close}`,
+        '>',
+        String.raw`> next \(outside\)`,
+      ].join('\n');
+      const expected = [
+        `> ${listPrefix}${open}tex`,
+        codeLine,
+        `> ${' '.repeat(contentIndent)}${close}`,
+        '>',
+        '> next $outside$',
+      ].join('\n');
+      expect(normalizeMathDelimiters(source)).toBe(expected);
+    }
+  });
+
+  it.each(['> \t', '>  \t', ' > \t'])('按原始列宽识别引用内带制表符的围栏 %j', prefix => {
+    const src = [prefix + '~~~tex', '> \\(x\\)', prefix + '~~~', '> after \\(y\\)'].join('\n');
+    expect(normalizeMathDelimiters(src)).toBe(
+      [prefix + '~~~tex', '> \\(x\\)', prefix + '~~~', '> after $y$'].join('\n'),
+    );
+  });
+
+  it('引用列表项中的制表符按 tab stop 对齐围栏', () => {
+    const src = ['> -\t~~~tex', '> \t\\(x\\)', '> \t~~~', '> after \\(y\\)'].join('\n');
+    expect(normalizeMathDelimiters(src)).toBe(
+      ['> -\t~~~tex', '> \t\\(x\\)', '> \t~~~', '> after $y$'].join('\n'),
+    );
+  });
+
+  it('引用列表第二项会结束未闭合的第一项围栏', () => {
+    const src = [
+      '> - ~~~tex',
+      String.raw`>   \(x\)`,
+      String.raw`> - second \(x\)`,
+      '>',
+      String.raw`> next \(x\)`,
+    ].join('\n');
+    expect(normalizeMathDelimiters(src)).toBe([
+      '> - ~~~tex',
+      String.raw`>   \(x\)`,
+      '> - second $x$',
+      '>',
+      '> next $x$',
+    ].join('\n'));
+  });
+
+  it('引用内围栏保留缩进并遵守 preserveLineCount', () => {
+    const src = [
+      '>   ~~~',
+      String.raw`>   \(code\)`,
+      '>   ~~~~',
+      String.raw`> 正文 \(x\)`,
+    ].join('\n');
+    expect(normalizeMathDelimiters(src)).toBe([
+      '>   ~~~',
+      String.raw`>   \(code\)`,
+      '>   ~~~~',
+      '> 正文 $x$',
+    ].join('\n'));
+    expect(normalizeMathDelimiters(src, { preserveLineCount: true })).toBe([
+      '>   ~~~',
+      String.raw`>   \(code\)`,
+      '>   ~~~~',
+      '> 正文 $x$',
+    ].join('\n'));
+  });
+
+  it('引用内未闭合围栏退出后识别普通围栏,且保留同长 inline code', () => {
+    const src = [
+      '> 示例 `\\(inline\\)` 和围栏：',
+      '> ````',
+      String.raw`> \(unclosed fence\)`,
+      '```',
+      String.raw`\(ordinary fence\)`,
+      '```',
+      String.raw`\(outside\)`,
+    ].join('\n');
+    const expected = [
+      '> 示例 `\\(inline\\)` 和围栏：',
+      '> ````',
+      String.raw`> \(unclosed fence\)`,
+      '```',
+      String.raw`\(ordinary fence\)`,
+      '```',
+      '$outside$',
+    ].join('\n');
+    expect(normalizeMathDelimiters(src)).toBe(expected);
+    expect(normalizeMathDelimiters(src, { preserveLineCount: true })).toBe(expected);
+  });
+
   it('inline code span 内的定界符原样保留', () => {
     const src = '用 `\\(x\\)` 语法写 \\(y\\)';
     expect(normalizeMathDelimiters(src)).toBe('用 `\\(x\\)` 语法写 $y$');
+  });
+
+  it('引用内同行的反引号 inline code 不会屏蔽公式或后续行', () => {
+    const src = '> ```var``` and \\(x\\)\n> next \\(x\\)';
+    expect(normalizeMathDelimiters(src)).toBe('> ```var``` and $x$\n> next $x$');
   });
 
   it('未闭合定界符(streaming 中途)不动', () => {
@@ -113,8 +294,6 @@ describe('normalizeMathDelimiters — link destination 保护', () => {
 });
 
 describe('normalizeMathDelimiters — link label / GFM table / 正文转义方括号保护', () => {
-  // 生产入口 normalizeMathDelimiters: 链接标签与表格单元格里的 CommonMark 转义方括号
-  // `\[...\]` 曾被展开成 `\n\n$$\n...\n$$\n\n`, 炸碎表格、拆断链接并中断后续有序列表。
   it.each([
     [
       'inline link label 里的 \\[Schedule\\](含 cindy:// 深链)',
@@ -195,7 +374,7 @@ describe('normalizeMathDelimiters — 对抗性输入(ReDoS 回归,CodeQL js/pol
     const started = Date.now();
     const out = normalizeMathDelimiters(adversarial);
     expect(Date.now() - started).toBeLessThan(2000);
-    expect(out).toBe(adversarial); // 全部未闭合,原样返回
+    expect(out).toBe(adversarial);
   });
 
   it('大量反引号运行线性完成', () => {
@@ -258,9 +437,6 @@ describe('latexToUnicodeApproximation', () => {
     expect(latexToUnicodeApproximation('\\sqrt{a+b}')).toBe('√(a+b)');
   });
 
-  // Production fallback used by mobile RN Text (MessageRenderer.renderInline).
-  // Screenshot regression: nested radicals bypassed FRAC_RE; accents leaked
-  // command names. Existing coverage only exercised flat braced arguments.
   it.each([
     ['\\frac{2\\sqrt{3}}{3}\\pi = 3.63', '((2√3)/3)π = 3.63'],
     ['\\frac{1}{\\frac{a}{b}}', '1/(a/b)'],
@@ -299,9 +475,6 @@ describe('latexToUnicodeApproximation', () => {
     }
   });
 
-  // PR #7560 / Greptile 4391615793: the numerator must not be rendered
-  // speculatively when a denominator is absent. This exact input previously
-  // exceeded a 3s isolated reproduction budget (exponential repeated work).
   it('returns readable text for nested fractions with missing denominators', () => {
     const source = '\\frac{'.repeat(30) + 'x' + '}'.repeat(30);
     expect(latexToUnicodeApproximation(source)).toBe('frac'.repeat(30) + 'x');
@@ -312,11 +485,6 @@ describe('latexToUnicodeApproximation', () => {
     expect(latexToUnicodeApproximation('\\mathbf{A} \\sin x')).toBe('A sin x');
   });
 
-  // #9422: the mobile Text/share fallback must preserve symbols and argument
-  // scope. Existing style coverage only tested an isolated, braced wrapper;
-  // stripping it before command mapping merged \in + E into unknown \inE.
-  // Unit: exercise the production converter's visible text, including single
-  // tokens, nested wrappers and wrappers used as structural/script arguments.
   it.each([
     [String.raw`e\in\mathcal E`, 'e∈E'],
     [String.raw`e\in\mathcal{E}`, 'e∈E'],
@@ -443,23 +611,8 @@ describe('tokenizeInlineMath', () => {
   });
 });
 
-/*
- * 测试价值（fix 历史 → 性质）
- * - 生产入口与可观察结果：normalizeMathDelimiters 决定 Desktop / Mobile 聊天正文里哪些字符变成公式块；
- *   tokenizeInlineMath / latexToUnicodeApproximation 决定 Mobile 行内公式的可见文本。
- * - Bug 依据：b59490c088c（转义定界符被当公式）、d1180921e1b（链接标签 / 表格里的 `\[..\]` 被拆成
- *   display 块）、c398bf0b37d / f9b47da8a8d / e35262e7619（流式残缺输入、深嵌套、`\toString` 等原型键
- *   让分词抛错或吞字符）。
- * - 现有覆盖缺口：上方表驱动用例钉住具体样本；这里用随机 Markdown/LaTeX 片段陈述一般律：
- *   只改定界符不丢正文、保行数模式行数不变、结果幂等、受保护上下文原样、任意前缀不抛错。
- * - 回退验证（父版本换入后失败、同一反例在修复版本通过）：d1180921e1b ← `[\[Schedule\] Schedule][ref-1]`
- *   被拆成 display 块；b59490c088c ← `\\(\\)` 被当成行内公式；e35262e7619 ← `tokenizeInlineMath('\toString')`
- *   命中 Object.prototype 抛错。c398bf0b37d / f9b47da8a8d 的排版细节不在这些律里，未计入覆盖。
- * - tier：unit（纯函数，固定 seed）；单文件实测约 0.5 秒。
- */
 describe('properties from fix history', () => {
   const B = '\\';
-  // 反斜杠只以定界符形式出现，`strip` 才能无歧义地抹掉定界符（转义定界符另有一条性质）。
   const atom = fc.constantFrom(
     `${B}(`, `${B})`, `${B}[`, `${B}]`, '$', '`', '```', '[', ']', '(', ')', '|', '\n', ' ', '> ',
     'x', 'E=mc^2', '中文', '-', '*', '1. ', '| --- |', '](https://e.com)',
@@ -532,7 +685,6 @@ describe('properties from fix history', () => {
       { maxLength: 30 },
     )
     .map((parts) => parts.join(''));
-  // 流式深嵌套（f9b47da8a8d / c398bf0b37d：`\sqrt{` × 2000 曾栈溢出）。
   const deepTex = fc
     .tuple(
       fc.constantFrom(`${B}sqrt{`, `${B}frac{`, `${B}text{`, `${B}mathrm{`, '^{', '_{', '{'),

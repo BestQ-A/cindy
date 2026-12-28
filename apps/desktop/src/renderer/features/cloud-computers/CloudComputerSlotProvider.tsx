@@ -1,16 +1,3 @@
-/**
- * CloudComputerSlotProvider —— 将「云主机」(Cloud Computer) 作为「我的设备」置顶卡片渲染。
- * ---------------------------------------------------------------------------
- * 仅作用于云主机（Capabilities 3 & 4）：
- *  - 卡片顶部「云主机」徽章 + 规格/地区/状态副文案 + 「⋯」菜单（开机/关机/重启/重新连接/详情/续费与账单/更换配置/重装系统/删除云主机）
- *  - 卡片中部内联状态条（已关机一键开机 / 电源过渡中 / 疑似登录失效一键重连 / 重连等待中 / 上次操作失败）
- *  - 卡片底部包月续费条 + 展开详情（仅系统、配置、SSH —— 不展示预装软件清单）
- *  - 尚未进入 Device Link 目录的云主机（开通中 / 已关机 / 待注册）以独立卡片形式展示
- *
- * 与既有「云端 Cindy (CIS)」槽位通过 `mergeCloudSlots` 组合：云主机排在上方，老的 CIS
- * 实例继续按原逻辑保留在下方直到自然下线。
- */
-
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -59,6 +46,7 @@ import {
   type CloudComputerMachine,
   type CloudComputerPowerAction,
 } from '../../../shared/cloudComputer';
+import { cloudMachineKind, hasFailedPower, type CloudMachineView } from './cloudMachineView';
 import { CloudComputerReconnectDialog } from './CloudComputerReconnectDialog';
 import { useCloudComputers } from './useCloudComputers';
 
@@ -96,11 +84,11 @@ function specsShortLabel(
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
-function specsDetailLabel(
+function specsDetailParts(
   machine: CloudComputerMachine,
   t: (k: string, o?: Record<string, unknown>) => string,
-): string {
-  if (!machine.specs) return '—';
+): string[] {
+  if (!machine.specs) return [];
   const parts = [
     t('cloudComputer.specs.cpu', { count: machine.specs.cpu }),
     t('cloudComputer.specs.ram', { gb: machine.specs.ramGb }),
@@ -111,7 +99,39 @@ function specsDetailLabel(
   } else if (machine.specs.transferGb > 0) {
     parts.push(t('cloudComputer.specs.transfer', { gb: machine.specs.transferGb }));
   }
-  return parts.join(' · ');
+  return parts;
+}
+
+function systemParts(
+  machine: CloudComputerMachine,
+  language: string,
+  t: (k: string, o?: Record<string, unknown>) => string,
+): string[] {
+  return [
+    machine.runtime === 'host'
+      ? t('cloudComputer.details.runtimeHost')
+      : t('cloudComputer.details.runtimeDesktop'),
+    locationLabel(machine, language),
+  ].filter(Boolean);
+}
+
+function renewalLabel(
+  machine: CloudComputerMachine,
+  language: string,
+  t: (k: string, o?: Record<string, unknown>) => string,
+): string {
+  const billing = machine.billing;
+  if (billing?.lastCompanyPaid || machine.power?.companyFunded) return t('cloudComputer.billing.companyFunded');
+  if (!billing) return t('cloudComputer.billing.monthly');
+  const date = billing.termEnd ? new Date(billing.termEnd).toLocaleDateString(language) : null;
+  if (billing.autoRenew) {
+    return date
+      ? t('cloudComputer.billing.autoRenewWithDate', { date })
+      : t('cloudComputer.billing.autoRenewOn');
+  }
+  return date
+    ? t('cloudComputer.billing.manualRenewWithDate', { date })
+    : t('cloudComputer.billing.autoRenewOff');
 }
 
 function formatMonthlyPrice(
@@ -204,6 +224,7 @@ export function mergeCloudSlots(
     remoteDesktopReady: (deviceId) => pick(deviceId)?.remoteDesktopReady(deviceId) ?? true,
     remoteActionsReady: (deviceId) => pick(deviceId)?.remoteActionsReady?.(deviceId) ?? true,
     hideUniversalActions: (deviceId) => pick(deviceId)?.hideUniversalActions?.(deviceId) ?? false,
+    hostUpdateComputerId: (deviceId) => pick(deviceId)?.hostUpdateComputerId?.(deviceId) ?? null,
     status: (deviceId) => primary.status(deviceId) ?? secondary.status(deviceId),
     titleBadge: (deviceId) => primary.titleBadge?.(deviceId) ?? secondary.titleBadge?.(deviceId) ?? null,
     subtitleMeta: (deviceId) => primary.subtitleMeta?.(deviceId) ?? secondary.subtitleMeta?.(deviceId) ?? null,
@@ -220,6 +241,7 @@ export function mergeCloudSlots(
     menuItems: (device, place) =>
       primary.menuItems?.(device, place) ?? secondary.menuItems?.(device, place) ?? null,
     footer: (device) => primary.footer?.(device) ?? secondary.footer?.(device) ?? null,
+    machine: (device) => primary.machine?.(device) ?? secondary.machine?.(device) ?? null,
     extraRows: [...primary.extraRows, ...secondary.extraRows],
     ...(primary.standaloneCards || secondary.standaloneCards
       ? {
@@ -291,8 +313,14 @@ export function CloudComputerSlotProvider({
         toast.success(t(`cloudComputer.power.requested.${action}`));
       } else if (result.code === 'STATE_CHANGED') {
         toast.error(t('cloudComputer.power.stateChanged'));
+      } else if (result.code === 'RESULT_UNKNOWN') {
+        toast.error(t('cloudComputer.operationResultUnknown'));
       } else if (result.code === 'PERMISSION_DENIED') {
         toast.error(t('cloudComputer.power.permissionDenied'));
+      } else if (result.code === 'ACCOUNT_REAUTH_REQUIRED') {
+        toast.error(t('logic.confirm.sessionExpiredDescription'));
+      } else if (result.code === 'PRECONDITION_FAILED') {
+        toast.error(t('ipcError.PRECONDITION_FAILED'));
       } else {
         toast.error(t('cloudComputer.power.failed'));
       }
@@ -342,10 +370,6 @@ export function CloudComputerSlotProvider({
     [language, t],
   );
 
-  // The instance's actions as menu rows: the device cards put them in their shared 「⋯」 menu
-  // (MyDevicesCloudSlot.menuItems); renderMenu below keeps its own trigger for the other surfaces.
-  // 展开 / 收起详情 only acts on details that are already open, so a card's menu leaves it out
-  // (a click on the card opens them); null when nothing is left to offer.
   const renderMenuItems = useCallback(
     (machine: CloudComputerMachine, displayName: string, place: DeviceMenuPlace = 'details') => {
       const key = machineKey(machine);
@@ -562,32 +586,8 @@ export function CloudComputerSlotProvider({
       const key = machineKey(machine);
       const expanded = expandedIds.has(key);
       const sshView = machine.deviceId ? sshHosts?.get(machine.deviceId) : undefined;
-      const billing = machine.billing;
-      const termDate = billing?.termEnd
-        ? new Date(billing.termEnd).toLocaleDateString(language)
-        : null;
-      const renewalSummary = billing
-        ? billing.lastCompanyPaid || machine.power?.companyFunded
-          ? t('cloudComputer.billing.companyFunded')
-          : billing.autoRenew
-            ? termDate
-              ? t('cloudComputer.billing.autoRenewWithDate', { date: termDate })
-              : t('cloudComputer.billing.autoRenewOn')
-            : termDate
-              ? t('cloudComputer.billing.manualRenewWithDate', { date: termDate })
-              : t('cloudComputer.billing.autoRenewOff')
-        : machine.power?.companyFunded
-          ? t('cloudComputer.billing.companyFunded')
-          : t('cloudComputer.billing.monthly');
-
-      const systemText = [
-        machine.runtime === 'host'
-          ? t('cloudComputer.details.runtimeHost')
-          : t('cloudComputer.details.runtimeDesktop'),
-        locationLabel(machine, language),
-      ]
-        .filter(Boolean)
-        .join(' · ');
+      const renewalSummary = renewalLabel(machine, language, t);
+      const systemText = systemParts(machine, language, t).join(' · ');
 
       const sshText = sshView
         ? sshView.state === 'ready'
@@ -643,7 +643,7 @@ export function CloudComputerSlotProvider({
               <dt className="text-[var(--text-tertiary)]">{t('cloudComputer.details.systemLabel')}</dt>
               <dd className="min-w-0 break-words text-[var(--text-primary)]">{systemText}</dd>
               <dt className="text-[var(--text-tertiary)]">{t('cloudComputer.details.specsLabel')}</dt>
-              <dd className="min-w-0 break-words text-[var(--text-primary)]">{specsDetailLabel(machine, t)}</dd>
+              <dd className="min-w-0 break-words text-[var(--text-primary)]">{specsDetailParts(machine, t).join(' · ') || '—'}</dd>
               <dt className="text-[var(--text-tertiary)]">{t('cloudComputer.details.sshLabel')}</dt>
               <dd className="min-w-0 break-words text-[var(--text-primary)]">{sshText}</dd>
             </dl>
@@ -652,6 +652,37 @@ export function CloudComputerSlotProvider({
       );
     },
     [entry, expandedIds, language, openConsole, sshHosts, t, toggleDetails],
+  );
+
+  const machineView = useCallback(
+    (machine: CloudComputerMachine, displayName: string, online: boolean): CloudMachineView => {
+      const pending = cloud.pendingPower[machine.computerId ?? machine.id];
+      const power = effectivePowerState(machine, pending);
+      const settled = !pending && !isCloudComputerTransitioning(machine);
+      const controllable = Boolean(machine.computerId && machine.power) && settled;
+      const running = controllable && power === 'running';
+      const confirmPower = (action: 'stop' | 'reboot') => () =>
+        setConfirmState({ kind: 'power', machine, action, displayName });
+      return {
+        kind: cloudMachineKind(machine, pending, online),
+        powerFailed: hasFailedPower(machine, pending),
+        submitting: Boolean(cloud.powerSubmittingId),
+        price: formatMonthlyPrice(machine, language, t),
+        renewal: renewalLabel(machine, language, t),
+        specs: specsDetailParts(machine, t),
+        system: systemParts(machine, language, t),
+        ...(controllable && power === 'stopped' ? { start: () => void executePower(machine, 'start') } : {}),
+        ...(running ? { stop: confirmPower('stop'), reboot: confirmPower('reboot') } : {}),
+        ...(running && machine.reconnect
+          ? { reconnect: () => setReconnectTargetId(machine.computerId ?? machine.id) }
+          : {}),
+        ...(entry
+          ? { manage: openConsole, reinstall: () => setConfirmState({ kind: 'reinstall', machine, displayName }) }
+          : {}),
+        refresh: () => void cloud.refresh(),
+      };
+    },
+    [cloud, entry, executePower, language, openConsole, t],
   );
 
   const slot = useMemo<MyDevicesCloudSlot | undefined>(() => {
@@ -688,6 +719,7 @@ export function CloudComputerSlotProvider({
         menuItems: (place) => renderMenuItems(machine, name, place),
         extras: renderInlineBanner(machine, false),
         footer: renderFooter(machine),
+        machine: machineView(machine, name, false),
       };
     });
 
@@ -754,6 +786,10 @@ export function CloudComputerSlotProvider({
         const pending = cloud.pendingPower[machine.computerId ?? machine.id];
         return effectivePowerState(machine, pending) === 'running' && !isCloudComputerTransitioning(machine);
       },
+      hostUpdateComputerId: (deviceId) => {
+        const machine = byDeviceId.get(deviceId);
+        return machine?.runtime === 'host' ? (machine.computerId ?? machine.id) : null;
+      },
       titleBadge: (deviceId) =>
         byDeviceId.has(deviceId) ? (
           <Badge size="xs" tone="neutral">
@@ -799,6 +835,11 @@ export function CloudComputerSlotProvider({
         if (!machine) return null;
         return renderFooter(machine);
       },
+      machine: (device) => {
+        const machine = byDeviceId.get(device.deviceId);
+        if (!machine) return null;
+        return machineView(machine, displayNameFor(machine, device.name), onlineDeviceIds.has(device.deviceId));
+      },
       extraRows: standaloneRows,
       standaloneCards,
       notice: null,
@@ -819,6 +860,7 @@ export function CloudComputerSlotProvider({
     displayNameFor,
     enabled,
     language,
+    machineView,
     onlineDeviceIds,
     orderMap,
     renderFooter,

@@ -13,7 +13,6 @@ describe('edge blur mask', () => {
     expect(EDGE_BLUR_FADE_INSIDE).toBe(24);
     expect(EDGE_BLUR_FADE_OUTSIDE).toBe(16);
     expect(mask.height).toBe(116);
-    // The fade starts 24pt inside the chrome and ends at the backdrop edge, 16pt past it.
     expect(mask.startPoint.y * mask.height).toBeCloseTo(100 - 24);
     expect(mask.endPoint.y).toBe(1);
     expect(alpha(mask.colors[0])).toBe(1);
@@ -33,7 +32,6 @@ describe('edge blur mask', () => {
     const alphas = edgeBlurMask(100, 'top').colors.map(alpha);
     expect(alphas).toHaveLength(9);
     for (let index = 1; index < alphas.length; index += 1) expect(alphas[index]).toBeLessThan(alphas[index - 1]);
-    // Smoothstep: shallow steps at both ends, steep in the middle.
     expect(alphas[0] - alphas[1]).toBeLessThan(alphas[4] - alphas[5]);
     expect(alphas[7] - alphas[8]).toBeLessThan(alphas[4] - alphas[5]);
   });
@@ -51,7 +49,6 @@ describe('edge blur mask', () => {
     expect(layers).toHaveLength(3);
     for (const layer of layers) {
       expect(layer.height).toBe(124);
-      // Every layer is solid over the chrome until 24pt above its edge.
       expect(layer.startPoint.y * layer.height).toBeCloseTo(100 - 24);
     }
     expect(layers.map(layer => layer.endPoint.y * layer.height)).toEqual([76 + 16, 76 + 32, 124].map(value => expect.closeTo(value)));
@@ -71,18 +68,18 @@ describe('edge blur mask', () => {
 describe('composer edge backdrop placement', () => {
   const source = readTextLf('app/sessions/[sessionId].tsx');
 
-  it('measures the input start inside the composer, after any recommendation card', () => {
+  it('wraps only the standalone recommendation, below every status row and above the input', () => {
     const composer = source.slice(source.indexOf('function SessionComposerInput('));
-    const recommendation = composer.indexOf('<PromptRecommendation');
-    const marker = composer.indexOf('testID="session.composerInputTop"');
-    const input = composer.indexOf('testID="session.composer"');
-    expect(recommendation).toBeGreaterThan(-1);
-    expect(marker).toBeGreaterThan(recommendation);
-    expect(input).toBeGreaterThan(marker);
-    expect(source.match(/testID="session\.composerInputTop"/g)).toHaveLength(1);
+    const start = composer.indexOf('<ComposerBackdropStart onLayout={onInputTopLayout}>');
+    const end = composer.indexOf('</ComposerBackdropStart>');
+    expect(start).toBeGreaterThan(-1);
+    expect(composer.slice(start, end).replace(/\s+/g, ' ')).toBe('<ComposerBackdropStart onLayout={onInputTopLayout}>'
+      + ' {!split && suggestion ? ( <View style={{ paddingHorizontal: composerTouchLayout.composerPaddingHorizontal }}>{suggestion}</View> ) : null} ');
+    expect(composer.indexOf('testID="session.composer"')).toBeGreaterThan(end);
+    expect(source.match(/<ComposerBackdropStart\b/g)).toHaveLength(1);
   });
 
-  it('starts the iOS edge blur and the Android frost at the input, not at status rows above it', () => {
+  it('starts the iOS edge blur and the Android frost at the measured start, not at status rows above it', () => {
     expect(source).toContain('const composerBackdropTop = sessionResourceCards.blocked ? 0 : composerInputTop;');
     expect(source).toContain('height={Math.max(0, bottomOverlayHeight - composerBackdropTop)}');
     const frost = source.slice(source.indexOf('{androidFrostedComposer ? ('), source.indexOf('testID="session.composerFrost"'));
@@ -93,7 +90,6 @@ describe('composer edge backdrop placement', () => {
     const pill = readTextLf('src/session/ComposerActivityPill.tsx');
     expect(pill).toContain("return Platform.OS === 'ios' ? 'transparent' : colors.surfaceTranslucent;");
     const glass = /<BlurBackdrop intensity=\{FLOATING_CHROME_BLUR_INTENSITY\} overlayColor=\{composerActivityPillOverlayColor\(colors\)\}/g;
-    // Status pill (shared with the slow-send notice) and the elapsed/rate pill.
     expect(pill.match(glass)).toHaveLength(1);
     expect(source.match(glass)).toHaveLength(1);
   });

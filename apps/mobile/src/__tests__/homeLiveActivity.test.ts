@@ -13,12 +13,14 @@ import { defaultHomeViewPreferences } from '@/session/homeViewPreferenceStore';
 import {
   hasActiveMobileLiveActivityFilters,
   projectAgentActivity,
+  projectTaskBadgeCounts,
   resolveMobileLiveActivityFilterScope,
 } from '@/widgets/agentActivity';
 import { createAgentActivitySync, type AgentActivityRetention } from '@/widgets/agentActivitySync';
 
 function activityWrite(json: string, id = json, workerQuestion = false) {
-  return { json, identity: { scopeKey: 'scope', row: { id, deviceLinkDeviceId: 'desktop' }, workerQuestion } };
+  const status = json === 'completed' ? 'completed' : json === 'waiting' ? 'attention' : 'running';
+  return { json, status, identity: { scopeKey: 'scope', row: { id, deviceLinkDeviceId: 'desktop' }, workerQuestion } } as const;
 }
 
 function session(id: string, patch: Partial<RemoteSession> = {}): RemoteSession {
@@ -53,9 +55,6 @@ function buildLiveActivityIndex(sessions: readonly RemoteSession[]): Map<string,
 describe('mobile Home live activity', () => {
   beforeEach(() => remoteSessionStore.clear());
 
-  // Unit: the bridge's production synchronizer must distinguish an unavailable
-  // connection from an empty task list. Projection-only tests cannot exercise
-  // expiry/recovery or queued callbacks after an account switch (dispose).
   it('keeps disconnected activity stale, renews identical live state and ends only on an empty list', () => {
     vi.useFakeTimers();
     try {
@@ -98,7 +97,6 @@ describe('mobile Home live activity', () => {
       controller.sync();
       value = 'completed';
       controller.sync();
-      vi.advanceTimersByTime(1_000);
       expect(visible).toEqual(['running', 'completed']);
       value = 'another account';
       controller.sync();
@@ -106,6 +104,104 @@ describe('mobile Home live activity', () => {
       vi.advanceTimersByTime(1_000);
       expect(visible).toEqual(['running', 'completed']);
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['completed', 'error'] as const)('throttles repeated count updates while an unread %s activity stays selected', (status) => {
+    vi.useFakeTimers();
+    const setState = vi.fn();
+    let count = 1;
+    let runningCount = 0;
+    const controller = createAgentActivitySync(
+      () => ({
+        json: JSON.stringify({ status, count, runningCount }),
+        status,
+        identity: { scopeKey: 'scope', row: { id: 'done-1', deviceLinkDeviceId: 'desktop' }, workerQuestion: false },
+      }),
+      { setState, markStale: vi.fn() },
+    );
+    try {
+      controller.sync();
+      expect(setState).toHaveBeenCalledTimes(1);
+      for (let i = 1; i <= 5; i++) {
+        vi.advanceTimersByTime(50);
+        count = 1 + i;
+        runningCount = i;
+        controller.sync();
+      }
+      expect(setState).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(750);
+      expect(setState).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(setState.mock.calls[1]![0])).toEqual({ status, count: 6, runningCount: 5 });
+    } finally { controller.dispose(); vi.useRealTimers(); }
+  });
+
+  it.each(['completed', 'error'] as const)('throttles disconnect and reconnect flicker for an unread %s activity', (status) => {
+    vi.useFakeTimers();
+    const setState = vi.fn();
+    const markStale = vi.fn();
+    const snapshot = {
+      json: JSON.stringify({ status, count: 1 }),
+      status,
+      identity: { scopeKey: 'scope', row: { id: 'done-1', deviceLinkDeviceId: 'desktop' }, workerQuestion: false },
+    };
+    let current: typeof snapshot | undefined = snapshot;
+    const controller = createAgentActivitySync(() => current, { setState, markStale });
+    try {
+      controller.sync();
+      expect(setState).toHaveBeenCalledTimes(1);
+      for (let i = 0; i < 6; i++) {
+        vi.advanceTimersByTime(50);
+        current = i % 2 === 0 ? undefined : snapshot;
+        controller.sync();
+      }
+      expect(setState).toHaveBeenCalledTimes(1);
+      expect(markStale).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1_000);
+      expect(setState).toHaveBeenCalledTimes(2);
+    } finally { controller.dispose(); vi.useRealTimers(); }
+  });
+
+  it('publishes completed-to-error escalation immediately but throttles error-to-completed and cross-task completed flicker', () => {
+    vi.useFakeTimers();
+    const setState = vi.fn();
+    let current = {
+      json: 'done-a',
+      status: 'completed' as 'attention' | 'running' | 'completed' | 'error',
+      identity: { scopeKey: 'scope', row: { id: 'a', deviceLinkDeviceId: 'desktop' }, workerQuestion: false },
+    };
+    const controller = createAgentActivitySync(() => current, { setState, markStale: vi.fn() });
+    try {
+      controller.sync();
+      vi.advanceTimersByTime(50);
+      current = {
+        json: 'done-b',
+        status: 'completed',
+        identity: { scopeKey: 'scope', row: { id: 'b', deviceLinkDeviceId: 'desktop' }, workerQuestion: false },
+      };
+      controller.sync();
+      expect(setState.mock.calls).toEqual([['done-a']]);
+
+      vi.advanceTimersByTime(50);
+      current = {
+        json: 'err-c',
+        status: 'error',
+        identity: { scopeKey: 'scope', row: { id: 'c', deviceLinkDeviceId: 'desktop' }, workerQuestion: false },
+      };
+      controller.sync();
+      expect(setState.mock.calls).toEqual([['done-a'], ['err-c']]);
+
+      vi.advanceTimersByTime(50);
+      current = {
+        json: 'done-a',
+        status: 'completed',
+        identity: { scopeKey: 'scope', row: { id: 'a', deviceLinkDeviceId: 'desktop' }, workerQuestion: false },
+      };
+      controller.sync();
+      expect(setState.mock.calls).toEqual([['done-a'], ['err-c']]);
+
+      vi.advanceTimersByTime(1_000);
+      expect(setState.mock.calls).toEqual([['done-a'], ['err-c'], ['done-a']]);
+    } finally { controller.dispose(); vi.useRealTimers(); }
   });
 
   it('refreshes same-row evidence without sending it or adopting another row with the same payload', () => {
@@ -130,9 +226,6 @@ describe('mobile Home live activity', () => {
     } finally { controller.dispose(); vi.useRealTimers(); }
   });
 
-  // Unit: real store -> ActivityKit projection. The previous test incorrectly
-  // preferred running over an unread result. Regress the reported 1 unread + 5
-  // running case, both result phases, waiting priority, and read acknowledgement.
   it.each(['completed', 'error'] as const)('prioritizes an unread %s result over running tasks, then clears it once read', (resultPhase) => {
     const runningIds = Array.from({ length: 5 }, (_, i) => `running-${i}`);
     const rows = [...runningIds, 'waiting', 'done'].map(id => session(id, { title: id }));
@@ -174,7 +267,6 @@ describe('mobile Home live activity', () => {
   it('keeps unread completed/error live activity for the right-slot dots and clears once read', () => {
     remoteSessionStore.setDeviceSessions('dev-1', 'Mac', [session('s1')]);
 
-    // 完成未读:条目保留(右槽绿点靠 phase+attention 点亮),运行态收敛为 false
     remoteSessionStore.applyRemotePush('dev-1', SESSION_ACTIVITY_CHANNEL, {
       sessionId: 's1',
       phase: 'completed',
@@ -187,7 +279,6 @@ describe('mobile Home live activity', () => {
     });
     expect(remoteSessionStore.isSessionRunning('s1')).toBe(false);
 
-    // 出错未读同理(右槽红点)
     remoteSessionStore.applyRemotePush('dev-1', SESSION_ACTIVITY_CHANNEL, {
       sessionId: 's1',
       phase: 'error',
@@ -199,7 +290,6 @@ describe('mobile Home live activity', () => {
       attention: true,
     });
 
-    // 已读(attention=false 的收尾包)→ 条目清除,右槽回落时间
     remoteSessionStore.applyRemotePush('dev-1', SESSION_ACTIVITY_CHANNEL, {
       sessionId: 's1',
       phase: 'completed',
@@ -274,9 +364,6 @@ describe('mobile Home live activity', () => {
     }
   });
 
-  // Unit, mobile Live Activity filter parity: every Mobile Home filter, hide toggle,
-  // computer scope, archived-only status, project mute, and Inbox rule must apply to
-  // projectAgentActivity while keeping pinned tasks visible (unless device/archived excludes them).
   it('applies Mobile Home filters, hides, device scope, mute, inbox rules and error priority', () => {
     const nowMs = Date.parse('2026-06-10T12:00:00.000Z');
     const labels = { attention: 'Waiting', running: 'Working', completed: 'Done', error: 'Error' };
@@ -354,8 +441,6 @@ describe('mobile Home live activity', () => {
     activities.set(normalErr.id, { sessionId: normalErr.id, phase: 'error', compactDetail: '', attention: true });
     activities.set(normalDone.id, { sessionId: normalDone.id, phase: 'completed', compactDetail: '', attention: true });
 
-    // Hide toggles exclude automation / IM / task-created / teammates, keep pinned, exclude Orca worker,
-    // and rank error above completed.
     const hideScope = resolveMobileLiveActivityFilterScope({
       ...defaultHomeViewPreferences(),
       hideAutomations: true,
@@ -372,12 +457,11 @@ describe('mobile Home live activity', () => {
     expect(hideResult?.state).toMatchObject({
       status: 'error',
       title: 'Failed task',
-      count: 3, // normalErr + normalDone + pinnedAuto
-      runningCount: 1, // pinnedAuto
+      count: 3,
+      runningCount: 1,
       attentionCount: 0,
     });
 
-    // Selected device excludes tasks (even pinned) on other devices; vendor & lastActivity narrow further.
     const deviceScope = resolveMobileLiveActivityFilterScope({
       ...defaultHomeViewPreferences(),
       selectedDevice: { deviceId: 'mac-b', name: 'Mac B' },
@@ -392,7 +476,6 @@ describe('mobile Home live activity', () => {
     });
     expect(projectAgentActivity([codexOld], read, labels, url, 'Outdated', { scope: recentScope, nowMs })).toBeNull();
 
-    // Archived-only status hides all active sessions (including pinned).
     const archivedScope = resolveMobileLiveActivityFilterScope({
       ...defaultHomeViewPreferences(),
       statusFilter: 'archived',
@@ -401,7 +484,6 @@ describe('mobile Home live activity', () => {
     expect(projectAgentActivity([pinnedAuto, normalDone], read, labels, url, 'Outdated', { scope: archivedScope, nowMs }))
       .toBeNull();
 
-    // Project mute suppresses normal completed unread but still surfaces errors/running.
     const mutedAliases: ProjectAliasesByDevice = new Map([
       ['mac-a', { platform: 'darwin', aliases: [], mutedProjects: ['local:/repo/app'] }],
     ]);
@@ -410,7 +492,6 @@ describe('mobile Home live activity', () => {
     expect(projectAgentActivity([normalDone, normalErr], read, labels, url, 'Outdated', { projectAliases: mutedAliases, nowMs })?.state)
       .toMatchObject({ status: 'error', count: 1 });
 
-    // Inbox mode uses inboxFilters independently, excludes snoozed, idle teammate-own tasks, and optimistic completions.
     const snoozed = session('snoozed-1', {
       deviceLinkDeviceId: 'mac-a',
       title: 'Snoozed',
@@ -423,7 +504,7 @@ describe('mobile Home live activity', () => {
     const inboxScope = resolveMobileLiveActivityFilterScope({
       ...defaultHomeViewPreferences(),
       taskListMode: 'inbox',
-      hideAutomations: true, // belongs to tasks mode, must not affect inbox mode
+      hideAutomations: true,
       inboxFilters: {
         projectFilter: 'all',
         teammateFilter: 'all',
@@ -437,14 +518,112 @@ describe('mobile Home live activity', () => {
     expect(projectAgentActivity(
       [autoTask, imTask, snoozed, botTask, normalDone, normalErr],
       read, labels, url, 'Outdated',
-      // Unit, #15784 r4810054342: finishing a failed task hides it just like a completed task.
       { scope: inboxScope, nowMs, inboxCompletePreviewIds: new Set([normalDone.id, normalErr.id]) },
     )?.state).toMatchObject({ status: 'running', title: 'Nightly run', count: 1 });
+
+    expect(projectTaskBadgeCounts(
+      [autoTask, imTask, childTask, botTask, pinnedAuto, normalDone, normalErr, orcaWorker],
+      read,
+      { scope: hideScope, nowMs },
+    )).toEqual({
+      waitingCount: 0,
+      unreadCount: 2,
+      runningCount: 1,
+      badgeCount: 2,
+    });
+    expect(projectTaskBadgeCounts(
+      [autoTask, imTask, snoozed, botTask, normalDone, normalErr],
+      read,
+      { scope: inboxScope, nowMs, inboxCompletePreviewIds: new Set([normalDone.id, normalErr.id]) },
+    )).toEqual({
+      waitingCount: 0,
+      unreadCount: 0,
+      runningCount: 1,
+      badgeCount: 0,
+    });
+  });
+
+  it('keeps awaiting and errored task-created sessions in live activity when hideTaskCreated is enabled', () => {
+    const nowMs = Date.parse('2026-06-10T12:00:00.000Z');
+    const childOrigin = { kind: 'session' as const, sessionId: 'parent-1', title: 'Parent' };
+    const childWaiting = session('child-wait', {
+      deviceLinkDeviceId: 'mac-a',
+      title: 'Waiting child',
+      createdBySession: childOrigin,
+      updatedAt: '2026-06-10T11:59:00.000Z',
+    });
+    const childError = session('child-err', {
+      deviceLinkDeviceId: 'mac-a',
+      title: 'Errored child',
+      createdBySession: childOrigin,
+      updatedAt: '2026-06-10T11:58:00.000Z',
+    });
+    const childRunning = session('child-run', {
+      deviceLinkDeviceId: 'mac-a',
+      title: 'Running child',
+      createdBySession: childOrigin,
+      updatedAt: '2026-06-10T11:57:00.000Z',
+    });
+    const childDone = session('child-done', {
+      deviceLinkDeviceId: 'mac-a',
+      title: 'Done child',
+      createdBySession: childOrigin,
+      updatedAt: '2026-06-10T11:56:00.000Z',
+    });
+    const activities = new Map<string, RemoteSessionLiveActivity>([
+      [childWaiting.id, { sessionId: childWaiting.id, phase: 'needs-interaction', compactDetail: 'Approve', attention: true }],
+      [childError.id, { sessionId: childError.id, phase: 'error', compactDetail: 'Failed', attention: true }],
+      [childRunning.id, { sessionId: childRunning.id, phase: 'running', compactDetail: 'Working', attention: false }],
+      [childDone.id, { sessionId: childDone.id, phase: 'completed', compactDetail: 'Done', attention: true }],
+    ]);
+    const read = (row: RemoteSession) => activities.get(row.id) ?? null;
+    const labels = { attention: 'Awaiting', running: 'Working', completed: 'Done', error: 'Error' };
+    const url = (row: RemoteSession) => `cindy://sessions/${row.id}`;
+
+    for (const taskListMode of ['tasks', 'inbox'] as const) {
+      const scope = resolveMobileLiveActivityFilterScope({
+        ...defaultHomeViewPreferences(),
+        taskListMode,
+        hideTaskCreated: true,
+        inboxFilters: {
+          projectFilter: 'all',
+          teammateFilter: 'all',
+          vendorFilter: 'all',
+          lastActivityFilter: 'all',
+          hideTaskCreated: true,
+          viewMode: 'list',
+          taskInfoFields: ['time'],
+        },
+      });
+      expect(projectAgentActivity(
+        [childWaiting, childError, childRunning, childDone],
+        read, labels, url, 'Outdated',
+        { scope, nowMs },
+      )?.state).toMatchObject({
+        status: 'attention',
+        title: 'Waiting child',
+        count: 2,
+        attentionCount: 1,
+        runningCount: 0,
+      });
+      expect(projectAgentActivity(
+        [childError, childRunning, childDone],
+        read, labels, url, 'Outdated',
+        { scope, nowMs },
+      )?.state).toMatchObject({
+        status: 'error',
+        title: 'Errored child',
+        count: 1,
+      });
+      expect(projectAgentActivity(
+        [childRunning, childDone],
+        read, labels, url, 'Outdated',
+        { scope, nowMs },
+      )).toBeNull();
+    }
   });
 });
 
-// Unit, #13216. Continuous disconnection can re-read native expiry on every
-// completed store event. A read from before recovery must never end a new task.
 it('bounds expiry reads while offline and ignores a result from an earlier disconnect', async () => {
   vi.useFakeTimers();
   let value: string | null | undefined = 'first';
@@ -481,4 +660,85 @@ it('bounds expiry reads while offline and ignores a result from an earlier disco
     controller.dispose();
     expect(vi.getTimerCount()).toBe(0);
   } finally { controller.dispose(); vi.useRealTimers(); }
+});
+
+it('flush completes an async expiry check while inactive but yields if a recovery lands first', async () => {
+  vi.useFakeTimers();
+  let active = true;
+  let value: string | null | undefined = 'running';
+  let resolveFirst!: (expired: boolean) => void;
+  const expiry = vi.fn<() => Promise<boolean>>()
+    .mockImplementationOnce(() => new Promise(done => { resolveFirst = done; }))
+    .mockResolvedValueOnce(true);
+  const setState = vi.fn();
+  const controller = createAgentActivitySync(
+    () => (typeof value === 'string' ? activityWrite(value) : value),
+    { setState, markStale: vi.fn() },
+    () => active,
+    expiry,
+  );
+  try {
+    controller.sync();
+    active = false;
+    value = undefined;
+    controller.flush();
+    active = true;
+    value = 'recovered';
+    controller.sync(true);
+    resolveFirst(true);
+    await Promise.resolve();
+    expect(setState.mock.calls).toEqual([['running'], ['recovered']]);
+
+    active = false;
+    value = undefined;
+    controller.flush();
+    await Promise.resolve();
+    expect(setState.mock.calls).toEqual([['running'], ['recovered'], [null]]);
+  } finally { controller.dispose(); vi.useRealTimers(); }
+});
+
+it('does not badge a result that is held in Working until its next automatic run', () => {
+  const nowMs = Date.parse('2026-12-23T03:00:00Z');
+  const task = session('held', { deviceLinkDeviceId: 'mac-a', lastActivityAt: new Date(nowMs).toISOString() });
+  const count = (at: number, phase: 'completed' | 'error' = 'completed') => projectTaskBadgeCounts(
+    [task],
+    () => ({ sessionId: task.id, phase, compactDetail: '', attention: true }),
+    {
+      scope: resolveMobileLiveActivityFilterScope({ ...defaultHomeViewPreferences(), taskListMode: 'inbox' }),
+      nowMs: at,
+      homeMetadata: { ownedSharedSessions: new Set(), autoRuns: () => [{ nextFireAt: nowMs + 300_000 }] },
+    },
+  ).badgeCount;
+  expect(count(nowMs)).toBe(0);
+  expect(count(nowMs, 'error')).toBe(1);
+  expect(count(nowMs + 360_000)).toBe(1);
+});
+
+it('counts a Lead with only a running Worker after its unread result, without changing ordinary running tasks or badges', () => {
+  const nowMs = Date.parse('2026-06-10T12:00:00.000Z');
+  const lead = session('lead', { title: 'Lead', orcaRole: 'lead', deviceLinkDeviceId: 'mac' });
+  const busy = session('busy', { title: 'Busy', deviceLinkDeviceId: 'mac' });
+  const activities = new Map<string, RemoteSessionLiveActivity>([
+    ['lead', { sessionId: 'lead', phase: 'completed', compactDetail: '', attention: true }],
+    ['busy', { sessionId: 'busy', phase: 'completed', compactDetail: '', attention: true }],
+  ]);
+  const read = (row: RemoteSession) => activities.get(row.id) ?? null;
+  const labels = { attention: 'Waiting', running: 'Working', completed: 'Done', error: 'Error' };
+  const url = (row: RemoteSession) => `cindy://sessions/${row.id}`;
+  const options = {
+    nowMs,
+    isRunning: (row: RemoteSession) => row.id === busy.id,
+    hasRunningWorker: (row: RemoteSession) => row.id === lead.id,
+  };
+  const status = (rows: RemoteSession[], scope?: ReturnType<typeof resolveMobileLiveActivityFilterScope>) =>
+    projectAgentActivity(rows, read, labels, url, 'Outdated', { ...options, scope })?.state.status ?? null;
+  expect(status([lead])).toBe('completed');
+  expect(status([busy])).toBe('running');
+  expect(projectTaskBadgeCounts([lead, busy], read, { nowMs, isRunning: options.isRunning }))
+    .toEqual({ waitingCount: 0, unreadCount: 1, runningCount: 1, badgeCount: 1 });
+  activities.set(lead.id, { sessionId: lead.id, phase: 'completed', compactDetail: '', attention: false });
+  expect(status([lead])).toBe('running');
+  expect(status([lead], resolveMobileLiveActivityFilterScope({ ...defaultHomeViewPreferences(), taskListMode: 'inbox' }))).toBe('running');
+  activities.set(lead.id, { sessionId: lead.id, phase: 'needs-interaction', compactDetail: '', attention: true });
+  expect(status([lead])).toBe('attention');
 });

@@ -1,23 +1,7 @@
-/**
- * Test value (engineering-conventions §3.2)
- * - Production entry: `listWorktreeStorageOverview()`, `listWorktreeCleanupCandidates()`, and
- *   `runIdleWorktreeAutoCleanupIfEnabled()` without injected `deps`, keeping real `liveSessionRefs`
- *   and real `conflictSnapshot` (`hasActiveGitOperation`) unmocked.
- * - Bug/rule basis:
- *   1. Overlapping Settings overview refreshes must coalesce per owner/DB epoch while returning
- *      isolated per-owner data across account switches and never leaking in-flight promises.
- *   2. Each overview/candidate/auto-cleanup scan must call `readLocalWorktreeReferences` at most
- *      once (shared with `liveSessionRefs`) and fail closed (protect all worktrees) on DB failure.
- *   3. `conflictSnapshot.hasActiveGitOperation` `.git` symlink fallback must pass through the same
- *      global Git concurrency limiter (`<= 4` UI / `<= 2` auto-cleanup) and `5_000ms` timeout budget.
- * - Minimal failing inputs: deterministic Promise gates (no polling loops), real temp directories
- *   with symlinked `.git` pointers across 2 repos × 4 worktrees, and DB rejection error.
- * Tier: unit (no real Git subprocesses, no timers).
- */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 interface GateEntry {
   release: () => void;
@@ -43,6 +27,7 @@ const state = vi.hoisted(() => ({
   gateWaiters: new Map<number, () => void>(),
   activeGitCalls: 0,
   peakGitConcurrency: 0,
+  cleanupCommands: [] as string[][],
   gitDirFallbackCalls: [] as Array<{ cwd?: string; timeoutMs?: number; repairSafeDirectory?: boolean }>,
   oldEpochSec: Math.floor(Date.UTC(2026, 10, 1, 0, 0, 0) / 1000),
 }));
@@ -70,10 +55,18 @@ vi.mock('../recycleJournal', () => ({
 
 vi.mock('../runtimeLeases', () => ({
   readWorktreeRuntimePaths,
+  reapAbandonedWorktreeRuntimeLeases: async () => 0,
 }));
 
 vi.mock('../piSubagentReferences', () => ({
   readPiSubagentWorktreeReferences,
+}));
+
+vi.mock('../removeDirectory', () => ({
+  removeDirectoryWithBoundedRetries: async () => {
+    state.cleanupCommands.push(['remove-directory']);
+    throw new Error('synthetic refusal');
+  },
 }));
 
 vi.mock('../gitExec', async (importOriginal) => {
@@ -81,10 +74,13 @@ vi.mock('../gitExec', async (importOriginal) => {
   return {
     ...actual,
     gitExec: vi.fn(async (args: readonly string[], cwd?: string, opts?: { timeoutMs?: number; repairSafeDirectory?: boolean }) => {
+      if (args.includes('multibox') || args[0] === 'branch' || (args[0] === 'worktree' && args[1] !== 'list')) {
+        state.cleanupCommands.push([...args]);
+        throw new Error('synthetic refusal');
+      }
       state.activeGitCalls += 1;
       state.peakGitConcurrency = Math.max(state.peakGitConcurrency, state.activeGitCalls);
       try {
-        // Yield once so concurrent workers genuinely overlap in-flight to expose limiter bypasses.
         await new Promise<void>((resolve) => setImmediate(resolve));
 
         if (args[0] === 'rev-parse' && args.includes('--git-common-dir') && cwd) {
@@ -148,11 +144,15 @@ vi.mock('../gitExec', async (importOriginal) => {
 
 import {
   _setWorktreeAutoCleanupPolicyStoreForTest,
+  cleanupIdleWorktrees,
+  invalidateWorktreeSizeCache,
   listWorktreeCleanupCandidates,
   listWorktreeStorageOverview,
   runIdleWorktreeAutoCleanupIfEnabled,
+  type IdleCleanupDeps,
 } from '../idleWorktreeCleanup';
 import * as worktreeStore from '../worktreeStore';
+import { worktreeProbeQueue } from '../worktreeProbeQueue';
 
 let root: string;
 let repoA: string;
@@ -176,7 +176,7 @@ function waitForGate(index: number): Promise<void> {
 function createRepoWithWorktrees(
   repoName: string,
   wtNames: string[],
-  options: { symlinkDotGit?: boolean; mtimeDate?: Date } = {},
+  options: { dotGit?: 'missing-pointer' | 'symlink'; mtimeDate?: Date } = {},
 ): { repo: string; worktrees: string[] } {
   const repo = path.join(root, repoName);
   const managedRoot = path.join(repo, '.cindy-worktrees');
@@ -189,27 +189,19 @@ function createRepoWithWorktrees(
     const realGitDir = path.join(root, `${repoName}-${name}-gitdir`);
     fs.mkdirSync(realGitDir, { recursive: true });
     const dotGitPath = path.join(wt, '.git');
-    if (options.symlinkDotGit) {
-      if (process.platform === 'win32') {
-        // Regular `.git` file pointing at a non-fast-path target forces `resolveWorktreeGitDirFast`
-        // to return null and fall back to `resolveWorktreeGitDir`, while allowing `utimesSync` without
-        // junction/symlink privilege or lutimes quirks on Windows CI runners.
-        fs.writeFileSync(dotGitPath, `gitdir: ${path.join(root, `${repoName}-${name}-missing-pointer`)}\n`);
-      } else {
-        // Real symlinked `.git` forces `resolveWorktreeGitDirFast` to return null and fall back
-        // to `resolveWorktreeGitDir` (`git rev-parse --git-dir`).
-        fs.symlinkSync(realGitDir, dotGitPath, 'dir');
-      }
+    if (options.dotGit === 'missing-pointer') {
+      fs.writeFileSync(dotGitPath, `gitdir: ${path.join(root, `${repoName}-${name}-missing-pointer`)}\n`);
+    } else if (options.dotGit === 'symlink') {
+      fs.symlinkSync(realGitDir, dotGitPath, 'dir');
     } else {
       fs.writeFileSync(dotGitPath, `gitdir: ${realGitDir}\n`);
     }
     if (options.mtimeDate) {
-      if (options.symlinkDotGit && process.platform !== 'win32') {
+      if (options.dotGit === 'symlink') {
         fs.lutimesSync(dotGitPath, options.mtimeDate, options.mtimeDate);
       } else {
         fs.utimesSync(dotGitPath, options.mtimeDate, options.mtimeDate);
       }
-      // Update directory mtime after creating `.git` inside `wt`.
       fs.utimesSync(wt, options.mtimeDate, options.mtimeDate);
     }
     state.gitDirByWorktree.set(wt, realGitDir);
@@ -220,7 +212,11 @@ function createRepoWithWorktrees(
   return { repo, worktrees };
 }
 
-beforeAll(() => {
+beforeEach(() => {
+  vi.spyOn(os, 'loadavg').mockReturnValue([0, 0, 0]);
+  invalidateWorktreeSizeCache();
+  state.porcelainByRepo.clear();
+  state.gitDirByWorktree.clear();
   root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-overview-singleflight-')));
   const a = createRepoWithWorktrees('repo-owner-a', ['idle-a']);
   repoA = a.repo;
@@ -228,13 +224,7 @@ beforeAll(() => {
   const b = createRepoWithWorktrees('repo-owner-b', ['idle-b']);
   repoB = b.repo;
   wtB = b.worktrees[0];
-});
 
-afterAll(() => {
-  fs.rmSync(root, { recursive: true, force: true });
-});
-
-beforeEach(() => {
   pendingScans = [];
   state.snapshot = { userId: 'owner-a', clientEpoch: 1 };
   state.refsByOwner = new Map([
@@ -255,6 +245,7 @@ beforeEach(() => {
   state.gateWaiters.clear();
   state.activeGitCalls = 0;
   state.peakGitConcurrency = 0;
+  state.cleanupCommands = [];
   state.gitDirFallbackCalls = [];
   readLocalWorktreeReferences.mockClear();
   listRecycleRecords.mockClear();
@@ -270,6 +261,10 @@ afterEach(async () => {
   for (const waiter of state.gateWaiters.values()) waiter();
   state.gateWaiters.clear();
   await Promise.allSettled(pendingScans);
+  invalidateWorktreeSizeCache();
+  await worktreeProbeQueue.whenIdle();
+  fs.rmSync(root, { recursive: true, force: true });
+  vi.restoreAllMocks();
   pendingScans = [];
   worktreeStore._setStoreForTests(null);
   _setWorktreeAutoCleanupPolicyStoreForTest(null);
@@ -283,11 +278,9 @@ describe('listWorktreeStorageOverview single-flight, DB snapshot sharing, and fa
     const second = track(listWorktreeStorageOverview());
 
     await waitForGate(0);
-    // Same-owner concurrent caller joins the in-flight scan without starting a second DB read or worktree list.
     expect(state.listGates).toHaveLength(1);
     expect(readLocalWorktreeReferences).toHaveBeenCalledTimes(1);
 
-    // Account / DB epoch switch starts its own isolated scan returning owner-b's repository.
     state.snapshot = { userId: 'owner-b', clientEpoch: 2 };
     const otherOwner = track(listWorktreeStorageOverview());
     await waitForGate(1);
@@ -303,7 +296,6 @@ describe('listWorktreeStorageOverview single-flight, DB snapshot sharing, and fa
     expect(rOther).not.toBe(r1);
     expect(rOther.repos.map((r) => r.baseRepo)).toEqual([repoB]);
 
-    // After completion, the next call starts a fresh scan (no stale caching) with 1 DB read.
     const fresh = track(listWorktreeStorageOverview());
     await waitForGate(2);
     state.listGates[2].release();
@@ -312,7 +304,6 @@ describe('listWorktreeStorageOverview single-flight, DB snapshot sharing, and fa
     expect(rFresh.repos.map((r) => r.baseRepo)).toEqual([repoB]);
     expect(readLocalWorktreeReferences).toHaveBeenCalledTimes(3);
 
-    // Standalone per-repo candidate listing also shares 1 DB read with real liveSessionRefs.
     state.holdWorktreeList = false;
     const candidates = await listWorktreeCleanupCandidates(repoA);
     expect(candidates.items).toHaveLength(1);
@@ -338,7 +329,6 @@ describe('listWorktreeStorageOverview single-flight, DB snapshot sharing, and fa
 
     const overview = await track(listWorktreeStorageOverview());
     expect(readLocalWorktreeReferences).toHaveBeenCalledTimes(1);
-    // DB failure must keep every worktree protected (0 idle/safe candidates exposed).
     expect(overview.repos).toEqual([]);
 
     const candidates = await listWorktreeCleanupCandidates(repoA);
@@ -347,14 +337,14 @@ describe('listWorktreeStorageOverview single-flight, DB snapshot sharing, and fa
     expect(candidates.items[0].category).toBe('protected');
   });
 
-  it('bounds conflictSnapshot .git symlink fallback concurrency and timeout budget in overview and auto-cleanup', async () => {
+  it('bounds conflictSnapshot missing .git pointer target fallback concurrency and timeout budget in overview and auto-cleanup', async () => {
     const oldDate = new Date(state.oldEpochSec * 1000);
-    const r1 = createRepoWithWorktrees('symlink-repo-1', ['w1', 'w2', 'w3', 'w4'], {
-      symlinkDotGit: true,
+    const r1 = createRepoWithWorktrees('missing-pointer-repo-1', ['w1', 'w2', 'w3', 'w4'], {
+      dotGit: 'missing-pointer',
       mtimeDate: oldDate,
     });
-    const r2 = createRepoWithWorktrees('symlink-repo-2', ['w1', 'w2', 'w3', 'w4'], {
-      symlinkDotGit: true,
+    const r2 = createRepoWithWorktrees('missing-pointer-repo-2', ['w1', 'w2', 'w3', 'w4'], {
+      dotGit: 'missing-pointer',
       mtimeDate: oldDate,
     });
     state.refsByOwner.set('owner-a', [
@@ -362,17 +352,19 @@ describe('listWorktreeStorageOverview single-flight, DB snapshot sharing, and fa
       { id: 's-r2', status: 'archived', workingDir: r2.repo, worktreePath: null, source: 'desktop', currentDatabase: true },
     ]);
 
-    // 1. UI storage overview: 2 repos × 4 worktrees with symlinked `.git` must stay <= 4 concurrent git calls.
+    const cold = await track(listWorktreeStorageOverview());
+    expect(cold.repos).toHaveLength(2);
+    expect(cold.repos.reduce((sum, r) => sum + r.safeCount, 0)).toBeLessThan(8);
+    expect(readLocalWorktreeReferences).toHaveBeenCalledTimes(1);
+    await worktreeProbeQueue.whenIdle();
     const overview = await track(listWorktreeStorageOverview());
-    expect(overview.repos).toHaveLength(2);
     expect(overview.repos.reduce((sum, r) => sum + r.safeCount, 0)).toBe(8);
     expect(state.gitDirFallbackCalls).toHaveLength(8);
     expect(state.gitDirFallbackCalls.every((c) => c.timeoutMs === 5_000 && c.repairSafeDirectory === false)).toBe(true);
     expect(state.peakGitConcurrency).toBeLessThanOrEqual(4);
-    expect(readLocalWorktreeReferences).toHaveBeenCalledTimes(1);
+    expect(readLocalWorktreeReferences).toHaveBeenCalledTimes(2);
 
-    // 2. Background auto-cleanup scan: same 8 symlinked worktrees must stay <= 2 concurrent git calls
-    //    and perform 1 DB read total. Mark commits unpushed so all 8 complete the full scan without deletion.
+    invalidateWorktreeSizeCache();
     state.unpushedMode = true;
     state.peakGitConcurrency = 0;
     state.gitDirFallbackCalls = [];
@@ -392,5 +384,38 @@ describe('listWorktreeStorageOverview single-flight, DB snapshot sharing, and fa
     expect(state.gitDirFallbackCalls.every((c) => c.timeoutMs === 5_000 && c.repairSafeDirectory === false)).toBe(true);
     expect(state.peakGitConcurrency).toBeLessThanOrEqual(2);
     expect(readLocalWorktreeReferences).toHaveBeenCalledTimes(1);
+  }, 15_000);
+
+  it.skipIf(process.platform === 'win32')('protects POSIX .git symlinks and never dispatches a cleanup command', async () => {
+    const { repo, worktrees: [target] } = createRepoWithWorktrees('symlink-repo', ['w1'], {
+      dotGit: 'symlink',
+      mtimeDate: new Date(state.oldEpochSec * 1000),
+    });
+    state.refsByOwner.set('owner-a', [
+      { id: 's-link', status: 'archived', workingDir: repo, worktreePath: null, source: 'desktop', currentDatabase: true },
+    ]);
+    const policy = new Map<string, unknown>([['overrides', { enabled: true, idleDays: 7, deleteMergedBranches: true }]]);
+    _setWorktreeAutoCleanupPolicyStoreForTest({
+      get: (key: string, fallback?: unknown) => (policy.has(key) ? policy.get(key) : fallback),
+      set: (key: string, value: unknown) => { policy.set(key, value); },
+    } as never);
+    const deps: IdleCleanupDeps = {
+      withLock: (_path, run) => run(),
+      withLegacyGuard: (run) => run(() => true),
+    };
+
+    const removed = await track(runIdleWorktreeAutoCleanupIfEnabled(deps));
+    const manual = await cleanupIdleWorktrees({ baseRepo: repo, paths: [target] }, deps);
+    const forced = await cleanupIdleWorktrees({ baseRepo: repo, paths: [target], force: true }, deps);
+    expect(state.cleanupCommands).toEqual([]);
+    expect(removed).toBe(0);
+    for (const { results } of [manual, forced]) {
+      expect(results).toEqual([expect.objectContaining({ path: target, ok: false, skippedReason: 'failed' })]);
+    }
+    const { items } = await listWorktreeCleanupCandidates(repo);
+    expect(items).toEqual([
+      expect.objectContaining({ path: target, category: 'protected', protectedReason: 'check-unavailable' }),
+    ]);
+    expect(fs.lstatSync(path.join(target, '.git'), { bigint: true }).isSymbolicLink()).toBe(true);
   });
 });

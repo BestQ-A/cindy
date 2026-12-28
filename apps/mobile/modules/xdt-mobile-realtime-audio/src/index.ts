@@ -5,6 +5,7 @@ import {
 
 export type XdtMobileAudioChunkEvent = {
   captureId?: string;
+  captureRound?: number;
   base64Pcm16: string;
   capturedAt: number;
   chunkIndex: number;
@@ -32,12 +33,11 @@ export type XdtMobileRealtimeAudioStartOptions = {
   sampleRate?: number;
   bufferSize?: number;
   captureId?: string;
-  /** Enable full-duplex hardware AEC + streaming PCM playback for companion voice calls. */
   voiceProcessing?: boolean;
-  /** Keep full-duplex voice-call capture alive across phone backgrounding (active CarPlay calls only). */
   allowBackground?: boolean;
-  /** Downlink PCM16 playback sample rate (defaults to 24000 Hz for Realtime APIs). */
   playbackSampleRate?: number;
+  captureMuted?: boolean;
+  captureRound?: number;
 };
 
 export type XdtMobileRealtimeAudioModule = {
@@ -50,11 +50,11 @@ export type XdtMobileRealtimeAudioModule = {
     sessionActivatedAt?: number;
     engineStartedAt?: number;
     voiceProcessingActive?: boolean;
+    captureRound?: number;
   } | void>;
   stop(): Promise<void>;
   stopAndDrain?(afterIndex: number, stoppedAt: number): Promise<XdtMobileAudioChunkEvent[]>;
   prewarm(): Promise<void>;
-  /** Additive full-duplex voice-call methods (absent on older native binaries). */
   enqueuePlayback?(
     itemId: string,
     base64Pcm16: string,
@@ -62,7 +62,7 @@ export type XdtMobileRealtimeAudioModule = {
     done: boolean,
   ): Promise<boolean>;
   stopPlayback?(): Promise<{ itemId?: string | null; playedMs: number }>;
-  setCaptureMuted?(muted: boolean): Promise<void>;
+  setCaptureMuted?(muted: boolean, round?: number): Promise<void>;
   playCue?(kind: 'connected' | 'disconnect' | 'reconnected'): Promise<void>;
 };
 

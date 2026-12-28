@@ -1,14 +1,3 @@
-/**
- * DeviceManagementCards —— 统一的同账号设备卡片网格与详情抽屉（双壳复用主体）。
- * ---------------------------------------------------------------------------
- * 同时服务：
- *   1. 主界面「状态与设备管理」居中弹窗（presentation="modal"）：3 列卡片网格，点卡片右侧滑入
- *      in-flow 详情抽屉，网格平滑收敛为 2 列不遮挡；
- *   2. 设置 → 远程控制 → 我的设备（presentation="settings"）：与弹窗完全同一套卡片，点卡片弹出
- *      只含这台设备详情的居中弹窗（与右侧抽屉同一份内容），不再接在整个列表下方。
- * 每张卡片右上角的「⋯」、右键卡片与详情标题栏打开同一份操作菜单（DeviceActionsMenu）。
- */
-
 import {
   Fragment,
   useCallback,
@@ -21,25 +10,29 @@ import {
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import appI18n from 'i18next';
 import * as Dialog from '@radix-ui/react-dialog';
-import { useNavigate, useLocation } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import {
   Activity,
   ArrowUpCircle,
   Ban,
   Check,
+  ChevronDown,
   Cloud,
   Copy,
   Eye,
   Link2,
+  Lock,
   Monitor,
   MonitorOff,
   Moon,
   Pencil,
   Power,
+  PowerOff,
   RefreshCw,
+  RotateCw,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   SquareTerminal,
   Trash2,
@@ -54,13 +47,22 @@ import { CindyMark } from '@/components/icons/CindyMark';
 import { WINDOW_DRAG_STYLE, WINDOW_NO_DRAG_STYLE } from '@/components/layout/windowDrag';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
-import { DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Spinner } from '@/components/ui/spinner';
 import { Tip } from '@/components/ui/tooltip';
 import { useDeviceWol } from './useDeviceWol';
+import { useRemoteDeviceControlState } from './useRemoteDeviceControlState';
 import { cn } from '@/lib/utils';
 import { toast } from '@/lib/toast';
 import { deviceDisplayName } from '@/lib/deviceName';
+import { deviceInstanceSuffixes, formatDeviceInstanceName, isDevelopmentDevice } from '@/features/device-link/deviceInstanceIdentity';
+import { DeviceInstanceLabel } from './DeviceInstanceLabel';
 import type { DeviceLinkSettings } from '@/hooks/useDeviceLinkSettings';
 import type {
   DeviceMenuPlace,
@@ -73,7 +75,14 @@ import {
   controlToggleState,
   inboundToggleState,
 } from '@/components/settings/myDevicesModel';
-import { appLabel, deviceLabel, platformLabel, relativeTime } from '@/components/settings/deviceLabels';
+import {
+  appLabel,
+  deviceLabel,
+  hardwareLabel,
+  memoryLabel,
+  platformLabel,
+  relativeTime,
+} from '@/components/settings/deviceLabels';
 import { SshDeviceHostRow } from '@/components/settings/SshDeviceHostRow';
 import { remoteControlSettings } from '@/components/settings/RemoteControlSection.settings-search';
 import {
@@ -83,6 +92,7 @@ import {
 import { compareDevicesByName } from '@/features/device-link/deviceSort';
 import { revokedDevicesStore } from '@/features/device-link/revokedDevicesStore';
 import { unresponsiveDevicesStore } from '@/features/device-link/unresponsiveDevicesStore';
+import { untrustedTransportDevicesStore } from '@/features/device-link/untrustedTransportDevicesStore';
 import {
   deviceSettingsPath,
   remoteControlReturnPath,
@@ -103,24 +113,15 @@ import {
   protocolLabel,
 } from '@/features/remote-connection-v2/topologyPresentation';
 import type { PeerLinksState } from '@/features/remote-connection-v2/usePeerLinks';
-import type { DeviceLinkPeerPathPreference } from '../../../shared/deviceLinkIpc';
+import type {
+  DeviceLinkPeerPathPreference,
+  DeviceLinkWolPowerAction,
+} from '../../../shared/deviceLinkIpc';
 import { DeviceActionsMenu, DeviceMenuRow } from './DeviceActionsMenu';
 import type { SshDeviceHostView } from '../../../shared/sshAccess';
 
 const OFFLINE_INITIAL_LIMIT = 9;
 
-function hardwareLabel(deviceInfo: DeviceLinkDeviceInfo | null | undefined): string | null {
-  const label = deviceInfo?.modelLabel?.trim() || deviceInfo?.cpuLabel?.trim();
-  return label || null;
-}
-
-function memoryLabel(memoryGb: number | null | undefined): string | null {
-  if (typeof memoryGb !== 'number' || !Number.isFinite(memoryGb) || memoryGb <= 0) return null;
-  const formatted = new Intl.NumberFormat(appI18n.language, { maximumFractionDigits: 1 }).format(memoryGb);
-  return `${formatted} GB`;
-}
-
-/** 4 格信号强度指示条，颜色仅使用已登记的语义色 token。 */
 function SignalMeter({ rttMs, online }: { rttMs: number | null; online: boolean }) {
   if (!online) return null;
   const bars =
@@ -163,7 +164,6 @@ function SignalMeter({ rttMs, online }: { rttMs: number | null; online: boolean 
   );
 }
 
-/** 统一授权胶囊（与 DESIGN.md §4「Device access pills」严格一致）。 */
 function AccessPill({
   label,
   ariaLabel,
@@ -233,32 +233,91 @@ function DetailRow({ label, value }: { label: string; value: string }) {
   );
 }
 
+const DRAWER_ACTION_TILE_CLASS = cn(
+  'inline-flex h-8 w-full min-w-0 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface)] px-2 text-12 font-medium text-[var(--text-primary)] transition-colors',
+  'hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
+  'data-[state=open]:bg-[var(--surface-hover)]',
+  'disabled:cursor-not-allowed disabled:opacity-50',
+);
+
+function DrawerPowerMenu({
+  deviceId,
+  label,
+  ariaLabel,
+  busy,
+  disabled,
+  onOpen,
+  children,
+}: {
+  deviceId: string;
+  label: string;
+  ariaLabel: string;
+  busy: boolean;
+  disabled: boolean;
+  onOpen?: () => void;
+  children: (handOffFocus: () => void) => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const focusHandedOff = useRef(false);
+  return (
+    <DropdownMenu
+      open={open}
+      onOpenChange={(next) => {
+        if (next) {
+          focusHandedOff.current = false;
+          onOpen?.();
+        }
+        setOpen(next);
+      }}
+    >
+      <Tip text={ariaLabel}>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            data-testid={`device-drawer-power-menu-${deviceId}`}
+            aria-label={ariaLabel}
+            disabled={disabled}
+            className={DRAWER_ACTION_TILE_CLASS}
+          >
+            {busy ? (
+              <Spinner size={12} className="shrink-0" />
+            ) : (
+              <Power size={13} className="shrink-0 text-[var(--text-secondary)]" aria-hidden />
+            )}
+            <span className="truncate">{label}</span>
+            <ChevronDown size={11} className="shrink-0 text-[var(--text-tertiary)]" aria-hidden />
+          </button>
+        </DropdownMenuTrigger>
+      </Tip>
+      <DropdownMenuContent
+        align="end"
+        className="min-w-[168px]"
+        onCloseAutoFocus={(event) => {
+          if (focusHandedOff.current) event.preventDefault();
+          focusHandedOff.current = false;
+        }}
+      >
+        {children(() => {
+          focusHandedOff.current = true;
+        })}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
 export interface DeviceManagementCardsProps {
   s: DeviceLinkSettings;
   peerLinks: PeerLinksState;
   relayName: string;
-  presentation: 'modal' | 'settings';
-  /** 云主机 / 云实例运维槽位（与 MyDevicesPanel 同源）。 */
   cloud?: MyDevicesCloudSlot;
-  /** 本机维护的其它设备 SSH 入口（设置页透传）。 */
   sshHosts?: {
     hosts: ReadonlyMap<string, SshDeviceHostView>;
     restore: (deviceId: string) => Promise<void>;
   };
-  /** 仅展示非云托管设备（设置页把云主机/云实例置顶在折叠区外时传 true）。 */
   excludeManagedCloud?: boolean;
-  /** 「我的设备」折叠态，供设置页进入远程设备设置后返回保留展开态。 */
   devicesOpen?: boolean;
-  /** 跳转到远程设备设置页前的回调（例如弹窗先收起再跳转）。 */
-  onBeforeNavigate?: () => void;
-  /** 深链或新设备提醒聚焦目标。 */
   focusDeviceId?: string | null;
   focusRequestKey?: string | null;
-  /** 本轮刚到达的新设备 ID 集合（展示温和的「新设备」标签）。 */
-  newlyArrivedIds?: ReadonlySet<string>;
-  /** 弹窗内顶部「连接新设备」引导回调（空状态时用）。 */
-  onOpenPair?: () => void;
-  /** 成功移除设备后的回调（例如清理 seenDeviceIds 基线）。 */
   onDeviceRemoved?: (deviceId: string) => void;
 }
 
@@ -266,32 +325,49 @@ export function DeviceManagementCards({
   s,
   peerLinks,
   relayName,
-  presentation,
   cloud,
   sshHosts,
   excludeManagedCloud = false,
   devicesOpen = true,
-  onBeforeNavigate,
   focusDeviceId,
   focusRequestKey,
-  newlyArrivedIds,
-  onOpenPair,
   onDeviceRemoved,
 }: DeviceManagementCardsProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const location = useLocation();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
   const [showAllOffline, setShowAllOffline] = useState(false);
   const [updateDialogTarget, setUpdateDialogTarget] = useState<DeviceUpdateDialogTarget | null>(null);
   const [iconEditorTarget, setIconEditorTarget] = useState<DeviceIconEditorTarget | null>(null);
-  const [sleepConfirmTarget, setSleepConfirmTarget] = useState<{ deviceId: string; name: string } | null>(null);
+  const [powerConfirmTarget, setPowerConfirmTarget] = useState<{
+    deviceId: string;
+    name: string;
+    action: DeviceLinkWolPowerAction;
+  } | null>(null);
+  const [disconnectConfirmTarget, setDisconnectConfirmTarget] = useState<{
+    deviceId: string;
+    name: string;
+    peerDeviceId?: string;
+    peerName?: string;
+    lockScreen?: boolean;
+    canLock?: boolean;
+  } | null>(null);
   const wol = useDeviceWol(s.devices, selectedId);
-  /** 当前打开的「⋯」菜单：`card:<id>` 为卡片（含右键），`drawer:<id>` 为详情标题栏。 */
+  const remoteControl = useRemoteDeviceControlState(s.devices, selectedId);
+  const selfDeviceId = useMemo(
+    () => (s.devices ?? []).find((d) => d.isSelf)?.deviceId ?? null,
+    [s.devices],
+  );
+  const deviceNameById = useMemo(
+    () =>
+      new Map(
+        (s.devices ?? []).map((d) => [d.deviceId, deviceDisplayName(d.deviceId, d.name)] as const),
+      ),
+    [s.devices],
+  );
   const [menuFor, setMenuFor] = useState<string | null>(null);
-  /** 设置页详情弹窗因「重命名」关闭时，不把焦点还给卡片（卡片里的输入框要拿着焦点）。 */
   const keepFocusOnDialogClose = useRef(false);
 
   const handleRemove = useCallback(
@@ -318,6 +394,11 @@ export function DeviceManagementCards({
     unresponsiveDevicesStore.getSnapshot,
     unresponsiveDevicesStore.getSnapshot,
   );
+  const untrustedTransport = useSyncExternalStore(
+    untrustedTransportDevicesStore.subscribe,
+    untrustedTransportDevicesStore.getSnapshot,
+    untrustedTransportDevicesStore.getSnapshot,
+  );
   const peerUpdateSnapshot = useSyncExternalStore(
     peerUpdateStore.subscribe,
     peerUpdateStore.getSnapshot,
@@ -326,14 +407,11 @@ export function DeviceManagementCards({
 
   const openDeviceSettings = useCallback(
     (deviceId: string, tab?: 'about') => {
-      const returnTo =
-        presentation === 'modal'
-          ? `${location.pathname}${location.search}`
-          : remoteControlReturnPath(devicesOpen);
-      onBeforeNavigate?.();
-      navigate(deviceSettingsPath(deviceId, tab), { state: { returnTo } });
+      navigate(deviceSettingsPath(deviceId, tab), {
+        state: { returnTo: remoteControlReturnPath(devicesOpen) },
+      });
     },
-    [devicesOpen, location.pathname, location.search, navigate, onBeforeNavigate, presentation],
+    [devicesOpen, navigate],
   );
 
   const revokedControllers = useMemo(() => new Set(s.revokedControllers), [s.revokedControllers]);
@@ -366,8 +444,6 @@ export function DeviceManagementCards({
     | { kind: 'device'; deviceId: string; device: DeviceLinkDeviceView }
     | { kind: 'standalone'; deviceId: string; card: MyDevicesStandaloneCloudCard };
 
-  // 所有设备（含官方云主机、自建服务器、用户电脑、手机及未入网的云主机）统一进入同一套
-  // 「在线」与「离线」等尺寸卡片网格；云主机仅以 Cindy AI 模型图标作为轻彩蛋区分。
   const { onlineItems, offlineItems, nodeById, standaloneById } = useMemo(() => {
     const map = new Map<string, TopologyNode>();
     const standaloneMap = new Map<string, MyDevicesStandaloneCloudCard>();
@@ -380,6 +456,7 @@ export function DeviceManagementCards({
         routeById.get(d.deviceId),
         controllingIds.has(d.deviceId),
         unresponsive.has(d.deviceId),
+        untrustedTransport.has(d.deviceId),
       );
       map.set(d.deviceId, node);
       const cloudStatus = cloud?.status(d.deviceId) ?? null;
@@ -398,19 +475,13 @@ export function DeviceManagementCards({
         }
       }
     }
-    if (newlyArrivedIds && newlyArrivedIds.size > 0) {
-      online.sort(
-        (a, b) =>
-          Number(newlyArrivedIds.has(b.deviceId)) - Number(newlyArrivedIds.has(a.deviceId)),
-      );
-    }
     return {
       onlineItems: online,
       offlineItems: offline,
       nodeById: map,
       standaloneById: standaloneMap,
     };
-  }, [allOthers, cloud, controllingIds, excludeManagedCloud, linkById, newlyArrivedIds, routeById, unresponsive]);
+  }, [allOthers, cloud, controllingIds, excludeManagedCloud, linkById, routeById, unresponsive, untrustedTransport]);
 
   const cardRefs = useRef(new Map<string, HTMLElement>());
   const bindCard = (deviceId: string) => (node: HTMLElement | null) => {
@@ -418,7 +489,6 @@ export function DeviceManagementCards({
     else cardRefs.current.delete(deviceId);
   };
 
-  // 深链或「新设备查看」聚焦目标设备：若在折叠离线里则先展开、自动选中展开详情，并滚入视野。
   const handledFocusKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!focusDeviceId || !focusRequestKey) return;
@@ -445,7 +515,6 @@ export function DeviceManagementCards({
     };
   }, [focusDeviceId, focusRequestKey, allOthers, offlineItems, standaloneById]);
 
-  // 选中设备若已被移除则自动收起抽屉
   useEffect(() => {
     if (
       selectedId &&
@@ -456,15 +525,16 @@ export function DeviceManagementCards({
     }
   }, [selectedId, allOthers, standaloneById]);
 
-  const titleOf = useCallback(
-    (d: DeviceLinkDeviceView) =>
-      cloud?.displayName?.(d) ??
-      deviceLabel(
-        { ...d, name: deviceDisplayName(d.deviceId, d.name, s.devices ?? []) },
-        t,
-      ),
-    [cloud, s.devices, t],
-  );
+  const instanceSuffixes = useMemo(() => deviceInstanceSuffixes(s.devices ?? []), [s.devices]);
+  const instanceOf = (d: DeviceLinkDeviceView) => {
+    const suffix = instanceSuffixes.get(d.deviceId);
+    const development = isDevelopmentDevice(d);
+    const title = cloud?.displayName?.(d) ?? deviceLabel(
+      { ...d, name: deviceDisplayName(d.deviceId, d.name, suffix ? [] : s.devices ?? []) },
+      t,
+    );
+    return { title, suffix, development, actionName: formatDeviceInstanceName(title, suffix, development) };
+  };
 
   const handleRename = useCallback(
     async (deviceId: string) => {
@@ -500,18 +570,8 @@ export function DeviceManagementCards({
     [t],
   );
 
-  // 设置页点卡片弹出这台设备的详情弹窗；「状态与设备管理」弹窗里点卡片开合右侧详情。
-  const activateCard = (deviceId: string) => {
-    if (presentation === 'settings') {
-      setSelectedId(deviceId);
-      return;
-    }
-    setSelectedId((prev) => (prev === deviceId ? null : deviceId));
-  };
-
   const startRename = (d: DeviceLinkDeviceView) => {
-    // 名字在卡片上就地改：设置页的详情弹窗先收起，露出卡片里的输入框。
-    if (presentation === 'settings' && selectedId !== null) {
+    if (selectedId !== null) {
       keepFocusOnDialogClose.current = true;
       setSelectedId(null);
     }
@@ -525,7 +585,6 @@ export function DeviceManagementCards({
       .catch(() => toast.error(t('remoteDesktop.connectionError')));
   };
 
-  /** 新开一扇终端窗口，用本机的 ssh 连上这台设备（别名由 main 按设备查）。 */
   const openDeviceTerminal = (deviceId: string, name: string) => {
     void window.electronAPI
       .openDeviceTerminal({ deviceId, name })
@@ -541,7 +600,6 @@ export function DeviceManagementCards({
     }
   };
 
-  /** 菜单与详情抽屉共用的可用性判断，两处口径一致。 */
   const deviceActionState = (d: DeviceLinkDeviceView) => {
     const peerRevoked = revokedByPeer.has(d.deviceId);
     const controllable = canBeControlledPlatform(d.platform, d.app) && !peerRevoked;
@@ -564,7 +622,6 @@ export function DeviceManagementCards({
     const sshCommand =
       sshView?.alias && sshView.state === 'ready' && sshView.hostId !== null ? `ssh ${sshView.alias}` : null;
     return {
-      /** 详情里 SSH 一行可用（同一个别名）且设备在线：「终端」直接替用户跑这条命令。 */
       canTerminal: sshCommand !== null && d.online,
       peerRevoked,
       controllable,
@@ -577,19 +634,28 @@ export function DeviceManagementCards({
     };
   };
 
-  /**
-   * 设备「⋯」菜单的内容，按设备状态只列用得上的项：在线可控时的远程操作 → 云主机自己的操作 →
-   * 重命名 / 复制 SSH 命令 → 删除。权限开关、线路选择和状态信息留在详情里，不进菜单。
-   */
   const renderDeviceMenuItems = (
     d: DeviceLinkDeviceView,
-    title: string,
+    actionName: string,
     place: DeviceMenuPlace,
     handOffFocus: () => void,
   ) => {
     const a = deviceActionState(d);
+    const isLocalViewerOpen = remoteControl.activeLocalViewerIds.has(d.deviceId);
+    const activeSessions = remoteControl.activityById[d.deviceId]?.sessions ?? [];
+    const offlineWolTarget =
+      !d.online && !isMobilePlatform(d.platform) && !a.isManagedCloud
+        ? wol.offlineTargetOf(d.deviceId)
+        : null;
+    const menuWakePhase = wol.wakePhaseById[d.deviceId] ?? 'idle';
+    const canMenuRemoteLock =
+      d.online && a.showUniversalActions && a.remoteActionsReady && a.canRemoteDesktop && !a.isManagedCloud;
+    const menuPowerActions =
+      d.online && a.showUniversalActions && a.remoteActionsReady && !a.isManagedCloud
+        ? wol.remotePowerActionsOf(d.deviceId)
+        : [];
     const groups: ReactNode[] = [];
-    if (d.online && a.controllable) {
+    if (place === 'card' && d.online && a.controllable) {
       const desktopReason = a.canRemoteDesktop
         ? null
         : a.remoteActionDisabledReason ?? t('settings.devices.actions.notReadyReason');
@@ -598,16 +664,35 @@ export function DeviceManagementCards({
         <>
           <DeviceMenuRow
             icon={Monitor}
-            label={t('remoteDesktop.title')}
+            label={
+              isLocalViewerOpen
+                ? t('settings.devices.control.showRemoteWindow')
+                : t('remoteDesktop.title')
+            }
             disabled={!a.canRemoteDesktop}
             reason={desktopReason}
-            onSelect={() => openRemoteDesktop(d.deviceId, title)}
+            onSelect={() => openRemoteDesktop(d.deviceId, actionName)}
           />
+          {activeSessions.length > 0 && (
+            <DeviceMenuRow
+              icon={MonitorOff}
+              danger
+              label={t('settings.devices.control.disconnectAll')}
+              onSelect={() => {
+                handOffFocus();
+                setDisconnectConfirmTarget({
+                  deviceId: d.deviceId,
+                  name: actionName,
+                  canLock: !a.isManagedCloud,
+                });
+              }}
+            />
+          )}
           {a.canTerminal && (
             <DeviceMenuRow
               icon={SquareTerminal}
               label={t('deviceTerminal.title')}
-              onSelect={() => openDeviceTerminal(d.deviceId, title)}
+              onSelect={() => openDeviceTerminal(d.deviceId, actionName)}
             />
           )}
           {a.showUniversalActions && (
@@ -616,7 +701,6 @@ export function DeviceManagementCards({
                 icon={Settings}
                 label={t('settings.devices.actions.settings')}
                 disabled={!a.remoteActionsReady}
-                // 与上一行同一原因时只说一次。
                 reason={a.remoteActionDisabledReason !== desktopReason ? a.remoteActionDisabledReason : null}
                 onSelect={() => openDeviceSettings(d.deviceId)}
               />
@@ -636,15 +720,83 @@ export function DeviceManagementCards({
                   handOffFocus();
                   setUpdateDialogTarget({
                     deviceId: d.deviceId,
-                    deviceName: title,
+                    deviceName: actionName,
                     appVersion: d.appVersion,
                     platform: d.platform,
+                    cloudComputerId: cloud?.hostUpdateComputerId?.(d.deviceId) ?? null,
                   });
                 }}
               />
             </>
           )}
         </>,
+      );
+      if (canMenuRemoteLock || menuPowerActions.length > 0) {
+        const menuControlBusy = remoteControl.actionBusyById[d.deviceId] === true;
+        const menuPowerBusy = wol.powerBusyById[d.deviceId] === true;
+        const menuLockUnsupported = remoteControl.activityById[d.deviceId]?.controlUnsupported === true;
+        groups.push(
+          <>
+            {canMenuRemoteLock && (
+              <DeviceMenuRow
+                icon={Lock}
+                label={t('settings.devices.control.lockButton')}
+                disabled={menuControlBusy || menuLockUnsupported}
+                reason={menuLockUnsupported ? t('settings.devices.wol.powerUpdateMenuHint') : null}
+                onSelect={() => void remoteControl.remoteLockScreen(d.deviceId, actionName)}
+              />
+            )}
+            {menuPowerActions.includes('sleep') && (
+              <DeviceMenuRow
+                icon={Moon}
+                label={t('settings.devices.wol.sleepButton')}
+                disabled={menuPowerBusy}
+                onSelect={() => {
+                  handOffFocus();
+                  setPowerConfirmTarget({ deviceId: d.deviceId, name: actionName, action: 'sleep' });
+                }}
+              />
+            )}
+            {menuPowerActions.includes('restart') && (
+              <DeviceMenuRow
+                icon={RotateCw}
+                label={t('settings.devices.wol.restartButton')}
+                disabled={menuPowerBusy}
+                onSelect={() => {
+                  handOffFocus();
+                  setPowerConfirmTarget({ deviceId: d.deviceId, name: actionName, action: 'restart' });
+                }}
+              />
+            )}
+            {menuPowerActions.includes('shutdown') && (
+              <DeviceMenuRow
+                icon={PowerOff}
+                danger
+                label={t('settings.devices.wol.shutdownButton')}
+                disabled={menuPowerBusy}
+                onSelect={() => {
+                  handOffFocus();
+                  setPowerConfirmTarget({ deviceId: d.deviceId, name: actionName, action: 'shutdown' });
+                }}
+              />
+            )}
+          </>,
+        );
+      }
+    } else if (place === 'card' && (offlineWolTarget?.canWake || menuWakePhase !== 'idle')) {
+      groups.push(
+        <DeviceMenuRow
+          icon={Power}
+          disabled={menuWakePhase !== 'idle'}
+          label={
+            menuWakePhase === 'waking'
+              ? t('settings.devices.wol.waking')
+              : menuWakePhase === 'waiting'
+                ? t('settings.devices.wol.waitingOnline')
+                : t('settings.devices.wol.wakeButton')
+          }
+          onSelect={() => void wol.wake(d.deviceId, actionName)}
+        />,
       );
     }
     const cloudItems = cloud?.menuItems?.(d, place) ?? null;
@@ -668,7 +820,6 @@ export function DeviceManagementCards({
         )}
       </>,
     );
-    // 云主机的目录档案不在这里直接删除：走它自己菜单里的「删除云主机」。服务端也不接受删除在线设备。
     if (!a.isManagedCloud) {
       groups.push(
         <DeviceMenuRow
@@ -680,7 +831,7 @@ export function DeviceManagementCards({
           onSelect={() => {
             handOffFocus();
             requestDelete(
-              { deviceId: d.deviceId, name: title },
+              { deviceId: d.deviceId, name: actionName },
               () => cardRefs.current.get(d.deviceId) ?? null,
             );
           }}
@@ -697,19 +848,17 @@ export function DeviceManagementCards({
 
   const selectedDevice = selectedId ? allOthers.find((d) => d.deviceId === selectedId) ?? null : null;
   const selectedStandalone = !selectedDevice && selectedId ? standaloneById.get(selectedId) ?? null : null;
-  const drawerOpen = selectedDevice !== null || selectedStandalone !== null;
   const visibleOffline = showAllOffline
     ? offlineItems
     : offlineItems.slice(0, OFFLINE_INITIAL_LIMIT);
 
   const renderCard = (d: DeviceLinkDeviceView, isOnlineGroup: boolean) => {
     const node = nodeById.get(d.deviceId);
-    const title = titleOf(d);
+    const { title, suffix, development, actionName } = instanceOf(d);
     const controlActivity = controlActivityById.get(d.deviceId);
     const isExecuting = controlActivity === 'executing';
     const isViewing = controlActivity === 'viewing';
     const isRevoked = revokedControllers.has(d.deviceId);
-    const isNew = Boolean(newlyArrivedIds?.has(d.deviceId));
     const isSelected = selectedId === d.deviceId;
     const isEditing = editingId === d.deviceId;
     const isMobile = isMobilePlatform(d.platform);
@@ -722,28 +871,37 @@ export function DeviceManagementCards({
     const wakePhase = wol.wakePhaseById[d.deviceId] ?? 'idle';
     const showOfflineWakeAction = Boolean(wolTarget?.canWake) || wakePhase !== 'idle';
     const effectiveOnline = isOnlineGroup;
+    const isLocalViewerOpen = effectiveOnline && remoteControl.activeLocalViewerIds.has(d.deviceId);
+    const remoteActivity = effectiveOnline ? remoteControl.activityById[d.deviceId] : undefined;
+    const activeSessions = remoteActivity?.sessions ?? [];
+    const activeSessionCount =
+      activeSessions.length > 0 ? activeSessions.length : isLocalViewerOpen ? 1 : 0;
+    const runningTasks = remoteActivity?.runningTasks ?? 0;
 
-    // 顶部协议 / 路由标识
     const isEncrypted = node?.encrypted === true;
     const path = node?.path ?? null;
 
-    // 卡片描边色：仅用语义色 token 做克制微边（color-mix 跨深浅主题自适应）
     let borderColor: string | undefined;
     if (isSelected) {
       borderColor = 'var(--focus-ring)';
-    } else if (isNew) {
-      borderColor = 'color-mix(in srgb, var(--status-success) 48%, var(--border-default))';
     } else if (effectiveOnline) {
-      if (isRevoked || node?.attention === 'unresponsive') {
+      if (isRevoked || node?.attention === 'identity-untrusted' || node?.attention === 'unresponsive') {
         borderColor = 'color-mix(in srgb, var(--error-fg) 38%, var(--border-default))';
-      } else if (isExecuting || isViewing || d.busy || cloudStatus?.progress || (!isMobile && !d.remoteControlEnabled)) {
+      } else if (
+        isExecuting
+        || isViewing
+        || d.busy
+        || activeSessionCount > 0
+        || runningTasks > 0
+        || cloudStatus?.progress
+        || (!isMobile && !d.remoteControlEnabled)
+      ) {
         borderColor = 'color-mix(in srgb, var(--warning-accent) 34%, var(--border-default))';
       } else {
         borderColor = 'color-mix(in srgb, var(--status-success) 32%, var(--border-default))';
       }
     }
 
-    // 底部实时状态词与颜色
     let stateDotColor = 'var(--remote-status-ready)';
     let stateTextClass = 'text-[var(--status-success)]';
     let StateIcon = Wifi;
@@ -766,6 +924,11 @@ export function DeviceManagementCards({
       stateTextClass = 'text-[var(--error-fg)]';
       StateIcon = Ban;
       stateLabel = t('remoteDevice.statusModal.card.revoked');
+    } else if (node?.attention === 'identity-untrusted') {
+      stateDotColor = 'var(--error-fg)';
+      stateTextClass = 'text-[var(--error-fg)]';
+      StateIcon = ShieldAlert;
+      stateLabel = t('settings.remoteControl.v2.attention.identityUntrusted');
     } else if (node?.attention === 'unresponsive') {
       stateDotColor = 'var(--error-fg)';
       stateTextClass = 'text-[var(--error-fg)]';
@@ -787,12 +950,29 @@ export function DeviceManagementCards({
       stateDotColor = 'var(--status-bar-accent)';
       stateTextClass = 'text-[var(--warning-accent)]';
       StateIcon = Activity;
-      stateLabel = t('settings.devices.status.busy');
+      stateLabel = runningTasks > 0
+        ? t('settings.devices.control.runningTasksShort', { count: runningTasks })
+        : t('settings.devices.status.busy');
     } else if (isViewing) {
       stateDotColor = 'var(--status-bar-accent)';
       stateTextClass = 'text-[var(--warning-accent)]';
       StateIcon = Eye;
       stateLabel = t('remoteDevice.statusModal.card.viewingThisMac');
+    } else if (isLocalViewerOpen) {
+      stateDotColor = 'var(--status-bar-accent)';
+      stateTextClass = 'text-[var(--text-primary)]';
+      StateIcon = Monitor;
+      stateLabel = t('settings.devices.control.localConnectedShort');
+    } else if (activeSessionCount > 0) {
+      stateDotColor = 'var(--status-bar-accent)';
+      stateTextClass = 'text-[var(--warning-accent)]';
+      StateIcon = Monitor;
+      stateLabel = t('settings.devices.control.beingControlledShort');
+    } else if (runningTasks > 0) {
+      stateDotColor = 'var(--status-bar-accent)';
+      stateTextClass = 'text-[var(--warning-accent)]';
+      StateIcon = Activity;
+      stateLabel = t('settings.devices.control.runningTasksShort', { count: runningTasks });
     }
 
     const cardStyle: CSSProperties | undefined = borderColor ? { borderColor } : undefined;
@@ -804,17 +984,16 @@ export function DeviceManagementCards({
         data-device-id={d.deviceId}
         role="button"
         tabIndex={0}
-        aria-pressed={presentation === 'modal' ? isSelected : undefined}
-        aria-haspopup={presentation === 'settings' ? 'dialog' : undefined}
+        aria-haspopup="dialog"
         onClick={() => {
           if (isEditing) return;
-          activateCard(d.deviceId);
+          setSelectedId(d.deviceId);
         }}
         onKeyDown={(e) => {
           if (isEditing || e.target !== e.currentTarget) return;
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            activateCard(d.deviceId);
+            setSelectedId(d.deviceId);
           }
         }}
         onContextMenu={(e) => {
@@ -830,7 +1009,6 @@ export function DeviceManagementCards({
           !isOnlineGroup && 'opacity-75 hover:opacity-100',
         )}
       >
-        {/* 顶行：全设备统一协议/路径 + 更新圆点/新设备标签 + 内联重命名 */}
         <div className="flex min-h-[18px] items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5 text-11 font-medium text-[var(--text-secondary)]">
             {isOnlineGroup ? (
@@ -878,14 +1056,25 @@ export function DeviceManagementCards({
                 />
               </Tip>
             ) : null}
-            {isNew ? (
-              <span
-                className="rounded-full px-1.5 py-0.5 text-10 font-medium text-[var(--status-success)]"
-                style={{ backgroundColor: 'color-mix(in srgb, var(--status-success) 14%, transparent)' }}
+            {effectiveOnline && activeSessionCount > 0 ? (
+              <Tip
+                text={
+                  isLocalViewerOpen
+                    ? t('settings.devices.control.localConnectedShort')
+                    : t('settings.devices.control.controlledCount', { count: activeSessionCount })
+                }
+                side="top"
               >
-                {t('remoteDevice.statusModal.card.newBadge')}
-              </span>
-            ) : effectiveOnline && isExecuting && d.busy ? (
+                <span
+                  data-testid={`device-card-controlled-badge-${d.deviceId}`}
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--surface-chip)] px-1.5 py-0.5 text-10 font-medium tabular-nums text-[var(--text-primary)]"
+                >
+                  <Monitor size={10} className="shrink-0" aria-hidden />
+                  <span>{activeSessionCount}</span>
+                </span>
+              </Tip>
+            ) : null}
+            {effectiveOnline && isExecuting && d.busy ? (
               <span className="rounded-full bg-[var(--warning-bg-soft)] px-1.5 py-0.5 text-10 font-medium text-[var(--warning-accent)]">
                 {t('remoteDevice.statusModal.card.executingBadge')}
               </span>
@@ -897,17 +1086,16 @@ export function DeviceManagementCards({
 
             {!isEditing && (
               <DeviceActionsMenu
-                label={t('settings.devices.actions.menuAria', { name: title })}
+                label={t('settings.devices.actions.menuAria', { name: actionName })}
                 open={menuFor === `card:${d.deviceId}`}
                 onOpenChange={(next) => setMenuFor(next ? `card:${d.deviceId}` : null)}
               >
-                {(handOffFocus) => renderDeviceMenuItems(d, title, 'card', handOffFocus)}
+                {(handOffFocus) => renderDeviceMenuItems(d, actionName, 'card', handOffFocus)}
               </DeviceActionsMenu>
             )}
           </div>
         </div>
 
-        {/* 中行：自定义图标优先；默认官方云主机用 Cindy 图标，其余设备用 OS 平台矢量标 */}
         <div className="flex min-h-[24px] min-w-0 items-center gap-2">
           <span className="flex h-[17px] w-[17px] shrink-0 items-center justify-center text-[var(--text-primary)]">
             <DeviceIcon
@@ -957,16 +1145,15 @@ export function DeviceManagementCards({
               </button>
             </div>
           ) : (
-            <span
-              className="min-w-0 flex-1 truncate text-14 font-medium leading-[1.35] text-[var(--text-primary)]"
-              title={title}
-            >
-              {title}
-            </span>
+            <DeviceInstanceLabel
+              name={title}
+              suffix={suffix}
+              development={development}
+              className="flex-1 text-14 font-medium leading-[1.35] text-[var(--text-primary)]"
+            />
           )}
         </div>
 
-        {/* 底行：在线态显示状态+信号格+延迟；离线态显示状态/最后在线+版本号 */}
         <div className="flex items-center justify-between gap-2 text-11 tabular-nums">
           {isOnlineGroup ? (
             <>
@@ -1007,10 +1194,10 @@ export function DeviceManagementCards({
                   type="button"
                   data-testid={`device-card-wol-wake-${d.deviceId}`}
                   disabled={wakePhase !== 'idle'}
-                  aria-label={t('settings.devices.wol.wakeAria', { name: title })}
+                  aria-label={t('settings.devices.wol.wakeAria', { name: actionName })}
                   onClick={(e) => {
                     e.stopPropagation();
-                    void wol.wake(d.deviceId, title);
+                    void wol.wake(d.deviceId, actionName);
                   }}
                   className={cn(
                     'inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-[var(--border-default)] bg-[var(--surface-chip)] px-2 text-11 font-medium text-[var(--text-primary)] transition-colors',
@@ -1043,7 +1230,6 @@ export function DeviceManagementCards({
     );
   };
 
-  /** 尚未进入 Device Link 目录的云主机（开通中/已关机/待注册）：与普通设备卡尺寸和结构完全一致。 */
   const renderStandaloneCard = (card: MyDevicesStandaloneCloudCard, isOnlineGroup: boolean) => {
     const isSelected = selectedId === card.deviceId;
     const borderColor = isSelected
@@ -1058,7 +1244,6 @@ export function DeviceManagementCards({
       : card.live
         ? 'var(--remote-status-ready)'
         : 'var(--remote-status-disconnected)';
-    // A cloud computer in transition (e.g. starting) can have nothing to offer on its card: no 「⋯」 then.
     const menuRows = card.menuItems?.('card') || null;
 
     return (
@@ -1068,14 +1253,13 @@ export function DeviceManagementCards({
         data-device-id={card.deviceId}
         role="button"
         tabIndex={0}
-        aria-pressed={presentation === 'modal' ? isSelected : undefined}
-        aria-haspopup={presentation === 'settings' ? 'dialog' : undefined}
-        onClick={() => activateCard(card.deviceId)}
+        aria-haspopup="dialog"
+        onClick={() => setSelectedId(card.deviceId)}
         onKeyDown={(e) => {
           if (e.target !== e.currentTarget) return;
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            activateCard(card.deviceId);
+            setSelectedId(card.deviceId);
           }
         }}
         onContextMenu={(e) => {
@@ -1151,7 +1335,7 @@ export function DeviceManagementCards({
 
   const renderDetailPanel = (d: DeviceLinkDeviceView) => {
     const node = nodeById.get(d.deviceId);
-    const title = titleOf(d);
+    const { title, suffix, development, actionName } = instanceOf(d);
     const isMobile = isMobilePlatform(d.platform);
     const peerRevoked = revokedByPeer.has(d.deviceId);
     const control = controlToggleState(d);
@@ -1212,15 +1396,17 @@ export function DeviceManagementCards({
       : cloudStatus?.label ??
         (revokedControllers.has(d.deviceId)
           ? t('remoteDevice.statusModal.card.revoked')
-          : isExecuting
-            ? t('remoteDevice.statusModal.drawer.executingThisMac')
-            : isViewing
-              ? t('remoteDevice.statusModal.drawer.viewingThisMac')
-              : d.busy
-                ? t('settings.devices.status.busy')
-                : !isMobile && !d.remoteControlEnabled
-                  ? t('settings.remoteControl.myDevices.peerControlOff')
-                  : t('settings.devices.status.online'));
+          : node?.attention === 'identity-untrusted'
+            ? t('settings.remoteControl.v2.attention.identityUntrusted')
+            : isExecuting
+              ? t('remoteDevice.statusModal.drawer.executingThisMac')
+              : isViewing
+                ? t('remoteDevice.statusModal.drawer.viewingThisMac')
+                : d.busy
+                  ? t('settings.devices.status.busy')
+                  : !isMobile && !d.remoteControlEnabled
+                    ? t('settings.remoteControl.myDevices.peerControlOff')
+                    : t('settings.devices.status.online'));
 
     const { canRemoteDesktop, canTerminal, showUniversalActions, remoteActionsReady, remoteActionDisabledReason } =
       deviceActionState(d);
@@ -1229,30 +1415,61 @@ export function DeviceManagementCards({
     const drawerWolTarget = !d.online && !isMobile && !isManagedCloud ? wol.offlineTargetOf(d.deviceId) : null;
     const drawerWakePhase = wol.wakePhaseById[d.deviceId] ?? 'idle';
     const canDrawerWake = Boolean(drawerWolTarget?.canWake) || drawerWakePhase !== 'idle';
-    const canDrawerRemoteSleep =
-      d.online
-      && showUniversalActions
-      && remoteActionsReady
-      && wol.remotePowerEnabledIds.has(d.deviceId);
+    const drawerPowerActions =
+      d.online && showUniversalActions && remoteActionsReady && !isManagedCloud
+        ? wol.remotePowerActionsOf(d.deviceId)
+        : [];
+    const drawerPowerUnavailableReason =
+      d.online && showUniversalActions && remoteActionsReady && !isManagedCloud && drawerPowerActions.length === 0
+        ? wol.remotePowerUnavailableReasonOf(d.deviceId)
+        : null;
     const powerBusy = wol.powerBusyById[d.deviceId] === true;
+    const isDrawerLocalViewerOpen = d.online && remoteControl.activeLocalViewerIds.has(d.deviceId);
+    const drawerRemoteActivity = d.online ? remoteControl.activityById[d.deviceId] : undefined;
+    const drawerActiveSessions = drawerRemoteActivity?.sessions ?? [];
+    const drawerRunningTasks = drawerRemoteActivity?.runningTasks ?? 0;
+    const controlBusy = remoteControl.actionBusyById[d.deviceId] === true;
+    const isDrawerLockUnsupported = drawerRemoteActivity?.controlUnsupported === true;
+    const canDrawerRemoteLock =
+      d.online && showUniversalActions && remoteActionsReady && canRemoteDesktop && !isManagedCloud;
+    const showDrawerControlBanner =
+      d.online && (isDrawerLocalViewerOpen || drawerActiveSessions.length > 0 || drawerRunningTasks > 0);
+    const resolvePeerLabel = (peerId: string) =>
+      peerId === selfDeviceId
+        ? t('settings.devices.thisDevice')
+        : (deviceNameById.get(peerId) ?? peerId.slice(0, 8));
+    const drawerControlSummary =
+      isDrawerLocalViewerOpen
+      && (drawerActiveSessions.length === 0
+        || (drawerActiveSessions.length === 1 && drawerActiveSessions[0]!.peerDeviceId === selfDeviceId))
+        ? t('settings.devices.control.controlledByThisDevice')
+        : drawerActiveSessions.length === 1
+          ? t(
+              drawerActiveSessions[0]!.controlling
+                ? 'settings.devices.control.controlledByPeer'
+                : 'settings.devices.control.viewedByPeer',
+              { name: resolvePeerLabel(drawerActiveSessions[0]!.peerDeviceId) },
+            )
+          : t('settings.devices.control.controlledByMultiple', {
+              count: Math.max(drawerActiveSessions.length, isDrawerLocalViewerOpen ? 1 : 0),
+            });
 
     const showRouteChoice =
       Boolean(node) &&
       d.online &&
       node?.encrypted === true &&
       (node.directRttMs !== undefined || node.relayRttMs !== undefined || node.pathPreference !== undefined);
+    const hasDrawerPowerMenu = canDrawerRemoteLock || drawerPowerActions.length > 0;
+    const drawerPowerMenuDisabled = powerBusy || controlBusy;
+    const drawerPowerMenuSpinning = powerBusy || controlBusy;
+    const hasDrawerFooter = canRemoteDesktop || canTerminal || (!d.online && canDrawerWake);
 
     return (
       <aside
-        aria-label={t('remoteDevice.statusModal.drawer.ariaLabel', { name: title })}
-        className={cn(
-          'flex flex-col gap-4 bg-[var(--surface-elevated)]',
-          presentation === 'modal'
-            ? 'w-[316px] shrink-0 overflow-y-auto border-l border-[var(--border-default)] p-4'
-            : 'min-h-0 flex-1 overflow-y-auto overscroll-contain p-5',
-        )}
+        aria-label={t('remoteDevice.statusModal.drawer.ariaLabel', { name: actionName })}
+        className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--surface-elevated)]"
       >
-        <div className="flex items-start justify-between gap-2">
+        <div className="flex shrink-0 items-start justify-between gap-2 px-5 pb-2.5 pt-4">
           <div className="flex min-w-0 items-center gap-2.5">
             <Tip text={t('remoteDevice.iconEditor.edit')} side="bottom">
               <button
@@ -1294,9 +1511,12 @@ export function DeviceManagementCards({
             </Tip>
             <div className="min-w-0">
               <div className="flex min-w-0 items-center gap-1.5">
-                <span className="truncate text-14 font-medium text-[var(--text-primary)]" title={title}>
-                  {title}
-                </span>
+                <DeviceInstanceLabel
+                  name={title}
+                  suffix={suffix}
+                  development={development}
+                  className="text-14 font-medium text-[var(--text-primary)]"
+                />
                 {cloudBadge}
               </div>
               {headerSub ? (
@@ -1307,15 +1527,14 @@ export function DeviceManagementCards({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            {/* 云电脑的操作已并入下面的「⋯」；只提供独立按钮的云实例（CIS）仍保留它自己的入口。 */}
             {cloud?.menuItems?.(d, 'details') ? null : cloud?.headerActions?.(d)}
             <DeviceActionsMenu
               size="header"
-              label={t('settings.devices.actions.menuAria', { name: title })}
+              label={t('settings.devices.actions.menuAria', { name: actionName })}
               open={menuFor === `drawer:${d.deviceId}`}
               onOpenChange={(next) => setMenuFor(next ? `drawer:${d.deviceId}` : null)}
             >
-              {(handOffFocus) => renderDeviceMenuItems(d, title, 'details', handOffFocus)}
+              {(handOffFocus) => renderDeviceMenuItems(d, actionName, 'details', handOffFocus)}
             </DeviceActionsMenu>
             <button
               type="button"
@@ -1328,97 +1547,408 @@ export function DeviceManagementCards({
           </div>
         </div>
 
-        <div className="flex flex-col gap-2 border-y border-[var(--border-default)] py-3">
-          <DetailRow label={t('remoteDevice.statusModal.drawer.status')} value={statusValue} />
-          <DetailRow label={t('settings.remoteControl.v2.popover.protocol')} value={connectionValue} />
-          <DetailRow
-            label={t('settings.remoteControl.v2.popover.latency')}
-            value={d.online && node?.rttMs != null ? formatRtt(node.rttMs, t) : '—'}
-          />
-          {systemValue ? (
-            <DetailRow label={t('cloudComputer.details.systemLabel')} value={systemValue} />
-          ) : null}
-          {specsValue ? (
-            <DetailRow label={t('cloudComputer.details.specsLabel')} value={specsValue} />
-          ) : null}
-        </div>
-
-        {cloud?.extras(d) ?? null}
-
-        {showUniversalActions && (
-          <div className="flex flex-wrap items-center gap-2">
-            <Tip
-              text={
-                remoteActionDisabledReason
-                  ? `${t('settings.devices.actions.settings')} · ${remoteActionDisabledReason}`
-                  : t('settings.devices.actions.settings')
-              }
+        <div
+          className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-5 pb-3"
+        >
+          {showDrawerControlBanner && (
+            <div
+              data-testid={`device-drawer-control-banner-${d.deviceId}`}
+              className="flex flex-col divide-y divide-[var(--border-default)] rounded-lg border border-[var(--border-default)] bg-[var(--surface)]"
             >
-              <Button
-                data-settings-search-action="Open remote settings for this device"
-                variant="secondary"
-                size="sm"
-                compact
-                type="button"
-                disabled={!remoteActionsReady}
-                aria-label={t('settings.devices.actions.settingsAria', { name: title })}
-                onClick={() => openDeviceSettings(d.deviceId)}
-              >
-                <Settings size={13} aria-hidden />
-                {t('settings.devices.actions.settings')}
-              </Button>
-            </Tip>
-            <Tip
-              text={
-                remoteActionDisabledReason
-                  ? `${t('settings.devices.actions.update')} · ${remoteActionDisabledReason}`
-                  : t('settings.devices.actions.update')
-              }
-            >
-              <Button
-                data-settings-search-action="Check and manage updates for this device"
-                variant="secondary"
-                size="sm"
-                compact
-                type="button"
-                disabled={!remoteActionsReady}
-                aria-label={t('settings.devices.actions.updateAria', { name: title })}
-                onClick={() =>
-                  setUpdateDialogTarget({
-                    deviceId: d.deviceId,
-                    deviceName: title,
-                    appVersion: d.appVersion,
-                    platform: d.platform,
-                  })
+              {(isDrawerLocalViewerOpen || drawerActiveSessions.length > 0) && (
+                <div className="flex flex-col gap-2 px-3 py-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Monitor
+                        size={14}
+                        className="shrink-0 text-[var(--warning-accent)]"
+                        aria-hidden
+                      />
+                      <div className="min-w-0 break-words text-12 font-medium leading-[1.4] text-[var(--text-primary)]">
+                        {drawerControlSummary}
+                      </div>
+                    </div>
+                    {drawerActiveSessions.length > 0 && (
+                      <Button
+                        data-testid={`device-drawer-force-disconnect-${d.deviceId}`}
+                        variant="secondary"
+                        tone="danger"
+                        size="xs"
+                        compact
+                        type="button"
+                        disabled={controlBusy}
+                        className="shrink-0 px-2 text-12 font-medium"
+                        onClick={() =>
+                          setDisconnectConfirmTarget({
+                            deviceId: d.deviceId,
+                            name: actionName,
+                            canLock: !isManagedCloud,
+                          })
+                        }
+                      >
+                        {controlBusy ? <Spinner size={11} className="shrink-0" /> : null}
+                        {drawerActiveSessions.length > 1
+                          ? t('settings.devices.control.disconnectAllShort')
+                          : t('settings.devices.control.disconnectOne')}
+                      </Button>
+                    )}
+                  </div>
+                  {drawerActiveSessions.length > 1 && (
+                    <div className="flex flex-col gap-1 border-t border-[var(--border-default)] pt-2">
+                      {drawerActiveSessions.map((session) => {
+                        const peerLabel = resolvePeerLabel(session.peerDeviceId);
+                        return (
+                          <div
+                            key={`${session.peerDeviceId}:${session.kind}`}
+                            className="flex items-center justify-between gap-2 text-11"
+                          >
+                            <div className="min-w-0 truncate text-[var(--text-primary)]">
+                              <span className="font-medium">{peerLabel}</span>
+                              <span className="ml-1.5 text-[var(--text-tertiary)]">
+                                {session.controlling
+                                  ? t('remoteDesktop.controlling')
+                                  : t('remoteDesktop.viewOnly')}
+                              </span>
+                            </div>
+                            <Button
+                              variant="secondary"
+                              tone="danger"
+                              size="xxs"
+                              compact
+                              type="button"
+                              disabled={controlBusy}
+                              className="shrink-0 px-1.5 text-11"
+                              onClick={() =>
+                                setDisconnectConfirmTarget({
+                                  deviceId: d.deviceId,
+                                  name: actionName,
+                                  peerDeviceId: session.peerDeviceId,
+                                  peerName: peerLabel,
+                                  canLock: !isManagedCloud,
+                                })
+                              }
+                            >
+                              {t('settings.devices.control.disconnectOne')}
+                            </Button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+              {drawerRunningTasks > 0 && (
+                <div
+                  data-testid={`device-drawer-running-tasks-${d.deviceId}`}
+                  className="flex items-center gap-2 px-3 py-2 text-12 text-[var(--text-secondary)]"
+                >
+                  <Activity size={13} className="shrink-0 text-[var(--warning-accent)]" aria-hidden />
+                  <span className="tabular-nums">
+                    {t('settings.devices.control.runningTasksBanner', { count: drawerRunningTasks })}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-col gap-1.5 border-y border-[var(--border-default)] py-2.5">
+            <DetailRow label={t('remoteDevice.statusModal.drawer.status')} value={statusValue} />
+            <DetailRow label={t('settings.remoteControl.v2.popover.protocol')} value={connectionValue} />
+            <DetailRow
+              label={t('settings.remoteControl.v2.popover.latency')}
+              value={d.online && node?.rttMs != null ? formatRtt(node.rttMs, t) : '—'}
+            />
+            {systemValue ? (
+              <DetailRow label={t('cloudComputer.details.systemLabel')} value={systemValue} />
+            ) : null}
+            {specsValue ? (
+              <DetailRow label={t('cloudComputer.details.specsLabel')} value={specsValue} />
+            ) : null}
+          </div>
+
+          {node?.attention === 'identity-untrusted' ? (
+            <p className="rounded-lg border border-[color-mix(in_srgb,var(--error-fg)_28%,var(--border-default))] bg-[var(--surface-chip)] px-3 py-2 text-12 leading-[1.5] text-[var(--error-fg)]">
+              {t('settings.remoteControl.myDevices.identityUntrustedHint')}
+            </p>
+          ) : null}
+
+          {cloud?.extras(d) ?? null}
+
+          {showUniversalActions && (
+            <div className={cn('grid gap-1.5', hasDrawerPowerMenu ? 'grid-cols-3' : 'grid-cols-2')}>
+              <Tip
+                text={
+                  remoteActionDisabledReason
+                    ? `${t('settings.devices.actions.settings')} · ${remoteActionDisabledReason}`
+                    : t('settings.devices.actions.settings')
                 }
               >
-                <span className="relative inline-flex">
-                  <ArrowUpCircle size={13} aria-hidden />
-                  {updateAvailable && (
-                    <span
-                      aria-hidden
-                      className="absolute -right-[2px] -top-[2px] size-1.5 rounded-full bg-[var(--status-bar-accent)]"
+                <button
+                  data-settings-search-action="Open remote settings for this device"
+                  type="button"
+                  disabled={!remoteActionsReady}
+                  aria-label={t('settings.devices.actions.settingsAria', { name: actionName })}
+                  onClick={() => openDeviceSettings(d.deviceId)}
+                  className={DRAWER_ACTION_TILE_CLASS}
+                >
+                  <Settings size={13} className="shrink-0 text-[var(--text-secondary)]" aria-hidden />
+                  <span className="truncate">{t('settings.devices.actions.settingsShort')}</span>
+                </button>
+              </Tip>
+              <Tip
+                text={
+                  remoteActionDisabledReason
+                    ? `${t('settings.devices.actions.update')} · ${remoteActionDisabledReason}`
+                    : t('settings.devices.actions.update')
+                }
+              >
+                <button
+                  data-settings-search-action="Check and manage updates for this device"
+                  type="button"
+                  disabled={!remoteActionsReady}
+                  aria-label={t('settings.devices.actions.updateAria', { name: actionName })}
+                  onClick={() =>
+                    setUpdateDialogTarget({
+                      deviceId: d.deviceId,
+                      deviceName: actionName,
+                      appVersion: d.appVersion,
+                      platform: d.platform,
+                      cloudComputerId: cloud?.hostUpdateComputerId?.(d.deviceId) ?? null,
+                    })
+                  }
+                  className={DRAWER_ACTION_TILE_CLASS}
+                >
+                  <span className="relative inline-flex shrink-0 text-[var(--text-secondary)]">
+                    <ArrowUpCircle size={13} aria-hidden />
+                    {updateAvailable && (
+                      <span
+                        aria-hidden
+                        className="absolute -right-[2px] -top-[2px] size-1.5 rounded-full bg-[var(--status-bar-accent)]"
+                      />
+                    )}
+                  </span>
+                  <span className="truncate">{t('settings.devices.actions.update')}</span>
+                </button>
+              </Tip>
+              {hasDrawerPowerMenu && (
+                <DrawerPowerMenu
+                  key={d.deviceId}
+                  deviceId={d.deviceId}
+                  label={t('settings.devices.actions.power')}
+                  ariaLabel={t('settings.devices.actions.powerAria', { name: actionName })}
+                  busy={drawerPowerMenuSpinning}
+                  disabled={drawerPowerMenuDisabled}
+                  onOpen={() => {
+                    if (d.online && drawerPowerActions.length === 0) wol.refreshIfStale();
+                  }}
+                >
+                  {(handOffFocus) => (
+                    <>
+                      {canDrawerRemoteLock && (
+                        <DropdownMenuItem
+                          data-testid={`device-drawer-remote-lock-${d.deviceId}`}
+                          disabled={controlBusy || isDrawerLockUnsupported}
+                          onSelect={() => void remoteControl.remoteLockScreen(d.deviceId, actionName)}
+                        >
+                          <Lock size={14} className="mr-2.5 shrink-0" aria-hidden />
+                          {isDrawerLockUnsupported ? (
+                            <span className="flex min-w-0 flex-col">
+                              {t('settings.devices.control.lockButton')}
+                              <span className="text-11 leading-[1.4] text-[var(--text-tertiary)]">
+                                {t('settings.devices.wol.powerUpdateMenuHint')}
+                              </span>
+                            </span>
+                          ) : (
+                            t('settings.devices.control.lockButton')
+                          )}
+                        </DropdownMenuItem>
+                      )}
+                      {canDrawerRemoteLock && (drawerPowerActions.length > 0 || Boolean(drawerPowerUnavailableReason)) && (
+                        <DropdownMenuSeparator />
+                      )}
+                      {drawerPowerActions.includes('sleep') && (
+                        <DropdownMenuItem
+                          data-testid={`device-drawer-wol-sleep-${d.deviceId}`}
+                          disabled={powerBusy}
+                          onSelect={() => {
+                            handOffFocus();
+                            setPowerConfirmTarget({
+                              deviceId: d.deviceId,
+                              name: actionName,
+                              action: 'sleep',
+                            });
+                          }}
+                        >
+                          <Moon size={14} className="mr-2.5 shrink-0" aria-hidden />
+                          {t('settings.devices.wol.sleepButton')}
+                        </DropdownMenuItem>
+                      )}
+                      {drawerPowerActions.includes('restart') && (
+                        <DropdownMenuItem
+                          data-testid={`device-drawer-wol-restart-${d.deviceId}`}
+                          disabled={powerBusy}
+                          onSelect={() => {
+                            handOffFocus();
+                            setPowerConfirmTarget({
+                              deviceId: d.deviceId,
+                              name: actionName,
+                              action: 'restart',
+                            });
+                          }}
+                        >
+                          <RotateCw size={14} className="mr-2.5 shrink-0" aria-hidden />
+                          {t('settings.devices.wol.restartButton')}
+                        </DropdownMenuItem>
+                      )}
+                      {drawerPowerActions.includes('shutdown') && (
+                        <DropdownMenuItem
+                          variant="danger"
+                          data-testid={`device-drawer-wol-shutdown-${d.deviceId}`}
+                          disabled={powerBusy}
+                          onSelect={() => {
+                            handOffFocus();
+                            setPowerConfirmTarget({
+                              deviceId: d.deviceId,
+                              name: actionName,
+                              action: 'shutdown',
+                            });
+                          }}
+                        >
+                          <PowerOff size={14} className="mr-2.5 shrink-0" aria-hidden />
+                          {t('settings.devices.wol.shutdownButton')}
+                        </DropdownMenuItem>
+                      )}
+                      {drawerPowerUnavailableReason && (
+                        <div
+                          data-testid={`device-drawer-power-hint-${d.deviceId}`}
+                          className="max-w-[216px] select-none px-2.5 py-1.5"
+                        >
+                          <div className="text-11 font-medium leading-[1.4] text-[var(--text-secondary)]">
+                            {t(
+                              drawerPowerUnavailableReason === 'update-required'
+                                ? 'settings.devices.wol.powerUpdateMenuTitle'
+                                : 'settings.devices.wol.powerOffMenuTitle',
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-11 leading-[1.4] text-[var(--text-tertiary)]">
+                            {t(
+                              drawerPowerUnavailableReason === 'update-required'
+                                ? 'settings.devices.wol.powerUpdateMenuHint'
+                                : 'settings.devices.wol.powerOffMenuHint',
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </DrawerPowerMenu>
+              )}
+            </div>
+          )}
+          {!canDrawerWake && drawerWolTarget?.proxyUpdateRequired && (
+            <p className="text-11 leading-[1.45] text-[var(--text-tertiary)]">
+              {t('settings.devices.wol.proxyUpdateRequired')}
+            </p>
+          )}
+
+          <div className="flex flex-col gap-2">
+            <div className="text-12 font-medium text-[var(--text-secondary)]">
+              {t('remoteDevice.statusModal.drawer.permissions')}
+            </div>
+            <div className="grid grid-cols-[max-content_minmax(0,1fr)] items-start gap-x-4 gap-y-2">
+              {canBeControlledPlatform(d.platform, d.app) && !peerRevoked && (
+                <AccessRow label={t('settings.remoteControl.myDevices.iCan')} reason={controlReason}>
+                  <AccessPill
+                    label={t('settings.remoteControl.myDevices.controlIt')}
+                    ariaLabel={t('settings.remoteControl.deviceControlToggleAria', { name: actionName })}
+                    pressed={control.checked}
+                    onToggle={(v) => void s.setDeviceControlEnabled(d.deviceId, v)}
+                  />
+                </AccessRow>
+              )}
+              <AccessRow
+                label={t('settings.remoteControl.myDevices.itCan')}
+                reason={inbound.disabled ? t('settings.remoteControl.myDevices.masterOffHint') : null}
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <AccessPill
+                    label={t('settings.remoteControl.myDevices.controlThisDevice')}
+                    ariaLabel={t('settings.remoteControl.myDevices.allowInboundAria', { name: actionName })}
+                    pressed={inbound.checked}
+                    disabled={inbound.disabled}
+                    onToggle={(v) => void onInboundChange(d.deviceId, v)}
+                  />
+                  {!isMobile && !isManagedCloud && (
+                    <AccessPill
+                      label={t('settings.devices.wol.trustedProxy')}
+                      ariaLabel={t('settings.devices.wol.trustedProxyAria', { name: actionName })}
+                      pressed={wol.trustedProxyIds.has(d.deviceId)}
+                      disabled={inbound.disabled || !inbound.checked}
+                      onToggle={(v) => void wol.setTrustedProxy(d.deviceId, v)}
                     />
                   )}
-                </span>
-                {t('settings.devices.actions.update')}
-              </Button>
-            </Tip>
-            {canDrawerWake && (
+                </div>
+              </AccessRow>
+              {sshView && sshHosts && (
+                <AccessRow label={t('settings.remoteControl.sshAccess.device.rowName')}>
+                  <SshDeviceHostRow view={sshView} name={actionName} onRestore={sshHosts.restore} />
+                </AccessRow>
+              )}
+            </div>
+          </div>
+
+          {showRouteChoice && node ? (
+            <RouteChoicePanel
+              activePath={node.path}
+              directRttMs={node.directRttMs ?? null}
+              relayRttMs={node.relayRttMs ?? null}
+              relayName={relayName}
+              value={node.pathPreference ?? 'auto'}
+              onValueChange={(next) => void handlePathPreference(d.deviceId, next)}
+            />
+          ) : null}
+
+          {cloud?.footer?.(d) ?? null}
+        </div>
+
+        {hasDrawerFooter && (
+          <div className="flex shrink-0 items-center gap-2 border-t border-[var(--border-default)] bg-[var(--surface-elevated)] px-5 py-3">
+            {canRemoteDesktop && (
               <Button
-                data-testid={`device-drawer-wol-wake-${d.deviceId}`}
-                variant="secondary"
-                size="sm"
+                data-testid={
+                  isDrawerLocalViewerOpen
+                    ? `device-drawer-show-remote-desktop-${d.deviceId}`
+                    : `device-drawer-open-remote-desktop-${d.deviceId}`
+                }
+                variant="primary"
+                size="md"
                 compact
                 type="button"
+                className="flex-1"
+                onClick={() => openRemoteDesktop(d.deviceId, actionName)}
+              >
+                <Monitor size={14} aria-hidden />
+                {isDrawerLocalViewerOpen
+                  ? t('settings.devices.control.showRemoteWindow')
+                  : t('remoteDesktop.title')}
+              </Button>
+            )}
+            {!d.online && canDrawerWake && (
+              <Button
+                data-testid={`device-drawer-wol-wake-${d.deviceId}`}
+                variant="primary"
+                size="md"
+                compact
+                type="button"
+                className="flex-1"
                 disabled={drawerWakePhase !== 'idle'}
-                aria-label={t('settings.devices.wol.wakeAria', { name: title })}
-                onClick={() => void wol.wake(d.deviceId, title)}
+                aria-label={t('settings.devices.wol.wakeAria', { name: actionName })}
+                onClick={() => void wol.wake(d.deviceId, actionName)}
               >
                 {drawerWakePhase === 'idle' ? (
-                  <Power size={13} aria-hidden />
+                  <Power size={14} aria-hidden />
                 ) : (
-                  <Spinner size={11} className="shrink-0" />
+                  <Spinner size={12} className="shrink-0" />
                 )}
                 {drawerWakePhase === 'waking'
                   ? t('settings.devices.wol.waking')
@@ -1427,112 +1957,16 @@ export function DeviceManagementCards({
                     : t('settings.devices.wol.wakeButton')}
               </Button>
             )}
-            {canDrawerRemoteSleep && (
-              <Button
-                data-testid={`device-drawer-wol-sleep-${d.deviceId}`}
-                variant="secondary"
-                size="sm"
-                compact
-                type="button"
-                disabled={powerBusy}
-                aria-label={t('settings.devices.wol.sleepAria', { name: title })}
-                onClick={() => setSleepConfirmTarget({ deviceId: d.deviceId, name: title })}
-              >
-                {powerBusy ? <Spinner size={11} className="shrink-0" /> : <Moon size={13} aria-hidden />}
-                {t('settings.devices.wol.sleepButton')}
-              </Button>
-            )}
-          </div>
-        )}
-        {!canDrawerWake && drawerWolTarget?.proxyUpdateRequired && (
-          <p className="text-11 leading-[1.45] text-[var(--text-tertiary)]">
-            {t('settings.devices.wol.proxyUpdateRequired')}
-          </p>
-        )}
-
-        <div className="flex flex-col gap-2.5">
-          <div className="text-12 font-medium text-[var(--text-secondary)]">
-            {t('remoteDevice.statusModal.drawer.permissions')}
-          </div>
-          <div className="grid grid-cols-[max-content_minmax(0,1fr)] items-start gap-x-4 gap-y-2.5">
-            {canBeControlledPlatform(d.platform, d.app) && !peerRevoked && (
-              <AccessRow label={t('settings.remoteControl.myDevices.iCan')} reason={controlReason}>
-                <AccessPill
-                  label={t('settings.remoteControl.myDevices.controlIt')}
-                  ariaLabel={t('settings.remoteControl.deviceControlToggleAria', { name: title })}
-                  pressed={control.checked}
-                  onToggle={(v) => void s.setDeviceControlEnabled(d.deviceId, v)}
-                />
-              </AccessRow>
-            )}
-            <AccessRow
-              label={t('settings.remoteControl.myDevices.itCan')}
-              reason={inbound.disabled ? t('settings.remoteControl.myDevices.masterOffHint') : null}
-            >
-              <div className="flex flex-wrap items-center gap-1.5">
-                <AccessPill
-                  label={t('settings.remoteControl.myDevices.controlThisDevice')}
-                  ariaLabel={t('settings.remoteControl.myDevices.allowInboundAria', { name: title })}
-                  pressed={inbound.checked}
-                  disabled={inbound.disabled}
-                  onToggle={(v) => void onInboundChange(d.deviceId, v)}
-                />
-                {!isMobile && !isManagedCloud && (
-                  <AccessPill
-                    label={t('settings.devices.wol.trustedProxy')}
-                    ariaLabel={t('settings.devices.wol.trustedProxyAria', { name: title })}
-                    pressed={wol.trustedProxyIds.has(d.deviceId)}
-                    disabled={inbound.disabled || !inbound.checked}
-                    onToggle={(v) => void wol.setTrustedProxy(d.deviceId, v)}
-                  />
-                )}
-              </div>
-            </AccessRow>
-            {sshView && sshHosts && (
-              <AccessRow label={t('settings.remoteControl.sshAccess.device.rowName')}>
-                <SshDeviceHostRow view={sshView} name={title} onRestore={sshHosts.restore} />
-              </AccessRow>
-            )}
-          </div>
-        </div>
-
-        {showRouteChoice && node ? (
-          <RouteChoicePanel
-            activePath={node.path}
-            directRttMs={node.directRttMs ?? null}
-            relayRttMs={node.relayRttMs ?? null}
-            relayName={relayName}
-            value={node.pathPreference ?? 'auto'}
-            onValueChange={(next) => void handlePathPreference(d.deviceId, next)}
-          />
-        ) : null}
-
-        {cloud?.footer?.(d) ?? null}
-
-        {/* 重命名、删除等收在标题栏的「⋯」里；底部只留最常用的远程桌面与终端。 */}
-        {(canRemoteDesktop || canTerminal) && (
-          <div className="mt-auto flex flex-wrap items-center gap-2 border-t border-[var(--border-default)] pt-3">
-            {canRemoteDesktop && (
-              <Button
-                variant="primary"
-                size="sm"
-                compact
-                type="button"
-                onClick={() => openRemoteDesktop(d.deviceId, title)}
-              >
-                <Monitor size={13} aria-hidden />
-                {t('remoteDesktop.title')}
-              </Button>
-            )}
             {canTerminal && (
               <Button
                 variant={canRemoteDesktop ? 'secondary' : 'primary'}
-                size="sm"
+                size="md"
                 compact
                 type="button"
-                onClick={() => openDeviceTerminal(d.deviceId, title)}
+                className={canRemoteDesktop ? 'shrink-0' : 'flex-1'}
+                onClick={() => openDeviceTerminal(d.deviceId, actionName)}
               >
-                <SquareTerminal size={13} aria-hidden />
+                <SquareTerminal size={14} aria-hidden />
                 {t('deviceTerminal.title')}
               </Button>
             )}
@@ -1545,14 +1979,9 @@ export function DeviceManagementCards({
   const renderStandaloneDetailPanel = (card: MyDevicesStandaloneCloudCard) => (
     <aside
       aria-label={t('remoteDevice.statusModal.drawer.ariaLabel', { name: card.name })}
-      className={cn(
-        'flex flex-col gap-4 bg-[var(--surface-elevated)]',
-        presentation === 'modal'
-          ? 'w-[316px] shrink-0 overflow-y-auto border-l border-[var(--border-default)] p-4'
-          : 'min-h-0 flex-1 overflow-y-auto overscroll-contain p-5',
-      )}
+      className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--surface-elevated)]"
     >
-      <div className="flex items-start justify-between gap-2">
+      <div className="flex shrink-0 items-start justify-between gap-2 px-5 pb-3 pt-5">
         <div className="flex min-w-0 items-center gap-2.5">
           <Tip text={t('remoteDevice.iconEditor.edit')} side="bottom">
             <button
@@ -1617,29 +2046,24 @@ export function DeviceManagementCards({
         </div>
       </div>
 
-      <div className="flex flex-col gap-2 border-y border-[var(--border-default)] py-3">
-        <DetailRow label={t('remoteDevice.statusModal.drawer.status')} value={card.statusLabel} />
-        {card.systemLabel ? (
-          <DetailRow label={t('cloudComputer.details.systemLabel')} value={card.systemLabel} />
-        ) : null}
-        {card.specsMeta ? (
-          <DetailRow label={t('cloudComputer.details.specsLabel')} value={card.specsMeta} />
-        ) : null}
-      </div>
+      <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto overscroll-contain px-5 pb-4">
+        <div className="flex flex-col gap-2 border-y border-[var(--border-default)] py-3">
+          <DetailRow label={t('remoteDevice.statusModal.drawer.status')} value={card.statusLabel} />
+          {card.systemLabel ? (
+            <DetailRow label={t('cloudComputer.details.systemLabel')} value={card.systemLabel} />
+          ) : null}
+          {card.specsMeta ? (
+            <DetailRow label={t('cloudComputer.details.specsLabel')} value={card.specsMeta} />
+          ) : null}
+        </div>
 
-      {card.extras}
-      {card.footer}
+        {card.extras}
+        {card.footer}
+      </div>
     </aside>
   );
 
-  const gridClass = cn(
-    'grid gap-2.5',
-    presentation === 'modal'
-      ? drawerOpen
-        ? 'grid-cols-1 sm:grid-cols-2'
-        : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3'
-      : 'grid-cols-1 sm:grid-cols-2',
-  );
+  const gridClass = 'grid grid-cols-1 gap-2.5 sm:grid-cols-2';
 
   const refreshButton = (
     <Button
@@ -1733,16 +2157,10 @@ export function DeviceManagementCards({
       {!hasAnyItems && !s.listError && s.devices !== null ? (
         <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-[var(--border-default)] px-5 py-8 text-center">
           <p className="text-12 text-[var(--text-tertiary)]">{t('settings.devices.empty')}</p>
-          {onOpenPair && (
-            <Button variant="secondary" size="sm" compact type="button" onClick={onOpenPair}>
-              {t('remoteDevice.statusModal.connectNewDevice')}
-            </Button>
-          )}
         </div>
       ) : null}
       {hasAnyItems ? (
         <>
-          {/* 在线设备分组（含在线云主机，统一等宽卡片网格） */}
           <section className="flex flex-col gap-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-12 font-medium text-[var(--text-secondary)]">
@@ -1767,7 +2185,6 @@ export function DeviceManagementCards({
             )}
           </section>
 
-          {/* 离线设备分组（含已关机云主机，统一等宽卡片网格） */}
           {offlineItems.length > 0 && (
             <section className="flex flex-col gap-2.5">
               <div className="flex items-center gap-2 text-12 font-medium text-[var(--text-secondary)]">
@@ -1831,43 +2248,120 @@ export function DeviceManagementCards({
     />
   ) : null;
 
-  const sleepConfirmDialog = (
+  const lastPowerConfirmTargetRef = useRef<{
+    deviceId: string;
+    name: string;
+    action: DeviceLinkWolPowerAction;
+  } | null>(null);
+  if (powerConfirmTarget) {
+    lastPowerConfirmTargetRef.current = powerConfirmTarget;
+  }
+  const activePowerConfirm = powerConfirmTarget ?? lastPowerConfirmTargetRef.current;
+  const powerConfirmAction = activePowerConfirm?.action ?? 'sleep';
+  const powerConfirmDialog = (
     <ConfirmDialog
-      open={Boolean(sleepConfirmTarget)}
+      open={Boolean(powerConfirmTarget)}
       onOpenChange={(open) => {
-        if (!open) setSleepConfirmTarget(null);
+        if (!open) setPowerConfirmTarget(null);
       }}
-      title={t('settings.devices.wol.sleepConfirmTitle', { name: sleepConfirmTarget?.name ?? '' })}
-      description={t('settings.devices.wol.sleepConfirmDescription', { name: sleepConfirmTarget?.name ?? '' })}
-      confirmText={t('settings.devices.wol.sleepConfirmAction')}
+      title={t(
+        powerConfirmAction === 'sleep'
+          ? 'settings.devices.wol.sleepConfirmTitle'
+          : powerConfirmAction === 'restart'
+            ? 'settings.devices.wol.restartConfirmTitle'
+            : 'settings.devices.wol.shutdownConfirmTitle',
+        { name: activePowerConfirm?.name ?? '' },
+      )}
+      description={t(
+        powerConfirmAction === 'sleep'
+          ? 'settings.devices.wol.sleepConfirmDescription'
+          : powerConfirmAction === 'restart'
+            ? 'settings.devices.wol.restartConfirmDescription'
+            : 'settings.devices.wol.shutdownConfirmDescription',
+        { name: activePowerConfirm?.name ?? '' },
+      )}
+      confirmText={t(
+        powerConfirmAction === 'sleep'
+          ? 'settings.devices.wol.sleepConfirmAction'
+          : powerConfirmAction === 'restart'
+            ? 'settings.devices.wol.restartConfirmAction'
+            : 'settings.devices.wol.shutdownConfirmAction',
+      )}
       confirmVariant="destructive"
       onConfirm={() => {
-        if (!sleepConfirmTarget) return;
-        const target = sleepConfirmTarget;
-        setSleepConfirmTarget(null);
-        void wol.remoteSleep(target.deviceId, target.name);
+        if (!powerConfirmTarget) return;
+        const target = powerConfirmTarget;
+        setPowerConfirmTarget(null);
+        void wol.remotePower(target.deviceId, target.name, target.action);
       }}
     />
   );
 
-  if (presentation === 'modal') {
-    return (
-      <>
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          <div className="flex min-w-0 flex-1 flex-col overflow-y-auto px-5 py-4">{listBody}</div>
-          {detailDrawer}
-        </div>
-        {dialog}
-        {updateDialog}
-        {iconEditorDialog}
-        {sleepConfirmDialog}
-      </>
-    );
-  }
+  const canLockAfterDisconnect = disconnectConfirmTarget?.canLock !== false;
+  const disconnectConfirmDialog = (
+    <ConfirmDialog
+      open={Boolean(disconnectConfirmTarget)}
+      onOpenChange={(open) => {
+        if (!open) setDisconnectConfirmTarget(null);
+      }}
+      title={t(
+        disconnectConfirmTarget?.peerDeviceId
+          ? 'settings.devices.control.disconnectPeerConfirmTitle'
+          : 'settings.devices.control.disconnectAllConfirmTitle',
+        {
+          name: disconnectConfirmTarget?.name ?? '',
+          peer: disconnectConfirmTarget?.peerName ?? '',
+        },
+      )}
+      description={t('settings.devices.control.disconnectAllConfirmDescription', {
+        name: disconnectConfirmTarget?.name ?? '',
+        peer: disconnectConfirmTarget?.peerName ?? '',
+      })}
+      confirmText={t('settings.devices.control.disconnectAllConfirmAction')}
+      confirmVariant="destructive"
+      checkboxes={
+        canLockAfterDisconnect
+          ? [
+              {
+                id: 'lockScreen',
+                label: t('settings.devices.control.lockAfterDisconnectOption'),
+                defaultChecked: Boolean(disconnectConfirmTarget?.lockScreen),
+              },
+            ]
+          : undefined
+      }
+      resolveCheckedOverrides={
+        canLockAfterDisconnect
+          ? (checked) =>
+              checked.has('lockScreen')
+                ? {
+                    description: t('settings.devices.control.disconnectAndLockConfirmDescription', {
+                      name: disconnectConfirmTarget?.name ?? '',
+                      peer: disconnectConfirmTarget?.peerName ?? '',
+                    }),
+                    confirmText: t('settings.devices.control.disconnectAndLockConfirmAction'),
+                    confirmVariant: 'destructive',
+                  }
+                : undefined
+          : undefined
+      }
+      onConfirm={(opts) => {
+        if (!disconnectConfirmTarget) return;
+        const target = disconnectConfirmTarget;
+        const lockScreen = canLockAfterDisconnect
+          ? Boolean(opts?.checkedIds?.includes('lockScreen'))
+          : Boolean(target.lockScreen);
+        setDisconnectConfirmTarget(null);
+        void remoteControl.forceDisconnect(target.deviceId, target.name, {
+          peerDeviceId: target.peerDeviceId,
+          lockScreen,
+        });
+      }}
+    />
+  );
 
-  // 设置页不在列表下方展开详情：选中的设备（点卡片或深链定位）在居中弹窗里展示同一份详情。
   const detailTitle = selectedDevice
-    ? titleOf(selectedDevice)
+    ? instanceOf(selectedDevice).actionName
     : (selectedStandalone?.name ?? '');
   return (
     <div className="flex flex-col">
@@ -1886,7 +2380,6 @@ export function DeviceManagementCards({
               style={WINDOW_NO_DRAG_STYLE}
               onPointerDownOutside={(event) => event.preventDefault()}
               onInteractOutside={(event) => event.preventDefault()}
-              // 打开时聚焦弹窗本身：默认会落到标题栏的「⋯」上，一打开就弹出它的悬停提示。
               onOpenAutoFocus={(event) => {
                 event.preventDefault();
                 (event.currentTarget as HTMLElement | null)?.focus();
@@ -1905,7 +2398,8 @@ export function DeviceManagementCards({
       {dialog}
       {updateDialog}
       {iconEditorDialog}
-      {sleepConfirmDialog}
+      {powerConfirmDialog}
+      {disconnectConfirmDialog}
     </div>
   );
 }

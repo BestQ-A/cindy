@@ -1,19 +1,5 @@
-/**
- * RipgrepSearcher — 包装 ripgrep 子进程的纯类。
- *
- * 设计原则:
- *  - 不依赖 electron / IPC / 渲染层,只负责 spawn rg、按行 parse NDJSON、
- *    通过 EventEmitter 抛 match/end/error。上层(IPC index.ts)负责把事件
- *    转成 webContents.send。
- *  - 一个 Searcher 实例可以同时跑多个 search(每次 start 返回一个 searchId,
- *    内部用 Map<id, ChildProcess> 管理生命周期)。
- *  - 取消 = SIGTERM 子进程,再加 200ms 兜底 SIGKILL,防止 rg 卡在某些大文件。
- *  - 全局 maxMatches 上限通过累计计数控制(rg 自己只支持 per-file --max-count),
- *    达到上限后主动 kill 并 emit end({ truncated: true })。
- */
-
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
+import type { Readable } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -22,34 +8,131 @@ import {
   SUPPORTED_TEXT_EXTS,
   KNOWN_TEXT_FILENAMES,
 } from '../textFileExts.js';
+import { createRipgrepStderrTracker } from '../ripgrepStderr.js';
 import type { SearchEvent, SearchMatch, SearchQuery } from './types.js';
 
-/**
- * 文本/代码/markdown 文件白名单的 rg --glob 形式,在 spawn 时一次性算出来。
- *
- *  - 扩展名(含 dotfile 形态如 .gitignore)→ `*EXT`,带 leading dot 的全名
- *    (`.env.example` 等多段扩展)也走 `*.foo.bar` 这种形式。`*` 可匹配空,
- *    所以 `*.gitignore` 既匹配 `.gitignore` 也匹配 `foo.gitignore`。
- *  - 无扩展名特殊文件名(Dockerfile / Makefile 等)→ 直接用文件名匹配,且
- *    通过 `--iglob` 跨 OS 大小写不敏感(Dockerfile / dockerfile 都收)。
- *  - rg 把多个 --glob 当 union 处理,只要文件命中任一 pattern 就纳入搜索。
- *
- * 维护这份白名单的真源在 src/shared/textFileExts.ts;那边新增扩展名,这里
- * 自动生效,不要在这里另起一套硬编码。
- */
-const TEXT_FILE_GLOB_ARGS: string[] = (() => {
-  const args: string[] = [];
-  for (const ext of SUPPORTED_TEXT_EXTS) {
-    // ext 形如 ".ts" / ".gitignore" / ".env.example"
-    args.push('--glob', `*${ext}`);
+const BRACE_UNSAFE_GLOB_CHARS = /[{},\\/*?[\]!]/u;
+const MAX_BRACE_GLOB_ARG_LENGTH = 4096;
+
+function appendBraceGlobs(
+  args: string[],
+  items: readonly string[],
+  prefix: string,
+  maxLength = MAX_BRACE_GLOB_ARG_LENGTH,
+): void {
+  if (items.length === 0) return;
+  if (items.length === 1) {
+    args.push('--iglob', `${prefix}${items[0]}`);
+    return;
   }
-  for (const name of KNOWN_TEXT_FILENAMES) {
+  const wrapperLength = prefix.length + 2;
+  let chunk: string[] = [];
+  let chunkLength = wrapperLength;
+  const flush = () => {
+    if (chunk.length === 0) return;
+    args.push('--iglob', chunk.length === 1 ? `${prefix}${chunk[0]}` : `${prefix}{${chunk.join(',')}}`);
+    chunk = [];
+    chunkLength = wrapperLength;
+  };
+  for (const item of items) {
+    const addedLength = item.length + (chunk.length > 0 ? 1 : 0);
+    if (chunk.length > 0 && chunkLength + addedLength > maxLength) {
+      flush();
+    }
+    chunk.push(item);
+    chunkLength += item.length + (chunk.length > 1 ? 1 : 0);
+  }
+  flush();
+}
+
+export function buildTextFileGlobArgs(
+  exts: Iterable<string>,
+  filenames: Iterable<string>,
+  maxArgLength = MAX_BRACE_GLOB_ARG_LENGTH,
+): string[] {
+  const args: string[] = [];
+  const seenExts = new Set<string>();
+  const braceExtSuffixes: string[] = [];
+  const fallbackExts: string[] = [];
+  for (const ext of exts) {
+    if (!ext || seenExts.has(ext)) continue;
+    seenExts.add(ext);
+    if (ext.startsWith('.') && ext.length > 1 && !BRACE_UNSAFE_GLOB_CHARS.test(ext.slice(1))) {
+      braceExtSuffixes.push(ext.slice(1));
+    } else {
+      fallbackExts.push(ext);
+    }
+  }
+  appendBraceGlobs(args, braceExtSuffixes, '*.', maxArgLength);
+  for (const ext of fallbackExts) {
+    args.push('--iglob', `*${ext}`);
+  }
+
+  const seenNames = new Set<string>();
+  const braceNames: string[] = [];
+  const fallbackNames: string[] = [];
+  for (const name of filenames) {
+    if (!name || seenNames.has(name)) continue;
+    seenNames.add(name);
+    if (!BRACE_UNSAFE_GLOB_CHARS.test(name)) {
+      braceNames.push(name);
+    } else {
+      fallbackNames.push(name);
+    }
+  }
+  appendBraceGlobs(args, braceNames, '', maxArgLength);
+  for (const name of fallbackNames) {
     args.push('--iglob', name);
   }
   return args;
-})();
+}
 
-/** rg --json 单行 NDJSON 的关心字段(rg 实际输出更多 type, 我们只 parse 这几个)。 */
+export const TEXT_FILE_GLOB_ARGS: readonly string[] = buildTextFileGlobArgs(
+  SUPPORTED_TEXT_EXTS,
+  KNOWN_TEXT_FILENAMES,
+);
+
+const DEFAULT_CASE_INSENSITIVE_PATHS = process.platform === 'darwin' || process.platform === 'win32';
+const GLOB_AMBIGUOUS_PATH = /[\\*?[\]{}\r\n]|\s$/u;
+
+export function normalizeScanRelPath(relPath: string): string {
+  const normalized = process.platform === 'win32' ? relPath.replace(/\\/g, '/') : relPath;
+  let start = normalized.startsWith('./') ? 2 : 0;
+  while (start < normalized.length && normalized.charCodeAt(start) === 47) start += 1;
+  let end = normalized.length;
+  while (end > start && normalized.charCodeAt(end - 1) === 47) end -= 1;
+  return normalized.slice(start, end);
+}
+
+export function excludedPathArgs(
+  paths: readonly string[] = [],
+  caseInsensitive = DEFAULT_CASE_INSENSITIVE_PATHS,
+): string[] {
+  const flag = caseInsensitive ? '--iglob' : '--glob';
+  return paths
+    .map((relPath) => normalizeScanRelPath(relPath))
+    .filter((relPath) => relPath.length > 0 && !GLOB_AMBIGUOUS_PATH.test(relPath))
+    .flatMap((relPath) => [flag, `!/${relPath}`, flag, `!/${relPath}/**`]);
+}
+
+export function createScanPathFilter(
+  exclude?: readonly string[],
+  accepts?: (relPath: string) => boolean,
+  caseInsensitive = DEFAULT_CASE_INSENSITIVE_PATHS,
+): ((relPath: string) => boolean) | undefined {
+  const prefixes = exclude
+    ?.map((relPath) => normalizeScanRelPath(relPath))
+    .filter((relPath) => relPath.length > 0)
+    .map((relPath) => (caseInsensitive ? relPath.toLowerCase() : relPath));
+  if (!prefixes?.length) return accepts;
+  return (relPath: string) => {
+    const clean = normalizeScanRelPath(relPath);
+    const key = caseInsensitive ? clean.toLowerCase() : clean;
+    if (prefixes.some((ex) => key === ex || key.startsWith(`${ex}/`))) return false;
+    return accepts ? accepts(clean) : true;
+  };
+}
+
 interface RgJsonBegin {
   type: 'begin';
   data: { path: { text?: string } | { bytes: string } };
@@ -73,10 +156,6 @@ interface RgJsonSummary {
 }
 type RgJsonLine = RgJsonBegin | RgJsonMatch | RgJsonSummary | { type: string };
 
-/**
- * 极简 logger 接口 - 让 RipgrepSearcher 不直接依赖 main/logger.ts (保持纯类),
- * 由 IPC 层把 createLogger('file-browser/search') 注入进来。
- */
 export interface SearcherLogger {
   debug(msg: string, meta?: Record<string, unknown>): void;
   info(msg: string, meta?: Record<string, unknown>): void;
@@ -84,76 +163,95 @@ export interface SearcherLogger {
   error(msg: string, meta?: Record<string, unknown>): void;
 }
 
+export function readLfLines(input: Readable, onLine: (line: string) => void): { close(): void } {
+  let parts: string[] = [];
+  let closed = false;
+  const onData = (chunk: string) => {
+    let start = 0;
+    for (let end = chunk.indexOf('\n'); end >= 0 && !closed; end = chunk.indexOf('\n', start)) {
+      parts.push(chunk.slice(start, end));
+      const line = parts.join('');
+      parts = [];
+      start = end + 1;
+      onLine(line);
+    }
+    if (!closed && start < chunk.length) parts.push(chunk.slice(start));
+  };
+  const onEnd = () => {
+    if (closed || parts.length === 0) return;
+    const line = parts.join('');
+    parts = [];
+    onLine(line);
+  };
+  input.setEncoding('utf8');
+  input.on('data', onData);
+  input.on('end', onEnd);
+  return {
+    close() {
+      closed = true;
+      input.off('data', onData);
+      input.off('end', onEnd);
+    },
+  };
+}
+
 interface ActiveSearch {
   child: ChildProcessWithoutNullStreams;
-  reader: ReadlineInterface;
+  reader: { close(): void };
   query: SearchQuery;
   matchCount: number;
   fileCount: number;
   ended: boolean;
 }
 
-/** 强制终止子进程的 fallback 间隔: SIGTERM 后还没退就 SIGKILL。 */
 const KILL_GRACE_MS = 200;
 
 export interface RipgrepSearcherOptions {
   rgPath: string;
+  projectRootOnly?: boolean;
   logger: SearcherLogger;
 }
 
 export class RipgrepSearcher extends EventEmitter {
+  private readonly projectRootOnly: boolean;
   private readonly rgPath: string;
   private readonly log: SearcherLogger;
   private readonly active = new Map<string, ActiveSearch>();
 
   constructor(opts: RipgrepSearcherOptions) {
     super();
+    this.projectRootOnly = opts.projectRootOnly === true;
     this.rgPath = opts.rgPath;
     this.log = opts.logger;
   }
 
-  /**
-   * 启动一次搜索。返回 searchId,所有后续 match/end/error 事件都带这个 id。
-   * 调用方拿到 id 后可以随时 cancel。
-   */
   start(query: SearchQuery): string {
     const searchId = randomUUID();
 
-    // rg flag 选择:
-    //   --json           NDJSON 输出
-    //   -F               fixed-string (不开正则,用户输入啥就是啥)
-    //   --max-count=200  per-file 上限 (防单文件占完全局配额)
-    //   --hidden         遍历 .开头文件,但 .gitignore 仍生效
-    //   --glob/--iglob   只在文本/代码/markdown 文件里搜 (TEXT_FILE_GLOB_ARGS),
-    //                    rg 默认虽然会跳过二进制,但 .docx/.xlsx/未知扩展名 之类
-    //                    走 binary detect 不一定准,所以走显式白名单确保搜索范围
-    //                    和附件系统对 "文本文件" 的定义一致。.gitignore 仍生效,
-    //                    白名单是叠加过滤。
-    //   -i               不区分大小写 (caseSensitive=false 时加)
-    //   --               终止 flag 解析,后面是 query + path
+    const acceptsPath = createScanPathFilter(query.exclude, query.accepts, query.excludeCaseInsensitive);
     const args = [
       '--json',
       '-F',
-      '--max-count=200',
+      `--max-count=${query.maxMatches}`,
       '--hidden',
       ...TEXT_FILE_GLOB_ARGS,
+      ...excludedPathArgs(query.exclude, query.excludeCaseInsensitive),
     ];
     if (!query.caseSensitive) args.push('-i');
-    args.push('--', query.query, query.workdir);
+    if (this.projectRootOnly) args.push('--no-config', '--no-follow');
+    const target = this.projectRootOnly ? '.' : query.workdir;
+    args.push('--', query.query, target);
 
-    this.log.debug('rg spawn', { searchId, query: query.query, caseSensitive: query.caseSensitive });
+    this.log.debug('rg spawn', { searchId, ...(!this.projectRootOnly && { query: query.query }), caseSensitive: query.caseSensitive });
 
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(this.rgPath, args, {
         cwd: query.workdir,
-        // stdio: pipe (默认),需要读 stdout 流式 parse。
-        // windowsHide: true 防 Windows 下 spawn 弹出 cmd 黑框。
         windowsHide: true,
       });
     } catch (err) {
       this.log.error('rg spawn failed', { searchId, error: String(err) });
-      // 同步失败:延一拍再 emit 让 caller 有机会拿到 id 后注册监听。
       queueMicrotask(() => {
         this.emit('event', {
           type: 'error',
@@ -164,12 +262,11 @@ export class RipgrepSearcher extends EventEmitter {
       return searchId;
     }
 
-    const reader = createInterface({ input: child.stdout });
     const seenFiles = new Set<string>();
 
     const state: ActiveSearch = {
       child,
-      reader,
+      reader: { close: () => {} },
       query,
       matchCount: 0,
       fileCount: 0,
@@ -177,28 +274,27 @@ export class RipgrepSearcher extends EventEmitter {
     };
     this.active.set(searchId, state);
 
-    reader.on('line', (line) => {
+    state.reader = readLfLines(child.stdout, (line) => {
       if (state.ended) return;
       if (!line) return;
       let parsed: RgJsonLine;
       try {
         parsed = JSON.parse(line) as RgJsonLine;
       } catch {
-        // rg 偶尔会把一些非 JSON 信息 (e.g. "No such file") 走 stdout? 实际上
-        // 不会 —— rg 错误信息走 stderr。这里拿到非 JSON 当噪音忽略。
         return;
       }
       if (parsed.type === 'begin') {
-        const p = extractPath((parsed as RgJsonBegin).data.path);
-        if (p && !seenFiles.has(p)) {
-          seenFiles.add(p);
+        const raw = extractPath((parsed as RgJsonBegin).data.path);
+        const rel = raw ? normalizeMatchRelPath(raw, query.workdir, this.projectRootOnly) : null;
+        if (rel && acceptsPath?.(rel) !== false && !seenFiles.has(rel)) {
+          seenFiles.add(rel);
           state.fileCount += 1;
         }
         return;
       }
       if (parsed.type === 'match') {
-        const m = toSearchMatch(searchId, parsed as RgJsonMatch, query.workdir);
-        if (!m) return;
+        const m = toSearchMatch(searchId, parsed as RgJsonMatch, query.workdir, this.projectRootOnly);
+        if (!m || acceptsPath?.(m.relPath) === false) return;
         state.matchCount += 1;
         this.emit('event', { type: 'match', ...m } satisfies SearchEvent);
         if (state.matchCount >= query.maxMatches) {
@@ -207,33 +303,32 @@ export class RipgrepSearcher extends EventEmitter {
         }
         return;
       }
-      // 'end' / 'summary' 等其它 type 不需要主动消费 —— 通过 child 'close' 事件
-      // 收尾,以便和取消路径走同一段代码。
     });
 
-    child.stderr.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8').trim();
+    const stderr = createRipgrepStderrTracker(target);
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      stderr.push(chunk);
+      const text = chunk.trim();
       if (text) this.log.warn('rg stderr', { searchId, text });
     });
 
     child.on('error', (err) => {
       if (state.ended) return;
       this.log.error('rg child error', { searchId, error: String(err) });
-      this.emit('event', {
-        type: 'error',
-        searchId,
-        message: String(err),
-      } satisfies SearchEvent);
-      this.finalize(searchId, false);
+      this.emitError(searchId, String(err));
     });
 
     child.on('close', (code, signal) => {
       if (state.ended) return;
-      // rg 退出码: 0 = 有命中, 1 = 无命中, 2 = 致命错误。
-      // signal 非空 = 被 OOM killer / SIGKILL 等意外终止(此时 code 为 null)。
       if (signal !== null) {
         this.log.warn('rg killed by signal', { searchId, signal });
         this.emitError(searchId, `ripgrep killed by signal ${signal}`);
+        return;
+      }
+      if (code === 2 && stderr.onlySkippedPaths()) {
+        this.log.warn('rg skipped unreadable paths', { searchId });
+        this.finalize(searchId, false);
         return;
       }
       if (code === 2) {
@@ -250,7 +345,6 @@ export class RipgrepSearcher extends EventEmitter {
     return searchId;
   }
 
-  /** 取消指定搜索;若 id 不存在或已结束则 no-op。 */
   cancel(searchId: string): void {
     const state = this.active.get(searchId);
     if (!state || state.ended) return;
@@ -259,17 +353,15 @@ export class RipgrepSearcher extends EventEmitter {
     this.finalize(searchId, false);
   }
 
-  /** 取消所有活跃搜索(用于 window 关闭等清理场景)。 */
   cancelAll(): void {
     for (const id of Array.from(this.active.keys())) this.cancel(id);
   }
 
-  /** Emit an error event and clean up the search state. */
   private emitError(searchId: string, message: string): void {
     const state = this.active.get(searchId);
     if (!state || state.ended) return;
     state.ended = true;
-    try { state.reader.close(); } catch { /* ignore */ }
+    try { state.reader.close(); } catch { }
     this.killChild(state.child);
     this.active.delete(searchId);
     this.emit('event', {
@@ -283,7 +375,7 @@ export class RipgrepSearcher extends EventEmitter {
     const state = this.active.get(searchId);
     if (!state || state.ended) return;
     state.ended = true;
-    try { state.reader.close(); } catch { /* ignore */ }
+    try { state.reader.close(); } catch { }
     if (truncated) this.killChild(state.child);
     this.active.delete(searchId);
     this.emit('event', {
@@ -297,10 +389,10 @@ export class RipgrepSearcher extends EventEmitter {
 
   private killChild(child: ChildProcessWithoutNullStreams): void {
     if (child.exitCode !== null || child.signalCode !== null) return;
-    try { child.kill('SIGTERM'); } catch { /* ignore */ }
+    try { child.kill('SIGTERM'); } catch { }
     setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) {
-        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        try { child.kill('SIGKILL'); } catch { }
       }
     }, KILL_GRACE_MS).unref();
   }
@@ -330,15 +422,27 @@ function extractText(t: { text?: string } | { bytes: string }): string {
   return '';
 }
 
+function normalizeMatchRelPath(
+  absPath: string,
+  workdir: string,
+  projectRootOnly: boolean,
+): string | null {
+  const target = projectRootOnly ? path.resolve(workdir, absPath) : absPath;
+  const relative = path.relative(workdir, target);
+  if (projectRootOnly && (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))) return null;
+  return relative.split(path.sep).join('/');
+}
+
 function toSearchMatch(
   searchId: string,
   m: RgJsonMatch,
   workdir: string,
+  projectRootOnly: boolean,
 ): SearchMatch | null {
   const absPath = extractPath(m.data.path);
   if (!absPath) return null;
-  // rg 输出的是绝对路径(我们 spawn 时传了绝对 workdir),剥成 workdir-relative POSIX。
-  const rel = path.relative(workdir, absPath).split(path.sep).join('/');
+  const rel = normalizeMatchRelPath(absPath, workdir, projectRootOnly);
+  if (rel === null) return null;
   const lineText = extractText(m.data.lines).replace(/\r?\n$/, '');
   return {
     searchId,

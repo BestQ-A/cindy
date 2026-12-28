@@ -1,32 +1,9 @@
-/**
- * useOpenWithMenu
- * ---------------------------------------------------------------------------
- * 消息流里 http(s) 链接的**右键**「打开方式」菜单:在侧边栏浏览器中打开 /
- * 在默认浏览器中打开。左键不再弹菜单——由 openUrlByPreference /
- * openHtmlFileByPreference 按用户偏好(设置 → 个性化 → 链接打开方式)直开。
- * 外部网页与内部网页(本地 HTML / localhost)是两套默认,互不影响。
- *
- * html 文件 chip 的右键不走本 hook——它们已有 useFileChipContextMenu
- * (复制 / 路径 / 目录 / 浏览器查看),「侧边栏打开 / 查看源文件」以可选项
- * 合并进那份菜单,避免同一个元素挂两份右键菜单。
- *
- * sessionId 缺失时仍可右键复制和交给系统浏览器，只省略侧边栏项。
- *
- * 视觉与交互复用 useFileChipContextMenu 的模式:Radix DropdownMenu + 光标处
- * 0×0 虚拟 trigger;menu 渲染一次挂在调用组件旁。
- */
-
 import { useRef, useState, type ReactElement, type MouseEvent } from 'react';
 import { GitPullRequest, Globe, Link2, PanelRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { readLocalSessionInFlight } from '@/lib/localSessionReadFlight';
 
-import {
-  MAX_STATUS_QUERIES,
-  parseSessionPrUrl,
-  prStatusKey,
-  type SessionPrRef,
-} from '@cindy/maker-shared';
+import { MAX_STATUS_QUERIES, parseSessionPrUrl, prStatusKey } from '@cindy/maker-shared';
 import { usePrActions, usePrRefsForSession } from '@/contexts/PrRefsContext';
 import {
   getDataOwnerGeneration,
@@ -45,8 +22,13 @@ import {
   DropdownMenuShortcut,
 } from '@/components/ui/dropdown-menu';
 import { useSidebarTargetSessionId } from '@/features/cc-agent/embeddedSessionNavigation';
+import { isBotGroupSidebarSessionId } from '@/features/bots/botGroupSidebarSession';
+import { usePrLinkAdd } from './PrLinkAddScope';
+import { activePrRefs, resolvePrHeaderPlacement } from './prHeaderPlacement';
 import { linkMenuPosition } from './linkInteraction';
+import { useChatSessionFile } from './ChatSessionFileContext';
 import { openInSidebar } from './messageLinkActions';
+import { resolveTaskWebUrl } from './taskWebLink';
 
 export {
   activateMessageUrl,
@@ -71,15 +53,17 @@ export function useOpenWithMenu({ sessionId }: { sessionId?: string }): UseOpenW
     owner: ReturnType<typeof getDataOwnerGeneration>;
   } | null>(null);
   const sidebarTargetSessionId = useSidebarTargetSessionId(sessionId);
+  const fileCtx = useChatSessionFile();
+  const resolveUrl = (url: string) =>
+    resolveTaskWebUrl(url, { origin: fileCtx.origin, sessionId: sessionId ?? fileCtx.sessionId }, t);
+  const prRefSessionId =
+    sessionId && !isBotGroupSidebarSessionId(sessionId) ? sessionId : undefined;
   const triggerRef = useRef<HTMLElement | null>(null);
-  const refs = usePrRefsForSession(sessionId ?? '');
-  const { invalidateRemotePrRefs } = usePrActions();
-  const adding = useRef(false);
-  const [busy, setBusy] = useState(false);
+  const refs = usePrRefsForSession(prRefSessionId ?? '');
+  const { invalidateRemotePrRefs, statusSource } = usePrActions();
   const pr = state ? parseSessionPrUrl(state.url) : null;
-  const activeRefs = refs.filter(
-    (ref) => ref.removedAt == null && ref.associationSource !== 'legacy',
-  );
+  const { busy, begin } = usePrLinkAdd(prRefSessionId, pr ? prStatusKey(pr) : undefined);
+  const activeRefs = activePrRefs(refs);
   const associatedIndex = pr
     ? activeRefs.findIndex((ref) => prStatusKey(ref) === prStatusKey(pr))
     : -1;
@@ -88,31 +72,30 @@ export function useOpenWithMenu({ sessionId }: { sessionId?: string }): UseOpenW
 
   async function handleAddPr(): Promise<void> {
     if (
-      !sessionId ||
+      !prRefSessionId ||
       !pr ||
       alreadyAdded ||
-      adding.current ||
-      state?.sessionId !== sessionId ||
+      state?.sessionId !== prRefSessionId ||
       !isDataOwnerGenerationCurrent(state.owner)
     )
       return;
-    const requestSessionId = sessionId;
+    const requestSessionId = prRefSessionId;
     const owner = state.owner;
     const input = { sessionId: requestSessionId, action: 'add' as const, url: pr.url };
-    adding.current = true;
-    setBusy(true);
+    const request = begin(prStatusKey(pr));
+    if (!request) return;
+    const current = () => !request.signal.aborted && isDataOwnerGenerationCurrent(owner);
     setState(null);
     try {
       let session = sessionsStore.findById(requestSessionId);
       let deviceId = session?.deviceLinkDeviceId ?? getStickySessionDeviceId(requestSessionId);
       if (!deviceId && !session) {
-        // Absence from the list is not proof of local ownership. Confirm the row
-        // before any write; a missing/disconnected remote task must not fall back.
         session = await readLocalSessionInFlight(requestSessionId);
         if (!session) throw new Error('Task unavailable');
         deviceId = session.deviceLinkDeviceId ?? getStickySessionDeviceId(requestSessionId);
       }
-      if (!isDataOwnerGenerationCurrent(owner)) return;
+      if (!current()) return;
+      const beforeAdd = statusSource.getRawRefs(requestSessionId);
       let result: unknown;
       if (deviceId) {
         result = await window.electronAPI.deviceLink.invoke(
@@ -124,19 +107,52 @@ export function useOpenWithMenu({ sessionId }: { sessionId?: string }): UseOpenW
       } else {
         result = await window.electronAPI.gitContext.managePrRefs(input);
       }
-      if (isDataOwnerGenerationCurrent(owner)) {
-        // Manage returns sorted rows including removed entries, unlike the refs cache.
-        const visible =
-          !Array.isArray(result) ||
-          (result as SessionPrRef[])
-            .filter((ref) => ref.removedAt == null && ref.associationSource !== 'legacy')
-            .slice(0, MAX_STATUS_QUERIES)
-            .some((ref) => prStatusKey(ref) === prStatusKey(pr));
-        if (visible) toast.success(t('chat.markdownRenderer.prAddedToHeader'));
-        else toast.info(t('chat.markdownRenderer.prSavedNotInHeader'));
+      if (!current()) return;
+      if (!Array.isArray(result)) {
+        toast.success(t('chat.markdownRenderer.prSaved'));
+        return;
+      }
+      const key = prStatusKey(pr);
+      const addedMessage = t('chat.markdownRenderer.prAddedToHeader');
+      const savedMessage = t('chat.markdownRenderer.prSavedNotInHeader');
+      let awaitingRefresh = true;
+      const readPlacement = () => {
+        const latest = statusSource.getRawRefs(requestSessionId);
+        if (latest !== beforeAdd) awaitingRefresh = false;
+        return resolvePrHeaderPlacement(
+          activePrRefs(awaitingRefresh ? result : latest),
+          key,
+          statusSource.getSuccessfulStatusesForSession(requestSessionId),
+        );
+      };
+      const placement = readPlacement();
+      if (placement === 'visible') {
+        toast.success(addedMessage);
+      } else if (placement === 'hidden') {
+        toast.info(savedMessage);
+      } else {
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            unsubscribe();
+            request.signal.removeEventListener('abort', finish);
+            resolve();
+          };
+          const unsubscribe = statusSource.subscribe(() => {
+            if (!current()) return finish();
+            const next = readPlacement();
+            if (next === 'unknown') return;
+            finish();
+            toast.update(id, next === 'visible' ? addedMessage : savedMessage, {
+              variant: next === 'visible' ? 'success' : 'info',
+              duration: 2000,
+            });
+          });
+          const id = toast.info(t('chat.markdownRenderer.prAssociated'), { onClose: finish });
+          request.signal.addEventListener('abort', finish, { once: true });
+        });
       }
     } catch (error) {
-      if (!isDataOwnerGenerationCurrent(owner)) return;
+      if (!current()) return;
       const code = extractIpcError(error)?.code;
       const key =
         code === 'ALREADY_EXISTS'
@@ -152,8 +168,7 @@ export function useOpenWithMenu({ sessionId }: { sessionId?: string }): UseOpenW
                   : 'failed';
       toast.error(t(`ccAgent.gitContext.pr.manage.errors.${key}`));
     } finally {
-      adding.current = false;
-      setBusy(false);
+      request.finish();
     }
   }
 
@@ -172,7 +187,8 @@ export function useOpenWithMenu({ sessionId }: { sessionId?: string }): UseOpenW
     const target = state;
     setState(null);
     if (!target || !sidebarTargetSessionId) return;
-    await openInSidebar(sidebarTargetSessionId, target.url, t);
+    const url = await resolveUrl(target.url);
+    if (url !== null) await openInSidebar(sidebarTargetSessionId, url, t);
   }
 
   async function handleOpenInDefaultBrowser(): Promise<void> {
@@ -180,7 +196,9 @@ export function useOpenWithMenu({ sessionId }: { sessionId?: string }): UseOpenW
     setState(null);
     if (!target) return;
     try {
-      const res = await window.electronAPI.openExternal(target.url);
+      const url = await resolveUrl(target.url);
+      if (url === null) return;
+      const res = await window.electronAPI.openExternal(url);
       if (!res.success) toast.error(t('chat.markdownRenderer.openLinkFailed'));
     } catch {
       toast.error(t('chat.markdownRenderer.openLinkFailed'));
@@ -210,8 +228,6 @@ export function useOpenWithMenu({ sessionId }: { sessionId?: string }): UseOpenW
       <DropdownMenuContent
         align="start"
         sideOffset={2}
-        // 同 useFileChipContextMenu:menu portal 到 body 但 React 合成事件仍沿
-        // React 树冒泡,不拦会触发外层元素的 onClick。
         onClick={(e) => e.stopPropagation()}
         onCloseAutoFocus={(event) => {
           event.preventDefault();
@@ -231,7 +247,7 @@ export function useOpenWithMenu({ sessionId }: { sessionId?: string }): UseOpenW
             {t('chat.markdownRenderer.shiftClick')}
           </DropdownMenuShortcut>
         </DropdownMenuItem>
-        {sessionId && pr ? (
+        {prRefSessionId && pr ? (
           <DropdownMenuItem onClick={handleAddPr} disabled={alreadyAdded || busy}>
             <GitPullRequest className="mr-2 h-4 w-4" />
             {t(

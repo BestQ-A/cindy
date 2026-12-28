@@ -1,8 +1,10 @@
+import { isAsyncQuestionReplyClientId } from '@cindy/maker-shared/interaction';
 import { buildQueueRowPresentation } from '@cindy/maker-shared/queue';
 import { useEffect, useState } from 'react';
-import { ArrowDown, ArrowUp, ChevronDown, CircleAlert, ListEnd, Pause, Pencil, Play, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronDown, CircleAlert, ListEnd, Merge, Pause, Pencil, Play, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { QueuedMessage, RemoteQueueDelivery } from '@/lib/makerChatStore';
+import { toMessageAutomationOrigin } from '@/lib/messageAutomationOrigin';
 import { Button } from '@/components/ui/button';
 import { useConfirmDialog } from '@/components/ui/confirm-dialog-provider';
 import {
@@ -20,24 +22,27 @@ import { UserMessage } from './UserMessage';
 export interface PendingQueueBubbleProps {
   pluginUi: import('@/cindy-brain/PluginUiContributions').PluginUiMessageCandidates;
   entry: QueuedMessage;
-  /** Owning task: remote images in a device-linked task resolve through it. */
   sessionId?: string;
+  viewerAccountId?: string | null;
   index: number;
   count: number;
   editingClientId: string | null;
   steeringClientIds: readonly string[];
   editLocks: readonly string[];
   interactionLocks: readonly string[];
-  /** 用户停点在可见队列里的下标;-1 = 没有停点。 */
   stopIndex?: number;
+  holdPerMessage?: boolean;
+  mergeCount?: number;
+  onMerge?(all: boolean): void;
   onHold?(clientId: string): void;
-  onReleaseHold?(): void;
+  onReleaseHold?(clientId: string): void;
   readOnly?: boolean;
   retainedUnsent?: boolean;
+  hideRetryDelivery?: boolean;
   localSend?: boolean;
+  missingWorkdirClientId?: string;
   simplifiedBotConversation?: boolean;
   onEdit(entry: QueuedMessage): void;
-  /** Omitted when the task's engine cannot take input into its running turn: no steer item. */
   onSteer?(clientId: string): Promise<boolean>;
   onRemove(clientId: string): void;
   onMove(clientId: string, targetIndex: number): void;
@@ -45,8 +50,8 @@ export interface PendingQueueBubbleProps {
   onDiscardDelivery?(clientId: string, delivery: RemoteQueueDelivery): void;
 }
 
-function RemoteQueueStatus({ entry, readOnly, onRetryDelivery, onDiscardDelivery }: Pick<
-  PendingQueueBubbleProps, 'entry' | 'readOnly' | 'onRetryDelivery' | 'onDiscardDelivery'
+export function RemoteQueueStatus({ entry, readOnly, hideRetryDelivery, onRetryDelivery, onDiscardDelivery }: Pick<
+  PendingQueueBubbleProps, 'entry' | 'readOnly' | 'hideRetryDelivery' | 'onRetryDelivery' | 'onDiscardDelivery'
 >) {
   const { t } = useTranslation();
   const { confirm } = useConfirmDialog();
@@ -71,10 +76,12 @@ function RemoteQueueStatus({ entry, readOnly, onRetryDelivery, onDiscardDelivery
     <div className="flex flex-col items-end gap-1" data-remote-delivery={delivery.state}>
       <div className="flex flex-wrap items-center justify-end gap-1">
         <span>{t(unconfirmed ? 'newChat.remoteOutbox.deliveryUnconfirmed' : 'newChat.remoteOutbox.notSent')}</span>
-        <Button size="xs" variant="secondary" tone="quiet" disabled={disabled || !onRetryDelivery} aria-busy={delivery.checking}
-          onClick={() => onRetryDelivery?.(entry.clientId)}>
-          {t(unconfirmed ? 'newChat.remoteOutbox.recheckDelivery' : 'newChat.remoteOutbox.retry')}
-        </Button>
+        {!hideRetryDelivery && (
+          <Button size="xs" variant="secondary" tone="quiet" disabled={disabled || !onRetryDelivery} loading={delivery.checking}
+            onClick={() => onRetryDelivery?.(entry.clientId)}>
+            {t('newChat.remoteOutbox.retry')}
+          </Button>
+        )}
         <Button size="xs" variant="secondary" tone="quiet" disabled={disabled || !onDiscardDelivery} onClick={() => void remove()}>
           {t('newChat.remoteOutbox.delete')}
         </Button>
@@ -84,11 +91,19 @@ function RemoteQueueStatus({ entry, readOnly, onRetryDelivery, onDiscardDelivery
   );
 }
 
-/** Same full-content bubble as delivered input, with mobile's single queue menu. */
+function pendingTaskLetterOrigin({ origin, chatMessage, clientId, remoteDelivery }: QueuedMessage) {
+  if (origin?.kind !== 'session' || origin.groupRequest || origin.groupThread || origin.pluginReply) return;
+  if (chatMessage.sourcePlugin || chatMessage.sourceGroup || chatMessage.hookSource) return;
+  if (remoteDelivery || chatMessage.blockedByGhost || chatMessage.askUserStatus === 'pending') return;
+  if (isAsyncQuestionReplyClientId(clientId)) return;
+  return toMessageAutomationOrigin(origin);
+}
+
 export function PendingQueueBubble({
   pluginUi,
   entry,
   sessionId,
+  viewerAccountId,
   index,
   count,
   editingClientId,
@@ -96,11 +111,16 @@ export function PendingQueueBubble({
   editLocks,
   interactionLocks,
   stopIndex = -1,
+  holdPerMessage = false,
+  mergeCount = 0,
+  onMerge,
   onHold,
   onReleaseHold,
   readOnly,
   retainedUnsent,
+  hideRetryDelivery,
   localSend,
+  missingWorkdirClientId,
   simplifiedBotConversation = false,
   onEdit,
   onSteer,
@@ -111,8 +131,23 @@ export function PendingQueueBubble({
 }: PendingQueueBubbleProps) {
   const { t } = useTranslation();
   const presentation = getPendingQueueRowPresentation(entry);
+  const pendingAttachmentNames = entry.sharedTaskAuthor && !entry.chatMessage.files?.length && !entry.chatMessage.images?.length
+    && Array.isArray(entry.files)
+    ? entry.files.map(file => {
+        const name = typeof file?.name === 'string' ? file.name.trim() : '';
+        if (name && name.length <= 255 && !/[\\/:\p{Cc}\p{Bidi_Control}]/u.test(name)) return name;
+        return file?.category === 'image' ? t('ccAgent.autoTitle.image') : t('ccAgent.autoTitle.file');
+      })
+    : undefined;
   const editing = editingClientId === entry.clientId;
-  const queueStatus = t(entry.waitingForRemoteAccount ? 'newChat.pendingQueue.waitingForDevice' : 'newChat.pendingQueue.queued');
+  const holdRow = resolveQueueHoldRow(stopIndex, index, { held: entry.held === true, perMessage: holdPerMessage });
+  const heldStatus = holdPerMessage && holdRow.isHeld;
+  const workdirMissing = !heldStatus && !entry.waitingForRemoteAccount && entry.clientId === missingWorkdirClientId;
+  const queueStatus = t(heldStatus
+    ? 'newChat.pendingQueue.heldStatus'
+    : entry.waitingForRemoteAccount
+      ? 'newChat.pendingQueue.waitingForDevice'
+      : workdirMissing ? 'newChat.pendingQueue.workdirMissing' : 'newChat.pendingQueue.queued');
   const sending = entry.isPendingEnqueue || steeringClientIds.includes(entry.clientId);
   const availability = buildQueueRowPresentation({
     item: entry,
@@ -127,8 +162,6 @@ export function PendingQueueBubble({
     },
   });
   const busy = Object.values(availability.actions).every((action) => action.disabled);
-  // 停点:它和它之后的排队消息都不会自动发送,这条推导与 main 的派发闸门同口径。
-  const holdRow = resolveQueueHoldRow(stopIndex, index);
   const holdAvailable = Boolean(onHold) && !readOnly && holdRow.canHold && !busy;
   const releaseAvailable = Boolean(onReleaseHold) && !readOnly && holdRow.canRelease && !busy;
   const movableRow = holdRow.movable;
@@ -150,6 +183,10 @@ export function PendingQueueBubble({
   useEffect(() => {
     if (menuDisabled) setOpen(false);
   }, [menuDisabled]);
+  const letterOrigin = simplifiedBotConversation && presentation.isSession
+    && !presentation.isSyntheticTrigger && !editing && !retainedUnsent
+    ? pendingTaskLetterOrigin(entry)
+    : undefined;
   const senderLabel =
     presentation.senderLabel ??
     (presentation.isSession
@@ -157,20 +194,18 @@ export function PendingQueueBubble({
       : presentation.isPlugin
         ? t('newChat.pendingQueue.pluginSenderFallback')
         : null);
-  // Plugin attribution can also be stamped by an edit of a composer item. Its
-  // chatMessage already has the display body, including ranges for UserMessage.
   const body = presentation.isSyntheticTrigger
     ? t(
         presentation.syntheticKind === 'continue'
           ? 'newChat.pendingQueue.syntheticContinueLabel'
           : 'newChat.pendingQueue.syntheticTriggerLabel',
       )
-    : presentation.isOrca || presentation.isScheduler || presentation.isSession
+    : presentation.isOrca || presentation.isScheduler || presentation.isSession || presentation.isPlugin
       ? (presentation.rangedSourceText ?? presentation.displayText)
       : entry.chatMessage.content;
   const status = (
     <div className={`flex items-center justify-end gap-1 text-12 text-[var(--text-secondary)] ${simplifiedBotConversation ? "min-h-8" : "min-h-6"}`}>
-      {entry.remoteDelivery ? <RemoteQueueStatus entry={entry} readOnly={readOnly}
+      {entry.remoteDelivery ? <RemoteQueueStatus entry={entry} readOnly={readOnly} hideRetryDelivery={hideRetryDelivery}
         onRetryDelivery={onRetryDelivery} onDiscardDelivery={onDiscardDelivery} /> : editing ? (
         <>
           <Pencil size={14} />
@@ -190,8 +225,9 @@ export function PendingQueueBubble({
               disabled={menuDisabled}
               className={`flex items-center gap-1 rounded-lg px-1 enabled:hover:bg-[var(--surface-hover)] disabled:cursor-default ${simplifiedBotConversation ? "min-h-8" : "min-h-6"}`}
               aria-label={queueStatus}
+              title={heldStatus ? t('newChat.pendingQueue.heldMessageHint') : undefined}
             >
-              <ListEnd size={14} />
+              {heldStatus ? <Pause size={14} /> : workdirMissing ? <CircleAlert size={14} /> : <ListEnd size={14} />}
               <span>{queueStatus}</span>
               {!menuDisabled && <ChevronDown size={12} />}
             </button>
@@ -224,11 +260,23 @@ export function PendingQueueBubble({
               <DropdownMenuItem
                 className="gap-2"
                 onSelect={() => {
-                  if (!menuDisabled) onReleaseHold?.();
+                  if (!menuDisabled) onReleaseHold?.(entry.clientId);
                 }}
               >
                 <Play size={16} className="shrink-0" />
                 {t('newChat.pendingQueue.releaseHoldAction')}
+              </DropdownMenuItem>
+            )}
+            {canEdit && onMerge && mergeCount >= 2 && (
+              <DropdownMenuItem className="gap-2" onSelect={() => onMerge(false)}>
+                <Merge size={16} className="shrink-0" />
+                {t('newChat.pendingQueue.mergePrevious')}
+              </DropdownMenuItem>
+            )}
+            {canEdit && onMerge && mergeCount > 2 && (
+              <DropdownMenuItem className="gap-2" onSelect={() => onMerge(true)}>
+                <Merge size={16} className="shrink-0" />
+                {t('newChat.pendingQueue.mergePreviousGroup', { count: mergeCount })}
               </DropdownMenuItem>
             )}
             {canEdit && (
@@ -285,10 +333,10 @@ export function PendingQueueBubble({
   return (
     <div
       data-pending-queue-message={entry.clientId}
-      data-queue-hold={holdRow.isHeld ? 'stop' : holdRow.isAfterStop ? 'after-stop' : undefined}
+      data-queue-hold={heldStatus ? 'held' : holdRow.isHeld ? 'stop' : holdRow.isAfterStop ? 'after-stop' : undefined}
       className={holdRow.dimmed && !editing ? 'group opacity-45' : 'group'}
     >
-      {holdRow.isHeld && (
+      {holdRow.isHeld && !holdPerMessage && (
         <div className="mb-1 text-right">
           <Tip text={t('newChat.pendingQueue.heldHint')} side="top">
             <span className="inline-flex max-w-full items-center gap-1 text-12 text-[var(--text-secondary)]">
@@ -298,7 +346,7 @@ export function PendingQueueBubble({
           </Tip>
         </div>
       )}
-      {senderLabel && (
+      {senderLabel && !letterOrigin && (
         <div className="mb-1 text-right text-12 text-[var(--text-secondary)]">{senderLabel}</div>
       )}
       <UserMessage
@@ -313,6 +361,15 @@ export function PendingQueueBubble({
             }
           : {})}
         content={body}
+        pendingAttachmentNames={pendingAttachmentNames}
+        sharedAuthorName={entry.chatMessage.sharedAuthorName ?? entry.sharedTaskAuthor?.displayName}
+        sharedAuthorMemberId={entry.chatMessage.sharedAuthorMemberId ?? entry.sharedTaskAuthor?.memberId}
+        sharedAuthorAccountId={entry.chatMessage.sharedAuthorAccountId ?? entry.sharedTaskAuthor?.accountId}
+        viewerAccountId={viewerAccountId}
+        automationOrigin={letterOrigin ?? entry.chatMessage.automationOrigin}
+        ownBubble={entry.origin || presentation.isSyntheticTrigger || presentation.isScheduler || presentation.isSession || presentation.isOrca || presentation.isPlugin ? false : undefined}
+        isSyntheticTrigger={presentation.isSyntheticTrigger || entry.chatMessage.isSyntheticTrigger}
+        isLocalPending={Boolean(localSend || entry.remoteDelivery) && !entry.origin && !presentation.isSyntheticTrigger && !presentation.isScheduler && !presentation.isSession && !presentation.isOrca && !presentation.isPlugin}
         sessionId={sessionId}
         workingDir={entry.createOpts.workingDir ?? ''}
         sourceDevice={entry.sourceDevice ?? entry.chatMessage.sourceDevice}

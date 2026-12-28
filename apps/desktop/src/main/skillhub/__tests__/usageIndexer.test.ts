@@ -1,3 +1,4 @@
+import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,12 +12,14 @@ const currentDbClientMocks = vi.hoisted(() => ({
   getCurrentDbClientSnapshot: vi.fn(),
 }));
 
+vi.mock('node:fs', { spy: true });
+
 vi.mock('../../localDb/client/current', () => ({
   getDbClient: currentDbClientMocks.getDbClient,
   getCurrentDbClientSnapshot: currentDbClientMocks.getCurrentDbClientSnapshot,
 }));
 
-import { discoverTranscriptSources, refreshLocalSkillUsageAnalytics } from '../usageIndexer';
+import { discoverTranscriptSources, localSkillUsageCompletedAt, refreshLocalSkillUsageAnalytics } from '../usageIndexer';
 
 const codexThreadId = '019ed672-e5d3-70b0-a160-8bb7e8f3a0b1';
 const desktopCodexThreadId = '019ed672-e5d3-70b0-a160-8bb7e8f3a0b2';
@@ -590,6 +593,43 @@ describe('discoverTranscriptSources', () => {
     }
   });
 
+  it('closes an in-flight transcript stream on cancellation without emitting an error or persisting usage', async () => {
+    const root = await makeTempRoot();
+    const homeDir = path.join(root, 'home');
+    const codexHome = path.join(homeDir, '.codex');
+    await touchJsonl(path.join(codexHome, 'sessions', '2026', '06', '20', 'rollout-cancelled.jsonl'), nowMs);
+    const options = {
+      homeDir,
+      appDataDir: path.join(root, 'roaming'),
+      userDataDir: path.join(root, 'userData'),
+      platform: 'win32' as const,
+      env: { CODEX_HOME: codexHome },
+      nowMs,
+    };
+    const db = createUsageDb();
+    const controller = new AbortController();
+    const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    let closed: Promise<void> | undefined;
+    const readStream = vi.mocked(createReadStream).mockImplementationOnce((...args) => {
+      const stream = realFs.createReadStream(...args);
+      stream.once('open', () => controller.abort());
+      closed = new Promise<void>(resolve => stream.once('close', resolve));
+      return stream;
+    });
+
+    try {
+      await refreshLocalSkillUsageAnalytics(db, { ...options, signal: controller.signal });
+      expect(controller.signal.aborted).toBe(true);
+      await closed;
+      expect(db.prepare('SELECT COUNT(*) FROM skill_usage_sources').pluck().get()).toBe(0);
+      await refreshLocalSkillUsageAnalytics(db, options);
+      expect(db.prepare('SELECT status FROM skill_usage_sources').pluck().get()).toBe('ok');
+    } finally {
+      readStream.mockClear();
+      db.close();
+    }
+  });
+
   it('keeps cached usage records when a dirty transcript cannot be read', async () => {
     const root = await makeTempRoot();
     const homeDir = path.join(root, 'home');
@@ -739,6 +779,30 @@ describe('discoverTranscriptSources', () => {
       expect(readCallCount).toBe(3);
       expect(row.count).toBe(0);
       expect(activeVersion).toBe('6');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('reports completion only while the latest refresh read every transcript', async () => {
+    const root = await makeTempRoot();
+    const homeDir = path.join(root, 'home');
+    const codexHome = path.join(homeDir, '.codex');
+    await writeJsonl(path.join(codexHome, 'sessions', '2026', '06', '20', 'rollout-0000.jsonl'));
+    const db = createUsageDb();
+    let sizeBytes = 1;
+    const run = (readTranscriptFile: () => Promise<string>) => refreshLocalSkillUsageAnalytics(db, {
+      homeDir, appDataDir: path.join(root, 'roaming'), userDataDir: path.join(root, 'userData'),
+      env: { CODEX_HOME: codexHome }, nowMs,
+      statSource: async () => ({ mtimeMs: nowMs, sizeBytes: sizeBytes++ }),
+      readTranscriptFile,
+    });
+    try {
+      expect(localSkillUsageCompletedAt(db)).toBeNull();
+      await run(async () => '{}\n');
+      expect(localSkillUsageCompletedAt(db)).toEqual(expect.any(Number));
+      await run(async () => { throw new Error('unreadable'); });
+      expect(localSkillUsageCompletedAt(db)).toBeNull();
     } finally {
       db.close();
     }

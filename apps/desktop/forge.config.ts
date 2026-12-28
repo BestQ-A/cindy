@@ -9,8 +9,14 @@ import { MakerZIP } from '@electron-forge/maker-zip';
 import { PersonalNativeLaunchPlugin } from './forge-personal-launch';
 import { FusesPlugin } from '@electron-forge/plugin-fuses';
 import { VitePlugin } from '@electron-forge/plugin-vite';
+import { serializeCiVitePackaging } from './scripts/ci/forge-ci-vite';
+import { rebuildOrRestoreBetterSqlite3 } from './scripts/ci/better-sqlite3-rebuild-cache';
+import {
+  resolveWindowsCargoExecutable,
+  resolveWindowsCargoTargetDir,
+} from './scripts/ci/windows-cargo-target';
 import type { ForgeArch, ForgeConfig, ForgePlatform } from '@electron-forge/shared-types';
-import { CindyMakerDeb, linuxDesktopMimeTypes, stageLinuxBuildInfo } from './forge-linux';
+import { CindyMakerDeb, linuxDebRecommends, linuxDesktopMimeTypes, stageLinuxBuildInfo } from './forge-linux';
 import {
   BRAND_IDENTITY,
   allDeepLinkSchemes,
@@ -20,11 +26,13 @@ import {
   resolveCindyRegion,
 } from '@cindy/maker-shared/brand-identity';
 import { preparePackagedNodePty } from './forge-node-pty';
+import { stageBetaRecoveryMetadata } from './forge-beta-recovery';
 import { prunePackagedRuntime, prunePackagedMigrationSnapshots } from './forge-prune-runtime';
 import { copyRuntimeDependencyTrees as copyRuntimeTrees } from './forge-runtime-deps';
 import { packagedResourcesPath, stagePackagedThirdPartyNotices } from './forge-third-party-notices';
 import { stageMacPermissionLocales } from './forge-mac-locales';
-import { stageRemoteDaemonExtraResource } from './forge-remote-daemon';
+import { desktopMain, desktopTargetVersion, managedHostBuild, stageManagedHost } from './forge-managed-host';
+import { refreshWindowsDaemonDigest, stageRemoteDaemonExtraResource } from './forge-remote-daemon';
 import {
   signOneWindowsPeWithExternalCommand,
   signPackagedWindowsBinaries,
@@ -37,7 +45,9 @@ import { READ_SHEET_RUNTIME_PACKAGES } from '../../packages/lizi-mcps/src/cindy-
 import { reviewPdfRuntimePackages } from './src/main/reviewer/reviewPdfRuntimeDeps';
 
 const _require = createRequire(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const DESKTOP_PACKAGE_VERSION = (_require('./package.json') as { version: string }).version;
+const DESKTOP_TARGET_VERSION = desktopTargetVersion(DESKTOP_PACKAGE_VERSION, process.env.APP_VERSION);
 const CINDY_SOURCE_METADATA_PATH = path.join(__dirname, 'resources', 'cindy-source.json');
 const REMOTE_DAEMON_RELEASE_DIR = process.env.CINDY_REMOTE_DAEMON_RELEASE_DIR?.trim();
 const REMOTE_DAEMON_STAGE = REMOTE_DAEMON_RELEASE_DIR
@@ -70,12 +80,6 @@ function formatLocalBuildTime(date = new Date()): string {
   ].join('');
 }
 
-/**
- * Stage the source identity file before electron-packager copies extraResource
- * files into the application. It is generated at build time so installed
- * Cindy can identify the exact source checkout that produced it, even when
- * package.json still contains the 0.0.0 placeholder.
- */
 function stageCindySourceMetadata(): void {
   const sourceCommit = resolveSourceCommit();
   const builtAt = formatLocalBuildTime();
@@ -93,17 +97,9 @@ function removeCindySourceMetadata(): void {
   fs.rmSync(CINDY_SOURCE_METADATA_PATH, { force: true });
 }
 
-// ── 构建期身份(2026-07-17 Cindy 渠道分叉) ─────────────────────────────────────
-// 区域默认 global;中国大陆包由发布脚本显式注入 CINDY_AUTH_REGION=cn。appId 随区域
-// 派生(com.xd.cindycn / com.xd.cindy),必须与运行时 shared/brandRegion
-// (经 vite.main.config 的 VITE_CINDY_AUTH_REGION define 烘焙)同源——AUMID
-// 三位一体:NSIS appId = 运行时 setAppUserModelId = 快捷方式 AUMID。
 const CINDY_REGION = resolveCindyRegion(
   process.env.CINDY_AUTH_REGION?.trim() || process.env.VITE_CINDY_AUTH_REGION,
 );
-// 把归一化后的区域回写给 vite 构建(plugin-vite 与 forge 同进程,loadEnv 读
-// process.env):防止「只设 CINDY_AUTH_REGION 直跑 forge」时 NSIS appId 用
-// global 而 main 烘焙的 CURRENT_APP_ID 落回 cn——AUMID 漂移 = toast 静默丢失。
 process.env.VITE_CINDY_AUTH_REGION = CINDY_REGION;
 const CINDY_APP_ID = brandAppId(CINDY_REGION);
 const CINDY_UTI_PREFIX = brandBundleIdPrefix(CINDY_REGION);
@@ -113,27 +109,8 @@ const CINDY_DISPLAY_NAME = CINDY_REGION === 'global'
   ? BRAND_IDENTITY.displayName
   : `${BRAND_IDENTITY.displayName} ${CINDY_REGION === 'cn' ? 'CN' : 'Dev'}`;
 
-// discord.js is externalized from the main Vite bundle because its circular
-// CommonJS graph crashes when Rollup reorders it. Its dependency tree contains
-// version conflicts, so it is copied with parent-relative node_modules layout
-// instead of being flattened into the generic runtime dep list below.
 const DISCORD_RUNTIME_DEPS = ['discord.js'];
 
-// Workspace 用 pnpm `node-linker=hoisted`，所有依赖都只在根 node_modules/ 下，
-// apps/desktop/node_modules/ 里连 symlink 都没建。electron-packager 只扫
-// apps/desktop/node_modules/，会漏掉 better-sqlite3 这类原生模块。
-// 这里把 better-sqlite3 及其运行时依赖物理拷贝进 packaged app 的 node_modules/,
-// 之后针对 packaged buildPath 显式触发 @electron/rebuild —— forge 默认的 rebuild
-// 是针对 apps/desktop/node_modules 扫描的，那里是空的，所以我们必须自己来一遍。
-// rebuild 完成后 AutoUnpackNativesPlugin 才能在 asar 阶段识别 .node 并 unpack 到
-// app.asar.unpacked/ 下。
-// `@larksuiteoapi/node-sdk` itself is bundled inline by Vite, but its compiled
-// lib does `require("protobufjs/minimal")` which rollup-commonjs can't inline,
-// so it survives into the runtime bundle and must be resolvable from the
-// packaged app's node_modules. Ship the full protobufjs runtime closure
-// (9 `@protobufjs/*` helpers + `long`). protobufjs >=7.6 dropped
-// `@protobufjs/inquire` (the eval-based dynamic require was removed in its
-// 2026 security fixes) — don't re-add it, resolvePackageDir would throw.
 const NATIVE_RUNTIME_DEPS = [
   'better-sqlite3',
   'bindings',
@@ -149,87 +126,28 @@ const NATIVE_RUNTIME_DEPS = [
   '@protobufjs/pool',
   '@protobufjs/utf8',
   'long',
-  // turndown keeps this require in the bundled browser recipes. Ship its
-  // dependency-free DOM implementation so packaged startup can resolve it.
   '@mixmark-io/domino',
-  // @parcel/watcher: file-browser 用的 OS 原生 watcher。N-API 模块, 无需
-  // electron-rebuild, 但平台特定子包 (@parcel/watcher-{platform}-{arch})
-  // 必须跟主包一起进包, 否则运行时 require('@parcel/watcher') 找不到 .node。
-  // 子包按当前打包平台决定, 在 bundleNativeDeps 里动态拼。
-  // wrapper.js 还运行时 require: picomatch / is-glob / detect-libc。
   '@parcel/watcher',
   'detect-libc',
   'picomatch',
   'is-glob',
-  'is-extglob', // is-glob 的运行时依赖
-  // sharp (maker-core image-resizer 用): 主包 + libvips wrapper + 当前平台
-  // 子包(在 bundleNativeDeps 里动态拼)。sharp 走 prebuilt 二进制路线,
-  // 不需要 electron-rebuild — 它通过 N-API 兼容多 ABI, 直接 require 就能用。
-  // sharp 0.34+ 的 runtime 闭包: @img/colour (替代老的 color 链) + semver
-  // (上面 protobufjs 那块没用到, 这里 sharp/lib/libvips.js 显式 require) +
-  // detect-libc (已经在 @parcel/watcher 那块声明过,这里不重复)。
+  'is-extglob',
   'sharp',
   '@img/colour',
   'semver',
-  // ssh2 (remote-ssh): 主体纯 JS, vite externalizes 整包 + 可选 native dep
-  // cpu-features (cpu-features 的 postinstall 默认被 pnpm 忽略, 缺 .node 时
-  // ssh2 走纯 JS fallback)。packaged app 需要带 ssh2 主体 + 私钥/认证用的
-  // 运行时闭包 (asn1 解 RSA, bcrypt-pbkdf 解加密私钥, 各自的 dep)。
-  // cpu-features 故意不带 — 缺它 ssh2 自动 fallback, 带了反而要在每个目标
-  // 平台/arch 上单独 build .node, 不值。
   'ssh2',
   'asn1',
   'safer-buffer',
   'bcrypt-pbkdf',
   'tweetnacl',
-  // ssh-config (remote-ssh): 解析 ~/.ssh/config。纯 JS 但 vite 不 bundle,
-  // 必须随包带运行时 require。
   'ssh-config',
-  // ws (codex remote transport, P2): SshDaemonTransport 用 ws/lib/receiver
-  // + ws/lib/sender 给 SSH-bridged codex daemon 通道做 WebSocket frame 编解码。
-  // 跟 ssh2 / ssh-config 同模式: 纯 JS 主体 vite externalize 后必须随 packaged
-  // app 带。bufferutil / utf-8-validate 是可选 native 加速依赖, 缺失自动 fallback
-  // 纯 JS, 故不强带。
   'ws',
-  // playwright-core (@cindy/browser-control-runtime 的运行时依赖): vendored 浏览器
-  // runtime 通过 `require('playwright-core')` 加载它来驱动 act / snapshot / 截图 /
-  // 交互等 Playwright 路径。vite externalize 后, packaged app 的 node_modules 只含
-  // 本表的包 —— 不带它则打包版任何 Playwright 路径 `Cannot find module 'playwright-core'`
-  // (dev 靠 workspace hoist 不暴露)。同 ssh2 纯 JS 模式; 其 dependencies 为空,
-  // 无需带运行时闭包。注意: 该 runtime 用 CDP 接管用户已装 Chrome, 不需要
-  // playwright 自带的浏览器二进制, 故只带 JS 模块即可。
   'playwright-core',
-  // node-pty (RSB 终端 tab 的 PTY 后端): macOS/Windows 使用包内 N-API 预编译件，
-  // Linux 通过 electron-rebuild 编译；各平台都必须随 packaged app 带,
-  // AutoUnpackNativesPlugin 会把 .node 提取到 app.asar.unpacked/。main 进程通过
-  // createRequire 在运行时 require, 不让 vite bundle (见 vite.main.config.ts external)。
   'node-pty',
-  // node-addon-api: node-pty 的构建期依赖 (其 dependencies 里唯一一项)。hoisted 布局
-  // 下 apps/desktop/node_modules 为空, 若不显式随包带上, electron-rebuild 在 packaged
-  // buildPath 里对 node-pty 跑 node-gyp 时, binding.gyp 的 `require('node-addon-api')`
-  // 会 Cannot find module 直接炸 (better-sqlite3 不踩是因为它用 bindings 而非 node-addon-api)。
-  // header-only, rebuild 后即无用但体积极小, 随包带无妨。
   'node-addon-api',
-  // undici (同 @cindy/browser-control-runtime 运行时依赖): vendored runtime 的
-  // CDP 网络层 (_generated/leaf/src/infra/net/undici-runtime.ts) 通过
-  // `createRequire(...).require('undici')` 懒加载它建 pinned dispatcher —— 任何
-  // CDP 路径 (navigate/snapshot/act 等托管 Chrome 起来后) 都会用到。和
-  // playwright-core 同因: vite externalize 懒 require、不在本表则 packaged app
-  // `Cannot find module 'undici'`(dev 靠 hoist 不暴露)。undici dependencies 为空,
-  // 无需带闭包。注: 这是 vendored runtime 里仅有的两个运行时外部 require 之一
-  // (另一个是 playwright-core),已全覆盖。
   'undici',
 ];
 
-/**
- * @parcel/watcher 的 prebuilt 二进制按 platform-arch (在 linux 上还分 glibc/musl)
- * 拆进独立子包, 主包运行时按 process.platform/arch 动态 require。打包时只带
- * 当前平台的子包就够了。
- *
- * 注意: 用 forge afterCopy hook 传进来的 TARGET platform/arch, 不要用
- * process.platform/arch (host) — 跨 arch build (例如 release:mac:arm64 跑在
- * Intel Mac 上) 会打错子包导致目标机器加载 .node 失败。
- */
 function parcelWatcherPlatformPkg(platform: string, arch: string): string {
   if (platform === 'linux') {
     return `@parcel/watcher-${platform}-${arch}-glibc`;
@@ -237,19 +155,6 @@ function parcelWatcherPlatformPkg(platform: string, arch: string): string {
   return `@parcel/watcher-${platform}-${arch}`;
 }
 
-/**
- * sharp 的 prebuilt 二进制按 platform-arch 拆进 @img/sharp-{platform}-{arch}。
- *
- * 平台差异:
- *   - macOS / Linux: libvips 共享库住在独立的 @img/sharp-libvips-{platform}-{arch} 包,
- *     需要单独跟主包一起打。
- *   - Windows: 没有独立的 libvips 包 — libvips-42.dll / libvips-cpp-*.dll 直接和 .node
- *     一起塞在 @img/sharp-win32-{arch}/lib/ 里。所以只带主包就够了。
- *     (asar.unpack 规则需要单独覆盖这个 dir,见 packagerConfig.asar 注释。)
- *
- * 同 parcelWatcherPlatformPkg: 用 TARGET platform/arch 不用 host, 跨 arch
- * build (release:mac:arm64 on Intel Mac) 才不会打错二进制。
- */
 function sharpPlatformPkgs(platform: string, arch: string): string[] {
   const pkgs = [`@img/sharp-${platform}-${arch}`];
   if (platform !== 'win32') {
@@ -258,50 +163,26 @@ function sharpPlatformPkgs(platform: string, arch: string): string[] {
   return pkgs;
 }
 
-/**
- * sherpa-onnx-node 按 platform-arch 拆出预编译子包,Windows 子包名用 `win` 而非
- * `win32`。子包里 sherpa-onnx.node 与 onnxruntime / sherpa-onnx-c-api 动态库并排,
- * 必须整目录解包(见 packagerConfig.asar)。同上用 TARGET platform/arch。
- */
 function sherpaOnnxRuntimePackages(platform: string, arch: string): string[] {
   const platformName = platform === 'win32' ? 'win' : platform;
   return ['sherpa-onnx-node', `sherpa-onnx-${platformName}-${arch}`];
 }
 
-// Locate a package's directory on disk. Some packages ship a strict `exports`
-// map that hides the obvious resolve targets:
-//   - `long` blocks `./package.json` but exposes a main entry → walk up from
-//     the bare specifier resolve.
-//   - `@img/sharp-{platform}-{arch}` blocks BOTH `./package.json` AND the bare
-//     specifier (no main), but exposes `./package` → resolve that, it points
-//     at package.json directly.
-// Final fallback: locate via the workspace root's hoisted node_modules path
-// (we use pnpm node-linker=hoisted, so every dep lives under root node_modules).
 function resolvePackageDir(dep: string, fromDirs?: string[]): string {
-  // fromDirs: 从这些目录的视角解析(require.resolve 的 paths 选项)。用于消歧
-  // 多版本依赖 —— 例如 node-addon-api 同时存在 1.7.2 (iconv-corefoundation, mac
-  // dmg 工具链, 无 `.targets`) 和 7.1.1 (node-pty 需要)。hoisted 布局下 root
-  // node_modules 只留一个版本, 若被 1.7.2 占了, 直接 resolve 会拿错版本, node-pty
-  // 的 binding.gyp `require('node-addon-api').targets` 会因 undefined 而炸。传
-  // node-pty 目录当 fromDirs 就能锁定它实际用的 7.1.1 (nested 或 hoisted 都覆盖)。
   if (fromDirs && fromDirs.length > 0) {
     try {
       return path.dirname(_require.resolve(`${dep}/package.json`, { paths: fromDirs }));
     } catch {
-      // ignore, fall through to default resolution
     }
   }
   try {
     return path.dirname(_require.resolve(`${dep}/package.json`, resolveOptions(fromDirs)));
   } catch {
-    // ignore, try next strategy
   }
   try {
-    // sharp-style: `./package` exports map entry → resolves to package.json
     const pkgJson = _require.resolve(`${dep}/package`, resolveOptions(fromDirs));
     if (pkgJson.endsWith('package.json')) return path.dirname(pkgJson);
   } catch {
-    // ignore, try next strategy
   }
   try {
     let dir = path.dirname(_require.resolve(dep, resolveOptions(fromDirs)));
@@ -313,10 +194,7 @@ function resolvePackageDir(dep: string, fromDirs?: string[]): string {
       dir = path.dirname(dir);
     }
   } catch {
-    // ignore, try final filesystem fallback
   }
-  // Final fallback: pnpm hoisted layout — every dep is at <repo>/node_modules/<dep>.
-  // __dirname is apps/desktop, so repo root is two levels up.
   const hoisted = path.join(__dirname, '..', '..', 'node_modules', dep);
   if (fs.existsSync(path.join(hoisted, 'package.json'))) return hoisted;
   throw new Error(`[forge] cannot locate package dir for "${dep}"`);
@@ -334,12 +212,6 @@ function copyRuntimeDependencyTrees(deps: readonly string[], destModules: string
   copyRuntimeTrees(deps, destModules, resolvePackageDir);
 }
 
-/**
- * sqlite-vec の loadable 拡張バイナリ（vec0.dylib / vec0.dll）を buildPath にコピー。
- * target platform のファイルだけコピーして asar.unpack で展開させる。
- * asar 内のパス: native/sqlite-vec/{platform}-{arch}/vec0.{ext}
- * 展開後パス:    app.asar.unpacked/native/sqlite-vec/{platform}-{arch}/vec0.{ext}
- */
 function copySqliteVecBinary(buildPath: string, targetPlatform: string, targetArch: string): void {
   const ext =
     targetPlatform === 'win32' ? 'vec0.dll' : targetPlatform === 'linux' ? 'vec0.so' : 'vec0.dylib';
@@ -358,33 +230,19 @@ function copySqliteVecBinary(buildPath: string, targetPlatform: string, targetAr
 function bundleNativeDeps(buildPath: string, targetPlatform: string, targetArch: string): void {
   const destModules = path.join(buildPath, 'node_modules');
   fs.mkdirSync(destModules, { recursive: true });
-  // 静态列表 + 当前 TARGET 平台的 @parcel/watcher 子包 + 当前 TARGET 平台的
-  // sharp 子包对(动态拼)。target 由 forge afterCopy 传入, 跨 arch build 才能
-  // 选对 .node / .dylib / .dll。
   const deps = [
     ...NATIVE_RUNTIME_DEPS,
     parcelWatcherPlatformPkg(targetPlatform, targetArch),
     ...sharpPlatformPkgs(targetPlatform, targetArch),
-    // Reviewer PDF utility 的 canvas wrapper 由 Vite externalize；正式包必须
-    // 同时带 wrapper 与目标平台的预编译 binding，不能依赖 workspace hoist。
     ...reviewPdfRuntimePackages(targetPlatform, targetArch),
-    // loudness 只在 Windows 用 (录音时静音)。它的 Win 后端是个捆绑的 .exe,
-    // 必须运行时按 __dirname 找 — 所以走 NATIVE_RUNTIME_DEPS 这条路, 不让 vite
-    // bundle。Mac/Linux 完全不带, 避免拖入 execa 这条无用依赖链。
-    ...(targetPlatform === 'win32' ? ['loudness'] : []),
-    // 语音「只识别我的声音」的推理库：JS 主包 + 目标平台的预编译子包
-    // (.node 与 onnxruntime 动态库同目录,整目录 asar.unpack)。
+    ...(targetPlatform === 'win32' ? ['koffi', `@koromix/koffi-win32-${targetArch}`] : []),
     ...sherpaOnnxRuntimePackages(targetPlatform, targetArch),
   ];
-  // node-addon-api 必须解析成 node-pty 实际依赖的那一版 (7.x, 有 `.targets`),
-  // 不能让它退化到 root 可能 hoist 的 1.7.2。以 node-pty 目录为解析起点。
   const nodePtyDir = resolvePackageDir('node-pty');
   for (const dep of deps) {
     const src =
       dep === 'node-addon-api' ? resolvePackageDir(dep, [nodePtyDir]) : resolvePackageDir(dep);
     const dst = path.join(destModules, dep);
-    // Scoped packages (`@protobufjs/aspromise`) need their `@scope` parent
-    // dir created before cpSync — cpSync only mkdir's the leaf.
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.rmSync(dst, { recursive: true, force: true });
     fs.cpSync(src, dst, { recursive: true, dereference: true });
@@ -394,8 +252,6 @@ function bundleNativeDeps(buildPath: string, targetPlatform: string, targetArch:
   copyRuntimeDependencyTrees(READ_SHEET_RUNTIME_PACKAGES, destModules);
 }
 
-// better-sqlite3 仍按 Electron ABI 重编。node-pty 在 macOS/Windows 使用 npm 包内
-// 的 N-API 预编译件；缺件意味着依赖不完整，不能悄悄转入源码编译。Linux 继续重编。
 async function rebuildNativeDepsInPackage(
   buildPath: string,
   electronVersion: string,
@@ -403,41 +259,22 @@ async function rebuildNativeDepsInPackage(
   arch: string,
 ): Promise<void> {
   const nodePty = preparePackagedNodePty(buildPath, platform, arch);
-  const modules = ['better-sqlite3'];
-  if (nodePty.rebuild) modules.push('node-pty');
-  console.log(
-    `[forge:afterCopy] rebuilding native modules (${modules.join(', ')}) for Electron ${electronVersion} (${arch})...`,
-  );
-  await electronRebuild({
+  const extraModules = nodePty.rebuild ? ['node-pty'] : [];
+  const rebuildResult = await rebuildOrRestoreBetterSqlite3({
     buildPath,
     electronVersion,
+    platform,
     arch,
-    force: true,
-    onlyModules: modules,
+    extraModules,
+    cacheDir: path.join(__dirname, 'node_modules', '.cache', 'cindy-electron-rebuild'),
+    rebuild: electronRebuild,
   });
-  const sqliteNative = path.join(
-    buildPath,
-    'node_modules',
-    'better-sqlite3',
-    'build',
-    'Release',
-    'better_sqlite3.node',
-  );
-  if (!fs.existsSync(sqliteNative)) {
-    throw new Error(`[forge:afterCopy] rebuild reported success but ${sqliteNative} is missing`);
-  }
+  const sqliteNative = rebuildResult.nativePath;
   const ptyNative = nodePty.nativePath;
   if (!fs.existsSync(ptyNative)) {
     throw new Error(`[forge:afterCopy] node-pty native module missing: ${ptyNative}`);
   }
 
-  // node-pty 被整目录纳入 asar.unpack（为放出 spawn-helper / winpty 等运行时二进制），
-  // 但 node-gyp 重编会在 build/Release/obj.target/ 留下 .o 编译中间产物（也是 Mach-O）。
-  // 若随目录一起解包进 app.asar.unpacked，macOS 发版/公证签名脚本（release-macos.mjs /
-  // publish-macos.mjs 的"凡 Mach-O 就签"）会去 codesign/notarize 这些不可签名的
-  // relocatable object，弄崩整条签名。打 asar 前先删掉这些中间产物，只留运行时真正需要的
-  // pty.node / spawn-helper / winpty 等（#443 review P1）。better-sqlite3 不受影响：它只有
-  // .node 被 AutoUnpackNativesPlugin 解包，整目录仍在 asar 内，obj.target 不会被签。
   const ptyObjTarget = path.join(
     buildPath,
     'node_modules',
@@ -451,7 +288,9 @@ async function rebuildNativeDepsInPackage(
     console.log(`[forge:afterCopy] pruned node-gyp intermediates: ${ptyObjTarget}`);
   }
 
-  console.log(`[forge:afterCopy] rebuild ok: ${sqliteNative}, ${ptyNative}`);
+  console.log(
+    `[forge:afterCopy] rebuild ok (${rebuildResult.cacheHit ? 'better-sqlite3 cache hit' : 'rebuilt'}): ${sqliteNative}, ${ptyNative}`,
+  );
   prunePackagedRuntime(buildPath);
 }
 
@@ -459,6 +298,8 @@ const isDev =
   process.env.NODE_ENV !== 'production' &&
   !process.argv.includes('make') &&
   !process.argv.includes('package');
+const serialCiVite = !isDev && process.platform === 'darwin' && process.env.GITHUB_ACTIONS === 'true' &&
+  process.env.CINDY_FORGE_CI_ARTIFACT === '1';
 const usePrebuiltPersonalInterface = isDev && /^[a-f0-9]{64}$/.test(process.env.CINDY_PERSONAL_ASSET_DIGEST ?? '') &&
   !!process.env.CINDY_PERSONAL_GENERATION && !!process.env.CINDY_PERSONAL_MONITOR_DIR;
 const isWin = process.platform === 'win32';
@@ -499,8 +340,6 @@ function applyMacPackagedDisplayName(buildPath: string, platform: string): void 
     if (!fs.existsSync(plistPath)) {
       throw new Error(`[forge:postPackage] Info.plist missing at ${plistPath}`);
     }
-    // 只改 CFBundleDisplayName;CFBundleName 必须保持 packager name 原值,
-    // 否则 Electron 找不到 Helper app(见函数头 ⚠️)。
     const key = 'CFBundleDisplayName';
     const displayName = BRAND_IDENTITY.displayName;
     const plutil = '/usr/bin/plutil';
@@ -509,7 +348,6 @@ function applyMacPackagedDisplayName(buildPath: string, platform: string): void 
       const detail = keyType.error?.message || keyType.signal || `exit ${keyType.status}`;
       throw new Error(`[forge:postPackage] plutil could not check ${key} in ${plistPath}: ${detail}`);
     }
-    // 缺键时显式插入。损坏或不可读的 plist 会在写入时报错。
     const operation = keyType.status === 0 ? '-replace' : '-insert';
     const result = spawnSync(plutil, [operation, key, '-string', displayName, '--', plistPath], {
       encoding: 'utf8',
@@ -538,18 +376,8 @@ function readMacExecutableEntitlements(exePath: string): Buffer | undefined {
   );
 }
 
-/**
- * Give each packaged macOS app its own deterministic Mach-O LC_UUID before
- * signing. Prebuilt Electron shares one stock LC_UUID across apps of the same
- * Electron release; macOS Local Network privacy (nehelper) tracks executables
- * by LC_UUID as well as bundle ID, so colliding with stock Electron.app or
- * another Electron app causes macOS to suppress the one-time permission prompt
- * and omit Cindy from System Settings > Local Network (verified 2026-11-26).
- */
 async function applyMacUniqueExecutableUuid(buildPath: string, platform: string): Promise<void> {
   if (platform !== 'darwin') return;
-  // Release builds without a pre-signing smoke test let finishDarwin sign the
-  // nested code before sealing the outer app. Forge's intermediate app can be unsigned.
   const shouldResign =
     process.platform === 'darwin' && process.env.CINDY_FORGE_DEFER_MAC_SIGNING !== '1';
   const { deriveMacAppMachoUuid, patchMachoUuid } = await import('../../scripts/macos-macho-uuid.mjs');
@@ -560,13 +388,10 @@ async function applyMacUniqueExecutableUuid(buildPath: string, platform: string)
     if (!fs.existsSync(exePath)) {
       throw new Error(`[forge:postPackage] macOS executable missing at ${exePath}`);
     }
-    // Patching LC_UUID invalidates the signature that carries the original entitlements.
     const entitlements = shouldResign ? readMacExecutableEntitlements(exePath) : undefined;
     const nextUuid = deriveMacAppMachoUuid(CINDY_APP_ID, electronVersion);
     const { previous, uuid } = patchMachoUuid(exePath, nextUuid);
     if (shouldResign) {
-      // Refresh the local ad-hoc signature so unsigned `forge package` outputs
-      // stay launchable on Apple silicon; external release signing seals it again.
       const args = ['--force', '--sign', '-'];
       const tempDir = entitlements
         ? fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-mac-entitlements-'))
@@ -595,14 +420,6 @@ async function applyMacUniqueExecutableUuid(buildPath: string, platform: string)
   }
 }
 
-/**
- * macOS Live Activity (Agent Island in the system Dynamic Island). `build.mjs` skips
- * every step unless the macOS 27.3 SDK and Apple silicon are available, so older
- * toolchains still package the app without it. The widget extension needs its own
- * App Sandbox entitlements: release signing must sign
- * `Contents/PlugIns/CindyAgentActivity.appex` with
- * `native/agent-island/live-activity/extension.entitlements` before the app.
- */
 function runAgentActivityBuild(args: string[]): void {
   const result = spawnSync(
     process.execPath,
@@ -619,11 +436,6 @@ function installMacAgentActivityExtension(buildPath: string, platform: string, a
   }
 }
 
-/**
- * macOS desktop widgets (subscription quota, daily usage). `build.mjs` skips every step
- * without the macOS 14 SDK. The extension's entitlements (App Sandbox and its read-only
- * data folder) are written per app id at install; release signing keeps them.
- */
 function runDesktopWidgetsBuild(args: string[]): void {
   const result = spawnSync(
     process.execPath,
@@ -673,9 +485,6 @@ function stageRipgrep(targetPlatform: string, targetArch: string): void {
   const destDir = path.join(__dirname, 'resources', 'tools', 'ripgrep');
   const dest = path.join(destDir, file);
 
-  // ripgrep 不再进 git/LFS 且 apps/ripgrep-bin/ 现在被 gitignore、会跨 pin 升级残留在本地——
-  // 因此无条件经 ensure 脚本保证目标平台是 tools/ripgrep/latest.json 的 pin 版本：标记命中则快速跳过，
-  // 缺失/不匹配/仍是旧二进制或 LFS pointer 则刷新。只判 fs.existsSync 会把陈旧 rg 直接打进包。
   const ensureScript = path.join(__dirname, '..', '..', 'scripts', 'ensure-agent-binaries.mjs');
   console.log(`[forge:prePackage] ensuring pinned ripgrep ${key} via ${ensureScript}...`);
   const r = spawnSync(process.execPath, [ensureScript, '--kinds=ripgrep', `--platform=${key}`], {
@@ -706,32 +515,21 @@ function extraResourcesForTarget(targetPlatform: string): string[] {
     'resources/icon.png',
     'resources/cindy-source.json',
     'resources/cindy-version-protocol.json',
-    // Input bytes for upgrading retired preset avatars to ordinary managed images.
     'resources/legacy-teammate-avatars',
-    // Bundled preset artwork main draws outside the renderer (Agent Island companion avatars).
     'resources/companion-preset-avatars',
     'resources/teammate-portrait-gallery.png',
-    // Cindy-owned Agent Skills are materialized under userData on startup.
     'resources/system-skills',
-    // Bundled Bot Market teammate packages; packaged builds read them from process.resourcesPath (bot-import/host.ts).
     'resources/bot-packages',
     'resources/tools',
     'drizzle',
     'resources/cc-manager',
     'resources/anthropic-compat-proxy',
     'resources/remote-file-service',
-    // 自建中转单文件:「部署到我的服务器」经 SSH 上传到用户服务器运行。
     'resources/device-link-relay',
-    // V2 transport core, loaded by the trusted Main host and shared across connections.
     'resources/agent-net',
-    // .cindy 发布者/审核 Ed25519 公钥信任表(私钥永不进客户端)。
     'resources/ghost-trust.json',
-    // 远端 pi manager bundle(Node 单例 daemon,SSH remote 会话的进程持有器)。
     'resources/pi-manager',
-    // 第三方开源声明,由 scripts/generate-third-party-notices.mjs 生成
-    // (pnpm licenses:generate),随安装包分发以满足各开源协议的署名义务。
     'resources/THIRD-PARTY-NOTICES.txt',
-    // 非开源 / source-available / 商业条款组件单列,避免与开源包数量混淆。
     'resources/THIRD-PARTY-RESTRICTED.txt',
   ];
   if (REMOTE_DAEMON_RESOURCE) base.push(REMOTE_DAEMON_RESOURCE);
@@ -740,7 +538,6 @@ function extraResourcesForTarget(targetPlatform: string): string[] {
   // 仅 darwin 有此功能,其它平台不打进包。exec 位由 git 跟踪,extraResource 拷贝时保留。
   if (targetPlatform === 'darwin') {
     base.push('resources/cli');
-    // 「设置 → 外观 → Dock 图标」运行期交给 app.dock.setIcon 的圆角 PNG。
     base.push('resources/icon-dock.png', 'resources/app-icons');
   }
   if (targetPlatform === 'linux') base.push('resources/linux');
@@ -777,13 +574,6 @@ function validateAndroidPlatformToolsSource(srcDir: string, targetPlatform: stri
   assertRealAndroidPlatformTool(path.join(srcDir, 'adb'));
 }
 
-/**
- * Windows 打包前把 Android platform-tools 的三个二进制按 pin 版本就位。
- *
- * 它们(6.5MB)不入仓:公开仓每次 clone 与每次 CI checkout(ci.yml 的 lfs: true)都会
- * 把 LFS 对象下一遍,免费带宽额度耗尽后 clone 与 CI 会一起硬失败。脚本幂等 ——
- * 已就位且 sha256 匹配时直接跳过、不碰网络;无外网的打包机见脚本内的离线出路。
- */
 function ensureAndroidPlatformToolsBinaries(key: string): void {
   const script = path.join(__dirname, 'scripts', 'ensure-android-platform-tools.mjs');
   const r = spawnSync(process.execPath, [script, `--platform-key=${key}`], { stdio: 'inherit' });
@@ -798,15 +588,13 @@ function ensureAndroidPlatformToolsBinaries(key: string): void {
 }
 
 function stageAndroidPlatformTools(targetPlatform: string, targetArch: string): void {
-  const key = targetPlatformKey(targetPlatform, targetArch);
+  const requestedKey = targetPlatformKey(targetPlatform, targetArch);
+  const key = targetPlatform === 'win32' ? 'win32-x64' : requestedKey;
   const srcDir = path.join(__dirname, '..', 'android-platform-tools-bin', key);
   const destDir = path.join(__dirname, 'resources', 'tools', 'android-platform-tools', key);
 
-  // win32 的二进制不入仓,先按 pin 版本下载/校验。注意不能靠 srcDir 是否存在来判断
-  // 二进制在不在 —— 同目录的 NOTICE.txt 与 source.properties 是有意入仓的文本
-  // (许可清单与版本 pin 都读它们),所以目录一直存在。
   if (targetPlatform === 'win32') {
-    ensureAndroidPlatformToolsBinaries(key);
+    ensureAndroidPlatformToolsBinaries(requestedKey);
   }
 
   if (!fs.existsSync(srcDir)) {
@@ -837,10 +625,10 @@ function isMacForgePlatform(platform: ForgePlatform): boolean {
 }
 
 const MACOS_VOICE_HELPER_DEPLOYMENT_TARGET = 'macos10.15';
+const MACOS_SPEECH_HELPER_DEPLOYMENT_TARGET = 'macos12.0';
 const MACOS_AGENT_ISLAND_HELPER_DEPLOYMENT_TARGET = 'macos14.0';
 const MACOS_COMPUTER_PERMISSION_GUIDE_HELPER_DEPLOYMENT_TARGET = 'macos13.0';
 const MACOS_SESSION_DRAG_RELEASE_HELPER_DEPLOYMENT_TARGET = 'macos10.15';
-// Swift Charts and the macOS 14 SwiftUI animation APIs.
 const MACOS_MENUBAR_HELPER_DEPLOYMENT_TARGET = 'macos14.0';
 const MACOS_XBOX_GAMEPAD_HELPER_DEPLOYMENT_TARGET = 'macos11.0';
 const MACOS_REMOTE_DESKTOP_INPUT_DEPLOYMENT_TARGET = 'macos10.15';
@@ -915,16 +703,35 @@ function buildSwiftHelperForForgeArch(
 
 function buildLinuxVoiceInputHelper(platform: ForgePlatform): void {
   const destDir = path.join(__dirname, 'resources', 'tools', 'voice-input');
-  const dest = path.join(destDir, 'linux-x11-text-insertion.py');
+  const scripts = ['linux-x11-text-insertion.py', 'linux-x11-function-key-listener.py'];
   if (platform !== 'linux') {
-    fs.rmSync(dest, { force: true });
+    for (const script of scripts) {
+      fs.rmSync(path.join(destDir, script), { force: true });
+    }
+    return;
+  }
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const script of scripts) {
+    fs.copyFileSync(
+      path.join(__dirname, 'native', 'voice-input', script),
+      path.join(destDir, script),
+    );
+  }
+}
+
+function stageLinuxWaylandShortcutsHelper(platform: ForgePlatform): void {
+  const destDir = path.join(__dirname, 'resources', 'tools', 'linux-wayland-shortcuts');
+  const dest = path.join(destDir, 'global-shortcuts-portal.py');
+  if (platform !== 'linux') {
+    fs.rmSync(destDir, { recursive: true, force: true });
     return;
   }
   fs.mkdirSync(destDir, { recursive: true });
   fs.copyFileSync(
-    path.join(__dirname, 'native', 'voice-input', 'linux-x11-text-insertion.py'),
+    path.join(__dirname, 'native', 'linux-wayland-shortcuts', 'global-shortcuts-portal.py'),
     dest,
   );
+  fs.chmodSync(dest, 0o755);
 }
 
 function buildRemoteDesktopInput(platform: ForgePlatform, arch: ForgeArch): void {
@@ -962,8 +769,6 @@ function buildRemoteDesktopInput(platform: ForgePlatform, arch: ForgeArch): void
         path.join(temporary, 'cindy-linux-desktop-capture'),
         path.join(destDir, 'cindy-linux-desktop-capture'),
       );
-      // Optional GNOME (Mutter/PipeWire) capture: builders without its headers
-      // skip it, and must not ship an earlier checkout's binary instead.
       const gnomeCapture = path.join(destDir, 'cindy-linux-gnome-capture');
       fs.rmSync(gnomeCapture, { force: true });
       if (fs.existsSync(path.join(temporary, 'cindy-linux-gnome-capture')))
@@ -986,13 +791,16 @@ function buildRemoteDesktopInput(platform: ForgePlatform, arch: ForgeArch): void
         path.join(__dirname, 'native', 'remote-desktop', 'linux-viewer-display.py'),
         path.join(destDir, 'linux-viewer-display.py'),
       );
+      const linuxAiVirtualDisplay = path.join(destDir, 'linux-ai-virtual-display.py');
+      fs.copyFileSync(
+        path.join(__dirname, 'native', 'remote-desktop', 'linux-ai-virtual-display.py'),
+        linuxAiVirtualDisplay,
+      );
+      fs.chmodSync(linuxAiVirtualDisplay, 0o755);
       fs.copyFileSync(
         path.join(__dirname, 'native', 'remote-desktop', 'linux-gnome-clipboard.py'),
         path.join(destDir, 'linux-gnome-clipboard.py'),
       );
-      // Optional, ABI-pinned compositor integration. Other Linux distributions
-      // still package normally and report privacy unavailable.
-      // A skipped optional build must not ship an earlier checkout's plugin.
       for (const extension of ['so', 'json'])
         fs.rmSync(path.join(destDir, `cindy-hyprland-privacy.${extension}`), { force: true });
       const privacyHeaders = spawnSync('pkg-config', ['--modversion', 'hyprland'], {
@@ -1059,7 +867,6 @@ function buildRemoteDesktopInput(platform: ForgePlatform, arch: ForgeArch): void
         dest,
         arch,
         MACOS_REMOTE_DESKTOP_INPUT_DEPLOYMENT_TARGET,
-        // Names Cindy in the system owner-verification prompt; identifier unchanged.
         [
           '-Xlinker', '-sectcreate', '-Xlinker', '__TEXT', '-Xlinker', '__info_plist',
           '-Xlinker', path.join(__dirname, 'native', 'remote-desktop', 'macos-input-Info.plist'),
@@ -1119,6 +926,29 @@ function buildRemoteDesktopInput(platform: ForgePlatform, arch: ForgeArch): void
       arch === 'universal'
         ? ['-arch', 'arm64', '-arch', 'x86_64']
         : ['-arch', arch === 'arm64' ? 'arm64' : 'x86_64'];
+    const viewerDisplay = path.join(destDir, 'cindy-viewer-display');
+    const displayBuild = spawnSync(
+      'xcrun',
+      [
+        'clang',
+        path.join(__dirname, 'native', 'remote-desktop', 'macos-viewer-display.m'),
+        ...captureArch,
+        '-mmacosx-version-min=10.15',
+        '-fobjc-arc',
+        '-fblocks',
+        '-O2',
+        '-framework',
+        'Foundation',
+        '-framework',
+        'CoreGraphics',
+        '-o',
+        viewerDisplay,
+      ],
+      { stdio: 'inherit' },
+    );
+    if (displayBuild.error || displayBuild.status !== 0)
+      throw new Error('Remote desktop display build failed');
+    fs.chmodSync(viewerDisplay, 0o755);
     const result = spawnSync(
       'xcrun',
       [
@@ -1146,6 +976,8 @@ function buildRemoteDesktopInput(platform: ForgePlatform, arch: ForgeArch): void
         '-weak_framework',
         'ScreenCaptureKit',
         '-framework',
+        'CoreAudio',
+        '-framework',
         'CoreMedia',
         '-framework',
         'CoreVideo',
@@ -1156,36 +988,70 @@ function buildRemoteDesktopInput(platform: ForgePlatform, arch: ForgeArch): void
     );
     if (result.error || result.status !== 0) throw new Error('Remote desktop capture build failed');
     fs.chmodSync(capture, 0o755);
+    const aiVirtualDisplay = path.join(destDir, 'cindy-ai-virtual-display');
+    const aiVirtualDisplayResult = spawnSync(
+      'xcrun',
+      [
+        'clang',
+        path.join(__dirname, 'native', 'remote-desktop', 'macos-ai-virtual-display.m'),
+        ...captureArch,
+        '-mmacosx-version-min=10.15',
+        '-fobjc-arc',
+        '-O2',
+        '-framework',
+        'Foundation',
+        '-framework',
+        'CoreGraphics',
+        '-framework',
+        'ApplicationServices',
+        '-o',
+        aiVirtualDisplay,
+      ],
+      { stdio: 'inherit' },
+    );
+    if (aiVirtualDisplayResult.error || aiVirtualDisplayResult.status !== 0)
+      throw new Error('AI virtual display helper build failed');
+    fs.chmodSync(aiVirtualDisplay, 0o755);
   } else if (process.platform === 'win32' && platform === 'win32') {
     if (arch !== 'x64' && arch !== 'arm64')
       throw new Error('Unsupported Windows desktop architecture');
     const target = arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc';
-    // The host EXE and cdylib otherwise compete for the same PDB filename.
-    // Match source-mode builds by isolating their Cargo output directories.
-    for (const [helper, buildTarget, artifact, destination] of [
+    const cargo = resolveWindowsCargoExecutable();
+    for (const [helper, buildTarget, shortKey, isolateSubdir, artifact, destination] of [
       [
         'windows-input',
         '--bin',
+        'rd-in',
+        'rd-bin',
         'cindy-windows-desktop-input.exe',
         'cindy-windows-desktop-input.exe',
       ],
       [
         'windows-host',
         '--bin',
+        'rd-hb',
+        'rd-bin',
         'cindy-windows-desktop-host.exe',
         'cindy-windows-desktop-host.exe',
       ],
       [
         'windows-host',
         '--lib',
+        'rd-hl',
+        'rd-addon',
         'cindy_windows_desktop_host.dll',
         'cindy-windows-desktop-host.node',
       ],
     ] as const) {
       const root = path.join(__dirname, 'native', 'remote-desktop', helper);
-      const targetDir = path.join(root, 'target', buildTarget === '--lib' ? 'addon' : 'bin');
+      const targetDir = resolveWindowsCargoTargetDir({
+        defaultTargetDir: path.join(root, 'target', buildTarget === '--lib' ? 'addon' : 'bin'),
+        repoRoot: REPO_ROOT,
+        shortKey,
+        isolateSubdir,
+      });
       const result = spawnSync(
-        'cargo',
+        cargo,
         [
           'build',
           '--release',
@@ -1222,40 +1088,39 @@ function buildWindowsTaskbarAddon(platform: ForgePlatform, arch: ForgeArch): voi
     arch === 'arm64' ? 'aarch64-pc-windows-msvc' : arch === 'x64' ? 'x86_64-pc-windows-msvc' : null;
   if (!target) throw new Error(`[forge] Unsupported Windows taskbar architecture: ${arch}`);
   const source = path.join(__dirname, 'native', 'windows-taskbar');
-  const build = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-taskbar-build-'));
-  try {
-    const userCargo = path.join(os.homedir(), '.cargo', 'bin', 'cargo.exe');
-    const result = spawnSync(
-      fs.existsSync(userCargo) ? userCargo : 'cargo',
-      [
-        'build',
-        '--release',
-        '--locked',
-        '--target',
-        target,
-        '--manifest-path',
-        path.join(source, 'Cargo.toml'),
-        '--target-dir',
-        build,
-      ],
-      { stdio: 'inherit', windowsHide: true },
+  const targetDir = resolveWindowsCargoTargetDir({
+    defaultTargetDir: path.join(source, 'target'),
+    repoRoot: REPO_ROOT,
+    shortKey: 'taskbar',
+  });
+  const cargo = resolveWindowsCargoExecutable();
+  const result = spawnSync(
+    cargo,
+    [
+      'build',
+      '--release',
+      '--locked',
+      '--target',
+      target,
+      '--manifest-path',
+      path.join(source, 'Cargo.toml'),
+      '--target-dir',
+      targetDir,
+    ],
+    { stdio: 'inherit', windowsHide: true },
+  );
+  if (result.error || result.status !== 0)
+    throw new Error(
+      `[forge] Windows taskbar build failed: ${result.error?.message ?? result.status}`,
     );
-    if (result.error || result.status !== 0)
-      throw new Error(
-        `[forge] Windows taskbar build failed: ${result.error?.message ?? result.status}`,
-      );
-    const dest = path.join(__dirname, 'resources', 'tools', 'windows-taskbar');
-    fs.mkdirSync(dest, { recursive: true });
-    fs.copyFileSync(
-      path.join(build, target, 'release', 'cindy_windows_taskbar.dll'),
-      path.join(dest, 'cindy-windows-taskbar.node'),
-    );
-  } finally {
-    fs.rmSync(build, { recursive: true, force: true });
-  }
+  const dest = path.join(__dirname, 'resources', 'tools', 'windows-taskbar');
+  fs.mkdirSync(dest, { recursive: true });
+  fs.copyFileSync(
+    path.join(targetDir, target, 'release', 'cindy_windows_taskbar.dll'),
+    path.join(dest, 'cindy-windows-taskbar.node'),
+  );
 }
 
-/** Rust targets of the Agent-Net native engine's Node module, by the platform and architecture being packaged. */
 const AGENT_NET_NATIVE_TARGETS: Record<string, string> = {
   'win32-x64': 'x86_64-pc-windows-msvc',
   'win32-arm64': 'aarch64-pc-windows-msvc',
@@ -1265,14 +1130,6 @@ const AGENT_NET_NATIVE_TARGETS: Record<string, string> = {
   'linux-arm64': 'aarch64-unknown-linux-gnu',
 };
 
-/**
- * The Agent-Net worker's native engine (packages/agent-net-native/node), built from source for the target being packaged and
- * staged beside the worker bundle; the worker runs its transport on it, and on WASM without it (agentNetRuntime.ts
- * `agentNetNative`). A module left from another target or older sources is removed first, so none is ever shipped stale.
- * Windows packaging already needs Cargo (updater, taskbar), so there a failed build fails the package; elsewhere a machine
- * without Rust packages without it, as ordinary builds do not depend on Rust (docs/agent-net-plan.md), unless
- * CINDY_REQUIRE_AGENT_NET_NATIVE=1.
- */
 function stageAgentNetNative(platform: ForgePlatform, arch: ForgeArch): void {
   const dest = path.join(__dirname, 'resources', 'agent-net', 'cindy-agent-net.node');
   fs.rmSync(dest, { force: true });
@@ -1345,11 +1202,14 @@ function buildWindowsInputHelper(
   if (!target) throw new Error(`[forge] Unsupported Windows gamepad helper architecture: ${arch}`);
   const group = kind === 'gamepad' ? 'xbox-gamepad' : 'worklouder';
   const source = path.join(__dirname, 'native', group, `windows-${kind}-helper`);
-  const userCargo = process.env.USERPROFILE
-    ? path.join(process.env.USERPROFILE, '.cargo', 'bin', 'cargo.exe')
-    : 'cargo';
+  const cargo = resolveWindowsCargoExecutable();
+  const targetDir = resolveWindowsCargoTargetDir({
+    defaultTargetDir: path.join(source, 'target'),
+    repoRoot: REPO_ROOT,
+    shortKey: kind,
+  });
   const result = spawnSync(
-    fs.existsSync(userCargo) ? userCargo : 'cargo',
+    cargo,
     [
       'build',
       '--locked',
@@ -1358,6 +1218,8 @@ function buildWindowsInputHelper(
       target,
       '--manifest-path',
       path.join(source, 'Cargo.toml'),
+      '--target-dir',
+      targetDir,
     ],
     { stdio: 'inherit', windowsHide: true },
   );
@@ -1368,13 +1230,9 @@ function buildWindowsInputHelper(
   const name = `cindy-windows-${kind}-helper.exe`;
   const dest = path.join(__dirname, 'resources', 'tools', group);
   fs.mkdirSync(dest, { recursive: true });
-  fs.copyFileSync(path.join(source, 'target', target, 'release', name), path.join(dest, name));
+  fs.copyFileSync(path.join(targetDir, target, 'release', name), path.join(dest, name));
 }
 
-/**
- * 框选截图的窗口 / 界面元素识别程序 (只产出几何信息)。Windows 用 Rust + UI
- * Automation, macOS 用 Swift + CGWindowList / AX; 缺失时截图照常可用, 只是不吸附。
- */
 function buildRegionScreenshotHelper(platform: ForgePlatform, arch: ForgeArch): void {
   const dest = path.join(__dirname, 'resources', 'tools', 'region-screenshot');
   if (process.platform === 'darwin' && isMacForgePlatform(platform)) {
@@ -1422,11 +1280,14 @@ function buildRegionScreenshotHelper(platform: ForgePlatform, arch: ForgeArch): 
     arch === 'arm64' ? 'aarch64-pc-windows-msvc' : arch === 'x64' ? 'x86_64-pc-windows-msvc' : null;
   if (!target) throw new Error(`[forge] Unsupported region screenshot helper architecture: ${arch}`);
   const source = path.join(__dirname, 'native', 'region-screenshot', 'windows-snapshot');
-  const userCargo = process.env.USERPROFILE
-    ? path.join(process.env.USERPROFILE, '.cargo', 'bin', 'cargo.exe')
-    : 'cargo';
+  const cargo = resolveWindowsCargoExecutable();
+  const targetDir = resolveWindowsCargoTargetDir({
+    defaultTargetDir: path.join(source, 'target'),
+    repoRoot: REPO_ROOT,
+    shortKey: 'snap',
+  });
   const result = spawnSync(
-    fs.existsSync(userCargo) ? userCargo : 'cargo',
+    cargo,
     [
       'build',
       '--locked',
@@ -1435,6 +1296,8 @@ function buildRegionScreenshotHelper(platform: ForgePlatform, arch: ForgeArch): 
       target,
       '--manifest-path',
       path.join(source, 'Cargo.toml'),
+      '--target-dir',
+      targetDir,
     ],
     { stdio: 'inherit', windowsHide: true },
   );
@@ -1444,7 +1307,7 @@ function buildRegionScreenshotHelper(platform: ForgePlatform, arch: ForgeArch): 
     );
   const name = 'cindy-windows-screenshot-snapshot.exe';
   fs.mkdirSync(dest, { recursive: true });
-  fs.copyFileSync(path.join(source, 'target', target, 'release', name), path.join(dest, name));
+  fs.copyFileSync(path.join(targetDir, target, 'release', name), path.join(dest, name));
 }
 
 function buildMacXboxGamepadHelper(platform: ForgePlatform, arch: ForgeArch): void {
@@ -1582,8 +1445,66 @@ function buildMacVoiceInputModifierShortcutListener(
   );
 }
 
-function buildWindowsVoiceInputFunctionKeyListener(targetPlatform: string): void {
+function buildMacVoiceInputSpeechRecognitionHelper(
+  platform: ForgePlatform,
+  arch: ForgeArch,
+): void {
+  if (process.platform !== 'darwin' || !isMacForgePlatform(platform)) return;
+  const src = path.join(
+    __dirname,
+    'native',
+    'voice-input',
+    'macos-speech-recognition-helper.swift',
+  );
+  const destDir = path.join(__dirname, 'resources', 'tools', 'voice-input');
+  const dest = path.join(destDir, 'xdt-macos-speech-recognition-helper');
+  if (!fs.existsSync(src)) {
+    throw new Error(
+      `[forge] macOS voice input speech recognition helper source missing at ${src}`,
+    );
+  }
+  fs.mkdirSync(destDir, { recursive: true });
+  buildSwiftHelperForForgeArch(
+    src,
+    dest,
+    arch,
+    MACOS_SPEECH_HELPER_DEPLOYMENT_TARGET,
+    [
+      '-O',
+      '-framework',
+      'Foundation',
+      '-framework',
+      'Speech',
+      '-framework',
+      'AVFoundation',
+      '-framework',
+      'CoreMedia',
+    ],
+    'voice input speech recognition helper',
+  );
+  fs.chmodSync(dest, 0o755);
+  const sizeMb = (fs.statSync(dest).size / (1024 * 1024)).toFixed(2);
+  console.log(
+    `[forge:prePackage] macOS voice input speech recognition helper (${swiftArchLabel(arch, MACOS_SPEECH_HELPER_DEPLOYMENT_TARGET)}) -> ${dest} (${sizeMb} MB)`,
+  );
+}
+
+function buildWindowsVoiceInputFunctionKeyListener(
+  targetPlatform: string,
+  targetArch: string,
+): void {
   if (process.platform !== 'win32' || targetPlatform !== 'win32') return;
+  const target =
+    targetArch === 'arm64'
+      ? 'aarch64-pc-windows-msvc'
+      : targetArch === 'x64'
+        ? 'x86_64-pc-windows-msvc'
+        : null;
+  if (!target) {
+    throw new Error(
+      `[forge] Unsupported Windows voice input function key listener architecture: ${targetArch}`,
+    );
+  }
   const sourceRoot = path.join(__dirname, 'native', 'voice-input', 'windows-function-key-listener');
   const manifest = path.join(sourceRoot, 'Cargo.toml');
   if (!fs.existsSync(manifest)) {
@@ -1591,13 +1512,30 @@ function buildWindowsVoiceInputFunctionKeyListener(targetPlatform: string): void
       `[forge] Windows voice input function key listener source missing at ${manifest}`,
     );
   }
-  const cargoBin = process.env.USERPROFILE
-    ? path.join(process.env.USERPROFILE, '.cargo', 'bin', 'cargo.exe')
-    : 'cargo';
-  const cargo = fs.existsSync(cargoBin) ? cargoBin : 'cargo';
-  const result = spawnSync(cargo, ['build', '--release', '--manifest-path', manifest], {
-    stdio: 'inherit',
+  const cargo = resolveWindowsCargoExecutable();
+  const targetDir = resolveWindowsCargoTargetDir({
+    defaultTargetDir: path.join(sourceRoot, 'target'),
+    repoRoot: REPO_ROOT,
+    shortKey: 'fnkey',
   });
+  const result = spawnSync(
+    cargo,
+    [
+      'build',
+      '--release',
+      '--locked',
+      '--target',
+      target,
+      '--manifest-path',
+      manifest,
+      '--target-dir',
+      targetDir,
+    ],
+    {
+      stdio: 'inherit',
+      windowsHide: true,
+    },
+  );
   if (result.error) {
     throw new Error(
       `[forge] failed to invoke cargo (${cargo}) for Windows function key listener: ${result.error.message}`,
@@ -1609,8 +1547,8 @@ function buildWindowsVoiceInputFunctionKeyListener(targetPlatform: string): void
     );
   }
   const builtExe = path.join(
-    sourceRoot,
-    'target',
+    targetDir,
+    target,
     'release',
     'cindy-windows-function-key-listener.exe',
   );
@@ -1625,7 +1563,7 @@ function buildWindowsVoiceInputFunctionKeyListener(targetPlatform: string): void
   fs.copyFileSync(builtExe, dest);
   const sizeMb = (fs.statSync(dest).size / (1024 * 1024)).toFixed(2);
   console.log(
-    `[forge:prePackage] Windows voice input function key listener -> ${dest} (${sizeMb} MB)`,
+    `[forge:prePackage] Windows voice input function key listener (${target}) -> ${dest} (${sizeMb} MB)`,
   );
 }
 
@@ -1753,8 +1691,6 @@ function buildMacMenubarHelper(platform: ForgePlatform, arch: ForgeArch): void {
     }
   }
   fs.mkdirSync(destDir, { recursive: true });
-  // A single-file AppKit tool still needs an application identity for defaults
-  // (including NSStatusItem.autosaveName). Embed it before the normal signing pass.
   const infoPlistPath = `${dest}.Info.plist`;
   const infoPlist = fs.readFileSync(path.join(srcDir, 'Info.plist'), 'utf8')
     .replace('$(PRODUCT_BUNDLE_IDENTIFIER)', `${CINDY_APP_ID}.menubar`);
@@ -1764,7 +1700,6 @@ function buildMacMenubarHelper(platform: ForgePlatform, arch: ForgeArch): void {
     dest,
     arch,
     MACOS_MENUBAR_HELPER_DEPLOYMENT_TARGET,
-    // The helper uses @main, which requires library parsing mode.
     ['-O', '-parse-as-library',
       '-Xlinker', '-sectcreate', '-Xlinker', '__TEXT', '-Xlinker', '__info_plist', '-Xlinker', infoPlistPath],
     'menu bar helper',
@@ -1777,8 +1712,6 @@ function buildMacMenubarHelper(platform: ForgePlatform, arch: ForgeArch): void {
   );
 }
 
-// MakerNSIS is Windows-only (native dependency), conditionally require to
-// avoid import errors on macOS / Linux.
 const makers: ForgeConfig['makers'] = [
   new MakerZIP({}, ['darwin']),
   new CindyMakerDeb(
@@ -1787,13 +1720,12 @@ const makers: ForgeConfig['makers'] = [
       options: {
         categories: ['Development'],
         icon: path.join(__dirname, 'resources', 'icon.png'),
-        // 双 scheme(cindy 主 + xdt-maker 兼容) + 自有文件关联(.cindy / .cshare)。
         mimeType: linuxDesktopMimeTypes(allDeepLinkSchemes()),
         maintainer: 'Lizi <feedback@cindy.app>',
-        // deb 包名规范要求小写;跟随区域 exe 名(cn/global cindy / dev cindydev)。
         name: CINDY_EXE.toLowerCase(),
         bin: CINDY_EXE,
         productName: CINDY_EXE,
+        recommends: linuxDebRecommends(),
       },
     },
     ['linux'],
@@ -1808,18 +1740,7 @@ if (isWin) {
         directories: {
           buildResources: path.join(__dirname, 'resources'),
         },
-        // NSIS installer(Setup.exe)与 uninstaller(Uninstall <App>.exe)的签名。
-        // 这是签卸载器的唯一入口(Issue #998):uninstaller 由 NSIS 编译期两遍生成后
-        // 嵌入 installer,postPackage 阶段还不存在、也没有独立成品文件可事后补签,
-        // 只能让 electron-builder 在生成时对 installer + uninstaller 都回调 win.sign。
-        // 复用包内 PE 同一条外部签名通道(signOneWindowsPeWithExternalCommand),逻辑单点;
-        // 无 CINDY_WIN_SIGN_CMD(dev / 无签名环境)时跳过,与 postPackage 一致。
         win: {
-          // 只用 sha256:不设时 electron-builder 默认 ['sha1','sha256'],会对 installer +
-          // uninstaller 各回调 customSign 两趟(sha1 一趟 + sha256 一趟)= 每个文件两次
-          // 签名往返,sha1 那趟纯浪费(Windows 早已弃信 sha1 Authenticode)。收敛到单
-          // sha256:一趟往返、少一半瞬时失败面。customSign 忽略 hash 参数,签名实现用
-          // 自身证书签,与此列表无关——只影响回调次数。
           signingHashAlgorithms: ['sha256'],
           sign: async (cfg: { path: string }) => {
             const signCmd = process.env.CINDY_WIN_SIGN_CMD;
@@ -1832,10 +1753,6 @@ if (isWin) {
             signOneWindowsPeWithExternalCommand(cfg.path, signCmd);
           },
         },
-        // appId 决定 NSIS 写到 Start Menu 快捷方式上的 System.AppUserModel.ID 属性。
-        // Electron 主进程必须用 app.setAppUserModelId() 设同一个值，Windows 通知中枢
-        // 才会接收 toast；否则原生 Notification 被静默丢弃。
-        // 值按构建区域派生(shared/brandRegion 运行时同源),见文件头身份块。
         appId: CINDY_APP_ID,
         // Keep the displayed product name separate from its stable executable filename.
         productName: CINDY_DISPLAY_NAME,
@@ -1845,8 +1762,6 @@ if (isWin) {
         nsis: {
           oneClick: false,
           allowElevation: true,
-          // installer-directory.nsh supplies the directory page with a write-access
-          // check before installation. The stock page only elevates for all-users.
           allowToChangeInstallationDirectory: false,
           installerIcon: 'resources/icon.ico',
           uninstallerIcon: 'resources/icon.ico',
@@ -1864,27 +1779,9 @@ if (isWin) {
 
 const config: ForgeConfig = {
   packagerConfig: {
-    // sharp 的底层 libvips 共享库 (libvips-cpp.dylib / libvips-42.dll /
-    // libvips-cpp.so) 在不同平台上的位置不同:
-    //   - macOS / Linux: 住在独立的 @img/sharp-libvips-{platform}-{arch}/ 包,
-    //     该目录里没有 .node, AutoUnpackNativesPlugin (按 **/*.node 匹配) 不会
-    //     unpack 它, libvips 库会被 asar 困住。
-    //   - Windows: libvips-42.dll / libvips-cpp-*.dll 直接和 sharp.node 一起塞
-    //     在 @img/sharp-win32-{arch}/lib/ 里。AutoUnpackNativesPlugin 只 unpack
-    //     .node 文件本身, 兄弟 .dll 不跟着出来, dlopen 找不到依赖 DLL 报错
-    //     "The specified module could not be found"。
-    // 用 brace 同时覆盖两种 layout, AutoUnpackNativesPlugin 的 .node 规则会以
-    // ',' 拼接到这条后面。
-    //
-    // loudness 在 Windows 上自带一个 adjust_get_current_system_volume_vista_plus.exe,
-    // node-pty 在 macOS/Linux 上会 posix_spawn 一个无扩展名的 spawn-helper、在
-    // Windows 上也带 winpty-agent.exe / DLL 等非 .node 二进制；这些都必须 unpack
-    // 到 asar 外才能被 spawn / 动态加载。AutoUnpackNativesPlugin 只 unpack .node,
-    // 所以这里显式覆盖 loudness / node-pty 整个目录。sherpa-onnx 平台子包同理:
-    // .node 依赖同目录的 onnxruntime 动态库,只解包 .node 会加载失败。
     asar: {
       unpack:
-        '**/{@img/{sharp-libvips-*,sharp-win32-*},loudness,native/sqlite-vec,node-pty,sherpa-onnx-{darwin,win,linux}-*}/**',
+        '**/{@img/{sharp-libvips-*,sharp-win32-*},@koromix/koffi-win32-*,native/sqlite-vec,node-pty,sherpa-onnx-{darwin,win,linux}-*}/**',
     },
     // OS filenames are independent of the official application.
     name: CINDY_EXE,
@@ -1898,42 +1795,25 @@ const config: ForgeConfig = {
       FileDescription: CINDY_DISPLAY_NAME,
     },
     icon: 'resources/icon',
-    // 自定义 URL scheme: xdt-maker://session/<id> | xdt-maker://project/<encoded-workingDir>
-    // macOS: electron-packager 把这里的项写进 Info.plist 的 CFBundleURLTypes,
-    //        系统 LaunchServices 据此把 xdt-maker:// 链接路由到本 app。
-    // Windows: 不读这个字段(走 app.setAsDefaultProtocolClient 写注册表), 见
-    //          main/deepLink.ts registerDeepLinkProtocol()。
     protocols: [
       // Only the privacy protocol is registered with the OS.
       { name: 'Cindy Deep Link', schemes: [...allDeepLinkSchemes()] },
     ],
-    // macOS 文件夹右键 "打开方式 → Cindy" 入口:
-    //   声明 app 能接受 public.folder, Finder 自动把 Cindy 出现在 "打开方式" 列表。
-    //   LSHandlerRank=Alternate: 不抢 Finder 默认 handler, 仅作为可选项之一。
-    //   CFBundleTypeRole=Editor: 用户对该类型有 "打开+操作" 能力 (而非 Viewer 只看)。
-    //   触发后 macOS 通过 app.on('open-file') 事件把目录路径推给 main 进程,
-    //   main 端把它当作 --open-folder 同语义处理 (见 bootstrap-electron 中 open-file
-    //   handler 注释,Windows 走 argv,macOS 走该事件,殊途同归)。
-    //
-    //   Windows / Linux 完全忽略此字段。
     extendInfo: {
       NSMicrophoneUsageDescription: 'Cindy uses the microphone for voice input and screen recordings.',
+      NSSpeechRecognitionUsageDescription:
+        'Cindy uses on-device speech recognition for fast voice input preview and offline fallback.',
       NSAudioCaptureUsageDescription: 'Cindy captures computer audio for screen recordings and your connected remote desktop.',
-      // agent 会话中访问受 TCC 保护的目录(桌面/文稿/下载)时，macOS 需要这些声明才能向
-      // 用户展示授权弹窗；缺失时系统直接静默拒绝，不弹窗。
       NSDesktopFolderUsageDescription:
         "Cindy's AI agent needs access to read and write files on your Desktop.",
       NSDocumentsFolderUsageDescription:
         "Cindy's AI agent needs access to read and write files in your Documents folder.",
       NSDownloadsFolderUsageDescription:
         "Cindy's AI agent needs access to read and write files in your Downloads folder.",
-      // 通讯录插件(cindy-contacts)的 Node 工作进程经 osascript 向"通讯录"发 Apple Events
-      // 导入名片; macOS 按 Cindy 应用授权。缺这条声明会不弹授权窗直接拒绝(-1743)。
       NSAppleEventsUsageDescription:
         'Cindy uses Apple Events to read Contacts you import and to add or update Contacts you explicitly export.',
       NSContactsUsageDescription:
         'Cindy accesses Contacts only when you import them or explicitly export additions or updates.',
-      // Device Link 局域网直连(direct-link-v1)。
       NSLocalNetworkUsageDescription:
         'Cindy uses your local network to connect directly, with encryption, to your other devices signed in to the same account.',
       CFBundleDocumentTypes: [
@@ -1943,12 +1823,6 @@ const config: ForgeConfig = {
           LSHandlerRank: 'Alternate',
           LSItemContentTypes: ['public.folder'],
         },
-        // Cindy 卡带 (.cindy):Finder 双击 → open-file 事件 → 装入 + 停靠
-        // (卡带系统;Windows 半边走注册表自注册,见 brain/fileAssociation.ts)。
-        // LSItemContentTypes 指向下方 UTExportedTypeDeclarations 声明的自有 UTI
-        // (UTI 里带扩展名 + MIME 映射);CFBundleTypeExtensions 保留作旧系统
-        // 兜底(LSItemContentTypes 存在时会被忽略)。Owner 表示本 app 是该类型
-        // 的归属方。⚠️ 仅打包生效,mac 真机轮验证。
         {
           CFBundleTypeName: 'Cindy Cartridge',
           CFBundleTypeRole: 'Viewer',
@@ -1957,11 +1831,6 @@ const config: ForgeConfig = {
           CFBundleTypeExtensions: ['cindy'],
         },
       ],
-      // 自有文件格式的 UTI + MIME 声明:LaunchServices 扫到 app 后即在系统层
-      // 登记「.cindy → application/x-xd-cindy」「.cshare → application/x-xd-cshare」
-      // (MIME 未经 IANA 注册,按惯例走 x- 前缀)。.cshare(会话分享)只声明
-      // 类型、不进 CFBundleDocumentTypes —— 双击导入链路尚未实现,先不认领
-      // 打开行为;导入入口仍是拖入窗口 / 设置页按钮。
       UTExportedTypeDeclarations: [
         {
           UTTypeIdentifier: `${CINDY_UTI_PREFIX}.cindy`,
@@ -1983,11 +1852,10 @@ const config: ForgeConfig = {
         },
       ],
     },
-    // Electron captures microphone input from renderer/helper processes, so the
-    // helper bundles also need the usage description for macOS TCC to register
-    // the packaged app correctly in Privacy & Security > Microphone.
     extendHelperInfo: {
       NSMicrophoneUsageDescription: 'Cindy uses the microphone for voice input and screen recordings.',
+      NSSpeechRecognitionUsageDescription:
+        'Cindy uses on-device speech recognition for fast voice input preview and offline fallback.',
       NSAudioCaptureUsageDescription: 'Cindy captures computer audio for screen recordings and your connected remote desktop.',
       NSDesktopFolderUsageDescription:
         "Cindy's AI agent needs access to read and write files on your Desktop.",
@@ -1996,28 +1864,16 @@ const config: ForgeConfig = {
       NSDownloadsFolderUsageDescription:
         "Cindy's AI agent needs access to read and write files in your Downloads folder.",
     },
-    // chat-data-localization F1：drizzle SQL migration 文件需要随包发出，
-    // main 通过 process.resourcesPath/drizzle 读取。dev 模式 main 走源码路径，
-    // packaged 模式由 process.resourcesPath 拼出。
-    // cc-manager/ + anthropic-compat-proxy/ 这两个目录由 scripts/build-remote-bundles.mjs
-    // 在 prepackage / prebuild hook 阶段填充 (bundle + stage)。它们 gitignore,
-    // 不入仓 — 详见 build-remote-bundles.mjs 与 .gitignore 注释。两个目录里各放一个
-    // self-contained ESM bundle (cc-mgr.mjs / proxy.mjs), 通过 SSH stdin pipe 部署
-    // 到远端机器, desktop main 通过 process.resourcesPath 解析路径。
     extraResource: extraResourcesForTarget(requestedTargetPlatform()),
-    // 注意：不要在这里手动设 `ignore`。@electron-forge/plugin-vite 会自动把
-    // `ignore` 设成「除了 .vite/ 之外全部排除」——因为 Vite 打包产物都在
-    // .vite/build 下。手动覆盖会让大量源码 / node_modules 误打进 release。
-    // Version 由 release 脚本通过 APP_VERSION 环境变量注入,
-    // 避免 Win/Mac release 都回写 package.json 引发 git 冲突。
-    // 未设置时由 electron-packager 回落到 package.json 里的占位版本(仅 dev 用)。
-    ...(process.env.APP_VERSION ? { appVersion: process.env.APP_VERSION } : {}),
+    ...DESKTOP_TARGET_VERSION.packager,
     afterCopyExtraResources: [
       (buildPath, _electronVersion, platform, _arch, callback) => {
         try {
-          prunePackagedMigrationSnapshots(packagedResourcesPath(buildPath, platform));
+          const resources = packagedResourcesPath(buildPath, platform);
+          prunePackagedMigrationSnapshots(resources);
+          stageBetaRecoveryMetadata(resources);
           if (platform === 'darwin' || platform === 'mas') {
-            stageMacPermissionLocales(packagedResourcesPath(buildPath, platform));
+            stageMacPermissionLocales(resources);
           }
           callback();
         } catch (err) {
@@ -2065,12 +1921,16 @@ const config: ForgeConfig = {
       stageCindySourceMetadata();
       stageRipgrep(targetPlatform, targetArch);
       stageAndroidPlatformTools(targetPlatform, targetArch);
-      buildWindowsVoiceInputFunctionKeyListener(targetPlatform);
+      buildWindowsVoiceInputFunctionKeyListener(targetPlatform, targetArch);
       buildMacVoiceInputTextInsertionHelper(platform, arch);
       buildMacXboxGamepadHelper(platform, arch);
       buildWindowsGamepadHelper(platform, arch);
       buildLinuxXboxGamepadHelper(platform, arch);
       buildWindowsAtomicRenameHelper(platform, arch);
+      if (platform === 'win32') {
+        const { buildWindowsDirectoryPin } = _require('./native/windows-directory-pin/build.cjs');
+        buildWindowsDirectoryPin(path.join(__dirname, 'resources/tools/windows-directory-pin/directory_pin.node'), arch);
+      }
       buildWindowsTaskbarAddon(platform, arch);
       stageAgentNetNative(platform, arch);
       if (platform === 'darwin') {
@@ -2099,6 +1959,14 @@ const config: ForgeConfig = {
         );
         if (trackpadBuild.error || trackpadBuild.status !== 0)
           throw new Error('Native trackpad build failed');
+        const macCaptureBuild = spawnSync(
+          process.execPath,
+          [path.join(__dirname, 'native/remote-desktop/build-macos-gpu.mjs'),
+            path.join(__dirname, 'resources/tools/remote-desktop/cindy-macos-gpu.node'), arch],
+          { stdio: 'inherit' },
+        );
+        if (macCaptureBuild.error || macCaptureBuild.status !== 0)
+          throw new Error('Mac desktop texture capture build failed');
         runAgentActivityBuild([
           'addon',
           path.join(__dirname, 'resources/tools/agent-island/cindy-agent-activity.node'),
@@ -2111,7 +1979,9 @@ const config: ForgeConfig = {
         ]);
       }
       buildMacVoiceInputModifierShortcutListener(platform, arch);
+      buildMacVoiceInputSpeechRecognitionHelper(platform, arch);
       buildLinuxVoiceInputHelper(platform);
+      stageLinuxWaylandShortcutsHelper(platform);
       buildMacAgentIslandHelper(platform, arch);
       buildMacComputerPermissionGuideHelper(platform, arch);
       buildMacSessionDragReleaseHelper(platform, arch);
@@ -2119,10 +1989,6 @@ const config: ForgeConfig = {
       buildRemoteDesktopInput(platform, arch);
       buildRegionScreenshotHelper(platform, arch);
     },
-    // packaged dir 产出后、makers 跑之前签主程序及 resources 下全部第三方 PE
-    // (.exe / .dll / .node，含 app.asar.unpacked)。这样 NSIS 包出来的 Setup.exe
-    // 内嵌的、和 package-desktop 从同一 packagedDir 打的热更 ZIP 内嵌的，都是
-    // 同一份已签名产物。详见 forge-windows-signing.ts。
     postPackage: async (_forgeConfig, opts) => {
       try {
         for (const buildPath of opts.outputPaths) {
@@ -2130,7 +1996,7 @@ const config: ForgeConfig = {
             buildPath,
             opts.platform,
             opts.arch,
-            process.env.APP_VERSION || DESKTOP_PACKAGE_VERSION,
+            DESKTOP_TARGET_VERSION.version,
             CINDY_REGION,
           );
           const noticeName = stagePackagedThirdPartyNotices(buildPath, opts.platform);
@@ -2139,10 +2005,20 @@ const config: ForgeConfig = {
             executableName: CINDY_EXE,
             platform: opts.platform,
           });
+          if (opts.platform === 'win32' && REMOTE_DAEMON_RESOURCE) {
+            await refreshWindowsDaemonDigest(buildPath);
+          }
           applyMacPackagedDisplayName(buildPath, opts.platform);
           await applyMacUniqueExecutableUuid(buildPath, opts.platform);
           installMacAgentActivityExtension(buildPath, opts.platform, opts.arch);
           installMacDesktopWidgetsExtension(buildPath, opts.platform, opts.arch);
+          const managed = managedHostBuild(process.env.CINDY_FORGE_HANDOVER);
+          if (managed) {
+            const resources = packagedResourcesPath(buildPath, opts.platform);
+            await stageManagedHost(managed, resources, {
+              platform: opts.platform, arch: opts.arch, version: DESKTOP_TARGET_VERSION.version, region: CINDY_REGION,
+            }, () => desktopMain(resources, _require('@electron/asar').extractFile));
+          }
         }
       } finally {
         removeCindySourceMetadata();
@@ -2151,14 +2027,9 @@ const config: ForgeConfig = {
   },
   makers,
   plugins: [
-    // chat-data-localization F1：自动 unpack 任何 *.node 原生模块（better-sqlite3）
-    // 使其在 packaged 应用中可以被 require()——asar 会阻止原生模块的 dlopen 调用。
     new PersonalNativeLaunchPlugin({}),
-    ...(usePrebuiltPersonalInterface ? [] : [new VitePlugin({
-      // Dev keeps all watcher targets in one process. Build them serially at
-      // startup so the initial graph does not multiply the same high baseline;
-      // packaged builds retain Forge's normal concurrency.
-      concurrent: isDev ? false : true,
+    ...(usePrebuiltPersonalInterface ? [] : [serializeCiVitePackaging(new VitePlugin({
+      concurrent: !isDev && !serialCiVite,
       build: [
         {
           entry: 'src/main/index.ts',
@@ -2168,44 +2039,50 @@ const config: ForgeConfig = {
         {
           entry: 'src/main/localDb/worker/dbWorker.ts',
           config: 'vite.db-worker.config.ts',
-          // 借用 preload target 的 CJS 单文件输出；这里运行时是 Node worker_threads，
-          // 不是 Electron preload。
           target: 'preload',
         },
         {
           entry: 'src/main/localDb/dbSlimmingMaintenanceProcess.ts',
           config: 'vite.db-slimming-worker.config.ts',
-          // DELETE / VACUUM can run for minutes on a large database. An OS-killable
-          // utility process keeps Main responsive and lets users cancel before swap.
+          target: 'preload',
+        },
+        {
+          entry: 'src/main/localDb/betaProbeProcess.ts',
+          config: 'vite.db-slimming-worker.config.ts',
           target: 'preload',
         },
         {
           entry: 'src/main/cindy-brain/libraryDbWorker.ts',
           config: 'vite.library-db-worker.config.ts',
-          // 插件 Library SQLite 隔离在 per-plugin worker：恶意慢查询只饿死
-          // 自己的线程，宿主可 terminate（WAL 保证不损坏库）。
           target: 'preload',
         },
         {
           entry: 'src/main/im/wechat/silkWorker.ts',
           config: 'vite.silk-worker.config.ts',
-          // SILK/WASM 解码隔离在线程中，避免阻塞 Electron main。
           target: 'preload',
         },
         {
           entry: 'src/main/voice-input/speaker/speakerGateWorker.ts',
           config: 'vite.speaker-gate-worker.config.ts',
-          // 声纹过滤的 ONNX 推理是同步 CPU 计算，隔离在线程中，避免阻塞 Electron main。
           target: 'preload',
         },
         {
           entry: 'src/main/voice-input/local-asr/localAsrWorker.ts',
           config: 'vite.speaker-gate-worker.config.ts',
-          // 本机识别在独立 utilityProcess 中加载 sherpa，超时可单独回收。
           target: 'preload',
         },
         {
           entry: 'src/main/im/imessage/archiveWorker.ts',
+          config: 'vite.node-worker.config.ts',
+          target: 'preload',
+        },
+        {
+          entry: 'src/main/session-import/importDirectoryProcess.ts',
+          config: 'vite.node-worker.config.ts',
+          target: 'preload',
+        },
+        {
+          entry: 'src/main/cindy-media/composerPreviewWorker.ts',
           config: 'vite.node-worker.config.ts',
           target: 'preload',
         },
@@ -2227,83 +2104,76 @@ const config: ForgeConfig = {
         {
           entry: 'src/main/worktree/recoveryArchiveWorker.ts',
           config: 'vite.recovery-archive-worker.config.ts',
-          // Physical ASAR bytes belong in recovery archives; isolate noAsar from main.
           target: 'preload',
         },
         {
           entry: 'src/main/process-monitor/windowsProcessScanWorker.ts',
           config: 'vite.process-scan-worker.config.ts',
-          // Windows PowerShell 的进程管道偶发 ENOTCONN；一次性 worker 隔离后
-          // 只降级资源用量快照，不能再变成 Electron main 的 uncaughtException。
           target: 'preload',
         },
         {
           entry: 'src/main/mcp-integrations/forgeIconConversionProcess.ts',
           config: 'vite.forge-icon-conversion-process.config.ts',
-          // Sharp/libvips 转换在一次性 utility process 中执行；超时可 kill，
-          // 不把不可取消的 native 任务留在 Electron main。
+          target: 'preload',
+        },
+        {
+          entry: 'src/main/cindy-media/svgPreviewProcess.ts',
+          config: 'vite.forge-icon-conversion-process.config.ts',
           target: 'preload',
         },
         {
           entry: 'src/main/reviewer/reviewPdfUtilityProcess.ts',
           config: 'vite.review-pdf-process.config.ts',
-          // 正式包关闭 RunAsNode；PDF.js 在一次性 utility process 中执行，
-          // 超时直接 kill，不阻塞 Electron main。
+          target: 'preload',
+        },
+        {
+          entry: 'src/main/spreadsheetPreviewUtilityProcess.ts',
+          config: 'vite.spreadsheet-preview-process.config.ts',
+          target: 'preload',
+        },
+        {
+          entry: 'src/main/windowsBadgeRenderProcess.ts',
+          config: 'vite.windows-badge-process.config.ts',
           target: 'preload',
         },
         {
           entry: 'src/main/doc-tools/docsOutputWriterUtilityProcess.ts',
           config: 'vite.preload.config.ts',
-          // 最终文档落盘绑定到已验证父目录的 cwd capability，避免 main 侧
-          // realpath 与 write/rename 之间被 symlink 替换。
           target: 'preload',
         },
         {
           entry: 'src/main/skillhub/customizationScanProcess.ts',
           config: 'vite.node-worker.config.ts',
-          // File approvals can stall native scandir indefinitely. Keep discovery
-          // in a killable utility process so Main can time out and recover.
           target: 'preload',
         },
         {
           entry: 'src/main/watcher-host/watcherHostProcess.ts',
           config: 'vite.watcher-host.config.ts',
-          // 同 dbWorker:借 preload target 出 CJS 单文件；运行时是 Electron
-          // utilityProcess（@parcel/watcher 的 native 崩溃隔离，见 watcher-host/）。
           target: 'preload',
         },
         {
           entry: 'src/main/worklouder-codex/workLouderCodexHostProcess.ts',
           config: 'vite.preload.config.ts',
-          // 私有 Work Louder SDK + node-hid 只在独立 utilityProcess 内加载；
-          // SDK 缺失或原生崩溃都不能影响 Electron main。
           target: 'preload',
         },
         {
           entry: 'src/main/cindy-brain/piSubagentRunnerProcess.ts',
           config: 'vite.preload.config.ts',
-          // 正式包关闭 RunAsNode；Pi Subagent 后台管理程序通过固定的
-          // utility-process 入口执行，开发版和正式包保持同一进程边界。
           target: 'preload',
         },
         {
           entry: 'src/main/cindy-brain/nodeRuntimeWorkerProcess.desktop.ts',
           config: 'vite.preload.config.ts',
-          // 正式包关闭 RunAsNode fuse；随包插件改由 Electron utilityProcess
-          // 承载。独立 CJS entry 与 main bundle 同目录，dev / packaged 同路径。
           target: 'preload',
         },
         {
           entry: 'src/main/cindy-brain/forgeScaffoldWorkerProcess.ts',
           config: 'vite.preload.config.ts',
-          // Stable-parent scaffold publish/cleanup runs in a utility process;
-          // the worker's cwd is the validated parent directory capability.
           target: 'preload',
         },
         {
           entry: 'src/main/cindy-brain/ghostSnapshotWorkerProcess.ts',
           config: 'vite.preload.config.ts',
-          // Approval snapshot mutation is cwd-relative inside a stable-parent worker.
           target: 'preload',
         },
         {
@@ -2317,7 +2187,6 @@ const config: ForgeConfig = {
           target: 'preload',
         },
         {
-          // 全局框选截图浮层与贴图窗口: 各自只暴露截图的固定通道和只读外观快照。
           entry: 'src/preload/regionScreenshotPreload.ts',
           config: 'vite.preload.config.ts',
           target: 'preload',
@@ -2338,7 +2207,6 @@ const config: ForgeConfig = {
           target: 'preload',
         },
         {
-          // 资源用量独立窗不加载主应用的通用 bridge 与模块级同步初始化。
           entry: 'src/preload/resourceUsagePreload.ts',
           config: 'vite.preload.config.ts',
           target: 'preload',
@@ -2359,28 +2227,21 @@ const config: ForgeConfig = {
           target: 'preload',
         },
         {
-          // 全局语音输入浮窗与词典提示 toast：只暴露语音浮窗、外观、本地主题与恢复链路，不加载完整主 preload。
           entry: 'src/preload/voiceInputOverlayPreload.ts',
           config: 'vite.preload.config.ts',
           target: 'preload',
         },
         {
-          // 设备终端窗口：只有窗口外观与本窗口 SSH 会话的读写。
           entry: 'src/preload/deviceTerminalPreload.ts',
           config: 'vite.preload.config.ts',
           target: 'preload',
         },
         {
-          // 右侧栏独立子窗口专用 preload:最小权限 bridge,不加载主 preload 完整桥。
           entry: 'src/preload/sidebarWindowPreload.ts',
           config: 'vite.preload.config.ts',
           target: 'preload',
         },
         {
-          // RSB 内置浏览器 webview 的 guest 注入层(页面评论 overlay)。由
-          // main 的 webview hardener 在 will-attach-webview 时按
-          // `path.join(__dirname, 'browserCommentPreload.js')` 强制注入,
-          // renderer 端 `<webview preload>` 写什么都不认。
           entry: 'src/preload/browserCommentPreload.ts',
           config: 'vite.preload.config.ts',
           target: 'preload',
@@ -2396,7 +2257,6 @@ const config: ForgeConfig = {
           target: 'preload',
         },
         {
-          // 意识电子脑管子桥，独立于插件可见页面的最小选模桥。
           entry: 'src/preload/ghostPreload.ts',
           config: 'vite.ghost-preload.config.ts',
           target: 'preload',
@@ -2409,8 +2269,7 @@ const config: ForgeConfig = {
           config: 'vite.renderer.config.ts',
         },
       ],
-    })]),
-    // FusesPlugin conflicts with VitePlugin on `start` command — only load for package/make
+    }), serialCiVite)]),
     ...(isDev
       ? []
       : [

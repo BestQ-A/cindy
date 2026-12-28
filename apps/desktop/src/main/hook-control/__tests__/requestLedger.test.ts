@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { createHookRequestLedger, HOOK_TERMINAL_DELIVERY_TTL_MS, type HookTerminalRecord } from '../requestLedger';
+import { companionUnavailableSessionId } from '../companionDispatchFailure';
 
 const warnings: string[] = [];
 const log = { warn: (message: string) => warnings.push(message) };
@@ -37,6 +38,15 @@ function record(requestId: string, connectionId = 'conn-1'): HookTerminalRecord 
   };
 }
 
+function companionUnavailableRecord(requestId: string): HookTerminalRecord {
+  const base = record(requestId);
+  return {
+    ...base,
+    ack: { ...base.ack, sessionId: companionUnavailableSessionId(requestId) },
+    turnEnd: { ...base.turnEnd!, sessionId: null, status: 'error', finalText: '', errorMessage: 'companion model unavailable' },
+  };
+}
+
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-request-ledger-'));
   warnings.length = 0;
@@ -47,7 +57,6 @@ afterEach(() => {
 });
 
 describe('hook request ledger', () => {
-  // #6447: disk contains bounded references; raw wire media must fail closed.
   it('stores managed video references and drops them after receipt or expiry', () => {
     const saved = record('x-video');
     saved.delivery = 'pending';
@@ -133,8 +142,6 @@ describe('hook request ledger', () => {
   });
 
   it('pending outbox 按完成时间列出, markSent 后不再补发', () => {
-    // completedAt 现在既是排序键也是投递时效的年龄基准, 所以本例的 10 / 20 需要
-    // 配一个同尺度的时钟; 用真实 Date.now() 会把它们判成上古条目。
     const ledger = createHookRequestLedger({ filePath: filePath(), log, now: () => 100 });
     const later = record('later');
     later.delivery = 'pending';
@@ -171,16 +178,15 @@ describe('hook request ledger', () => {
     expect(ledger.set(stale)).toBe(true);
     expect(ledger.set(fresh)).toBe(true);
 
-    clock = ttl; // 边界: 恰好等于时效仍算值得发
+    clock = ttl;
     expect(ledger.listPending('conn-1').map((entry) => entry.requestId)).toEqual([
       'stale',
       'fresh',
     ]);
 
-    clock = ttl + 1; // stale 越线, fresh 还在窗口内
+    clock = ttl + 1;
     expect(ledger.listPending('conn-1').map((entry) => entry.requestId)).toEqual(['fresh']);
 
-    // 越线只取消「补发」这一个角色: 去重墓碑还在, 重放不会再叫一次 Agent。
     expect(ledger.get('conn-1', 'stale')?.turnEnd?.finalText).toBe('answer-stale');
   });
 
@@ -197,7 +203,7 @@ describe('hook request ledger', () => {
     entry.completedAt = 10_000;
     expect(ledger.set(entry)).toBe(true);
 
-    clock = 0; // 系统时钟被回拨: 年龄为负, 必须仍视为值得发
+    clock = 0;
     expect(ledger.listPending('conn-1').map((item) => item.requestId)).toEqual(['req-1']);
   });
 
@@ -211,10 +217,6 @@ describe('hook request ledger', () => {
       pendingTtlMs: ttl,
       now: () => clock,
     });
-    // 刻意让**写入顺序与年龄顺序相反**: 先写新的、后写老的。淘汰必须按 completedAt
-    // 选最老的一条, 而不是按数组下标 —— 更新过的记录会被重新追加到末尾(见
-    // writeRecord 的 filter + push 与 markSent), 所以数组顺序反映的是最后一次写入,
-    // 不是年龄。
     const newer = record('zombie-newer');
     newer.delivery = 'pending';
     newer.completedAt = 500;
@@ -224,12 +226,11 @@ describe('hook request ledger', () => {
     expect(ledger.set(newer)).toBe(true);
     expect(ledger.set(older)).toBe(true);
 
-    // 两条永不结算的 pending 已占满上限。越线后它们只剩去重价值, 可被回收。
     clock = ttl + 501;
     expect(ledger.set(record('req-new'))).toBe(true);
     expect(warnings).not.toContain('write hook request ledger skipped (pending-outbox-limit)');
     expect(ledger.get('conn-1', 'req-new')).not.toBeNull();
-    expect(ledger.get('conn-1', 'zombie-older')).toBeNull(); // 按年龄最老的先被回收
+    expect(ledger.get('conn-1', 'zombie-older')).toBeNull();
     expect(ledger.get('conn-1', 'zombie-newer')).not.toBeNull();
   });
 
@@ -249,6 +250,29 @@ describe('hook request ledger', () => {
     expect(ledger.set(record('req-new'))).toBe(false);
     expect(warnings).toContain('write hook request ledger skipped (pending-outbox-limit)');
     expect(ledger.get('conn-1', 'live')).not.toBeNull();
+  });
+
+  it('伙伴不能接活的终态跨实例读回: ack 带合成会话、turn.end 无会话并以说明收尾', () => {
+    const saved = companionUnavailableRecord('req-companion');
+    expect(createHookRequestLedger({ filePath: filePath(), log }).set(saved)).toBe(true);
+    expect(createHookRequestLedger({ filePath: filePath(), log }).get('conn-1', 'req-companion')).toEqual(saved);
+    expect(warnings).toEqual([]);
+  });
+
+  it.each([
+    { label: 'turn.end 带了别的会话', patch: { turnEnd: { sessionId: 'session-other' } } },
+    { label: '合成会话属于别的请求', patch: { ack: { sessionId: companionUnavailableSessionId('req-other') } } },
+    { label: '无会话却不是失败终态', patch: { turnEnd: { status: 'ok', errorMessage: null } } },
+    { label: '普通会话配无会话终态', patch: { ack: { sessionId: 'session-req-companion' } } },
+  ] as const)('会话不一致的其他组合仍拒存: $label', ({ patch }) => {
+    const base = companionUnavailableRecord('req-companion');
+    const invalid = {
+      ...base,
+      ack: { ...base.ack, ...('ack' in patch ? patch.ack : {}) },
+      turnEnd: { ...base.turnEnd!, ...('turnEnd' in patch ? patch.turnEnd : {}) },
+    } as HookTerminalRecord;
+    expect(createHookRequestLedger({ filePath: filePath(), log }).set(invalid)).toBe(false);
+    expect(createHookRequestLedger({ filePath: filePath(), log }).get('conn-1', 'req-companion')).toBeNull();
   });
 
   it('写入失败时返回 false, 不把磁盘错误升级成任务错误', () => {

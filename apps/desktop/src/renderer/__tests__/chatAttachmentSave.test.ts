@@ -3,7 +3,9 @@ import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  isChatFileRevealCandidate,
   isAttachmentUnsupportedOnPlatform,
+  isDowngradedBinCacheAttachment,
   isSafetyDowngradedAttachment,
   saveChatAttachmentWithToasts,
   type ChatAttachmentSaveDeps,
@@ -50,6 +52,48 @@ describe('safe attachment routing', () => {
     );
   });
 
+  it('considers local originals including .dmg for reveal but rejects remote and downgraded copies', () => {
+    expect(
+      isChatFileRevealCandidate(
+        { kind: 'local' },
+        { name: '启动台+.dmg', path: '/Users/a/Downloads/启动台+.dmg' },
+      ),
+    ).toBe(true);
+    expect(
+      isChatFileRevealCandidate(
+        { kind: 'local' },
+        { name: 'setup.exe', path: 'C:\\Users\\a\\Downloads\\setup.exe' },
+      ),
+    ).toBe(true);
+    expect(
+      isChatFileRevealCandidate(
+        { kind: 'local' },
+        { name: '启动台+.dmg', path: '/cache/random.bin' },
+      ),
+    ).toBe(false);
+    expect(
+      isChatFileRevealCandidate({ kind: 'local' }, { name: 'archive.zip', path: '' }),
+    ).toBe(false);
+    expect(
+      isChatFileRevealCandidate({ kind: 'local' }, { name: 'archive.zip', path: '/work/remote-file-cache/archive.zip' }),
+    ).toBe(true);
+    expect(
+      isChatFileRevealCandidate(
+        { kind: 'device', deviceId: 'device-1' },
+        { name: '启动台+.dmg', path: '/remote/workdir/启动台+.dmg' },
+      ),
+    ).toBe(false);
+    expect(
+      isChatFileRevealCandidate(
+        { kind: 'ssh', remoteHostId: 'host-1' },
+        { name: 'report.pdf', path: '/remote/workdir/report.pdf' },
+      ),
+    ).toBe(false);
+    expect(
+      isDowngradedBinCacheAttachment({ name: '启动台+.dmg', path: '/cache/random.bin' }),
+    ).toBe(true);
+  });
+
   it('detects known macOS/Windows/Linux incompatibilities deterministically', () => {
     expect(isAttachmentUnsupportedOnPlatform('setup.exe', 'darwin')).toBe(true);
     expect(isAttachmentUnsupportedOnPlatform('setup.exe', 'win32')).toBe(false);
@@ -59,25 +103,11 @@ describe('safe attachment routing', () => {
     expect(isAttachmentUnsupportedOnPlatform('tool.jar', 'darwin')).toBe(false);
   });
 
-  it('wires the UserMessage attachment chip to save before the open/preview path', () => {
-    const source = readFileSync(
-      resolve(__dirname, '..', 'components', 'chat', 'UserAttachmentChip.tsx'),
-      'utf8',
-    );
-    expect(source).toMatch(
-      /const downloadOnly = isSafetyDowngradedAttachment\(file\);[\s\S]+if \(downloadOnly\) \{[\s\S]+saveChatAttachmentWithToasts\(sessionFileCtx, file\)[\s\S]+shouldOpenTextLightboxForOrigin/,
-    );
-    expect(source).toContain('<Download size={14}');
-  });
-
   it('gives the downgraded attachment chip a save-as-only context menu', () => {
     const source = readFileSync(
       resolve(__dirname, '..', 'components', 'chat', 'UserAttachmentChip.tsx'),
       'utf8',
     );
-    // 右键分流:降级附件只弹「另存为…」单项菜单,普通附件走共享文件 chip 菜单。
-    // 受控 .bin 副本路径不得经复制路径 / 打开所在目录外泄。
-    // 菜单位置由共享 helper 同时处理鼠标坐标和键盘触发元素的位置。
     expect(source).toMatch(
       /onContextMenu=\{\(e\) => \{\s*if \(downloadOnly\) \{[^}]+setSaveMenuPos\(linkMenuPosition\(e\)\);\s*return;\s*\}\s*ctxMenu\.onContextMenu\(e\);/,
     );

@@ -1,18 +1,6 @@
-/**
- * RSB 终端 tab 的 IPC handler 集合。
- *
- * 设计：
- *   - 单一 `registerTerminalHandlers()` 入口，由 `register.ts` 在 maker IPC 注册末尾调一次。
- *   - 内部构造 PtyManager 单例（per main 进程），sink 走 `webContents.send`，把 PTY
- *     data / exit 推回创建它的 owner 窗口。
- *   - 所有失败统一走 `throwIpcError(code, message)`（rule 13），renderer 侧用
- *     `extractIpcError` 反解 code。
- *
- * channels：TERMINAL_INVOKE / TERMINAL_PUSH（见 channels.ts）。
- */
-
 import { ipcMain, type IpcMainInvokeEvent, type WebContents } from 'electron';
 
+import { assertTrustedAppRendererEvent } from '../security/trustedAppRenderer.js';
 import { throwIpcError } from '../utils/ipcValidate.js';
 import { TERMINAL_INVOKE, TERMINAL_PUSH } from './channels.js';
 import {
@@ -49,19 +37,9 @@ const VALID_SHELL_PREFS: ReadonlySet<ShellId> = new Set<ShellId>([
 ]);
 
 export interface TerminalHandlersOptions {
-  /**
-   * owner webContents destroyed 时的 PTY 接管者(典型:主窗 webContents)。
-   * RSB 独立子窗口销毁时把它名下的 PTY 转移回主窗保活,而不是杀掉;
-   * 解析不到活 webContents(app 退出)时 PtyManager 回落 dispose。
-   */
   getFallbackOwner?: () => WebContents | null;
 }
 
-/**
- * 在 main 进程注册所有终端 IPC handler。
- * 必须只调一次（重复注册会被 ipcMain 抛错）。返回 PtyManager 实例供调用方在
- * shutdown 流程里手动 dispose（如果需要）。
- */
 export function registerTerminalHandlers(options?: TerminalHandlersOptions): PtyManager<PtyOwner> {
   const service = getDesktopHostTerminalService();
   service.bindUi({
@@ -77,12 +55,8 @@ export function registerTerminalHandlers(options?: TerminalHandlersOptions): Pty
   const manager = service.manager;
 
   ipcMain.handle(TERMINAL_INVOKE.CREATE, (event: IpcMainInvokeEvent, params: unknown) => {
+    assertTrustedAppRendererEvent(event);
     const opts = parseCreateParams(params, event.sender);
-    // Renderer callers normally omit shellPref. Resolve the persisted default
-    // once at the main-process create boundary so the session snapshots the
-    // choice and restart keeps using the same preference even if Settings
-    // changes later. Explicit `auto`, a concrete shell, and `null` keep their
-    // existing caller-provided semantics.
     const multiboxEnv = getMultiboxEnvForWorkingDir(opts.cwd);
     const resolvedOpts: CreateOptions = {
       ...opts,
@@ -93,8 +67,6 @@ export function registerTerminalHandlers(options?: TerminalHandlersOptions): Pty
       const result = manager.create(resolvedOpts);
       return result satisfies CreateResult;
     } catch (err) {
-      // 区分 shell not found vs 通用 spawn 失败。shellResolver 永远返回 ResolvedShell，
-      // 兜底到 /bin/sh / cmd.exe；这里失败一般是 spawn 系统调用层面的（权限 / 路径不可达）。
       const msg = err instanceof Error ? err.message : String(err);
       if (/ENOENT|not found|no such file/i.test(msg)) {
         throwIpcError('TERMINAL_SHELL_NOT_FOUND', `shell binary unavailable: ${msg}`);
@@ -103,14 +75,16 @@ export function registerTerminalHandlers(options?: TerminalHandlersOptions): Pty
     }
   });
 
-  ipcMain.handle(TERMINAL_INVOKE.WRITE, (_event, idArg: unknown, dataArg: unknown) => {
+  ipcMain.handle(TERMINAL_INVOKE.WRITE, (event, idArg: unknown, dataArg: unknown) => {
+    assertTrustedAppRendererEvent(event);
     const id = requireString(idArg, 'id');
     const data = requireString(dataArg, 'data');
     if (!manager.has(id)) throwIpcError('TERMINAL_NOT_FOUND', `pty session not found: ${id}`);
     manager.write(id, data);
   });
 
-  ipcMain.handle(TERMINAL_INVOKE.RESIZE, (_event, idArg: unknown, colsArg: unknown, rowsArg: unknown) => {
+  ipcMain.handle(TERMINAL_INVOKE.RESIZE, (event, idArg: unknown, colsArg: unknown, rowsArg: unknown) => {
+    assertTrustedAppRendererEvent(event);
     const id = requireString(idArg, 'id');
     const cols = requirePositiveInt(colsArg, 'cols');
     const rows = requirePositiveInt(rowsArg, 'rows');
@@ -118,12 +92,14 @@ export function registerTerminalHandlers(options?: TerminalHandlersOptions): Pty
     manager.resize(id, cols, rows);
   });
 
-  ipcMain.handle(TERMINAL_INVOKE.DISPOSE, (_event, idArg: unknown) => {
+  ipcMain.handle(TERMINAL_INVOKE.DISPOSE, (event, idArg: unknown) => {
+    assertTrustedAppRendererEvent(event);
     const id = requireString(idArg, 'id');
     manager.dispose(id);
   });
 
   ipcMain.handle(TERMINAL_INVOKE.RESTART, (event, idArg: unknown) => {
+    assertTrustedAppRendererEvent(event);
     const id = requireString(idArg, 'id');
     if (!manager.has(id)) throwIpcError('TERMINAL_NOT_FOUND', `pty session not found: ${id}`);
     try {
@@ -141,15 +117,27 @@ export function registerTerminalHandlers(options?: TerminalHandlersOptions): Pty
     }
   });
 
-  ipcMain.handle(TERMINAL_INVOKE.LIST_AVAILABLE_SHELLS, (): AvailableShell[] => {
+  ipcMain.handle(TERMINAL_INVOKE.READ, (event, idArg: unknown, cursorArg?: unknown, generationArg?: unknown) => {
+    assertTrustedAppRendererEvent(event);
+    const id = requireString(idArg, 'id');
+    const cursor = cursorArg === undefined ? 0 : requireNonNegativeInt(cursorArg, 'cursor');
+    const generation = generationArg === undefined ? undefined : requireString(generationArg, 'generation');
+    if (!manager.has(id)) throwIpcError('TERMINAL_NOT_FOUND', `pty session not found: ${id}`);
+    return manager.read(id, cursor, generation);
+  });
+
+  ipcMain.handle(TERMINAL_INVOKE.LIST_AVAILABLE_SHELLS, (event): AvailableShell[] => {
+    assertTrustedAppRendererEvent(event);
     return probeAvailableShells();
   });
 
-  ipcMain.handle(TERMINAL_INVOKE.GET_DEFAULT_SHELL_PREF, (): ShellId => {
+  ipcMain.handle(TERMINAL_INVOKE.GET_DEFAULT_SHELL_PREF, (event): ShellId => {
+    assertTrustedAppRendererEvent(event);
     return getDefaultShellPref();
   });
 
-  ipcMain.handle(TERMINAL_INVOKE.SET_DEFAULT_SHELL_PREF, (_event, valueArg: unknown) => {
+  ipcMain.handle(TERMINAL_INVOKE.SET_DEFAULT_SHELL_PREF, (event, valueArg: unknown) => {
+    assertTrustedAppRendererEvent(event);
     if (typeof valueArg !== 'string' || !VALID_SHELL_PREFS.has(valueArg as ShellId)) {
       throwIpcError('INVALID_PARAMS', `invalid shell pref: ${String(valueArg)}`);
     }
@@ -158,8 +146,6 @@ export function registerTerminalHandlers(options?: TerminalHandlersOptions): Pty
 
   return manager;
 }
-
-// ---------- params 校验 helpers ----------
 
 function parseCreateParams(raw: unknown, owner: WebContents): CreateOptions {
   if (!raw || typeof raw !== 'object') {
@@ -184,6 +170,13 @@ function requireString(value: unknown, name: string): string {
 function requirePositiveInt(value: unknown, name: string): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 1 || !Number.isInteger(value)) {
     throwIpcError('INVALID_PARAMS', `${name} must be a positive integer`);
+  }
+  return value;
+}
+
+function requireNonNegativeInt(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
+    throwIpcError('INVALID_PARAMS', `${name} must be a non-negative integer`);
   }
   return value;
 }

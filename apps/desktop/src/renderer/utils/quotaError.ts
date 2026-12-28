@@ -1,17 +1,69 @@
-/**
- * 余额 / 配额耗尽类错误识别（renderer 侧）—— 判断一条错误 message 是不是「上游明确
- * 说这个账号没钱 / 没配额了」。ErrorBanner 用它在来源确定是 Cindy AI 网关时把错误条
- * 换成「余额不足，请充值后继续」并给出通往计费页的内联出口。
- *
- * **与 networkError.ts / overloadError.ts 的分工**：那两份分别管「网络到不了上游」与
- * 「上游没有容量」，本份管「上游通了、账号自己的钱用完了」。三者的下一步完全不同：
- * 网络类让用户查网络、过载类让用户换模型、本类让用户充值。
- *
- * **判定为什么在这里而不是复用 classifyProviderError**：走到 renderer 的会话错误已经
- * 是一条字符串，status 与响应体都不在手里，classifyProviderError 的 status 分支用不上。
- * 文案 pattern 直接复用 shared 那一份（`matchesQuotaExhaustedText`），不在这里重写，
- * 避免「什么算余额耗尽」两处漂移。
- */
+import { readProviderAccountLimitCode } from '@cindy/maker-shared/error-redaction';
+import type { TFunction } from 'i18next';
+import { providerLimitFromMessage as sharedProviderLimit } from '../../shared/providerErrors';
 
-// 判定本身(文案 pattern + 带状态码上下文的 402)住在 shared,IM 渠道的失败说明共用同一份。
 export { isQuotaExhaustedErrorMessage } from '../../shared/providerErrors';
+
+const RATE_LIMIT_PREFIX = /^(?:(?:HTTP\s+)?429(?:\s+Too Many Requests)?|(?:[\w.-]+ )?API error \(429\)|API error: (?:Request rejected \(429\)|429))\s*[:·]?$/i;
+
+type ProviderError = { type?: unknown; status?: unknown; code?: unknown; message?: unknown };
+type ProviderResponse = ProviderError & { error?: ProviderError };
+
+function responseLimitCode(response: ProviderResponse, body: string) {
+  return readProviderAccountLimitCode(429, body)
+    ?? (response.error && typeof response.code === 'string'
+      ? readProviderAccountLimitCode(429, JSON.stringify({ code: response.code }))
+      : undefined);
+}
+
+function responsesBridgeLimitCode(response: ProviderResponse) {
+  if (response.error?.type !== 'rate_limit_error') return;
+  const codexUpstream = response.type === undefined && response.error.code === 'upstream_error';
+  if (response.type !== 'error' && !codexUpstream) return;
+  const upstream = response.error.message;
+  if (typeof upstream !== 'string' || !upstream.trimStart().startsWith('{')) return;
+  try {
+    const receipt = JSON.parse(upstream);
+    const code = responseLimitCode(receipt, upstream);
+    if (code || typeof receipt.error !== 'string') return code;
+    if (receipt.error === 'ExceededBudget') return 'budget_exceeded';
+    return readProviderAccountLimitCode(429, JSON.stringify({ code: receipt.error }));
+  } catch {
+    return undefined;
+  }
+}
+
+function isOtherHttpCode(code: unknown): boolean {
+  if (typeof code !== 'number' && typeof code !== 'string') return false;
+  const value = String(code).trim();
+  return /^[1-5]\d{2}$/.test(value) && value !== '429';
+}
+
+export function providerLimitFromMessage(message: string): ReturnType<typeof sharedProviderLimit> {
+  const limit = sharedProviderLimit(message);
+  if (!message.includes('rate_limit_')) return limit;
+  const start = message.indexOf('{');
+  if (start < 0) return limit;
+  const prefix = message.slice(0, start).trim();
+  if (prefix && !RATE_LIMIT_PREFIX.test(prefix)) return limit;
+  const body = message.slice(start);
+  try {
+    const response = JSON.parse(body) as ProviderResponse;
+    const error = response.error ?? response;
+    if ([response.status, error.status].some(status => status != null && status !== 429 && status !== '429')
+      || isOtherHttpCode(response.code) || isOtherHttpCode(error.code)) {
+      return limit === 'RATE_LIMITED' ? undefined : limit;
+    }
+    if (limit === 'RATE_LIMITED' || (error.type !== 'rate_limit_error' && error.type !== 'rate_limit_exceeded')) return limit;
+    const code = responseLimitCode(response, body) ?? responsesBridgeLimitCode(response);
+    return code && code !== 'rate_limit_exceeded' ? 'QUOTA_EXCEEDED' : 'RATE_LIMITED';
+  } catch {
+    return limit;
+  }
+}
+
+export function providerRateLimitText(t: TFunction, resetAt: string | null): string {
+  return resetAt
+    ? t('settings.auxiliaryModels.http.429') + ' · ' + t('chat.subscriptionAccountError.poolRetryUntil', { resetAt })
+    : t('providerError.RATE_LIMITED');
+}

@@ -51,9 +51,23 @@ class FakeClient {
     return this;
   }
 
+  once(event: string, handler: Handler) {
+    const wrapped: Handler = payload => {
+      this.off(event, wrapped);
+      handler(payload);
+    };
+    return this.on(event, wrapped);
+  }
+
+  off(event: string, handler: Handler) {
+    this.handlers.set(event, (this.handlers.get(event) ?? []).filter(entry => entry !== handler));
+    return this;
+  }
+
   connect() {
     if (this.connectError) throw this.connectError;
     this.isConnected = true;
+    this.emit("connected");
     this.emit("authenticated");
     return this;
   }
@@ -99,6 +113,158 @@ function createHost() {
   };
   return { host, secrets, broadcasts, ipcHandlers };
 }
+
+it("restores the prior leased connection when saving new credentials fails, then clears status on revocation", async () => {
+  const { host, secrets } = createHost();
+  const write = host.secrets.write;
+  host.secrets.write = (name, value) => value !== "secret-2" && write(name, value);
+  const clients: FakeClient[] = [];
+  const previous = new AbortController();
+  const candidate = new AbortController();
+  const clientFactory = vi.fn(() => {
+    const client = new FakeClient();
+    clients.push(client);
+    return client as never;
+  });
+  const im = new WecomIM(host, {
+    clientFactory,
+    captureOwnership(botId) {
+      const { signal } = botId === "bot-1" ? previous : candidate;
+      return { signal, assertCurrent: () => signal.throwIfAborted() };
+    },
+  });
+  try {
+    await im.init();
+    const failed = await im.setConfig({ botId: "bot-2", secret: "secret-2" });
+    expect(failed).toMatchObject({
+      status: { kind: "connected", appId: "bot-1" },
+      saveErrorStatus: { kind: "error" },
+      botId: "bot-1",
+    });
+    expect(secrets.get("wecom-bot-secret")).toBe("secret-1");
+    expect(clientFactory).toHaveBeenCalledTimes(3);
+    expect(clients.map(client => client.isConnected)).toEqual([false, false, true]);
+    candidate.abort();
+    expect(im.getStatus()).toEqual({ kind: "connected", appId: "bot-1" });
+    previous.abort();
+    expect(im.getStatus()).toEqual({ kind: "idle" });
+    expect(clients.map(client => client.isConnected)).toEqual([false, false, false]);
+  } finally {
+    await im.dispose();
+  }
+});
+
+it.each([
+  ["error", "WECOM_CONNECTION_FAILED"],
+  ["connected", "WECOM_CONNECTION_REPLACED"],
+])("closes a failed WeCom candidate that emits %s before throwing", async (event, failure) => {
+  const { host, secrets } = createHost();
+  const clients: FakeClient[] = [];
+  const lease = new AbortController();
+  const im = new WecomIM(host, {
+    clientFactory({ botId }) {
+      const client = new FakeClient();
+      clients.push(client);
+      if (botId === "bot-2") {
+        vi.spyOn(client, "connect").mockImplementation(() => {
+          const error = new Error("startup failed");
+          client.isConnected = true;
+          client.emit(event, error);
+          throw error;
+        });
+      }
+      return client as never;
+    },
+    captureOwnership: () => ({ signal: lease.signal, assertCurrent: () => lease.signal.throwIfAborted() }),
+  });
+  try {
+    await im.init();
+    await expect(im.setConfig({ botId: "bot-2", secret: "secret-2" })).rejects.toThrow(failure);
+    expect(clients.map(client => client.isConnected)).toEqual([false, false, true]);
+    expect(im.getStatus()).toEqual({ kind: "connected", appId: "bot-1" });
+    expect(secrets.get("wecom-bot-id")).toBe("bot-1");
+    expect(secrets.get("wecom-bot-secret")).toBe("secret-1");
+  } finally {
+    await im.dispose();
+  }
+});
+
+it.each(["opening", "saving", "stale without abort", "both leases revoked", "account changed", "replaced"])(
+  "rolls back a WeCom replacement interrupted while %s",
+  async (phase) => {
+    const { host, secrets } = createHost();
+    const previous = new AbortController();
+    const candidate = new AbortController();
+    const replacement = new AbortController();
+    const revoked = new Error("candidate revoked");
+    const clients: FakeClient[] = [];
+    let account = "original";
+    let stale = false;
+    host.accountScope = {
+      capture: () => account,
+      isCurrent: token => token === account,
+      run: (_token, operation) => operation(),
+    };
+    const write = host.secrets.write;
+    host.secrets.write = (name, value) => {
+      if (value === "bot-2" && phase === "stale without abort") {
+        stale = true;
+        return write(name, value);
+      }
+      if (value !== "secret-2") return write(name, value);
+      if (phase === "account changed") {
+        account = "replacement";
+        secrets.set("wecom-bot-id", "other-bot");
+        secrets.set("wecom-bot-secret", "other-secret");
+      }
+      if (phase === "both leases revoked") previous.abort();
+      candidate.abort(revoked);
+      return false;
+    };
+    const im = new WecomIM(host, {
+      clientFactory: ({ botId }) => {
+        const client = new FakeClient();
+        if (botId === "bot-2" && (phase === "opening" || phase === "replaced")) {
+          client.connect = () => {
+            client.isConnected = true;
+            if (phase === "opening") candidate.abort(revoked);
+            return client;
+          };
+        }
+        clients.push(client);
+        return client as never;
+      },
+      captureOwnership(botId) {
+        const { signal } = botId === "bot-1" ? previous : botId === "bot-2" ? candidate : replacement;
+        return { signal, assertCurrent: () => {
+          if (botId === "bot-2" && stale) throw revoked;
+          signal.throwIfAborted();
+        } };
+      },
+    });
+    try {
+      await im.init();
+      const saving = im.setConfig({ botId: "bot-2", secret: "secret-2" });
+      const rejected = expect(saving).rejects.toThrow(
+        phase === "opening" || phase === "replaced" ? "WECOM_OWNERSHIP_CHANGED" : revoked.message,
+      );
+      if (phase === "replaced") {
+        await im.setConfig({ botId: "bot-3", secret: "secret-3" });
+        candidate.abort(revoked);
+      }
+      await rejected;
+      const restorePrevious = phase !== "both leases revoked" && phase !== "account changed";
+      expect(clients.map(client => client.isConnected)).toEqual(restorePrevious ? [false, false, true] : [false, false]);
+      const expectedBot = phase === "replaced" ? "bot-3" : "bot-1";
+      expect(im.getStatus()).toEqual(restorePrevious ? { kind: "connected", appId: expectedBot } : { kind: "idle" });
+      expect(secrets.get("wecom-bot-id")).toBe(phase === "account changed" ? "other-bot" : expectedBot);
+      const expectedSecret = phase === "replaced" ? "secret-3" : "secret-1";
+      expect(secrets.get("wecom-bot-secret")).toBe(phase === "account changed" ? "other-secret" : expectedSecret);
+    } finally {
+      await im.dispose();
+    }
+  },
+);
 
 function message(args: {
   id: string;
@@ -176,10 +342,9 @@ describe("WecomIM routing and ownership", () => {
 
     expect(secrets.get("wecom-owner-user-id")).toBe("owner");
     expect(received.map((event) => event.text)).toEqual(["hello"]);
+    expect(received[0].verifiedOwnerRespondentId).toBe("owner");
   });
 
-  // 2026-11-24 产品裁决「群成员也能提问」: 个人 bot 只在宿主允许的群里放行其他成员, 带真实的
-  // 非本人标记(此前一律标成用户); 私聊仍只认绑定用户。最小失败输入: 允许的群、不允许的群、陌生私聊各一条。
   it("admits other members only in host-allowed groups and marks them as non-owners", async () => {
     const { host, secrets } = createHost();
     secrets.set("wecom-owner-user-id", "owner");
@@ -238,6 +403,80 @@ describe("WecomIM routing and ownership", () => {
     });
   });
 
+  it.each(["sendText", "sendMarkdownText"] as const)("stops %s after the caller is revoked between chunks", async (send) => {
+    const { host } = createHost();
+    const client = new FakeClient();
+    const im = new WecomIM(host, { clientFactory: () => client as never });
+    let revoked = false;
+    client.sendMessage.mockImplementationOnce(async () => {
+      revoked = true;
+      return {};
+    });
+    await im.init();
+    try {
+      await expect(im[send]("owner", "line\n".repeat(5000), {
+        assertCurrent: () => { if (revoked) throw new Error("CALLER_CHANGED"); },
+      })).rejects.toMatchObject({ code: "DELIVERY_UNKNOWN", cause: new Error("CALLER_CHANGED") });
+      expect(client.sendMessage).toHaveBeenCalledOnce();
+    } finally {
+      await im.dispose();
+    }
+  });
+
+  it.each(["none", "active", "passive"] as const)("preserves WeCom delivery after %s acknowledgement", async (acknowledged) => {
+    const { host, secrets } = createHost();
+    secrets.set("wecom-owner-user-id", "owner");
+    const client = new FakeClient();
+    const im = new WecomIM(host, { clientFactory: () => client as never });
+    const error = new Error("request failed");
+    if (acknowledged === "active") client.sendMessage.mockResolvedValueOnce({});
+    client.sendMessage.mockRejectedValueOnce(error);
+    await im.init();
+    try {
+      if (acknowledged === "passive") {
+        client.emit("message.text", message({ id: "trigger", sender: "owner", text: "request" }));
+        await flush();
+      }
+      const result = im.sendMarkdownText("owner", "line\n".repeat(5000));
+      if (acknowledged === "none") {
+        await expect(result).rejects.toBe(error);
+      } else {
+        await expect(result).rejects.toMatchObject({ code: "DELIVERY_UNKNOWN", cause: error });
+      }
+      expect(client.replyStream).toHaveBeenCalledTimes(acknowledged === "passive" ? 1 : 0);
+      expect(client.sendMessage).toHaveBeenCalledTimes(acknowledged === "active" ? 2 : 1);
+    } finally {
+      await im.dispose();
+    }
+  });
+
+  it("blocks attachment delivery when the caller changes during upload", async () => {
+    const { host } = createHost();
+    const client = new FakeClient();
+    const im = new WecomIM(host, { clientFactory: () => client as never });
+    const mediaDir = join(tmpdir(), randomUUID());
+    const file = join(mediaDir, "report.txt");
+    let revoked = false;
+    client.uploadMedia.mockImplementationOnce(async () => {
+      revoked = true;
+      return { media_id: "media-1" };
+    });
+    try {
+      await mkdir(mediaDir);
+      await writeFile(file, "attachment");
+      await im.init();
+      await expect(im.sendFile("owner", file, "report.txt", {
+        usePendingFrame: false,
+        deliveryCurrent: () => !revoked,
+      })).resolves.toEqual({ ok: false, reason: "SEND_FAIL" });
+      expect(client.uploadMedia).toHaveBeenCalledOnce();
+      expect(client.sendMediaMessage).not.toHaveBeenCalled();
+    } finally {
+      await im.dispose();
+      await rm(mediaDir, { recursive: true, force: true });
+    }
+  });
+
   it("starts a passive stream before the turn and finalizes the same stream", async () => {
     const { host, secrets } = createHost();
     secrets.set("wecom-owner-user-id", "owner");
@@ -293,6 +532,56 @@ describe("WecomIM routing and ownership", () => {
     if (passive) expect(client.replyStream).toHaveBeenLastCalledWith(frame, expect.any(String), ' ', true);
     else expect(client.replyStream).not.toHaveBeenCalled();
     await im.dispose();
+  });
+
+  it('delivers a background conclusion without taking the adjacent inbound reply frame', async () => {
+    const { host, secrets } = createHost();
+    secrets.set('wecom-owner-user-id', 'owner');
+    const client = new FakeClient();
+    const im = new WecomIM(host, { clientFactory: () => client as never });
+    try {
+      await im.init();
+      const frame = message({ id: 'next', sender: 'owner', text: 'new question' });
+      client.emit('message.text', frame);
+      await flush();
+      const stream = await im.startStreamingText('owner', undefined, { activeOnly: true });
+      await stream.finalize('background conclusion');
+      expect(client.replyStream).not.toHaveBeenCalled();
+      expect(client.sendMessage).toHaveBeenCalledTimes(1);
+      await im.beginReply('owner');
+      expect(client.replyStream).toHaveBeenCalledWith(frame, expect.any(String), ' ', false);
+    } finally { await im.dispose(); }
+  });
+
+  it('stops a recovered final when the connection changes between the text and its attachment', async () => {
+    const { host, secrets } = createHost();
+    secrets.set('wecom-owner-user-id', 'owner');
+    const original = new FakeClient();
+    const replacement = new FakeClient();
+    let client = original;
+    const im = new WecomIM(host, { clientFactory: () => client as never });
+    const mediaDir = join(tmpdir(), 'cindy-wecom-recovery-' + randomUUID());
+    const path = join(mediaDir, 'result.png');
+    await mkdir(mediaDir);
+    try {
+      await writeFile(path, 'test');
+      await im.init();
+      original.sendMessage.mockImplementationOnce(async () => {
+        client = replacement;
+        await im.init();
+        return {};
+      });
+      const stream = await im.startStreamingText('owner', undefined, { activeOnly: true });
+      stream.addExtraImageAbsPath?.(path);
+      await stream.finalize('finished');
+      expect(original.sendMessage).toHaveBeenCalledTimes(1);
+      expect(replacement.uploadMedia).not.toHaveBeenCalled();
+      expect(replacement.sendMediaMessage).not.toHaveBeenCalled();
+      expect(replacement.sendMessage).not.toHaveBeenCalled();
+    } finally {
+      await im.dispose();
+      await rm(mediaDir, { recursive: true, force: true });
+    }
   });
 
   it("keeps later inbound frames available while terminal attachments use active send", async () => {
@@ -600,6 +889,40 @@ describe("WecomIM routing and ownership", () => {
       kind: "error",
       reason: "invalid credentials",
     });
+  });
+
+  it.each(["init", "reconnect"] as const)("returns to idle when %s throws after its lease becomes stale without aborting", async (operation) => {
+    const { host, ipcHandlers } = createHost();
+    const lease = new AbortController();
+    const client = new FakeClient();
+    const disconnect = vi.spyOn(client, "disconnect");
+    let stale = false;
+    vi.spyOn(client, "connect").mockImplementation(() => {
+      client.isConnected = true;
+      stale = true;
+      throw new Error("startup failed");
+    });
+    const im = new WecomIM(host, {
+      clientFactory: () => client as never,
+      captureOwnership: () => ({
+        signal: lease.signal,
+        assertCurrent: () => { if (stale) throw new Error("lease is stale"); },
+      }),
+    });
+
+    if (operation === "init") {
+      await im.init();
+    } else {
+      im.registerIpc();
+      const reconnect = ipcHandlers.get("wecomBot:reconnect");
+      if (!reconnect) throw new Error("reconnect IPC handler not registered");
+      await reconnect(undefined);
+    }
+
+    expect(lease.signal.aborted).toBe(false);
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(client.isConnected).toBe(false);
+    expect(im.getStatus()).toEqual({ kind: "idle" });
   });
 
   it("preserves the concrete authentication failure after retries are exhausted", async () => {
@@ -1265,6 +1588,129 @@ describe("WecomIM routing and ownership", () => {
     }
   });
 
+  it.each([
+    {
+      label: "multi-byte name over 255 bytes",
+      filename: `${"报".repeat(83)}aa.png_backup`,
+      expectedName: `${"报".repeat(83)}aa.png`,
+    },
+    {
+      label: "ASCII name over 160 chars with long suffix",
+      filename: `${"a".repeat(156)}.png12345678901234567`,
+      expectedName: `${"a".repeat(156)}.png`,
+    },
+  ])("classifies an inbound file ($label) from the pre-truncation filename", async ({ filename, expectedName }) => {
+    const { host, secrets } = createHost();
+    secrets.set("wecom-owner-user-id", "owner");
+    const stage = vi.fn(async ({ fileName }: { fileName: string }) => ({
+      absPath: `/staging/${fileName}`,
+      discard: vi.fn(async () => {}),
+    }));
+    const cacheImage = vi.fn(async () => {
+      throw new Error("not an image");
+    });
+    const cacheMedia = vi.fn();
+    host.files = { stage };
+    host.media = {
+      cacheImage,
+      cacheMedia,
+      getCachedImage: vi.fn(async () => null),
+      resolveMediaUrl: () => null,
+    } as never;
+    const client = new FakeClient();
+    client.downloadFile.mockImplementationOnce(async () => ({ buffer: Buffer.from("plain-text"), filename }));
+    const im = new WecomIM(host, { clientFactory: () => client as never });
+    const received: IMMessageEvent[] = [];
+    im.onMessage((event) => received.push(event));
+
+    await im.init();
+    client.emit("message.file", {
+      body: {
+        msgid: `long-non-image-${expectedName.length}`,
+        aibotid: "bot-1",
+        chattype: "single",
+        from: { userid: "owner" },
+        msgtype: "file",
+        file: { url: "https://example.invalid/file" },
+      },
+    });
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+
+    expect(cacheImage).not.toHaveBeenCalled();
+    expect(cacheMedia).not.toHaveBeenCalled();
+    expect(stage).toHaveBeenCalledWith({
+      integration: "wecom",
+      buffer: Buffer.from("plain-text"),
+      fileName: expectedName,
+    });
+    expect(received[0]?.unsupported).toEqual([]);
+    expect(received[0]?.attachments).toEqual([
+      expect.objectContaining({
+        kind: "file",
+        originalName: expectedName,
+        mimeType: "application/octet-stream",
+      }),
+    ]);
+  });
+
+  it("uses fallback media MIME for inbound video and image when truncation creates a fake extension", async () => {
+    const { host, secrets } = createHost();
+    secrets.set("wecom-owner-user-id", "owner");
+    const videoName = `${"报".repeat(83)}aa.mp3_backup`;
+    const imageName = `${"报".repeat(83)}aa.png_backup`;
+    const cacheMedia = vi.fn(async ({ mimeType }: { mimeType: string }) => ({
+      absPath: "/blobs/video.mp4",
+      url: "cindy-media://blobs/video.mp4",
+      mimeType,
+      discard: vi.fn(async () => {}),
+    }));
+    const cacheImage = vi.fn(async ({ mimeType }: { mimeType: string }) => ({
+      absPath: "/blobs/image.jpg",
+      url: "cindy-media://blobs/image.jpg",
+      mimeType,
+      discard: vi.fn(async () => {}),
+    }));
+    host.media = {
+      cacheImage,
+      cacheMedia,
+      getCachedImage: vi.fn(async () => null),
+      resolveMediaUrl: () => null,
+    } as never;
+    const client = new FakeClient();
+    client.downloadFile
+      .mockResolvedValueOnce({ buffer: Buffer.from("video"), filename: videoName })
+      .mockResolvedValueOnce({ buffer: Buffer.from("image"), filename: imageName });
+    const im = new WecomIM(host, { clientFactory: () => client as never });
+    const received: IMMessageEvent[] = [];
+    im.onMessage((event) => received.push(event));
+
+    await im.init();
+    client.emit("message.video", {
+      body: {
+        msgid: "long-fake-video-ext",
+        aibotid: "bot-1",
+        chattype: "single",
+        from: { userid: "owner" },
+        msgtype: "video",
+        video: { url: "https://example.invalid/video" },
+      },
+    });
+    client.emit("message.image", {
+      body: {
+        msgid: "long-fake-image-ext",
+        aibotid: "bot-1",
+        chattype: "single",
+        from: { userid: "owner" },
+        msgtype: "image",
+        image: { url: "https://example.invalid/image" },
+      },
+    });
+    await vi.waitFor(() => expect(received).toHaveLength(2));
+
+    expect(cacheMedia).toHaveBeenCalledWith(expect.objectContaining({ mimeType: "video/mp4" }));
+    expect(cacheImage).toHaveBeenCalledWith(expect.objectContaining({ mimeType: "image/jpeg" }));
+  });
+
   it("does not download an inbound image when host.media is missing", async () => {
     const { host, secrets } = createHost();
     secrets.set("wecom-owner-user-id", "owner");
@@ -1552,7 +1998,6 @@ describe("WecomIM routing and ownership", () => {
       progressMessageId: stream!.messageId,
     });
 
-    // Final reply reuses the same streamId with finish=true
     const finishedCall = client.replyStream.mock.calls.find((call) => call[3] === true);
     expect(finishedCall).toBeDefined();
     expect(finishedCall![1]).toBe(stream!.messageId);
@@ -1560,7 +2005,6 @@ describe("WecomIM routing and ownership", () => {
     expect(client.sendMessage).not.toHaveBeenCalled();
   });
 
-  // Unit regression for PR #15698: a resumed stream used to consume the pending input of the next turn.
   it("leaves the next input frame for its own turn when a stream resumes", async () => {
     const { host, secrets } = createHost();
     secrets.set("wecom-owner-user-id", "owner-1");
@@ -1611,7 +2055,6 @@ describe("WecomIM routing and ownership", () => {
     await im.dispose();
   });
 
-  // Unit regression for PR #15698: text answers can update a question without a button callback.
   it("sends the updated question as markdown and rejects a retired card action", async () => {
     const { host, secrets } = createHost();
     secrets.set("wecom-owner-user-id", "owner-1");
@@ -1643,17 +2086,12 @@ describe("WecomIM routing and ownership", () => {
     expect(onAction).not.toHaveBeenCalled();
   });
 
-  // PR #15698: a group approval's private destination and source must survive the final update.
   it("keeps group approval context in the owner DM card and Markdown receipt", async () => {
     const { host, secrets } = createHost();
     secrets.set("wecom-owner-user-id", "owner-1");
     const client = new FakeClient();
     const im = new WecomIM(host, { clientFactory: () => client as never });
     await im.init();
-    // 生产入口与可观察结果：WecomIM.routesOwnerDmCard。
-    // Bug 或规则依据：群授权卡改投宿主私聊时暴露 routesOwnerDmCard，避免 turnRunner 提前拆分群流式消息。
-    // 现有覆盖缺口：此前无 WecomIM.routesOwnerDmCard 断言。
-    // 最小失败输入与 tier：unit，有绑定 owner 时群 lane 返回 true、私聊返回 false。
     expect(im.routesOwnerDmCard(encodeWecomGroupLane("group-1"))).toBe(true);
     expect(im.routesOwnerDmCard("owner-1")).toBe(false);
     const body = "From group-1: review the deployment";
@@ -1671,6 +2109,87 @@ describe("WecomIM routing and ownership", () => {
       msgtype: "markdown", markdown: { content: note + "\n\n" + body + "\n\nApproved in Cindy" },
     });
     expect(client.sendMessage).toHaveBeenCalledTimes(2);
+    await im.dispose();
+  });
+
+  it.each([
+    { name: "one message", full: "echo **a** " + "x".repeat(1000), kinds: ["markdown", "template_card"] },
+    { name: "a file", full: "```\n" + "**a**\n".repeat(200) + "```", kinds: ["markdown", "file", "template_card"] },
+  ])("企业微信授权卡片原样显示命令: sends the complete command as $name before the card", async ({ full, kinds }) => {
+    const { host, secrets } = createHost();
+    secrets.set("wecom-owner-user-id", "owner-1");
+    const client = new FakeClient();
+    const im = new WecomIM(host, { clientFactory: () => client as never });
+    await im.init();
+    const sent: string[] = [];
+    client.sendMessage.mockImplementation(async (...args: unknown[]) => {
+      sent.push((args[1] as { msgtype: string }).msgtype);
+      return {};
+    });
+    client.sendMediaMessage.mockImplementation(async (...args: unknown[]) => {
+      expect(args[0]).toBe("owner-1");
+      sent.push(args[1] as string);
+      return {};
+    });
+    const text = full.slice(0, 800) + "…";
+    const body = "Params\n```\n" + text + "\n```";
+    const spec = {
+      title: "Approve", body, buttons: [{ id: "allow", label: "Allow" }], verbatim: { text, full },
+    };
+    const { messageId } = await im.sendInteractiveCard(encodeWecomGroupLane("group-1"), spec, { deliverToOwnerDm: true });
+    expect(sent).toEqual(kinds);
+    if (kinds.includes("file")) {
+      expect(client.uploadMedia.mock.calls[0]?.[0].toString("utf8")).toBe(full);
+    } else {
+      expect(client.sendMessage).toHaveBeenNthCalledWith(1, "owner-1", {
+        msgtype: "markdown", markdown: { content: "Params\n```\n" + full + "\n```" },
+      });
+    }
+    expect(messageId).toBeTruthy();
+    await im.dispose();
+  });
+
+  it("企业微信授权卡片原样显示命令: withholds the card when the complete command cannot be sent", async () => {
+    const { host, secrets } = createHost();
+    secrets.set("wecom-owner-user-id", "owner-1");
+    const client = new FakeClient();
+    const im = new WecomIM(host, { clientFactory: () => client as never });
+    await im.init();
+    client.uploadMedia.mockRejectedValueOnce(new Error("upload failed"));
+    const full = "```" + "x".repeat(1000);
+    const spec = {
+      title: "Approve", body: "```\n" + full + "\n```", buttons: [{ id: "allow", label: "Allow" }],
+      verbatim: { text: full, full },
+    };
+    await expect(im.sendInteractiveCard("owner-1", spec)).rejects.toThrow("upload failed");
+    expect(client.sendMessage).not.toHaveBeenCalled();
+    await im.dispose();
+  });
+
+  it("企业微信授权卡片原样显示命令: keeps the command unchanged after the decision", async () => {
+    const { host, secrets } = createHost();
+    secrets.set("wecom-owner-user-id", "owner-1");
+    const client = new FakeClient();
+    const im = new WecomIM(host, { clientFactory: () => client as never });
+    await im.init();
+    const handled = new Promise<void>((resolve) => { im.onCardAction(() => resolve()); });
+    const text = "cat <<E\n```\n**a**\nE";
+    const body = "Params\n```\n" + text + "\n```";
+    const { messageId } = await im.sendInteractiveCard("owner-1", {
+      title: "Approve", body, buttons: [{ id: "allow", label: "Allow" }], verbatim: { text, full: text },
+    });
+    client.emit("event.template_card_event", {
+      headers: { req_id: "allow" },
+      body: {
+        msgid: "allow", from: { userid: "owner-1" }, chattype: "single",
+        event: { task_id: messageId, event_key: "btn:0" },
+      },
+    });
+    await handled;
+    await im.updateInteractiveCard(messageId, { title: "Approve", body: body + "\n\n**Allowed**", buttons: [] });
+    expect(client.updateTemplateCard).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      sub_title_text: "Params\n" + text + "\n\nAllowed",
+    }));
     await im.dispose();
   });
 
@@ -1699,7 +2218,6 @@ describe("WecomIM routing and ownership", () => {
     expect(client.sendMessage).toHaveBeenCalledTimes(1);
     const sentCard = (client.sendMessage.mock.calls[0] as unknown as [string, { template_card: { task_id: string; button_list: Array<{ key: string }> } }])[1].template_card;
 
-    // Unauthorized actor click is ignored
     client.emit("event.template_card_event", {
       headers: { req_id: "req-unauth" },
       body: {
@@ -1714,7 +2232,6 @@ describe("WecomIM routing and ownership", () => {
     });
     expect(actions).toHaveLength(0);
 
-    // Owner clicks Next Page button -> updates card in place without dispatching business action
     const nextPageKey = sentCard.button_list[sentCard.button_list.length - 1]!.key;
     client.emit("event.template_card_event", {
       headers: { req_id: "req-page-1" },
@@ -1733,7 +2250,6 @@ describe("WecomIM routing and ownership", () => {
     });
     expect(actions).toHaveLength(0);
 
-    // Owner clicks option on page 2 -> dispatches business action & updateInteractiveCard updates in place
     const page2Card = (client.updateTemplateCard.mock.calls[0] as unknown as [unknown, { button_list: Array<{ key: string }> }])[1];
     client.emit("event.template_card_event", {
       headers: { req_id: "req-pick" },
@@ -1823,7 +2339,6 @@ describe("WecomIM routing and ownership", () => {
       );
     });
 
-    // Enter chat triggers replyWelcome
     client.emit("event.enter_chat", {
       headers: { req_id: "req-enter-1" },
       body: {
@@ -1835,8 +2350,47 @@ describe("WecomIM routing and ownership", () => {
       expect(client.replyWelcome).toHaveBeenCalledTimes(1);
     });
 
-    // Dispose sends offline lifecycle notice
     await im.dispose();
     expect(client.sendMessage).toHaveBeenCalledTimes(2);
   });
+});
+
+it("guards saves and reconnects until the previous socket proves closed", async () => {
+  const { host, secrets, ipcHandlers } = createHost();
+  const closing = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const im = new WecomIM(host, {
+    clientFactory: () => Object.assign(new FakeClient(), {
+      async disconnectAndWait() {
+        stopped.resolve();
+        await closing.promise;
+      },
+    }) as never,
+    captureOwnership: () => ({
+      signal: new AbortController().signal, assertCurrent() {},
+      reserveCredential(id) {
+        if (id === "taken") throw new Error("occupied");
+        calls.push("reserve:" + id);
+        return () => calls.push("closed:" + id);
+      },
+    }),
+  });
+  im.registerIpc();
+  try {
+    await im.init(true);
+    await expect(im.setConfig({ botId: "taken", secret: "test" })).rejects.toThrow();
+    expect(secrets.get("wecom-bot-id")).toBe("bot-1");
+    const saving = im.setConfig({ botId: "next", secret: "test" });
+    await stopped.promise;
+    expect(calls).toEqual(["reserve:bot-1", "closed:bot-1", "reserve:next"]);
+    closing.resolve();
+    await saving;
+    await ipcHandlers.get("wecomBot:reconnect")!();
+    await im.clearCredentials();
+    expect(calls.slice(3)).toEqual(["closed:next", "reserve:next", "closed:next", "reserve:null", "closed:null"]);
+  } finally {
+    closing.resolve();
+    await im.dispose(true);
+  }
 });

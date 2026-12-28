@@ -1,6 +1,6 @@
 import type { ButtonHTMLAttributes, ReactNode } from 'react';
 import type { WorkStepState } from '@cindy/maker-shared/work-activity-projection';
-import { Check, ChevronDown, ChevronRight, CircleAlert } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, CircleAlert, CircleHelp } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Spinner } from '@/components/ui/spinner';
 import { cn } from '@/lib/utils';
@@ -15,13 +15,15 @@ import {
 
 type ToolStatus = 'running' | 'done' | 'failed';
 
-export function ToolActivityButton({ status, timelineState, chevronExpanded, children, ...button }: ButtonHTMLAttributes<HTMLButtonElement> & {
+export function ToolActivityButton({ status, timelineState, resultUnconfirmed = false, chevronExpanded, children, ...button }: ButtonHTMLAttributes<HTMLButtonElement> & {
   status: ToolStatus;
   timelineState?: WorkStepState;
+  resultUnconfirmed?: boolean;
   chevronExpanded: boolean;
 }) {
   const { t } = useTranslation();
-  const statusLabel = timelineState === 'empty' ? t('chat.agentActionRow.noContent')
+  const statusLabel = resultUnconfirmed ? t('chat.agentActionRow.status.resultUnknown')
+    : timelineState === 'empty' ? t('chat.agentActionRow.noContent')
     : t(`chat.agentActionRow.status.${timelineState === 'error' ? 'failed' : status}`);
   return (
     <button type="button" {...button} aria-description={timelineState ? statusLabel : undefined} className={cn(
@@ -34,7 +36,7 @@ export function ToolActivityButton({ status, timelineState, chevronExpanded, chi
         'inline-flex h-[18px] w-4 shrink-0 items-center justify-center',
         status === 'failed' ? 'text-[var(--error-fg)]' : 'text-[var(--msg-tool-card-chevron)]',
       )}>
-        {status === 'running' ? <Spinner size={13} /> : status === 'failed' ? <CircleAlert size={13} /> : <Check size={13} />}
+        {resultUnconfirmed ? <CircleHelp size={13} /> : status === 'running' ? <Spinner size={13} /> : status === 'failed' ? <CircleAlert size={13} /> : <Check size={13} />}
       </span>}
       {children}
       <span aria-hidden="true" className={timelineState ? WORK_STEP_CHEVRON_CLASS : ACTIVITY_ROW_CHEVRON_SLOT_CLASS}>
@@ -44,9 +46,6 @@ export function ToolActivityButton({ status, timelineState, chevronExpanded, chi
   );
 }
 
-/** The beam crossing the live step's text (`.work-step-text`): a moving window onto a brighter
- *  copy of the same text, so only transforms animate. The copy must carry no refs or ids;
- *  `inert` keeps it out of find-in-page, selection, focus and the accessibility tree. */
 export function WorkStepSheen({ children }: { children: ReactNode }) {
   return (
     <span className="work-step-sheen" aria-hidden="true" inert>
@@ -55,7 +54,6 @@ export function WorkStepSheen({ children }: { children: ReactNode }) {
   );
 }
 
-/** Stored tool arguments may be truncated or refer to another computer. This view only displays text. */
 export function ToolActivityDetails({ input, output, empty }: {
   input?: string | null;
   output?: string | null;

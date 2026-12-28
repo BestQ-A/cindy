@@ -1,18 +1,11 @@
-/**
- * Unit: production notification registration/trust lifecycle, native IO injected.
- * Rule: credentials-and-local-storage + Agent-Net owner/route/privacy fences.
- * Gap: native C ABI crypto tests cannot cover a pending JS registration after
- * notifications are disabled, or an older trust write after device revocation.
- * Minimum inputs: one valid device certificate + a paused key/sign operation.
- * Native OS stores/crypto have separate native smoke coverage. No real waits/IO.
- */
 import { beforeEach, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
-import { certificatePayload, type DeviceView } from '@cindy/agent-net-protocol';
+import { certificatePayload, notificationKeyPayload, type DeviceView } from '@cindy/agent-net-protocol';
 import { toBase64Url, utf8 } from '@cindy/agent-net/portable';
 import { mobileRelayAuthCrypto as crypto } from '@/device-link/relayAuthCrypto';
 import type { PreparedMobileAgentNetIdentity } from '@/device-link/agentNetIdentity';
 import { clearMobileAgentNetNotifications, clearMobileAgentNetNotificationDelivery,
+  sendMobileAgentNetNotification,
   updateMobileAgentNetNotificationTrust, mutateMobileAgentNetNotificationRegistration } from '@/device-link/agentNetNotifications';
 
 const native = vi.hoisted(() => ({ ticket: 0, config: null as any,
@@ -57,7 +50,7 @@ const body = { token: 'a'.repeat(64), provider: 'apns', appVariant: 'global', ap
 function start() {
   const self = fixture('phone'), remote = fixture('host'), guard = () => undefined;
   const sign = vi.fn(async (text: string) => toBase64Url(crypto.ed25519Sign(signerSeed, utf8(text))));
-  const command = vi.fn(async (_value: unknown) => key);
+  const command = vi.fn(async (_value: unknown): Promise<unknown> => key);
   const request = vi.fn(async () => ({ deliveryConfigured: true, notificationKeys: true }));
   const identity = { api: { base: 'https://relay.example.test', rootPublicKey: root, certificate: self.certificate,
     identity: { deviceId: 'phone' }, request }, signer: { sign, command } } as unknown as PreparedMobileAgentNetIdentity;
@@ -66,8 +59,6 @@ function start() {
 }
 beforeEach(() => { clearMobileAgentNetNotifications(); automaticPush.enabled = false; automaticPush.permission = 'denied'; vi.clearAllMocks(); });
 
-// Review regression: a rejected automatic PUT must stop later directory broadcasts from
-// repeating it; previous coverage only exercised foreground recovery. Unit, no network.
 it('shares persistent server rejection cooldown with automatic directory registration', async () => {
   automaticPush.enabled = true;
   automaticPush.permission = 'granted';
@@ -75,7 +66,6 @@ it('shares persistent server rejection cooldown with automatic directory registr
   const { identity, self, remote, guard, request } = start();
   request.mockResolvedValue({ deliveryConfigured: false, notificationKeys: true });
   await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
-  // Let the rejected registration record the shared cooldown before another directory event.
   await vi.waitFor(async () => {
     const { shouldDeferAutomaticPushRegistration } = await import('@/notifications/pushNotifications');
     expect(shouldDeferAutomaticPushRegistration()).toBe(true);
@@ -141,16 +131,12 @@ it('does not abort an in-flight registration on a routine identical directory re
   command.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
   const registration = mutateMobileAgentNetNotificationRegistration('PUT', body);
   await vi.waitFor(() => expect(command).toHaveBeenCalledOnce());
-  // Routine directory refresh with the exact same verified peers (even in a different array order)
-  // must not bump revision or fail the concurrent registration.
   updateMobileAgentNetNotificationTrust(identity, [remote, self], guard);
   release(key);
   await expect(registration).resolves.toBeUndefined();
   expect(request).toHaveBeenCalledOnce();
 });
 
-// Regression: when PushNotificationsBridge is mounted as the scope reconciler, directory trust
-// updates must still configure native decryption trust without launching a second concurrent PUT.
 it.each([false, true])('forwards directory recovery to the bridge without another direct PUT (registration running: %s)', async running => {
   const push = await import('@/notifications/pushNotifications');
   await push.unregisterPushTokenBestEffort(null, 'global');
@@ -172,4 +158,90 @@ it.each([false, true])('forwards directory recovery to the bridge without anothe
     unsubscribe();
     inFlight.mockRestore();
   }
+});
+
+it('shortens the notification body before dropping sender.avatar when sealing hits NOTIFICATION_TOO_LARGE', async () => {
+  const { identity, remote, command, request, guard } = start();
+  const bindingPlain = { v: 2 as const, networkId: remote.certificate.networkId,
+    deviceId: remote.certificate.deviceId, encryptionKey: key.encryptionKey };
+  const recipient: DeviceView = {
+    ...remote,
+    notificationKey: {
+      ...bindingPlain,
+      signature: toBase64Url(crypto.ed25519Sign(signerSeed, utf8(notificationKeyPayload(bindingPlain)))),
+    },
+  };
+  const sealedTexts: string[] = [];
+  (identity.signer as unknown as { random: () => Promise<string> }).random = async () => 'a'.repeat(32);
+  command.mockImplementation(async (raw: unknown) => {
+    const cmd = raw as { op?: string; text?: string };
+    if (cmd.op !== 'notificationSeal' || typeof cmd.text !== 'string') return key;
+    sealedTexts.push(cmd.text);
+    if (Buffer.byteLength(cmd.text, 'utf8') + 64 > 1_889) throw new Error('NOTIFICATION_TOO_LARGE');
+    return 'sealed-ciphertext';
+  });
+  await sendMobileAgentNetNotification(identity, recipient, {
+    category: 'session-done',
+    title: 'Cindy',
+    body: '完'.repeat(240),
+    deepLink: '/sessions/s1?deviceId=host&resourceCollectionId=teammates&resourceId=bot-1&resourceKind=bot',
+    collapseId: 'c'.repeat(32),
+    sender: { id: 's'.repeat(64), avatar: { kind: 'jpeg', value: 'A'.repeat(900) } },
+  }, new AbortController().signal, guard);
+  expect(request).toHaveBeenCalledWith('POST', '/notify', { to: 'host', ciphertext: 'sealed-ciphertext' }, expect.any(Object));
+  const accepted = JSON.parse(sealedTexts.at(-1)!)[8] as { body: string; sender?: { id: string; avatar?: { kind: string; value: string } } };
+  expect(accepted.sender?.avatar).toEqual({ kind: 'jpeg', value: 'A'.repeat(900) });
+  expect(accepted.body.length).toBeGreaterThan(0);
+  expect(accepted.body.length).toBeLessThan(240);
+});
+
+it('keeps rejecting registration with the cached 401 auth failure instead of resolving as success until the certificate changes', async () => {
+  const push = await import('@/notifications/pushNotifications');
+  await push.unregisterPushTokenBestEffort(null, 'global');
+  const { identity, self, remote, guard, request } = start();
+  const authError = Object.assign(new Error('PROOF_INVALID'), { status: 401, code: 'PROOF_INVALID' });
+  request.mockRejectedValueOnce(authError);
+
+  await expect(mutateMobileAgentNetNotificationRegistration('PUT', body)).rejects.toMatchObject({
+    status: 401,
+    code: 'PROOF_INVALID',
+  });
+  await expect(mutateMobileAgentNetNotificationRegistration('PUT', body)).rejects.toMatchObject({
+    status: 401,
+    code: 'PROOF_INVALID',
+  });
+  expect(request).toHaveBeenCalledTimes(1);
+
+  automaticPush.enabled = true;
+  automaticPush.permission = 'granted';
+  const beforeRefreshCalls = native.configure.mock.calls.length;
+  updateMobileAgentNetNotificationTrust(identity, [self], guard);
+  await vi.waitFor(() => expect(native.configure.mock.calls.length).toBeGreaterThan(beforeRefreshCalls));
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(request).toHaveBeenCalledTimes(1);
+
+  const rotated = {
+    ...self,
+    certificate: { ...self.certificate, signature: `${self.certificate.signature}-rotated` },
+  };
+  request.mockResolvedValueOnce({ deliveryConfigured: true, notificationKeys: true });
+  const rotatedIdentity = {
+    ...identity,
+    api: { ...identity.api, certificate: rotated.certificate },
+  } as unknown as PreparedMobileAgentNetIdentity;
+  updateMobileAgentNetNotificationTrust(rotatedIdentity, [rotated, remote], guard);
+  await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+
+  clearMobileAgentNetNotificationDelivery();
+  const thirdError = Object.assign(new Error('PROOF_INVALID'), { status: 401, code: 'PROOF_INVALID' });
+  request.mockRejectedValueOnce(thirdError);
+  await expect(mutateMobileAgentNetNotificationRegistration('PUT', body)).rejects.toMatchObject({
+    status: 401,
+    code: 'PROOF_INVALID',
+  });
+  expect(request).toHaveBeenCalledTimes(3);
+  clearMobileAgentNetNotificationDelivery();
+  request.mockResolvedValueOnce({ deliveryConfigured: true, notificationKeys: true });
+  await expect(mutateMobileAgentNetNotificationRegistration('PUT', body)).resolves.toBeUndefined();
+  expect(request).toHaveBeenCalledTimes(4);
 });

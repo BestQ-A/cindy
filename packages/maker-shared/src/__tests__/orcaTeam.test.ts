@@ -8,6 +8,7 @@ import {
   normalizeOrcaDeviceId,
   normalizeOrcaWorkerLabel,
   normalizeOrcaWorkerRole,
+  orcaDispatchToolFromCall,
   orcaLeadSessionKey,
   orcaWorkerSessionTitle,
   orcaWorkerSlotState,
@@ -25,7 +26,6 @@ describe('orca team shared helpers', () => {
     expect(createWorkerLabel('developer', ['developer', 'Developer-2'])).toBe('developer-3');
     expect(createWorkerLabel('   ', [])).toBe('worker');
     expect(createWorkerLabel('--- lead ---', [])).toBe('lead');
-    // 大量连字符也是线性处理(CodeQL:避免可回溯正则)。
     expect(createWorkerLabel(`${'-'.repeat(50_000)}x`, [])).toBe('x');
     expect(shouldShowWorkerLabel('developer', 'developer-2')).toBe(true);
     expect(shouldShowWorkerLabel('developer', 'developer')).toBe(false);
@@ -49,7 +49,6 @@ describe('orca team shared helpers', () => {
       message: 'role must be 1-32 chars',
     });
     expect(orcaWorkerSessionTitle('reviewer', 'reviewer-2')).toBe('Worker · reviewer · reviewer-2');
-    // role 与 label（忽略大小写）相同时只写一次，与创建侧 orcaWorkerTitle 同一形态。
     expect(orcaWorkerSessionTitle('reader', 'reader')).toBe('Worker · reader');
     expect(orcaWorkerSessionTitle('reader', 'READER')).toBe('Worker · reader');
   });
@@ -84,12 +83,9 @@ describe('orca team shared helpers', () => {
       deviceName: 'Mac mini',
       reachable: false,
     });
-    // 缺真实任务 id 的不当成远端 Worker(旧被控端或异常数据按本机处理)。
     expect(partial).not.toHaveProperty('executionDevice');
   });
 
-  // 插件引擎 Worker(docs/plans/acp-plugin-bridge.md 第二期「协作」)：手机据此显示引擎，而不是占位的 Claude Code。
-  // 最小失败输入：agentKind=acp 带 providerId；内置 Worker 带 providerId 也不算插件引擎。unit。
   it('marks a plugin engine Worker by its engine, and only that kind', () => {
     const [engine, builtIn] = parseOrcaTeamWorkers([
       { id: 'w-1', sessionId: 's-1', session: { agentKind: 'acp', providerId: 'acp-plugin:dsh-acp:dsh', model: 'dsh-pro' } },
@@ -98,6 +94,32 @@ describe('orca team shared helpers', () => {
     expect(engine!.pluginEngineProviderId).toBe('acp-plugin:dsh-acp:dsh');
     expect(builtIn).not.toHaveProperty('pluginEngineProviderId');
   });
+
+  it('takes the entire model identity from one snapshot while retaining Worker details', () => {
+    const session = {
+      title: 'Review', agentKind: 'acp', model: 'old', effort: 'high', providerId: 'old-engine',
+      agentDeviceId: 'old-source', modelGroupRouteName: 'old-route',
+    };
+    const row = { id: 'w', sessionId: 's', role: 'reviewer', label: 'api', focused: true, status: 'running', session };
+    const modelIdentity = {
+      agentKind: 'acp', model: 'new', effort: 'low', providerId: 'current-engine',
+      agentDeviceId: 'current-source', modelGroupRouteName: 'current-route',
+    };
+    const [plugin, builtIn] = parseOrcaTeamWorkers([
+      { ...row, modelIdentity },
+      { ...row, modelIdentity: { agentKind: 'pi', model: 'live', effort: null } },
+    ]);
+    const details = { workerId: 'w', sessionId: 's', role: 'reviewer', label: 'api', focused: true, status: 'running', title: 'Review' };
+    expect(plugin).toEqual({ ...details, ...modelIdentity, pluginEngineProviderId: 'current-engine' });
+    expect(builtIn).toEqual({ ...details, agentKind: 'pi', model: 'live', effort: null });
+  });
+
+  it.each([undefined, null, [], { model: 'partial' }, { agentKind: 'unknown', model: 'bad', effort: null }])(
+    'uses the session when the runtime identity is missing or malformed (%j)', modelIdentity => {
+      const session = { agentKind: 'codex', model: 'legacy', effort: 'high', providerId: 'openai', agentDeviceId: 'desk' };
+      expect(parseOrcaTeamWorkers([{ id: 'w', sessionId: 's', session, modelIdentity }])[0]).toMatchObject(session);
+    },
+  );
 
   it('parses worker records defensively and drops rows without identity', () => {
     const workers = parseOrcaTeamWorkers([
@@ -152,6 +174,9 @@ describe('orca team shared helpers', () => {
     })).toEqual({ workerSoftLimit: 3, workerHardLimit: 6, workerIdleReleaseMinutes: 10 });
     expect(parseOrcaCollaborationSettings({ workerSoftLimit: 2 }).workerHardLimit).toBe(8);
     expect(parseOrcaCollaborationSettings('bad')).toEqual(DEFAULT_ORCA_COLLABORATION_SETTINGS);
+    expect(DEFAULT_ORCA_COLLABORATION_SETTINGS.workerIdleReleaseMinutes).toBe(30);
+    expect(parseOrcaCollaborationSettings({ workerSoftLimit: 2 }).workerIdleReleaseMinutes).toBe(30);
+    expect(parseOrcaCollaborationSettings({ workerIdleReleaseMinutes: 0 }).workerIdleReleaseMinutes).toBe(0);
   });
 
   it('counts every non-archived Worker against the soft and hard limits', () => {
@@ -175,7 +200,6 @@ describe('orca team shared helpers', () => {
     expect(readOrcaTeamLeadSessionId(null)).toBeNull();
   });
 
-  // 规则：task-inbox.md / archive-pauses-automations.md；统一索引同机与跨设备活跃协同 Worker。
   it('indexes active local, remote and retained Orca workers per device-scoped lead and skips released or archived rows', () => {
     const index = indexActiveOrcaWorkersByLead(
       [
@@ -213,9 +237,38 @@ describe('orca team shared helpers', () => {
       { sessionId: 'w-remote-for-local', deviceId: 'dev-b' },
       { sessionId: 'w-retained', deviceId: 'dev-c' },
     ]);
-    // Device-scoped isolation: dev-b's same-ID lead sees only dev-b's worker.
     expect(getActiveOrcaWorkersForLead(index, { id: 'lead-1', deviceLinkDeviceId: 'dev-b' }, 'dev-self')).toEqual([
       { sessionId: 'w-other-dev', deviceId: 'dev-b' },
     ]);
+  });
+
+  it('unwraps only strict cindy_orca call_tool envelopes in orcaDispatchToolFromCall', () => {
+    expect(orcaDispatchToolFromCall('mcp__cindy_orca__call_tool', {
+      name: 'send_to_worker',
+      args: { target_session_id: 'w-1', message: 'go' },
+    })).toEqual({
+      tool: 'send_to_worker',
+      input: { target_session_id: 'w-1', message: 'go' },
+    });
+    expect(orcaDispatchToolFromCall('mcp:cindy_orca:call_tool', {
+      name: 'create_workers',
+      args: { workers: [] },
+    })).toEqual({
+      tool: 'create_workers',
+      input: { workers: [] },
+    });
+    expect(orcaDispatchToolFromCall('mcp__cindy_orca__call_tool', {
+      name: 'send_to_worker',
+      args: { target_session_id: 'w-1' },
+      extra: true,
+    })).toBeUndefined();
+    expect(orcaDispatchToolFromCall('mcp__cindy_orca__call_tool', {
+      name: ' send_to_worker',
+      args: {},
+    })).toBeUndefined();
+    expect(orcaDispatchToolFromCall('mcp__cindy_orca__call_tool', {
+      name: 'create_workers',
+      args: [],
+    })).toBeUndefined();
   });
 });

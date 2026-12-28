@@ -1,8 +1,3 @@
-/**
- * 供应商分享的受邀者任务里「凭证类」的判定：沿用本机凭证规则，但配置目录里的说明类内容(Skill、
- * 子代理、命令、规则、个人说明)、.env 模板与公钥不算凭证，只按源码扩展名缩小范围的搜索不算读取凭证，
- * git 查看内容交给执行器在本机核实。
- */
 import { isSensitiveCredentialPath, shellCommandReadsCredentials } from '@cindy/maker-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -52,7 +47,6 @@ describe('isShareCredentialPath', () => {
       '/home/me/.codex/config.toml',
       '/home/me/.claude/skills/deploy/.env',
       '/home/me/.claude/skills/deploy/auth.json',
-      // 借说明目录绕回配置目录本身。
       '/home/me/.claude/skills/../settings.json',
     ]) {
       expect(isShareCredentialPath(target), target).toBe(true);
@@ -78,8 +72,37 @@ describe('isShareCredentialCommand', () => {
     ]) {
       expect(isShareCredentialCommand(command, roots), command).toBe(false);
     }
-    // 含 `..` 时不放宽。
     expect(isShareCredentialCommand('cat ~/.claude/skills/../settings.json', roots)).toBe(true);
+  });
+
+  it('reads backslashes in command and file names by shell rules', () => {
+    const resolveFilePath = (operand: string, cwd: string) => `${cwd}/${operand}`;
+    for (const opts of [{}, { cwd: '/repo', resolveFilePath }]) {
+      for (const command of ['ca\\t .env', 'cat .e\\nv', 'ca\\t .e\\nv', 'ls && gre\\p KEY .env']) {
+        expect(isShareCredentialCommand(command, roots, opts), command).toBe(true);
+      }
+      for (const command of ['\\ls -la', '\\cat notes.txt', 'grep foo\\.bar notes.txt']) {
+        expect(isShareCredentialCommand(command, roots, opts), command).toBe(false);
+      }
+    }
+  });
+
+  it('checks each file once when a command has two readings', () => {
+    const files = (count: number) => Array.from({ length: count }, (_, index) => `file${index}.txt`).join(' ');
+    for (const cat of ['cat', '\\cat']) {
+      const resolved: string[] = [];
+      const opts = {
+        cwd: '/repo',
+        resolveFilePath: (operand: string, cwd: string) => {
+          resolved.push(operand);
+          return `${cwd}/${operand}`;
+        },
+      };
+      expect(isShareCredentialCommand(`${cat} ${files(64)}`, roots, opts), cat).toBe(false);
+      expect(resolved).toHaveLength(64);
+      expect(isShareCredentialCommand(`${cat} ${files(65)}`, roots, opts), cat).toBe(true);
+    }
+    expect(shareCredentialGitReads('git log && \\ls', roots, { cwd: '/repo' })).toHaveLength(1);
   });
 
   it('checks inherited ripgrep config without changing local credential decisions', () => {
@@ -125,7 +148,6 @@ describe('templates and public keys', () => {
       'C:\\repo\\id_ed25519.pub',
     ]) {
       expect(isShareCredentialPath(target), target).toBe(false);
-      // 本机规则不变。
       expect(isSensitiveCredentialPath(target), target).toBe(true);
     }
     for (const target of [
@@ -163,7 +185,6 @@ describe('shareCredentialGitReads', () => {
       { sub: 'status', metadataOnly: true },
     ]);
     expect(shellCommandReadsCredentials('git status', roots)).toBe(false);
-    // 还有别的理由，或本来就不用确认：不交给核实。
     expect(shareCredentialGitReads('git diff && cat .env', roots, { cwd: '/repo' })).toBeNull();
     expect(shareCredentialGitReads('git show HEAD:.env', roots, { cwd: '/repo' })).toBeNull();
     expect(shareCredentialGitReads('pnpm test', roots, { cwd: '/repo' })).toBeNull();
@@ -235,14 +256,12 @@ describe('secrets written in the command', () => {
       'git log -S ' + ['AKIA', 'IOSFODNN7EXAMPLE'].join(''),
       `curl -H "Authorization: token ${token}" https://api.github.com/user`,
       'psql postgres://app:hunter2secret@db.internal/app',
-      // <提交>:<路径> 写出以点开头的凭证类文件，scp 式地址同理。
       'git show HEAD:.aws/credentials',
       'git show main:.npmrc',
       'scp build-host:.npmrc .',
     ]) {
       expect(isShareCredentialCommand(command, roots), command).toBe(true);
       expect(shareCredentialGitReads(command, roots), command).toBeNull();
-      // 本机规则不变。
       expect(shellCommandReadsCredentials(command, roots), command).toBe(false);
     }
   });

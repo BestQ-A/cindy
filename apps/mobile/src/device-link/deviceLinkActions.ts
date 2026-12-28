@@ -1,10 +1,6 @@
 import { createContext } from 'react';
 import type { DeviceLinkContextValue } from './DeviceLinkContext';
 
-/**
- * Stable action methods from DeviceLinkProvider that do not change on
- * presence snapshots, subscription ACKs, or recovery-set churn.
- */
 export type DeviceLinkActionsValue = Pick<
   DeviceLinkContextValue,
   | 'beginBackgroundTransition'
@@ -13,14 +9,19 @@ export type DeviceLinkActionsValue = Pick<
   | 'getConnectionEpoch'
   | 'getPeerLinkIdentity'
   | 'getSubscriptionIdentity'
+  | 'trackSubscriptionWait'
   | 'getPresenceAvailability'
+  | 'isDeviceConnectionSlow'
+  | 'getPresenceSnapshots'
   | 'getDevicePresenceEpoch'
   | 'readDeviceList'
+  | 'beginTaskSync'
   | 'openLink'
   | 'recoverWaitingPeer'
   | 'reopenLink'
   | 'getUserCloseEpoch'
   | 'onUserClose'
+  | 'prepareViewPackageLink'
   | 'closeLink'
   | 'invoke'
   | 'subscribe'

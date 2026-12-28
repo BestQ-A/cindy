@@ -1,24 +1,3 @@
-/**
- * Plugin engines as the settings page, pickers, phones and other computers read them, with what the
- * user set in Settings → Model providers (docs/dev-rules/protocol-compatibility/plugin-harnesses.md).
- *
- * 测试价值
- * - 生产入口与可观察结果：register.ts 用的 registerPluginEnginesIpc，接上真实的 plugin-engine-prefs-store
- *   (账号目录由替身指到临时目录)。看 `maker:list-plugin-engines` 在本机窗口与 device-link 两种调用下的回包、
- *   `maker:set-plugin-engine-prefs` 的拒绝原因与写入后推给窗口的列表、账号目录里的文件，以及 Agent 工具
- *   读到的引擎描述。
- * - 规则依据：用户要求(2026-11-22)「新增这类供应商不能影响现有任何供应商功能，用户更新后照旧可用」；
- *   protocol-compatibility.md 的 append-only 与旧端降级；configuration-and-overrides.md「只记录 override、
- *   恢复默认 = 删除 override」「停用是准入，隐藏不是」；electron-security §5 写入前校验载荷与归属。
- * - 现有覆盖缺口：此前没有测试覆盖 pluginEnginesIpc 的列表投影与写入通道(appDefaultModelControl.test 把它整个替掉)。
- * - 最小失败输入：没有任何设置时回包多出字段(旧端与已有快照比较会当成变化)；停用的引擎仍报可用；关掉的模型
- *   仍在 `models` 里；手机或另一台电脑拿到只给设置页看的字段；另一台电脑借用时被用户的「隐藏」影响；
- *   device-link 能改这台电脑的设置；能给没列出的模型或已卸载的引擎写入设置；写入后窗口没收到新列表；
- *   恢复默认后文件里还留着条目；停用后其他电脑或受邀者仍能调用，或重新启用后「允许被远程调用」被悄悄关掉。
- * - 「允许被远程调用」的开关存储(remote-provider-access-store)用内存替身：它连着分享可用性的上报通道，
- *   不是这里要验证的东西；被验证的是 maker-host/pluginEngineRemoteUse.ts 里执行端准入用的三个判断。
- * - tier：unit(真实文件读写在临时目录；插件注册表与模型缓存用内存替身)。
- */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,7 +9,20 @@ import { hostSessionIdFor } from '../../remote-agent/host/sessionIdentity.js';
 import type { PluginHarness } from '../../cindy-brain/pluginHarnesses.js';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plugin-engines-ipc-test-'));
-const host = vi.hoisted(() => ({ owner: 'first', harnesses: [] as unknown[] }));
+const host = vi.hoisted(() => ({
+  owner: 'first',
+  harnesses: [] as unknown[],
+  registryListeners: new Set<() => void>(),
+  cachedModels: new Map<string, Array<{
+    id: string;
+    displayName: string;
+    description?: string;
+    group?: string;
+    efforts?: string[];
+    defaultEffort?: string;
+  }>>(),
+  modelListeners: new Set<() => void>(),
+}));
 
 vi.mock('electron', () => ({ app: { getPath: () => path.join(tmpDir, 'never-used-here') } }));
 vi.mock('../../maker-host/logger-adapter.js', () => ({
@@ -41,7 +33,13 @@ vi.mock('../../ownerContext.js', () => ({
   ownerScopedPath: (name: string) => path.join(tmpDir, host.owner, name),
 }));
 vi.mock('../../cindy-brain/pluginHarnesses.js', () => ({
-  getPluginHarnessRegistry: () => ({ list: () => host.harnesses, onChange: () => () => {} }),
+  getPluginHarnessRegistry: () => ({
+    list: () => host.harnesses,
+    onChange: (listener: () => void) => {
+      host.registryListeners.add(listener);
+      return () => host.registryListeners.delete(listener);
+    },
+  }),
   requestPluginHarnessRefresh: () => {},
   readPluginHarnessUsage: () => null,
 }));
@@ -49,7 +47,11 @@ vi.mock('../../maker-host/pluginEngineModelCache.js', async (importOriginal) => 
   const actual = await importOriginal<typeof import('../../maker-host/pluginEngineModelCache.js')>();
   return {
     ...actual,
-    getCachedPluginHarnessModels: () => [],
+    getCachedPluginHarnessModels: (key: string) => host.cachedModels.get(key) ?? [],
+    onPluginHarnessModelsChanged: (listener: () => void) => {
+      host.modelListeners.add(listener);
+      return () => host.modelListeners.delete(listener);
+    },
   };
 });
 const remoteAccess = vi.hoisted(() => ({ allowed: new Set<string>() }));
@@ -60,7 +62,6 @@ vi.mock('../../maker-host/remote-provider-access-store.js', () => ({
     else remoteAccess.allowed.delete(providerId);
   },
 }));
-// Cindy's generic permission modes for ACP engines.
 vi.mock('@cindy/maker-core', async (importOriginal) => ({
   supportsAcpAutoReview: (await importOriginal<typeof import('@cindy/maker-core')>()).supportsAcpAutoReview,
   ACP_PERMISSION_MODES: [
@@ -93,6 +94,7 @@ import {
   listPluginEngineViewsWithDetails,
   onPluginEnginesChanged,
   pluginEngineDescriptors,
+  pluginEngineModelsOf,
   pluginEngineSettingsOf,
   registerPluginEnginesIpc,
 } from '../pluginEnginesIpc.js';
@@ -116,19 +118,20 @@ const dsh = (extra: Partial<PluginHarness> = {}): PluginHarness => ({
 let disposers: Array<() => void> = [];
 let caseIndex = 0;
 
-/** The channel handlers as the main window (or, with `deviceLink`, another device) reaches them. */
 function register(harnesses: PluginHarness[] = [dsh()]) {
   host.owner = `account-${caseIndex += 1}`;
   host.harnesses = harnesses;
   const handlers = new Map<string, (event: unknown, input?: unknown) => unknown>();
   const pushes: PluginEngineView[][] = [];
   const remoteChanged = vi.fn();
+  const remoteBoundByokChanged = vi.fn();
   let deviceLink = false;
   disposers.push(registerPluginEnginesIpc({
     handle: (channel, listener) => { handlers.set(channel, listener as (event: unknown, input?: unknown) => unknown); },
     assertTrusted: () => {},
     broadcast: (_channel, payload) => { pushes.push(payload as PluginEngineView[]); },
     notifyRemoteChanged: remoteChanged,
+    notifyRemoteBoundByokChanged: remoteBoundByokChanged,
     isDeviceLinkInvoke: () => deviceLink,
     remoteUse: { read: pluginEngineRemoteUse, set: setPluginEngineRemoteUse, onChange: () => () => {} },
     settings: { read: readPluginEnginePrefs, update: updatePluginEnginePrefs, onChange: onPluginEnginePrefsChanged },
@@ -138,6 +141,10 @@ function register(harnesses: PluginHarness[] = [dsh()]) {
   return {
     pushes,
     remoteChanged,
+    remoteBoundByokChanged,
+    emitRegistryChange: () => {
+      for (const listener of [...host.registryListeners]) listener();
+    },
     list: () => invoke(PLUGIN_ENGINES_INVOKE.LIST) as PluginEngineView[],
     listFromAnotherDevice: (input?: unknown) => {
       deviceLink = true;
@@ -156,11 +163,13 @@ afterEach(() => {
   for (const dispose of disposers) dispose();
   disposers = [];
   remoteAccess.allowed.clear();
+  host.cachedModels.clear();
+  host.modelListeners.clear();
+  host.registryListeners.clear();
 });
 afterAll(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
 describe('plugin engines with the settings from Settings → Model providers', () => {
-  // The existing cross-device picker must never receive local settings observations.
   it('publishes model details locally and removes them when the ACP endpoint ends', () => {
     const ipc = register();
     const catalogueChanged = vi.fn();
@@ -202,15 +211,11 @@ describe('plugin engines with the settings from Settings → Model providers', (
       defaultPermissionMode: 'ask',
       remoteUse: { supported: true, enabled: false, shareSupported: false },
     };
-    // Field for field what older readers and stored snapshots compare against: nothing is added.
     expect(JSON.stringify(ipc.list())).toBe(JSON.stringify([unchanged]));
     expect(JSON.stringify(ipc.listFromAnotherDevice())).toBe(JSON.stringify([unchanged]));
     expect(fs.existsSync(ipc.prefsFile())).toBe(false);
   });
 
-  // 测试价值
-  // - 生产入口与可观察结果：listPluginEngineViews 对仅声明 [default, plan]（无 auto）的 ACP 插件，仍把 Cindy 的 auto 档插在 plan 之前、bypassPermissions 置末；已声明 auto 的插件则保持原顺序。
-  // - 最小失败输入与 tier：unit，harness.modes = ['default', 'plan']。
   it('includes Cindy auto permission mode for engines whose declared modes omit auto', () => {
     const ipc = register([dsh({ modes: ['default', 'plan'], defaultMode: 'default' })]);
     expect(ipc.list()[0]?.permissionModes.map((m) => m.id)).toEqual(['default', 'auto', 'plan', 'bypassPermissions']);
@@ -222,15 +227,11 @@ describe('plugin engines with the settings from Settings → Model providers', (
     ]);
   });
 
-  // PR #15535, unit: the list used before a session starts must match the live session's
-  // availability when the published modes provide no safe target for Auto-review.
   it('omits Cindy auto-review for a plan-capable engine without a compatible mode', () => {
     const ipc = register([dsh({ modes: ['acceptEdits', 'plan'] })]);
     expect(ipc.list()[0]?.permissionModes.map((m) => m.id)).toEqual(['acceptEdits', 'plan', 'bypassPermissions']);
   });
 
-  // #13225, unit: build the actual LIST reply for one engine with an in-budget icon.
-  // Unlike the legacy picker reply, a dispatch catalog must serialize no artwork.
   it('leaves artwork out of remote model-only replies without changing the picker catalog', () => {
     const iconDataUrl = 'data:image/png;base64,AA==';
     const ipc = register([dsh({ iconDataUrl })]);
@@ -241,7 +242,40 @@ describe('plugin engines with the settings from Settings → Model providers', (
     expect(ipc.listFromAnotherDevice()).toStrictEqual([picker]);
   });
 
-  // Unit: real settings IPC and owner-scoped file, with the plugin publishing two levels.
+  it('waits for remote model refresh by default and only serves stale models when requested', async () => {
+    const refresh = Promise.withResolvers<void>();
+    let models: Array<{ id: string; displayName: string; efforts?: ('high' | 'low' | 'max' | 'medium' | 'minimal' | 'xhigh')[] }> = [
+      { id: 'retired', displayName: 'Retired model', efforts: ['high'] },
+    ];
+    host.harnesses = [dsh({ models: [], accounts: { methods: [{ id: 'api-key', label: 'API key', kind: 'secret' }] } })];
+    const handlers = new Map<string, (event: unknown, input?: unknown) => unknown>();
+    disposers.push(registerPluginEnginesIpc({
+      handle: (channel, listener) => { handlers.set(channel, listener as (event: unknown, input?: unknown) => unknown); },
+      assertTrusted: () => {},
+      broadcast: () => {},
+      isDeviceLinkInvoke: () => true,
+      remoteUse: { read: pluginEngineRemoteUse, set: setPluginEngineRemoteUse, onChange: () => () => {} },
+      settings: { read: readPluginEnginePrefs, update: updatePluginEnginePrefs, onChange: onPluginEnginePrefsChanged },
+      accountProviders: {
+        list: () => [],
+        models: (_providerId, pending, options) => {
+          if (!options?.allowStale) pending?.push(refresh.promise);
+          return models;
+        },
+        onChange: () => () => {},
+      },
+    }));
+    const list = handlers.get(PLUGIN_ENGINES_INVOKE.LIST)!;
+    const stale = list({}, { includeIcons: false, staleWhileRevalidate: true }) as PluginEngineView[];
+    expect(stale[0]?.models.map((model) => model.id)).toEqual(['retired']);
+
+    const fresh = list({}, { includeIcons: false }) as Promise<PluginEngineView[]>;
+    models = [];
+    refresh.resolve();
+    const updated = await fresh;
+    expect(updated[0]?.models).toEqual([]);
+  });
+
   it('persists and restores a per-model reasoning default and refuses invalid or stale choices', async () => {
     const ipc = register();
     const ownerStamp = { dataOwnerId: host.owner, ownerGeneration: 1 };
@@ -273,10 +307,8 @@ describe('plugin engines with the settings from Settings → Model providers', (
     expect(engine!.disabledModels).toEqual([{ id: 'deepseek-lite', displayName: 'DeepSeek Lite' }]);
     expect(engine!.availability.state).toBe('available');
     expect(afterModelOff).toEqual(engine);
-    // The window is told after every change, with the complete list.
     expect(ipc.pushes).toHaveLength(3);
     expect(ipc.pushes.at(-1)).toEqual([engine]);
-    // Agent tools (list_available_models) offer what a picker offers: hiding is not admission.
     expect(pluginEngineDescriptors()).toEqual([{
       providerId: `acp-plugin:${KEY}`,
       name: 'Work DeepSeek',
@@ -294,8 +326,6 @@ describe('plugin engines with the settings from Settings → Model providers', (
     });
   });
 
-  // 纯宿主路由 Harness 不再进入「模型供应商」设置页：忽略旧版本遗留的 hidden/suspended 偏好（避免永久卡死），
-  // 且不出现在独立引擎目录 pluginEngineDescriptors 中。tier: unit。
   it('ignores stale hidden/suspended prefs and omits pure host-routed harnesses from standalone descriptors', async () => {
     const grok: PluginHarness = {
       key: 'grok-acp:grok',
@@ -320,7 +350,41 @@ describe('plugin engines with the settings from Settings → Model providers', (
     expect(pluginEngineDescriptors().map((item) => item.providerId)).toEqual([`acp-plugin:${KEY}`]);
   });
 
-  // The last model toggle must not reopen the engine-selected default in device catalogs (unit).
+  it('advertises concrete host routes only for eligible local models', () => {
+    const engine: PluginHarness = {
+      key: 'grok-acp:grok',
+      ghostId: 'grok-acp',
+      harnessId: 'grok',
+      name: 'Grok Harness',
+      protocol: 'acp',
+      availability: { state: 'available' },
+      hostModelRouting: { protocols: ['openai-responses'] },
+    };
+    register([engine, {
+      ...engine, key: 'other:other', ghostId: 'other', harnessId: 'other',
+      hostModelRouting: { protocols: ['anthropic-messages'] },
+    }, dsh()]);
+    const models = ['xai/grok-4', 'xai/grok-disabled'].map(id => ({
+      id, name: id, status: 'active' as const, contextWindow: 128000,
+      piApi: 'openai-responses' as const, efforts: ['high' as const], defaultEffort: 'high' as const,
+    }));
+    expect(pluginEngineDescriptors(undefined, {
+      providers: [{
+        id: 'xai', name: 'xAI', source: 'builtin', connected: true, agents: ['pi'],
+        auth: { method: 'oauth', native: 'xai' },
+        routing: { pi: { upstream: 'https://api.x.ai/v1', wireProtocol: 'openai-responses', authStrategy: 'oauth-passthrough' } },
+        models: { pi: models },
+      }],
+      access: { disabledModels: { 'xai:grok-disabled': true } },
+    })).toEqual([
+      expect.objectContaining({ providerId: `acp-plugin:${KEY}`, models: expect.arrayContaining([expect.objectContaining({ id: 'default' })]) }),
+      {
+        providerId: 'acp-plugin:grok-acp:grok@xai', name: 'Grok Harness', available: true,
+        models: [{ id: 'xai/grok-4', label: 'xai/grok-4', efforts: ['high'], defaultEffort: 'high' }],
+      },
+    ]);
+  });
+
   it('keeps the default unavailable when all listed models are turned off', async () => {
     const ipc = register([dsh({ hostModelRouting: { protocols: ['openai-responses'] }, hostModelRoutingDeclared: true })]);
     await ipc.set({ key: KEY, models: { ids: ['deepseek-v4', 'deepseek-lite'], disabled: true } });
@@ -337,48 +401,39 @@ describe('plugin engines with the settings from Settings → Model providers', (
     const ipc = register([dsh({ hostToolsOnly: true })]);
     await ipc.set({ key: KEY, name: 'Work DeepSeek', hidden: true, models: { ids: ['deepseek-lite'], disabled: true } });
     const [remote] = ipc.listFromAnotherDevice();
-    // The name and the model list are what that reader offers; the hidden flag lets a controller of
-    // this computer keep it out of its picker.
     expect(remote).toMatchObject({ name: 'Work DeepSeek', hidden: true, hostToolsOnly: true });
     expect(remote!.models.map((model) => model.id)).toEqual(['deepseek-v4']);
     expect(remote).not.toHaveProperty('declaredName');
     expect(remote).not.toHaveProperty('disabledModels');
 
-    // Another computer borrowing the engine for its own tasks: the owner's picker choice does not apply there.
     const offered = (view: PluginEngineView) => parseOfferedPluginEngines([
       { ...view, remoteUse: { supported: true, enabled: true } },
     ]);
     expect(offered(remote!)).toHaveLength(1);
     expect(offered(remote!)[0]).not.toHaveProperty('hidden');
 
-    // Turned off: an older phone or computer that never heard of `suspended` already treats it as not runnable.
     await ipc.set({ key: KEY, suspended: true });
     const [suspended] = ipc.listFromAnotherDevice();
     expect(suspended!.availability.state).toBe('unavailable');
     expect(offered(suspended!)).toEqual([]);
   });
 
-  // What the computer that runs the engine answers when another computer of the account or a shared
-  // friend opens or continues a task on it (remote-agent/host/service.ts, device-link/providerShareHost.ts).
   it('stops serving other computers and shared friends while turned off, and serves them again as before once turned on', async () => {
     const providerId = `acp-plugin:${KEY}`;
     const ipc = register([dsh({ guestWorkspace: true })]);
     await setPluginEngineRemoteUse(KEY, true);
     expect([isPluginEngineOfferedRemotely(providerId), isPluginEngineOfferedToGuests(providerId)]).toEqual([true, true]);
 
-    // Hiding is presentation only: both keep being served.
     await ipc.set({ key: KEY, hidden: true });
     expect([isPluginEngineOfferedRemotely(providerId), isPluginEngineOfferedToGuests(providerId)]).toEqual([true, true]);
 
     await ipc.set({ key: KEY, suspended: true });
     expect([isPluginEngineOfferedRemotely(providerId), isPluginEngineOfferedToGuests(providerId)]).toEqual([false, false]);
-    // The switch itself is left as the user set it.
     expect(ipc.list()[0]!.remoteUse).toEqual({ supported: true, enabled: true, shareSupported: true });
 
     await ipc.set({ key: KEY, suspended: false });
     expect([isPluginEngineOfferedRemotely(providerId), isPluginEngineOfferedToGuests(providerId)]).toEqual([true, true]);
 
-    // One model turned off: the closed model and the harness-controlled default are refused.
     await ipc.set({ key: KEY, models: { ids: ['deepseek-lite'], disabled: true } });
     expect(['deepseek-lite', 'deepseek-v4', 'default'].map((model) => isPluginEngineModelTurnedOff(providerId, model)))
       .toEqual([true, false, true]);
@@ -405,7 +460,6 @@ describe('plugin engines with the settings from Settings → Model providers', (
     }
     await expect(ipc.set({ key: KEY, models: { ids: ['not-listed'], disabled: true } })).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
     await expect(ipc.set({ key: 'gone-plugin:engine', hidden: true })).rejects.toMatchObject({ code: 'NOT_FOUND' });
-    // None of it was written, and the window was not told about a change that did not happen.
     expect(fs.existsSync(ipc.prefsFile())).toBe(false);
     expect(ipc.pushes).toEqual([]);
     expect(ipc.list()[0]).not.toHaveProperty('suspended');
@@ -417,30 +471,25 @@ describe('plugin engines with the settings from Settings → Model providers', (
     expect(JSON.parse(fs.readFileSync(ipc.prefsFile(), 'utf8'))).toEqual({
       engines: { [KEY]: { name: 'Work DeepSeek', suspended: true, disabledModels: ['deepseek-lite'] } },
     });
-    // The plugin's own name again is the default: nothing is kept for it.
     await ipc.set({ key: KEY, name: 'DeepSeek Harness' });
     await ipc.set({ key: KEY, models: { ids: ['deepseek-lite'], disabled: false } });
     expect(JSON.parse(fs.readFileSync(ipc.prefsFile(), 'utf8'))).toEqual({ engines: { [KEY]: { suspended: true } } });
     expect(ipc.list()[0]).not.toHaveProperty('declaredName');
 
-    // The plugin was turned off meanwhile: what was set can still be undone, nothing new can be set.
     host.harnesses = [];
     await expect(ipc.set({ key: KEY, hidden: true })).rejects.toMatchObject({ code: 'NOT_FOUND' });
     await expect(ipc.set({ key: KEY, suspended: false })).resolves.toBeNull();
     expect(fs.existsSync(ipc.prefsFile())).toBe(false);
 
-    // Turned on again: listed as declared.
     host.harnesses = [dsh()];
     expect(ipc.list()[0]).toMatchObject({ name: 'DeepSeek Harness', availability: { state: 'available' } });
     expect(ipc.list()[0]).not.toHaveProperty('declaredName');
   });
 
-  // 协议兼容(plugin-harnesses.md 2026-11-30): 远端可见目录变更触发空失效回调，仅本机的 live 详情不触发。
   it('notifies remote controllers only when remote-visible plugin engine views change', async () => {
     const ipc = register();
     expect(ipc.remoteChanged).not.toHaveBeenCalled();
 
-    // Local-only live ACP model details stay off the remote invalidation channel.
     const reportDetails = observePluginEngineModelDetails(`acp-plugin:${KEY}`);
     reportDetails({
       modelId: 'deepseek-v4',
@@ -451,25 +500,97 @@ describe('plugin engines with the settings from Settings → Model providers', (
     reportDetails(undefined);
     expect(ipc.remoteChanged).not.toHaveBeenCalled();
 
-    // Settings changes that alter remote-visible fields (model list, name, suspended) fire once per change.
     await ipc.set({ key: KEY, models: { ids: ['deepseek-lite'], disabled: true } });
     expect(ipc.remoteChanged).toHaveBeenCalledTimes(1);
 
-    // Repeating an identical setting produces no redundant remote invalidation.
     await ipc.set({ key: KEY, models: { ids: ['deepseek-lite'], disabled: true } });
     expect(ipc.remoteChanged).toHaveBeenCalledTimes(1);
 
     await ipc.set({ key: KEY, suspended: true });
     expect(ipc.remoteChanged).toHaveBeenCalledTimes(2);
   });
+
+  it('preserves cached defaultEffort in cache-fallback views and per-model effort overrides', async () => {
+    host.cachedModels.set(KEY, [
+      { id: 'deepseek-v4', displayName: 'DeepSeek V4', efforts: ['low', 'medium', 'high'], defaultEffort: 'high' },
+      { id: 'deepseek-legacy', displayName: 'DeepSeek Legacy', efforts: ['low', 'high'] },
+      { id: 'deepseek-bad-default', displayName: 'DeepSeek Bad Default', efforts: ['low', 'high'], defaultEffort: 'max' },
+    ]);
+    const harness = dsh({ models: undefined });
+    const ipc = register([harness]);
+
+    const expectedModels = [
+      { id: 'deepseek-v4', displayName: 'DeepSeek V4', efforts: ['low', 'medium', 'high'], defaultEffort: 'high' },
+      { id: 'deepseek-legacy', displayName: 'DeepSeek Legacy', efforts: ['low', 'high'] },
+      { id: 'deepseek-bad-default', displayName: 'DeepSeek Bad Default', efforts: ['low', 'high'] },
+    ];
+    expect(pluginEngineModelsOf(harness)).toEqual(expectedModels);
+    expect(ipc.list()[0]?.models).toEqual(expectedModels);
+    expect(ipc.listFromAnotherDevice()[0]?.models).toEqual(expectedModels);
+
+    const ownerStamp = { dataOwnerId: host.owner, ownerGeneration: 1 };
+    await ipc.set({ key: KEY, ownerStamp, modelEffort: { id: 'deepseek-v4', effort: 'low' } });
+    expect(ipc.list()[0]?.models[0]).toEqual({
+      id: 'deepseek-v4',
+      displayName: 'DeepSeek V4',
+      efforts: ['low', 'medium', 'high'],
+      defaultEffort: 'low',
+      declaredDefaultEffort: 'high',
+    });
+
+    const reset = await ipc.set({ key: KEY, ownerStamp, modelEffort: { id: 'deepseek-v4', effort: null } });
+    expect(reset?.models[0]).toEqual({
+      id: 'deepseek-v4',
+      displayName: 'DeepSeek V4',
+      efforts: ['low', 'medium', 'high'],
+      defaultEffort: 'high',
+    });
+    expect(reset?.models[0]).not.toHaveProperty('declaredDefaultEffort');
+  });
+
+  it('merges live-discovered cached efforts and defaultEffort onto published models that omit efforts without overriding published declarations', async () => {
+    host.cachedModels.set(KEY, [
+      { id: 'deepseek-v4', displayName: 'Cached V4', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'low' },
+      { id: 'deepseek-lite', displayName: 'Cached Lite', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+      { id: 'deepseek-no-default', displayName: 'Cached No Default', efforts: ['low', 'high'], defaultEffort: 'high' },
+      { id: 'cache-only-model', displayName: 'Cache Only', efforts: ['low', 'high'], defaultEffort: 'high' },
+    ]);
+    const harness = dsh({
+      models: [
+        { id: 'deepseek-v4', name: 'DeepSeek-V4-Pro', efforts: ['low', 'high'], defaultEffort: 'high' },
+        { id: 'deepseek-no-default', name: 'DeepSeek No Default', efforts: ['low', 'high'] },
+        { id: 'deepseek-lite', name: 'DeepSeek Lite' },
+      ],
+    });
+    const ipc = register([harness]);
+
+    expect(ipc.list()[0]?.models).toEqual([
+      { id: 'deepseek-v4', displayName: 'DeepSeek-V4-Pro', efforts: ['low', 'high'], defaultEffort: 'high' },
+      { id: 'deepseek-no-default', displayName: 'DeepSeek No Default', efforts: ['low', 'high'] },
+      { id: 'deepseek-lite', displayName: 'DeepSeek Lite', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+    ]);
+
+    const ownerStamp = { dataOwnerId: host.owner, ownerGeneration: 1 };
+    await ipc.set({ key: KEY, ownerStamp, modelEffort: { id: 'deepseek-lite', effort: 'high' } });
+    expect(ipc.list()[0]?.models[2]).toEqual({
+      id: 'deepseek-lite',
+      displayName: 'DeepSeek Lite',
+      efforts: ['low', 'medium', 'high'],
+      defaultEffort: 'high',
+      declaredDefaultEffort: 'medium',
+    });
+
+    host.cachedModels.set(KEY, [
+      { id: 'deepseek-lite', displayName: 'Cached Lite' },
+    ]);
+    for (const listener of host.modelListeners) listener();
+    expect(ipc.pushes.at(-1)?.[0]?.models[2]).toEqual({
+      id: 'deepseek-lite',
+      displayName: 'DeepSeek Lite',
+    });
+  });
 });
 
-/*
- * 插件引擎的账号(subscription-account-pools.md 插件引擎的账号，2026-11-23)。生产入口同上。可观察结果：拿出来的单独供应商
- * 作为一项列出(沿用引擎的模型清单，不对其他电脑开放，显示名、模型开关与停用按自己的键保存，与引擎互不影响)；
- * 任务输入框的用量按任务所在账号读，另一台电脑问起这台不认识的任务时保留引擎原有的读法。最小失败输入：引擎有一个
- * 拿出来的供应商；只在其中一方关掉模型或停用；带 sessionId 的用量读取。
- */
 describe('plugin engines with accounts', () => {
   it('lists a provider taken out of an engine on its own, closed to other computers, and reads a task account usage', async () => {
     host.owner = `account-${caseIndex += 1}`;
@@ -484,7 +605,7 @@ describe('plugin engines with accounts', () => {
       isDeviceLinkInvoke: () => deviceLink,
       remoteUse: { read: pluginEngineRemoteUse, set: setPluginEngineRemoteUse, onChange: () => () => {} },
       settings: { read: readPluginEnginePrefs, update: updatePluginEnginePrefs, onChange: onPluginEnginePrefsChanged },
-      accountProviders: { list: () => [{ suffix: 'ab12cd34', identity: 'b@example.com' }], onChange: () => () => {} },
+      accountProviders: { list: () => [{ suffix: 'ab12cd34', identity: 'b@example.com' }], models: () => [], onChange: () => () => {} },
       readTaskUsage,
     }));
     await setPluginEngineRemoteUse(KEY, true);
@@ -501,7 +622,6 @@ describe('plugin engines with accounts', () => {
     await handlers.get(PLUGIN_ENGINES_INVOKE.SET_PREFS)!({}, { key: `${KEY}~ab12cd34`, name: 'Work key' });
     expect(list().map(view => view.name)).toEqual(['DeepSeek Harness', 'Work key']);
 
-    // Its own model switches and turning off, independent of the engine's (review of #12242).
     await handlers.get(PLUGIN_ENGINES_INVOKE.SET_PREFS)!({}, { key: KEY, models: { ids: ['deepseek-lite'], disabled: true } });
     await handlers.get(PLUGIN_ENGINES_INVOKE.SET_PREFS)!({}, { key: `${KEY}~ab12cd34`, models: { ids: ['deepseek-v4'], disabled: true } });
     let [base, own] = list();
@@ -519,14 +639,16 @@ describe('plugin engines with accounts', () => {
     deviceLink = true;
     await usage({}, KEY, { sessionId: 's1' });
     expect(readTaskUsage).toHaveBeenLastCalledWith(KEY, 's1', { fallbackToOriginal: true });
-    // Unit #13748: borrowing the engine uses the authenticated peer's hosted task, even
-    // when a task with the same original id exists here or a caller supplies a different peer.
     await runDeviceLinkInvokeContext({ controllerDeviceId: 'desk', channel: PLUGIN_ENGINES_INVOKE.USAGE },
-      () => usage({}, KEY, { sessionId: 's1', hosted: true, controllerDeviceId: 'other' }));
+      () => usage({}, KEY, { sessionId: 's1', hosted: true, controllerDeviceId: 'other', hostedForDeviceId: 'other' }));
     expect(readTaskUsage).toHaveBeenLastCalledWith(KEY, hostSessionIdFor('desk', 's1'), { fallbackToOriginal: true });
     deviceLink = false;
+    await usage({}, KEY, { sessionId: 's1', hosted: true, hostedForDeviceId: 'desk' });
+    expect(readTaskUsage).toHaveBeenLastCalledWith(KEY, hostSessionIdFor('desk', 's1'), { fallbackToOriginal: false });
+    expect(await usage({}, KEY, { sessionId: 's1', hosted: true })).toBeNull();
+    expect(await usage({}, KEY, { sessionId: 's1', hosted: true, hostedForDeviceId: 'share:other' })).toBeNull();
     expect(await usage({}, KEY)).toBeNull();
-    expect(readTaskUsage).toHaveBeenCalledTimes(3);
+    expect(readTaskUsage).toHaveBeenCalledTimes(4);
   });
 
   it('presents the Antigravity plugin engine as Google Gemini with the Gemini icon on provider views and extracted providers', async () => {
@@ -554,6 +676,7 @@ describe('plugin engines with accounts', () => {
       settings: { read: readPluginEnginePrefs, update: updatePluginEnginePrefs, onChange: onPluginEnginePrefsChanged },
       accountProviders: {
         list: (key) => key === AGY_KEY ? [{ suffix: 'ab12cd34', identity: 'dash@google.com' }] : [],
+        models: () => [],
         onChange: () => () => {},
       },
     }));
@@ -575,16 +698,187 @@ describe('plugin engines with accounts', () => {
       harnessBrand: 'antigravity',
     });
 
-    // Renaming records declaredName as Google Gemini; setting it back to Google Gemini clears the override.
     await handlers.get(PLUGIN_ENGINES_INVOKE.SET_PREFS)!({}, { key: AGY_KEY, name: 'Work Gemini' });
     expect(list()[0]).toMatchObject({ name: 'Work Gemini', declaredName: GOOGLE_GEMINI_PROVIDER_NAME });
     await handlers.get(PLUGIN_ENGINES_INVOKE.SET_PREFS)!({}, { key: AGY_KEY, name: GOOGLE_GEMINI_PROVIDER_NAME });
     expect(list()[0]!.name).toBe(GOOGLE_GEMINI_PROVIDER_NAME);
     expect(list()[0]).not.toHaveProperty('declaredName');
 
-    // A persisted pre-upgrade rename that equals the new default ("Google Gemini") does not surface a redundant declaredName.
     await updatePluginEnginePrefs(AGY_KEY, { name: GOOGLE_GEMINI_PROVIDER_NAME });
     expect(list()[0]!.name).toBe(GOOGLE_GEMINI_PROVIDER_NAME);
     expect(list()[0]).not.toHaveProperty('declaredName');
+  });
+
+  it('enriches published models without efforts from each account provider catalog instead of the harness-key cache', async () => {
+    host.owner = `account-published-efforts-${caseIndex += 1}`;
+    const harness = dsh({
+      accounts: { methods: [{ id: 'api-key', label: 'API Key', kind: 'secret' }] },
+      models: [
+        { id: 'deepseek-v4', name: 'DeepSeek-V4-Pro', efforts: ['low', 'high'], defaultEffort: 'high' },
+        { id: 'deepseek-lite', name: 'DeepSeek Lite' },
+      ],
+    });
+    host.harnesses = [harness];
+    host.cachedModels.set(KEY, [
+      { id: 'deepseek-lite', displayName: 'Stale Harness Lite', efforts: ['low'], defaultEffort: 'low' },
+    ]);
+    const accountCatalog = new Map<string, PluginEngineView['models']>([
+      [`acp-plugin:${KEY}`, [
+        { id: 'deepseek-v4', displayName: 'Discovered V4', efforts: ['low', 'medium', 'high'], defaultEffort: 'low' },
+        { id: 'deepseek-lite', displayName: 'Discovered Lite', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+      ]],
+      [`acp-plugin:${KEY}~ab12cd34`, [
+        { id: 'deepseek-lite', displayName: 'Second Account Lite', efforts: ['medium', 'high'], defaultEffort: 'high' },
+      ]],
+      [`acp-plugin:${KEY}~cd56ef78`, []],
+    ]);
+    const handlers = new Map<string, (event: unknown, ...input: unknown[]) => unknown>();
+    disposers.push(registerPluginEnginesIpc({
+      handle: (channel, listener) => { handlers.set(channel, listener as (event: unknown, ...input: unknown[]) => unknown); },
+      assertTrusted: () => {},
+      broadcast: () => {},
+      settings: { read: readPluginEnginePrefs, update: updatePluginEnginePrefs, onChange: onPluginEnginePrefsChanged },
+      accountProviders: {
+        list: () => [
+          { suffix: 'ab12cd34', identity: 'b@example.com' },
+          { suffix: 'cd56ef78', identity: 'c@example.com' },
+        ],
+        models: (providerId) => accountCatalog.get(providerId) ?? [],
+        onChange: () => () => {},
+      },
+      isCurrentOwner: (stamp) => stamp.dataOwnerId === host.owner && stamp.ownerGeneration === 1,
+    }));
+
+    const list = () => handlers.get(PLUGIN_ENGINES_INVOKE.LIST)!({}) as PluginEngineView[];
+    const [base, second, third] = list();
+    expect(base!.models).toEqual([
+      { id: 'deepseek-v4', displayName: 'DeepSeek-V4-Pro', efforts: ['low', 'high'], defaultEffort: 'high' },
+      { id: 'deepseek-lite', displayName: 'DeepSeek Lite', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+    ]);
+    expect(second!.models).toEqual([
+      { id: 'deepseek-v4', displayName: 'DeepSeek-V4-Pro', efforts: ['low', 'high'], defaultEffort: 'high' },
+      { id: 'deepseek-lite', displayName: 'DeepSeek Lite', efforts: ['medium', 'high'], defaultEffort: 'high' },
+    ]);
+    expect(third!.models).toEqual([
+      { id: 'deepseek-v4', displayName: 'DeepSeek-V4-Pro', efforts: ['low', 'high'], defaultEffort: 'high' },
+      { id: 'deepseek-lite', displayName: 'DeepSeek Lite' },
+    ]);
+
+    const ownerStamp = { dataOwnerId: host.owner, ownerGeneration: 1 };
+    const setPrefs = (input: unknown) => Promise.resolve().then(() => handlers.get(PLUGIN_ENGINES_INVOKE.SET_PREFS)!({}, input));
+    await expect(setPrefs({ key: KEY, ownerStamp, modelEffort: { id: 'deepseek-lite', effort: 'high' } })).resolves.toMatchObject({
+      models: [
+        { id: 'deepseek-v4', defaultEffort: 'high' },
+        { id: 'deepseek-lite', efforts: ['low', 'medium', 'high'], defaultEffort: 'high', declaredDefaultEffort: 'medium' },
+      ],
+    });
+    await expect(setPrefs({ key: `${KEY}~ab12cd34`, ownerStamp, modelEffort: { id: 'deepseek-lite', effort: 'low' } }))
+      .rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+    await expect(setPrefs({ key: `${KEY}~ab12cd34`, ownerStamp, modelEffort: { id: 'deepseek-lite', effort: 'medium' } })).resolves.toMatchObject({
+      models: [
+        { id: 'deepseek-v4', defaultEffort: 'high' },
+        { id: 'deepseek-lite', efforts: ['medium', 'high'], defaultEffort: 'medium', declaredDefaultEffort: 'high' },
+      ],
+    });
+  });
+
+  it('uses SWR for remote plugin usage by default and bypasses SWR on explicit forceRefresh', async () => {
+    const pluginHarnesses = await import('../../cindy-brain/pluginHarnesses.js');
+    const readUsageSpy = vi.spyOn(pluginHarnesses, 'readPluginHarnessUsage');
+    const handlers = new Map<string, (event: unknown, ...input: unknown[]) => unknown>();
+    let deviceLink = true;
+    host.harnesses = [dsh()];
+    disposers.push(registerPluginEnginesIpc({
+      handle: (channel, listener) => { handlers.set(channel, listener as (event: unknown, ...input: unknown[]) => unknown); },
+      assertTrusted: () => {},
+      broadcast: () => {},
+      isDeviceLinkInvoke: () => deviceLink,
+      remoteUse: { read: pluginEngineRemoteUse, set: setPluginEngineRemoteUse, onChange: () => () => {} },
+      settings: { read: readPluginEnginePrefs, update: updatePluginEnginePrefs, onChange: onPluginEnginePrefsChanged },
+    }));
+    const usage = handlers.get(PLUGIN_ENGINES_INVOKE.USAGE)!;
+    await usage({}, KEY);
+    expect(readUsageSpy).toHaveBeenLastCalledWith(KEY, undefined, {
+      reportWorkerFailure: true,
+      staleWhileRevalidate: true,
+    });
+    await usage({}, KEY, { forceRefresh: true });
+    expect(readUsageSpy).toHaveBeenLastCalledWith(KEY, undefined, {
+      reportWorkerFailure: true,
+      force: true,
+    });
+    deviceLink = false;
+    await usage({}, KEY);
+    expect(readUsageSpy).toHaveBeenLastCalledWith(KEY, undefined, {
+      reportWorkerFailure: false,
+    });
+    readUsageSpy.mockRestore();
+  });
+
+  it('logs a redacted single-line error chain when bound BYOK notification fails', () => {
+    const ipc = register([dsh({ boundByokModels: { acme: ['deepseek-v4'] } })]);
+    ipc.remoteBoundByokChanged.mockImplementationOnce(() => {
+      throw new Error('notify\nfailed', {
+        cause: new AggregateError([
+          Object.assign(new Error('socket'), { code: 'ECONNRESET' }),
+          Object.assign(new Error('write'), { errno: -32 }),
+        ], 'transport Bearer privateToken123456'),
+      });
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      host.harnesses = [];
+      ipc.emitRegistryChange();
+      expect(warn).toHaveBeenCalledWith(
+        '[plugin-engines] failed to notify remote bound BYOK change',
+        expect.stringMatching(/notify failed.*transport.*ECONNRESET.*write.*-32/),
+      );
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('privateToken123456');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('notifies remote provider catalogs when a bound BYOK plugin engine changes without notifying non-BYOK plugin lists', async () => {
+    const byokKey = '_ns__local__byok-acp:droid';
+    const byokEngine = (extra: Partial<PluginHarness> = {}): PluginHarness => ({
+      key: byokKey,
+      ghostId: '_ns__local__byok-acp',
+      harnessId: 'droid',
+      name: 'Bound BYOK Engine',
+      protocol: 'acp',
+      availability: { state: 'available' },
+      models: [{ id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', efforts: ['low', 'high'], defaultEffort: 'high' }],
+      byokModelRelay: true,
+      hostModelRouting: { providers: ['byok'], protocols: ['anthropic-messages'] },
+      boundByokModels: { 'byok-acme': ['claude-sonnet-4-6'] },
+      ...extra,
+    });
+    const ipc = register([dsh(), byokEngine()]);
+
+    await ipc.set({ key: byokKey, models: { ids: ['claude-sonnet-4-6'], disabled: true } });
+    expect(ipc.remoteBoundByokChanged).toHaveBeenCalledTimes(1);
+    expect(ipc.remoteChanged).not.toHaveBeenCalled();
+
+    host.harnesses = [dsh(), byokEngine({ availability: { state: 'available', message: 'note only' } })];
+    ipc.emitRegistryChange();
+    expect(ipc.remoteBoundByokChanged).toHaveBeenCalledTimes(1);
+
+    host.harnesses = [dsh(), byokEngine({ availability: { state: 'unavailable' } })];
+    ipc.emitRegistryChange();
+    expect(ipc.remoteBoundByokChanged).toHaveBeenCalledTimes(2);
+    expect(ipc.remoteChanged).not.toHaveBeenCalled();
+
+    host.harnesses = [dsh(), byokEngine({ boundByokModels: { 'byok-acme': [] } })];
+    ipc.emitRegistryChange();
+    expect(ipc.remoteBoundByokChanged).toHaveBeenCalledTimes(3);
+
+    host.harnesses = [dsh()];
+    ipc.emitRegistryChange();
+    expect(ipc.remoteBoundByokChanged).toHaveBeenCalledTimes(4);
+
+    await ipc.set({ key: KEY, suspended: true });
+    expect(ipc.remoteBoundByokChanged).toHaveBeenCalledTimes(4);
+    expect(ipc.remoteChanged).toHaveBeenCalledTimes(1);
   });
 });

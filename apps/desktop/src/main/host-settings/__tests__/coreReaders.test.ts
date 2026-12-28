@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,8 +29,6 @@ vi.mock('../../appSessionState.js', () => ({
   isAppSessionBoundaryPending: state.forbidden,
   dataOwnerStorageKey: (owner: string) => `test-${owner}`,
 }));
-// Native stores ask the injected owner context for the ambient owner; pure inspection
-// receives its owner root explicitly and must not consult it either.
 vi.mock('../../ownerContext.js', () => ({
   configureOwnerContext: () => {},
   ownerScopedPath: state.forbidden, activeDataOwnerId: state.forbidden, hasCommittedOwner: state.forbidden,
@@ -126,7 +125,7 @@ const fixtures: Fixture[] = [
     expected: [{ harness: 'pi', model: 'retired-private-model', providerId: 'private-provider', effort: 'old-effort', fastMode: true }], bad: [{ model: false }] },
   { file: 'terminal-prefs.json', inspect: inspectTerminalPrefs, leaf: 'defaultShellPref', value: 'wsl', expected: 'wsl', bad: 'unknown-shell', source: 'unknown' },
   { file: 'window-behavior-settings.json', inspect: inspectWindowBehaviorSettings, leaf: 'windowsCloseBehavior', value: 'tray', expected: 'tray', bad: 'hide' },
-  { file: 'device-link-settings.json', inspect: inspectDeviceLinkSettings, leaf: 'keepAwake', value: true, expected: true, bad: 'true', source: 'unknown' },
+  { file: 'device-link-settings.json', inspect: () => inspectDeviceLinkSettings(null), leaf: 'keepAwake', value: true, expected: true, bad: 'true', source: 'unknown' },
   { file: 'update-channel-settings.json', inspect: inspectUpdateChannelSettings, leaf: 'enableBeta', value: false, expected: false, bad: 0 },
   { file: 'auto-update-settings.json', inspect: inspectAutoUpdateSettings, leaf: 'autoRelaunchOnIdle', value: true, expected: true, bad: 1 },
   { file: 'analytics-settings.json', inspect: inspectAnalyticsSettings, leaf: 'analyticsEnabled', value: true, expected: true, bad: 'true' },
@@ -168,7 +167,6 @@ let base: string;
 beforeAll(() => { base = fs.mkdtempSync(path.join(os.tmpdir(), 'core-settings-')); });
 beforeEach(() => {
   state.root = fs.mkdtempSync(path.join(base, 'profile-'));
-  // Profile-root stores (e.g. agent-resource) read the injected userData root, not Electron.
   configureUserDataDir(state.root);
   state.owner = 'owner-a'; state.generation = 1; state.platform = 'darwin'; state.arch = 'arm64';
   state.legacyOtherOwner = false;
@@ -240,7 +238,7 @@ it('distinguishes explicit default, clear, and legacy unknown evidence', () => {
   fs.unlinkSync(file);
   expect(unchanged(inspectUpdateChannelSettings)).toMatchObject({ status: 'ready', value: { enableBeta: false }, sources: { enableBeta: 'default' } });
   write(path.join(state.root, 'device-link-settings.json'), { remoteControlEnabled: false, keepAwake: false });
-  expect(unchanged(inspectDeviceLinkSettings)).toMatchObject({ sources: { remoteControlEnabled: 'unknown', keepAwake: 'unknown', remoteDesktopEnabled: 'default' } });
+  expect(unchanged(() => inspectDeviceLinkSettings(null))).toMatchObject({ sources: { remoteControlEnabled: 'unknown', keepAwake: 'unknown', remoteDesktopEnabled: 'default' } });
 });
 
 it('Pi observation does not migrate old customized Claude percentages or write its marker', () => {
@@ -294,12 +292,19 @@ it('aggregates all fixed leaves with native facts, bounded-domain error isolatio
   expect(Object.keys(result.fields).sort()).toEqual([...CORE_SETTINGS_FIELD_IDS].sort());
   expect(result.fields['collaboration.workerSoftLimit']).toEqual({ status: 'unreadable' });
   expect(result.fields['gitSafety.autoSnapshotEnabled']).toEqual({ status: 'value', value: true, source: 'default' });
-  // The app has no vision bridge; its snapshot fields stay in the contract as unsupported.
   expect(result.fields['visionBridge.enabled']).toEqual({ status: 'unsupported' });
+  expect(result.fields['deviceLink.keepAwakeOnBattery']).toEqual({ status: 'value', value: true, source: 'unknown' });
   expect(result.collections?.visionBridgeTargets).toEqual({ status: 'unsupported' });
   expect(JSON.stringify(result)).not.toContain('private-device');
   expect(JSON.stringify(result)).not.toContain('private-name');
   for (const id of CORE_SETTINGS_FIELD_IDS) expect(SETTINGS_READ_CATALOG[id]).toBeDefined();
+});
+
+it('reports a saved battery policy separately from the AC preference', () => {
+  write(path.join(state.root, 'device-link-settings.json'), { keepAwake: true, keepAwakeOnBattery: false });
+  const { fields } = unchanged(() => readCoreSettings({ getContext: context, stores }));
+  expect(fields['deviceLink.keepAwake']).toEqual({ status: 'value', value: true, source: 'unknown' });
+  expect(fields['deviceLink.keepAwakeOnBattery']).toEqual({ status: 'value', value: false, source: 'unknown' });
 });
 
 it.each(['darwin', 'win32', 'linux'] as const)('marks inapplicable fields on %s without probing runtime availability', (platform) => {
@@ -308,7 +313,6 @@ it.each(['darwin', 'win32', 'linux'] as const)('marks inapplicable fields on %s 
   const result = unchanged(() => readCoreSettings({ getContext: context, stores }));
   expect(result.fields['windowBehavior.windowsCloseBehavior'].status).toBe(platform === 'win32' ? 'value' : 'unsupported');
   expect(result.fields['windowBehavior.linuxCloseBehavior'].status).toBe(platform === 'linux' ? 'value' : 'unsupported');
-  // No platform has an embedded iOS simulator.
   expect(result.fields['iosSimulator.autoOpenEmbeddedPanel'].status).toBe('unsupported');
   expect(result.fields['updateChannel.enableBeta'].status).toBe(supportsBetaUpdateChannel(platform, state.arch) ? 'value' : 'unsupported');
   expect(result.fields['contacts.deviceSyncEnabled'].status).toBe('unsupported');
@@ -331,9 +335,9 @@ it.each(['owner', 'generation', 'profile'] as const)('invalidates the complete a
 });
 
 it.each([
-  ['device-link-settings.json', { lastKnownDeviceNames: [] }, inspectDeviceLinkSettings],
-  ['device-link-settings.json', { revokedControllers: [false] }, inspectDeviceLinkSettings],
-  ['device-link-settings.json', { lastKnownDeviceNames: { device: 2 } }, inspectDeviceLinkSettings],
+  ['device-link-settings.json', { lastKnownDeviceNames: [] }, () => inspectDeviceLinkSettings(null)],
+  ['device-link-settings.json', { revokedControllers: [false] }, () => inspectDeviceLinkSettings(null)],
+  ['device-link-settings.json', { lastKnownDeviceNames: { device: 2 } }, () => inspectDeviceLinkSettings(null)],
 ] as const)('rejects malformed nested structures in %s without fallback', (file, raw, inspect) => {
   write(path.join(state.root, file), raw);
   expect(unchanged(() => inspect())).toEqual({ status: 'unreadable' });
@@ -356,6 +360,23 @@ it('reads different owners from captured roots without sharing cached values', (
   state.owner = 'owner-a'; state.generation++;
   expect(unchanged(() => readCoreSettings({ getContext: context, stores })).fields['memory.maker'])
     .toEqual({ status: 'value', value: false, source: 'override' });
+});
+
+it('projects deviceLink.remoteControlEnabled for the captured owner in core snapshots', () => {
+  const hash = (id: string) => createHash('sha256').update(id).digest('hex').slice(0, 24);
+  write(path.join(state.root, 'device-link-settings.json'), {
+    remoteControlEnabled: true,
+    remoteControlAccounts: {
+      legacyDefault: true,
+      active: hash('owner-b'),
+      choices: { [hash('owner-a')]: false },
+    },
+  });
+  expect(unchanged(() => readCoreSettings({ getContext: context, stores })).fields['deviceLink.remoteControlEnabled'])
+    .toEqual({ status: 'value', value: false, source: 'unknown' });
+  state.owner = 'owner-b'; state.generation++;
+  expect(unchanged(() => readCoreSettings({ getContext: context, stores })).fields['deviceLink.remoteControlEnabled'])
+    .toEqual({ status: 'value', value: true, source: 'unknown' });
 });
 
 it('aliases voice refinement to the same auxiliary inspection and schedules no deferred side effect', async () => {

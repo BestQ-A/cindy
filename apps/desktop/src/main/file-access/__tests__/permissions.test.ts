@@ -13,7 +13,6 @@ vi.mock('electron', () => ({
   shell: { openExternal: mocks.openExternal },
 }));
 
-// 只替换 opendir,其余 fs/promises 能力保持真实,避免影响同模块图下的其他代码。
 vi.mock('node:fs/promises', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:fs/promises')>()),
   opendir: mocks.opendir,
@@ -22,6 +21,7 @@ vi.mock('node:fs/promises', async (importOriginal) => ({
 import {
   beginProtectedFolderCheck,
   detectProtectedFolderEperm,
+  detectProtectedFolderEperms,
   endProtectedFolderCheck,
   markEpermGuidanceShown,
   openFolderPrivacySettings,
@@ -72,6 +72,62 @@ describe('protected folder permission guidance', () => {
     ).toBe('Desktop');
   });
 
+  it.each([
+    ['ls colon', 'Desktop', `ls: ${path.join(homedir(), 'Desktop')}: Operation not permitted`],
+    ['find colon', 'Documents', `find: ${path.join(homedir(), 'Documents')}: Operation not permitted`],
+    ['rg colon', 'Downloads', `rg: ${path.join(homedir(), 'Downloads')}: Operation not permitted (os error 1)`],
+    ['go open colon', 'Desktop', `open ${path.join(homedir(), 'Desktop')}: operation not permitted`],
+    ['zsh newline', 'Desktop', `zsh: operation not permitted: ${path.join(homedir(), 'Desktop')}\nexit code 1`],
+    ['backtick quote', 'Documents', `EPERM: operation not permitted on \`${path.join(homedir(), 'Documents')}\``],
+    ['closing paren', 'Downloads', `opendir(${path.join(homedir(), 'Downloads')}): Operation not permitted`],
+    ['firmlink path', 'Documents', `ls: /System/Volumes/Data${path.join(homedir(), 'Documents')}: Operation not permitted`],
+    ['lowercase macOS path', 'Desktop', `ls: ${path.join(homedir(), 'desktop')}: Operation not permitted`],
+  ] as const)('detects CLI macOS EPERM output (%s -> %s)', (_label, expected, output) => {
+    expect(detectProtectedFolderEperm(output, 'darwin')).toBe(expected);
+  });
+
+  it.each([
+    ['cat file', `cat: ${path.join(homedir(), 'Desktop', 'secret.txt')}: Permission denied`],
+    ['ls folder', `ls: ${path.join(homedir(), 'Downloads')}: Permission denied`],
+    ['node EACCES', `Error: EACCES: permission denied, open '${path.join(homedir(), 'Documents', 'secret.txt')}'`],
+  ])('does not misclassify ordinary POSIX permission denied output (%s)', (_label, output) => {
+    expect(detectProtectedFolderEperm(output, 'darwin')).toBeNull();
+  });
+
+  it('prefers the protected folder on the EPERM line over an earlier unrelated folder mention', () => {
+    const output = [
+      `Scanning ${path.join(homedir(), 'Desktop')}:`,
+      `EPERM: operation not permitted, scandir '${path.join(homedir(), 'Documents')}'`,
+    ].join('\n');
+    expect(detectProtectedFolderEperm(output, 'darwin')).toBe('Documents');
+    expect(detectProtectedFolderEperms(output, 'darwin')).toEqual(['Documents', 'Desktop']);
+
+    const wrappedCopy = [
+      `copy from '${path.join(homedir(), 'Desktop', 'a')}'`,
+      `  to '${path.join(homedir(), 'Documents', 'b')}': Operation not permitted`,
+    ].join('\n');
+    expect(detectProtectedFolderEperms(wrappedCopy, 'darwin')).toEqual(['Documents', 'Desktop']);
+  });
+
+  it('returns all candidate protected folders when multiple folders fail or share an EPERM line', () => {
+    const multiLine = [
+      `ls: ${path.join(homedir(), 'Desktop')}: Operation not permitted`,
+      `ls: ${path.join(homedir(), 'Documents')}: Operation not permitted`,
+    ].join('\n');
+    expect(detectProtectedFolderEperms(multiLine, 'darwin')).toEqual(['Desktop', 'Documents']);
+
+    const sameLine = `cp ${path.join(homedir(), 'Desktop', 'a.txt')} ${path.join(homedir(), 'Documents', 'b.txt')}: Operation not permitted`;
+    expect(detectProtectedFolderEperms(sameLine, 'darwin')).toEqual(['Documents', 'Desktop']);
+  });
+
+  it('still matches a wrapped cross-line EPERM when the error line itself has no protected path', () => {
+    const output = [
+      'Error: EPERM: operation not permitted',
+      `  path: ${path.join(homedir(), 'Documents', 'blocked.txt')}`,
+    ].join('\n');
+    expect(detectProtectedFolderEperm(output, 'darwin')).toBe('Documents');
+  });
+
   it.each(['DesktopBackup', 'Documents (Archive)', 'Downloads-old'])(
     'does not classify a similarly prefixed folder: %s',
     (folderName) => {
@@ -81,13 +137,22 @@ describe('protected folder permission guidance', () => {
           'darwin',
         ),
       ).toBeNull();
+      expect(
+        detectProtectedFolderEperm(
+          `ls: ${path.join(homedir(), folderName)}: Operation not permitted`,
+          'darwin',
+        ),
+      ).toBeNull();
     },
   );
 
   it('does not classify non-macOS or unrelated failures', () => {
     const failure = `Error: EPERM: operation not permitted, open '${path.join(homedir(), 'Desktop', 'blocked.txt')}'`;
+    const cliFailure = `ls: ${path.join(homedir(), 'Desktop')}: Operation not permitted`;
     expect(detectProtectedFolderEperm(failure, 'linux')).toBeNull();
     expect(detectProtectedFolderEperm(failure, 'win32')).toBeNull();
+    expect(detectProtectedFolderEperm(cliFailure, 'linux')).toBeNull();
+    expect(detectProtectedFolderEperm(cliFailure, 'win32')).toBeNull();
     expect(
       detectProtectedFolderEperm(
         `ENOENT: '${path.join(homedir(), 'Desktop', 'missing.txt')}'`,
@@ -104,7 +169,6 @@ describe('protected folder permission guidance', () => {
 
   it('requires the denial phrase and the protected path to be near each other', () => {
     const blocked = path.join(homedir(), 'Documents', 'blocked.txt');
-    // 读到一份**内容里写着 EPERM 的源码**:关键词与路径同时出现,但相隔很远。
     const sourceFileRead = [
       "const EPERM_PATTERNS = /operation not permitted|eperm/i;",
       'x'.repeat(600),
@@ -112,7 +176,6 @@ describe('protected folder permission guidance', () => {
     ].join('\n');
     expect(detectProtectedFolderEperm(sourceFileRead, 'darwin')).toBeNull();
 
-    // 真实报错里两者紧挨着,必须仍然命中。
     expect(
       detectProtectedFolderEperm(
         `Error: EPERM: operation not permitted, open '${blocked}'`,
@@ -123,7 +186,6 @@ describe('protected folder permission guidance', () => {
 
   it('finds a near pair even when unrelated far-apart occurrences come first', () => {
     const blocked = path.join(homedir(), 'Desktop', 'blocked.txt');
-    // 先来一对隔得很远的(无关),真正的报错出现在后面;双指针扫描不能在第一对就放弃。
     const text = [
       'EPERM appears here first, with no path nearby',
       'y'.repeat(400),
@@ -159,14 +221,11 @@ describe('protected folder permission guidance', () => {
 
   it('serializes probes process-wide and only consumes the slot once guidance is shown', () => {
     expect(beginProtectedFolderCheck('Desktop')).toBe(true);
-    // 探测进行中:同目录与其它目录都必须等,未授权的 readdir 会卡在系统弹窗上。
     expect(beginProtectedFolderCheck('Desktop')).toBe(false);
     expect(beginProtectedFolderCheck('Documents')).toBe(false);
-    // 结束的是别的目录时不得误放开当前占位。
     endProtectedFolderCheck('Documents');
     expect(beginProtectedFolderCheck('Documents')).toBe(false);
 
-    // 探测结论是「权限正常」时不标记已提示:名额没被误报吃掉,之后真被拒仍会提示。
     endProtectedFolderCheck('Desktop');
     expect(beginProtectedFolderCheck('Desktop')).toBe(true);
 

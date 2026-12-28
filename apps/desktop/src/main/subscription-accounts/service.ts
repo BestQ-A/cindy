@@ -1,3 +1,5 @@
+import { runDesktopProviderWork } from '../provider-group/writeBarrierCore.js';
+import { withDesktopSubscriptionWriter } from './quotaWriterCore.js';
 import { isProviderDisabled } from '@cindy/model-providers';
 import { isPluginEngineProviderIdShape, type SubscriptionAccountCommand, type SubscriptionProvider } from '../../shared/subscriptionAccounts.js';
 import { runPluginEngineAccountCommand } from '../plugin-engine-accounts/runtime.js';
@@ -9,6 +11,7 @@ import {
 } from '../maker-host/index.js';
 import { requestAnthropicModelProbe } from '../maker-host/model-discovery/anthropic.js';
 import { activeOwnerScopeKey, isAppSessionBoundaryPending } from '../appSessionState.js';
+import { getDeviceLinkInvokeContext } from '../device-link/invoke-context.js';
 import { getSessionProvider } from '../maker-host/session-provider-store.js';
 import { getActiveCatalog } from '../maker-host/active-catalog.js';
 import { readModelDisableOverrides } from '../maker-host/model-disable-store.js';
@@ -20,11 +23,6 @@ import { publishSubscriptionPoolProviders } from '../maker-host/createDesktopPro
 import { migrateLegacyCodexAccounts, readAccountBinding, readLegacyCodexAccountId } from './store.js';
 import { placeSubscriptionAccount, resolveSubscriptionPoolProvider } from './placement.js';
 
-/**
- * A legacy Codex connection the user merges, or merges into, joins the OpenAI pool first as an
- * account that still belongs to itself (subscription-account-pools.md 合并与拿出由用户决定). Only
- * metadata changes: its login, directory, permissions and old tasks stay as they are.
- */
 async function registerLegacyCodexConnection(providerId: string | null, assertCurrent: () => void): Promise<void> {
   assertCurrent();
   if (!providerId || resolveSubscriptionPoolProvider(providerId)) return;
@@ -54,27 +52,47 @@ export function refreshLinkedSubscriptionProvider(kind: SubscriptionProvider) {
   refreshSelectableModelsAndBroadcast({ providerId: kind });
 }
 
-/** Shared by the owner UI and helper, after their ordinary authorization checks. */
 export async function executeSubscriptionAccountCommand(
   command: SubscriptionAccountCommand,
   assertCanMerge?: () => void,
+  options?: { staleWhileRevalidate?: boolean },
+) {
+  const execute = () => executeAccountCommand(command, assertCanMerge, options);
+  if (isPluginEngineProviderIdShape(command.providerId)) return runDesktopProviderWork(execute);
+  if (command.action === 'read' || command.action === 'preview') return runDesktopProviderWork(execute);
+  return withDesktopSubscriptionWriter(execute);
+}
+
+async function executeAccountCommand(
+  command: SubscriptionAccountCommand,
+  assertCanMerge?: () => void,
+  options?: { staleWhileRevalidate?: boolean },
 ) {
   const owner = activeOwnerScopeKey();
   const assertCurrent = () => {
     if (owner !== activeOwnerScopeKey() || isAppSessionBoundaryPending()) throw new Error('Subscription accounts changed');
   };
-  // Plugin engines keep their own pools (plugin-engine-accounts/runtime.ts) with the same commands;
-  // their change notification also refreshes the engine list (taken-out providers come and go).
-  if (isPluginEngineProviderIdShape(command.providerId)) return runPluginEngineAccountCommand(command);
-  // Adding a new account into a legacy connection (the add wizard offers connected ones) registers
-  // that connection the same way first; otherwise it is not yet a provider of the pool.
+  const staleWhileRevalidate = command.action === 'read'
+    && command.forceRefresh !== true
+    && (options?.staleWhileRevalidate ?? Boolean(getDeviceLinkInvokeContext()));
+  if (isPluginEngineProviderIdShape(command.providerId)) {
+    return runPluginEngineAccountCommand(
+      command,
+      staleWhileRevalidate ? { staleWhileRevalidate: true } : undefined,
+    );
+  }
   if (command.action === 'merge' || command.action === 'place' || command.action === 'add') {
     await registerLegacyCodexConnection(command.action === 'place' ? null : command.providerId, assertCurrent);
     if (command.action !== 'add') await registerLegacyCodexConnection(command.target, assertCurrent);
     if (owner !== activeOwnerScopeKey() || isAppSessionBoundaryPending())
       throw new Error('Subscription accounts changed');
   }
-  let result = await runSubscriptionAccountCommand(command, assertCanMerge);
+  let result = await runSubscriptionAccountCommand(
+    command,
+    assertCanMerge,
+    undefined,
+    staleWhileRevalidate ? { staleWhileRevalidate: true } : undefined,
+  );
   const kind = result.kind ?? resolveSubscriptionPoolProvider(command.providerId)?.kind;
   if (
     command.action === 'read' &&
@@ -88,9 +106,6 @@ export async function executeSubscriptionAccountCommand(
     if (owner !== activeOwnerScopeKey() || isAppSessionBoundaryPending())
       throw new Error('Subscription accounts changed');
     const providerId = getSessionProvider(command.taskId);
-    // Older tasks can resume a native session without a task binding. They are
-    // not new allocations: prefer its recorded native binding, otherwise leave
-    // the account unknown rather than previewing a different eligible account.
     if (
       !maker ||
       (meta?.sdkSessionId &&
@@ -102,8 +117,6 @@ export async function executeSubscriptionAccountCommand(
       result.boundAccountId = meta?.sdkSessionId
         ? readAccountBinding(`native:${meta.sdkSessionId}`, kind)?.accountId
         : undefined;
-      // A duplicate home can be folded out of the ordinary list. Keep the old task's exact
-      // native row, not just an ID that its account picker can no longer find.
       if (result.boundAccountId && !result.accounts.some(account => account.id === result.boundAccountId)) {
         result = await readSubscriptionPool(command.providerId, false, command.taskId, meta?.sdkSessionId);
         assertCurrent();
@@ -116,7 +129,6 @@ export async function executeSubscriptionAccountCommand(
   if (command.action !== 'read' && command.action !== 'preview' && command.action !== 'cancel') {
     if (owner !== activeOwnerScopeKey() || isAppSessionBoundaryPending())
       throw new Error('Subscription accounts changed');
-    // Created, merged and taken-out providers appear in (or leave) the catalog right away.
     publishSubscriptionPoolProviders();
     refreshSelectableModelsAndBroadcast({ providerId: command.providerId });
   }

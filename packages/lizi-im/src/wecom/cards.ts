@@ -3,12 +3,11 @@ import type {
   TemplateCardButton,
 } from '@wecom/aibot-node-sdk';
 
-import type { InteractiveCardButton, InteractiveCardSpec } from '../types.js';
+import type { InteractiveCardButton, InteractiveCardSpec, InteractiveCardVerbatim } from '../types.js';
 import { tt } from '../transportText.js';
+import { WECOM_MAX_MESSAGE_BYTES } from './codec.js';
 
-/** WeCom `button_interaction` supports at most 6 buttons per card. */
 export const WECOM_CARD_MAX_BUTTONS = 6;
-/** Page size when paginating specs with > 6 buttons (leaving room for prev/next). */
 export const WECOM_CARD_PAGE_SIZE = 4;
 
 const MAX_TITLE_CHARS = 26;
@@ -17,6 +16,8 @@ const MAX_SUBTITLE_CHARS = 112;
 const MAX_QUOTE_CHARS = 480;
 const MAX_BUTTON_LABEL_CHARS = 12;
 const LONG_BODY_COMPANION_THRESHOLD = 360;
+const FENCE = '```';
+const CODE_BLOCK = /^[ \t]*(`{3,})[^`\n]*\n(?:([\s\S]*?)\n)??[ \t]*\1`*[ \t]*$/gm;
 
 export const WECOM_BUTTON_KEY_PREFIX = 'btn:';
 export const WECOM_PAGE_KEY_PREFIX = '__page:';
@@ -25,8 +26,14 @@ export interface BuiltWecomCard {
   card: TemplateCard;
   page: number;
   totalPages: number;
-  /** When the card body is too long for template_card fields, send full markdown ahead of the card. */
   longBodyMarkdown?: string;
+  verbatimFileText?: string;
+}
+
+interface VerbatimSplit {
+  before: string;
+  text: string;
+  after: string;
 }
 
 export function parseWecomButtonKey(
@@ -43,13 +50,12 @@ export function parseWecomButtonKey(
   return null;
 }
 
-/**
- * Strip markdown syntax into clean plain text for WeCom template card fields
- * (main_title, sub_title_text, quote_area), which render plain text literally.
- */
-export function stripMarkdownForWecomCard(source: string): string {
+function normalizeNewlines(source: string): string {
+  return source.replace(/\r\n?/g, '\n');
+}
+
+function stripProse(source: string): string {
   return source
-    .replace(/\r\n?/g, '\n')
     .replace(/```[^\n]*\n?([\s\S]*?)```/g, '$1')
     .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
     .replace(/`([^`]+)`/g, '$1')
@@ -59,8 +65,47 @@ export function stripMarkdownForWecomCard(source: string): string {
     .replace(/(^|\s)_([^_\n]+)_(?=\s|$|[.,!?;:，。！？；：])/g, '$1$2')
     .replace(/^#{1,6}\s+/gm, '')
     .replace(/^>\s?/gm, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+    .replace(/\n{3,}/g, '\n\n');
+}
+
+function stripAroundCodeBlocks(source: string): string {
+  let plain = '';
+  let end = 0;
+  for (const match of source.matchAll(CODE_BLOCK)) {
+    plain += stripProse(source.slice(end, match.index)) + (match[2] ?? '');
+    end = match.index + match[0].length;
+  }
+  return plain + stripProse(source.slice(end));
+}
+
+export function stripMarkdownForWecomCard(source: string): string {
+  return stripAroundCodeBlocks(normalizeNewlines(source)).trim();
+}
+
+function splitVerbatim(body: string, verbatim?: InteractiveCardVerbatim): VerbatimSplit | null {
+  if (!verbatim) return null;
+  const text = normalizeNewlines(verbatim.text);
+  const block = `\n${text}\n${FENCE}`;
+  const start = body.lastIndexOf(block);
+  if (start < 0) return null;
+  return {
+    before: body.slice(0, start).replace(/(^|\n)```[^`\n]*$/, '$1'),
+    text,
+    after: body.slice(start + block.length),
+  };
+}
+
+function verbatimCompanion(
+  before: string,
+  full: string,
+): Pick<BuiltWecomCard, 'longBodyMarkdown' | 'verbatimFileText'> {
+  const prose = before.trim();
+  const markdown = [prose, FENCE, full, FENCE].filter(Boolean).join('\n');
+  if (![prose, full].some((part) => part.includes(FENCE)) &&
+    Buffer.byteLength(markdown, 'utf8') <= WECOM_MAX_MESSAGE_BYTES) {
+    return { longBodyMarkdown: markdown };
+  }
+  return { ...(prose ? { longBodyMarkdown: prose } : {}), verbatimFileText: full };
 }
 
 function truncateLine(text: string, maxChars: number): string {
@@ -84,31 +129,27 @@ function mapButtonStyle(type: InteractiveCardButton['type']): number {
 function compactButtonLabel(label: string, numberedPrefix?: string): string {
   const clean = stripMarkdownForWecomCard(label).replace(/\s+/g, ' ').trim();
   if (!numberedPrefix) return truncateLine(clean || '选择', MAX_BUTTON_LABEL_CHARS);
-  // Strip leading emoji/status markers slightly only if needed; keep clear prefix.
   return truncateLine(`${numberedPrefix}${clean}`, MAX_BUTTON_LABEL_CHARS);
 }
 
-/**
- * Build a WeCom `TemplateCard` from Cindy's `InteractiveCardSpec`.
- * - 0 buttons → `text_notice` (resolved / status card)
- * - 1..6 buttons → `button_interaction` (one-tap)
- * - >6 buttons → paginated `button_interaction` (4 options per page + prev/next)
- *   with full option labels listed in `quote_area` so nothing is lost to WeCom's
- *   short button-text limit.
- */
 export function buildWecomTemplateCard(
   spec: InteractiveCardSpec,
   taskId: string,
   requestedPage = 0,
 ): BuiltWecomCard {
   const plainTitle = stripMarkdownForWecomCard(spec.title ?? '');
-  const plainBody = stripMarkdownForWecomCard(spec.body ?? '');
+  const body = normalizeNewlines(spec.body ?? '');
+  const verbatim = splitVerbatim(body, spec.verbatim);
+  const plainBody = verbatim
+    ? `${stripAroundCodeBlocks(verbatim.before)}${verbatim.text}${stripAroundCodeBlocks(verbatim.after)}`.trim()
+    : stripMarkdownForWecomCard(body);
+  const hasCode = verbatim !== null || body.search(CODE_BLOCK) >= 0;
   const bodyLines = plainBody.split('\n').map((l) => l.trim()).filter(Boolean);
   const resolvedTitle = truncateLine(
     plainTitle || bodyLines[0] || 'Cindy',
     MAX_TITLE_CHARS,
   );
-  const bodyForCard = plainTitle || (bodyLines[0]?.length ?? 0) > MAX_TITLE_CHARS
+  const bodyForCard = plainTitle || hasCode || (bodyLines[0]?.length ?? 0) > MAX_TITLE_CHARS
     ? plainBody
     : bodyLines.slice(1).join('\n').trim();
 
@@ -243,10 +284,10 @@ export function buildWecomTemplateCard(
   const companionMarkdown = bodyForCard.length > bodyQuoteLimit
     ? markdownBody
     : longBodyMarkdown;
-  return {
-    card,
-    page,
-    totalPages,
-    ...(companionMarkdown ? { longBodyMarkdown: companionMarkdown } : {}),
-  };
+  const companion = verbatim && spec.verbatim
+    ? bodyForCard === subTitle && spec.verbatim.full === spec.verbatim.text
+      ? {}
+      : verbatimCompanion(verbatim.before, spec.verbatim.full)
+    : companionMarkdown ? { longBodyMarkdown: companionMarkdown } : {};
+  return { card, page, totalPages, ...companion };
 }

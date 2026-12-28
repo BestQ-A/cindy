@@ -1,15 +1,5 @@
 // @vitest-environment jsdom
 
-/**
- * FileTreeView 的 active prop —— RSB 多标签是 keep-alive（同时挂载、CSS hidden
- * 切换可见性），隐藏 tab 的树此前照常渲染全部行。
- *
- * 起因（实测）：每行（lucide 图标 + i18n wrapper + DOM 创建）约 0.25ms，`node_modules`
- * 展开后单棵树就有上千行 —— 两份并行渲染把展开时的主线程阻塞从 ~312-360ms 抬到
- * 570-740ms。数据层留在父组件（useFileTree 的 store / watcher / 展开态持久化），
- * 这里只规定「隐藏宿主不产出 DOM」。
- */
-
 import { cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -50,7 +40,6 @@ function makeTree(): UseFileTreeReturn {
 }
 
 afterEach(async () => {
-  // 先排干 react-virtual 的 150ms「滚动结束」debounce，再卸载（见 treeViewportStub 注释）。
   await flushTreeVirtualizerScrollReset();
   cleanup();
   resetTestViewportSize();
@@ -64,6 +53,7 @@ describe('FileTreeView active prop（隐藏 tab 不渲染行，容器保留）',
         scrollScope="test-tab"
         selectedPath={null}
         onSelectFile={vi.fn()}
+        onRetry={vi.fn()}
       />,
     );
     const scroller = container.querySelector('.tree-hscroll') as HTMLElement;
@@ -77,10 +67,9 @@ describe('FileTreeView active prop（隐藏 tab 不渲染行，容器保留）',
         scrollScope="test-tab"
         selectedPath={null}
         onSelectFile={vi.fn()}
+        onRetry={vi.fn()}
       />,
     );
-    // 虚拟化后隐藏保留最后一个视口的行（有界，见 scroll.test 的契约用例），
-    // 这里只锁滚动容器不被卸载：return null 式实现会连容器卸掉，切回标签回到顶部。
     const hiddenScroller = container.querySelector('.tree-hscroll') as HTMLElement;
     expect(hiddenScroller).not.toBeNull();
     expect(hiddenScroller).toBe(scroller);
@@ -93,6 +82,7 @@ describe('FileTreeView active prop（隐藏 tab 不渲染行，容器保留）',
         scrollScope="test-tab"
         selectedPath={null}
         onSelectFile={vi.fn()}
+        onRetry={vi.fn()}
       />,
     );
     expect(container.querySelectorAll('[data-relpath]')).toHaveLength(2);
@@ -106,6 +96,7 @@ describe('FileTreeView active prop（隐藏 tab 不渲染行，容器保留）',
         scrollScope="test-tab"
         selectedPath={null}
         onSelectFile={vi.fn()}
+        onRetry={vi.fn()}
       />,
     );
     expect(defaulted.container.querySelectorAll('[data-relpath]')).toHaveLength(2);
@@ -118,6 +109,7 @@ describe('FileTreeView active prop（隐藏 tab 不渲染行，容器保留）',
         scrollScope="test-tab"
         selectedPath={null}
         onSelectFile={vi.fn()}
+        onRetry={vi.fn()}
       />,
     );
     expect(explicit.container.querySelectorAll('[data-relpath]')).toHaveLength(2);

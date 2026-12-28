@@ -1,11 +1,3 @@
-/**
- * 另一台电脑在用本机设备身份时的提示(判定见 main/device-link/deviceIdentityConflict.ts)。
- *
- * - DeviceIdentityConflictNotice：主窗口常驻，确认冲突时弹一张不会自动消失的提醒卡，
- *   带用户去「设置 → 远程控制 → 我的设备」；冲突解除时收起。
- * - DeviceIdentityConflictRow：「我的设备」本机卡片里的说明与「给这台电脑换一个新身份」。
- * 换身份只在用户确认后发生，没有冲突的用户看不到任何变化。
- */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
@@ -28,7 +20,7 @@ export function useDeviceIdentityConflict(): DeviceLinkIdentityConflict | null {
       .then((state) => {
         if (!disposed && !pushed) setConflict(state?.identityConflict ?? null);
       })
-      .catch(() => { /* 读不到状态时等下一次推送 */ });
+      .catch(() => { });
     return () => {
       disposed = true;
       off?.();
@@ -51,7 +43,6 @@ export function DeviceIdentityConflictNotice() {
       shownFor.current = null;
       return;
     }
-    // 同一次冲突只提醒一次；用户点了「稍后」不再打扰，设置页里仍能看到。
     if (shownFor.current === conflict.detectedAt) return;
     shownFor.current = conflict.detectedAt;
     toastId.current = toast.warning(t('settings.devices.identityConflict.toastBody'), {
@@ -73,12 +64,7 @@ export function DeviceIdentityConflictNotice() {
   return null;
 }
 
-/** 本机卡片里的冲突说明；conflict 由卡片读取，同一份状态也用来收起重复的连接问题提示。 */
-export function DeviceIdentityConflictRow({ conflict }: { conflict: DeviceLinkIdentityConflict | null }) {
-  return conflict ? <ConfirmedDeviceIdentityConflictRow conflict={conflict} /> : null;
-}
-
-function ConfirmedDeviceIdentityConflictRow({ conflict }: { conflict: DeviceLinkIdentityConflict }) {
+export function useReplaceDeviceIdentity(): { replacing: boolean; replace: (otherName: string) => Promise<void> } {
   const { t } = useTranslation();
   const { confirm } = useConfirmDialog();
   const [replacing, setReplacing] = useState(false);
@@ -100,13 +86,22 @@ function ConfirmedDeviceIdentityConflictRow({ conflict }: { conflict: DeviceLink
     setReplacing(true);
     try {
       await window.electronAPI.deviceLink.replaceDeviceIdentity();
-      // 成功后应用自行重启；按钮保持忙碌，避免重复点击。
     } catch {
       setReplacing(false);
       toast.error(t('settings.devices.identityConflict.failed'));
     }
   }, [confirm, t]);
 
+  return { replacing, replace };
+}
+
+export function DeviceIdentityConflictRow({ conflict }: { conflict: DeviceLinkIdentityConflict | null }) {
+  return conflict ? <ConfirmedDeviceIdentityConflictRow conflict={conflict} /> : null;
+}
+
+function ConfirmedDeviceIdentityConflictRow({ conflict }: { conflict: DeviceLinkIdentityConflict }) {
+  const { t } = useTranslation();
+  const { replacing, replace } = useReplaceDeviceIdentity();
   const name = conflict.otherDeviceName;
   return (
     <div className="mt-3 flex flex-col gap-2 border-t border-[var(--border-default)] pt-3">

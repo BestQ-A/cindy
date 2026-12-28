@@ -1,10 +1,3 @@
-/**
- * Serializable git-review IPC DTOs shared by main, preload, and renderer.
- *
- * Keep process-local dependencies and callbacks out of this file; main-only
- * service deps live in main/git-review/types.ts.
- */
-
 export type ReviewSource = 'unstaged' | 'staged' | 'commit' | 'branch' | 'last-turn';
 
 export type ReviewDisableReason =
@@ -257,15 +250,10 @@ export interface ReviewBranchBaseCandidate {
   refName: string;
   shortName: string;
   kind: ReviewBranchBaseCandidateKind;
+  isLocalUpstream?: boolean;
   remote: string | null;
   oid: string;
   isStaleRisk?: boolean;
-  /**
-   * This ref is the repository's default branch — the remote's published HEAD,
-   * a conventional `main`/`master`, or whatever `init.defaultBranch` names.
-   * Only the branch reader can see that config, so consumers must not try to
-   * recognize a default by its name alone.
-   */
   isDefaultBranch?: boolean;
 }
 
@@ -421,7 +409,6 @@ export interface ReviewPushPushedResult {
   stdout: string;
   stderr: string;
   aheadBehind: AheadBehind;
-  /** True when the push succeeded after a zero-token clean rebase onto the remote branch. */
   syncedBeforePush?: boolean;
 }
 
@@ -435,14 +422,22 @@ export interface ReviewPushNeedsForceResult {
   behind: number;
   upstream: string | null;
   stderr: string;
-  /** Local branch name (present on newer hosts for conflict handoff prompts). */
   branch?: string;
-  /** True when working tree is clean, no git op is in progress, and merge-tree proved zero conflicts. */
   canSyncCleanly?: boolean;
-  /** Up to 6 repo-relative conflicting paths reported by merge-tree when conflicts exist. */
   conflictFiles?: string[];
-  /** True when the checkout has uncommitted changes preventing automatic rebase. */
   dirty?: boolean;
 }
 
 export type ReviewPushResult = ReviewPushPushedResult | ReviewPushNeedsForceResult;
+
+export interface LocalMergeRequest {
+  sessionId: string;
+  target: string;
+}
+
+export type LocalMergeResult =
+  | { kind: 'ready'; source: string; target: string; sourceOid: string; targetOid: string;
+      commits: number; files: number; dirty: boolean; lease: string }
+  | { kind: 'merged'; pushed: false; removedWorktree: false }
+  | { kind: 'conflict'; paths: string[] }
+  | { kind: 'blocked' | 'dirty' | 'operation' | 'stale' | 'diverged' | 'current' | 'running' };

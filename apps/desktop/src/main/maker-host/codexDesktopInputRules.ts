@@ -5,15 +5,39 @@ import { COMPUTER_TOOL_NAMES } from '@cindy/mcps/computer';
 import { codexHomeDir } from '../../shared/codexHome.js';
 import { atomicWriteFileSync } from '../utils/atomicWriteFile.js';
 
-// Codex evaluates native prefix rules before spawning shell commands, including
-// in Full Access. Match driver entry points, never text in search arguments.
-const verbs = new Set(['call', 'mcp', 'run_steps', 'end_session', ...COMPUTER_TOOL_NAMES]);
+const DRIVER_ACTION_VERBS = [
+  'call', 'mcp', 'run_steps', 'end_session', 'start_session',
+  'run_script', 'kill_app', 'clipboard_read', 'clipboard_write', 'agent_display',
+  'page', 'get_browser_state', 'browser_prepare', 'browser_cdp', 'parse_visual_regions',
+  'set_config', 'install_extension', 'cursor', 'connect', 'test',
+  'set_agent_cursor', 'set_agent_cursor_enabled', 'set_agent_cursor_motion', 'set_agent_cursor_style',
+  'set_agent_cursor_theme', 'set_agent_cursor_badge',
+];
+const DRIVER_NESTED_ACTIONS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['permissions', ['grant', 'vnc']],
+  ['skills', ['install', 'update']],
+  ['config', ['set', 'reset']],
+  ['recording', ['start']],
+  ['update', ['--apply']],
+];
+const INPUT_PROGRAMS = ['cliclick', 'wtype', 'dotool', 'dotoolc', 'xvkbd', 'nircmd', 'nircmd.exe', 'nircmdc', 'nircmdc.exe'];
+const X11_INPUT_PROGRAMS = ['xdotool', 'ydotool', 'xte'];
+const X11_INPUT_VERBS = ['key', 'type', 'click', 'mousemove', 'mousedown', 'mouseup'];
+
+const verbs = new Set([...DRIVER_ACTION_VERBS, ...COMPUTER_TOOL_NAMES]);
 verbs.delete('status');
 verbs.delete('check_permissions');
 const aliases = [...new Set([...verbs].flatMap(verb => [verb, verb.replaceAll('_', '-')]))];
-const rule = '# Managed by Cindy.\n' + ['cua-driver', 'cua-driver.exe'].map(program =>
-  `prefix_rule(pattern=[${JSON.stringify(program)}, ${JSON.stringify(aliases)}], decision="forbidden", justification="SHELL_DESKTOP_INPUT_NOT_ALLOWED: Use cindy_computer for desktop operations.")\n`
-).join('');
+const forbid = (...pattern: Array<string | readonly string[]>) =>
+  `prefix_rule(pattern=${JSON.stringify(pattern)}, decision="forbidden", justification="SHELL_DESKTOP_INPUT_NOT_ALLOWED: Use cindy_computer for desktop operations.")\n`;
+const rule = '# Managed by Cindy.\n' + [
+  ...['cua-driver', 'cua-driver.exe'].flatMap(program => [
+    forbid(program, aliases),
+    ...DRIVER_NESTED_ACTIONS.map(([verb, actions]) => forbid(program, verb, actions)),
+  ]),
+  ...INPUT_PROGRAMS.map(program => forbid(program)),
+  ...X11_INPUT_PROGRAMS.map(program => forbid(program, X11_INPUT_VERBS)),
+].join('');
 
 async function ensureManagedDirectory(root: string, directory: string): Promise<string> {
   let parent = await fs.realpath(root);
@@ -26,7 +50,6 @@ async function ensureManagedDirectory(root: string, directory: string): Promise<
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
 
-  // Check each existing ancestor before creating a missing account directory.
   for (const component of relative.split(path.sep)) {
     parent = path.join(parent, component);
     try {
@@ -58,8 +81,6 @@ async function resolveLinkedAppHomeRoot(appHome: string): Promise<'skip' | 'link
     throw new Error('Unexpected Codex desktop rule directory');
   }
 
-  // Never write persistent command restrictions into the user's standalone
-  // Codex CLI home (~/.codex or custom CODEX_HOME) when codex-home links to it.
   const standaloneCandidates = new Set([
     codexHomeDir(process.env, os.homedir()),
     path.join(os.homedir(), '.codex'),
@@ -71,9 +92,6 @@ async function resolveLinkedAppHomeRoot(appHome: string): Promise<'skip' | 'link
   return 'linked';
 }
 
-/** Install only into a Cindy-owned runtime home. The default subscription may
- * use the person's standalone ~/.codex, and resumed tasks can have an external
- * history home. Never add a persistent command restriction to those locations. */
 export async function prepareCodexDesktopInputRules(runtimeHome: string, appHome: string): Promise<void> {
   const profile = path.relative(os.homedir(), runtimeHome);
   const account = path.relative(path.join(path.dirname(appHome), 'codex-accounts'), runtimeHome).split(path.sep);
@@ -81,10 +99,6 @@ export async function prepareCodexDesktopInputRules(runtimeHome: string, appHome
   const poolAccount = /^\.codex-cindy-[a-f0-9]{12}-[a-f0-9-]{36}$/.test(profile);
   if (runtimeHome !== appHome && !legacyAccount && !poolAccount) return;
 
-  // Anchor the resolved home under the same trusted parent; do not follow a
-  // redirected account, rules directory, or rule file into an external profile.
-  // An explicitly linked appHome (e.g. a Windows NTFS junction moving codex-home
-  // to another drive) is trusted as the root unless it targets ~/.codex.
   const linkedAppHome = !legacyAccount && !poolAccount
     ? await resolveLinkedAppHomeRoot(appHome)
     : 'default';

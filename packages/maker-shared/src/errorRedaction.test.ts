@@ -2,11 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   canOfferCodexHistoryRecovery,
+  classifyProviderLimitMessage,
+  CLAUDE_SESSION_LOGIN_MISMATCH_REASON,
   extractNonSecretErrorSignals,
   extractProviderSafetyRefusalCategory,
   GATEWAY_PROXY_TOKEN_INVALID_REASON,
   isAccountUsageLimitReachedText,
   isCindyGatewayProxyTokenInvalidError,
+  isClaudeSessionOwnerRefusedError,
   isGatewayProxyTokenInvalidError,
   isProviderSafetyRefusalError,
   isResponsesLiteParallelToolCallsError,
@@ -15,14 +18,19 @@ import {
   PROVIDER_SAFETY_REFUSAL_REASON,
   redactSensitiveText,
   redactSensitiveTextDeep,
+  sanitizeAcpActionRequiredText,
   parseAgentErrorCode,
   requiresAgentErrorConfigurationChange,
   parseGeminiInputRateLimit,
+  pluginPoolUnavailableMessage,
   localizeSubscriptionAccountError,
 } from './errorRedaction.js';
 
-// #7356 follow-up, unit: fixed Host causes must survive presentation without
-// promoting arbitrary reviewer text (or a known sentence embedded in it).
+it('preserves word boundaries in multiline ACP guidance and removes bidi controls', () => {
+  expect(sanitizeAcpActionRequiredText('  Run dr\u202Eoid.\r\n\tThen\t  retry.  '))
+    .toBe('Run droid. Then retry.');
+});
+
 describe('MCP automatic review cause presentation', () => {
   const prefix = '[MCP_APPROVAL_AUTO_BLOCKED] Automatic approval review blocked this tool call. No user rejection was received. ';
   it.each([
@@ -67,9 +75,6 @@ describe('MCP automatic review cause presentation', () => {
   });
 });
 
-// #10187: unit coverage for the host's explicit guest resume refusal. Existing
-// code-only cases cannot distinguish it from other REMOTE_AGENT_INVALID errors.
-// Pi's casing/punctuation variant shares presentation only, never automatic replay.
 describe('guest resume rejection guidance', () => {
   const refusal = '[REMOTE_AGENT_INVALID] this conversation cannot be resumed on this computer';
   it.each([
@@ -90,6 +95,24 @@ describe('guest resume rejection guidance', () => {
     'this conversation cannot be resumed on this computer',
   ])('preserves the existing fallback for other refusals and network errors: %s', message => {
     expect(requiresAgentErrorConfigurationChange(message)).toBe(false);
+  });
+});
+
+describe('Claude session owner refusal', () => {
+  const refusal = "Nothing was sent: this session can't continue on your current sign-in. To continue it here, sign in again with the account or API key it began with.";
+  it.each([
+    [refusal, undefined],
+    [refusal.replace("can't", 'can’t'), undefined],
+    ['any wording', CLAUDE_SESSION_LOGIN_MISMATCH_REASON],
+  ])('recognizes the refusal from its text or its reason', (message, reason) => {
+    expect(isClaudeSessionOwnerRefusedError(message, reason)).toBe(true);
+  });
+  it.each([
+    'Nothing was sent: the request was empty.',
+    `The assistant quoted: ${refusal}`,
+    'Please sign in again.',
+  ])('leaves other errors alone: %s', message => {
+    expect(isClaudeSessionOwnerRefusedError(message)).toBe(false);
   });
 });
 
@@ -116,6 +139,21 @@ describe('Responses Lite request error classification', () => {
   });
   it.each(['Invalid API key', 'Unsupported effort value', 'parallel_tool_calls is unsupported', ''])('does not misclassify unrelated errors: %s', message => {
     expect(isResponsesLiteParallelToolCallsError(message)).toBe(false);
+  });
+});
+
+describe('classifyProviderLimitMessage', () => {
+  const body = '{"error":{"code":"rate_limit_exceeded","type":"insufficient_quota"}}';
+
+  it.each(['status 429', 'status code \t: 429', 'API error ( 429)'])('recognizes %s around a provider response', status => {
+    expect(classifyProviderLimitMessage(status + ' ' + body, false)).toBe('RATE_LIMITED');
+    expect(classifyProviderLimitMessage('Request failed: ' + body + ' ' + status, false)).toBe('RATE_LIMITED');
+  });
+
+  it('keeps the quota fallback when long whitespace is followed by a missing or unrelated status', () => {
+    const label = 'status' + '\t'.repeat(8192);
+    expect(classifyProviderLimitMessage(label + 'unknown ' + body, false)).toBe('QUOTA_EXCEEDED');
+    expect(classifyProviderLimitMessage(body + ' ' + label + '400', false)).toBe('QUOTA_EXCEEDED');
   });
 });
 
@@ -159,9 +197,6 @@ describe('matchesDeterministicUsageExhaustionText', () => {
   });
 });
 
-// Desktop and Mobile showed only "reply failed" for a subscription usage limit, so the cause
-// was hidden behind the details toggle. Entry: the shared predicate both summaries call.
-// Balance, budget and transient rate limits have a different next step and must stay out.
 describe('isAccountUsageLimitReachedText', () => {
   it.each([
     "You've hit your session limit · resets 1:20am (Asia/Shanghai)",
@@ -187,7 +222,6 @@ describe('isAccountUsageLimitReachedText', () => {
     '',
     'HTTP 429 Too Many Requests',
     'Rate limit reached for gpt-5.5',
-    // PR #11526: the "hit your" form used the same branch as periodic limits.
     "You've hit your rate limit",
     "You've hit your session limit: budget_exceeded",
     'insufficient_quota: usage limit reached',
@@ -251,7 +285,6 @@ describe('redactSensitiveText', () => {
     expect(output).not.toContain('dXNlcjpwYXNz');
   });
 
-  // #9836: provider 403 must survive redaction; opaque credential digits must not become routing signals.
   it.each([
     ['HTTP 403: The caller does not have permission', 403],
     ['{"status":403,"message":"Forbidden"}', 403],
@@ -263,6 +296,35 @@ describe('redactSensitiveText', () => {
   ])('preserves an explicit provider access status in %s', (input, errorStatus) => {
     expect(extractNonSecretErrorSignals(input)).toEqual({
       ...(errorStatus === undefined ? {} : { errorStatus }), usageLimit: false,
+    });
+  });
+
+  it.each([
+    [404, '{"code":"model_not_found"}', 'model_unavailable'],
+    [404, '{"error":{"code":"model_not_found"}}', 'model_unavailable'],
+    [404, '{"type":"model_not_found"}', 'model_unavailable'],
+    [404, '{"error":{"type":"model_not_found"}}', 'model_unavailable'],
+    [404, '404 {"code":"model_not_found","type":"invalid_request_error"}', 'model_unavailable'],
+    [400, '400 {"code":"model_not_found"}', 'model_unavailable'],
+    [400, '400 {"type":"model_not_found"}', 'model_unavailable'],
+    [404, '400 {"code":"model_not_found"}', 'upstream-http-error'],
+    [400, '{"code":"model_not_found"}', 'model_unavailable'],
+    [400, '{"error":{"code":"model_not_found","type":"invalid_request_error"}}', 'model_unavailable'],
+    [400, '{"type":"model_not_found"}', 'model_unavailable'],
+    [400, '{"error":{"type":"model_not_found"}}', 'model_unavailable'],
+    [404, '{"code":"route_not_found","type":"model_not_found"}', 'route_not_found'],
+    [404, '{"error":{"type":"item_not_found"}}', 'item_not_found'],
+    [404, '{"error":{"type":"route_not_found"}}', 'route_not_found'],
+    [400, '{"code":"route_not_found","type":"model_not_found"}', 'upstream-http-error'],
+    [400, '{"message":"model_not_found"}', 'upstream-http-error'],
+    [404, '{"code":"item_not_found"}', 'item_not_found'],
+    [404, '{"code":"route_not_found","message":"model_not_found"}', 'route_not_found'],
+    [404, '{"message":"model_not_found"}', 'upstream-http-error'],
+    [404, 'model_not_found', 'upstream-http-error'],
+    [502, '{"code":"model_not_found"}', 'upstream-http-error'],
+  ])('classifies Cindy API status %i with body %s', (status, body, reason) => {
+    expect(extractNonSecretErrorSignals(`cindy API error (${status}): ${body}`)).toEqual({
+      errorStatus: status, reason, usageLimit: false,
     });
   });
 
@@ -343,8 +405,6 @@ describe('redactSensitiveText', () => {
   });
 
   it('keeps gateway principal redaction idempotent (review 反馈)', () => {
-    // 没有 negative lookahead 时第二遍会匹配 `aigw:[REDACTED`(`]` 在排除集里),
-    // 每跑一遍多长出一个 `]`;多路径重复调用 redactSensitiveText 是常态。
     const once = redactSensitiveText('aigw:v1:cindy:usr_a1b2c3');
     expect(once).toBe('aigw:[REDACTED]');
     expect(redactSensitiveText(once)).toBe('aigw:[REDACTED]');
@@ -360,8 +420,6 @@ describe('redactSensitiveText', () => {
     expect(extractNonSecretErrorSignals('{"code":"ExceededBudget"}')).toEqual({
       usageLimit: true,
     });
-    // 网关结构化错误也常用 error / message 字段承载额度码(review 反馈:只认
-    // code|type 会把 {"error":"ExceededBudget"} 判成普通错误进 blocked)。
     expect(extractNonSecretErrorSignals('{"error":"ExceededBudget","spend":12.3}')).toEqual({
       usageLimit: true,
     });
@@ -372,20 +430,19 @@ describe('redactSensitiveText', () => {
       errorStatus: 429,
       usageLimit: true,
     });
-    // A 504 gateway timeout is not a quota signal and carries no supported status.
     expect(
       extractNonSecretErrorSignals('{"code":"origin_gateway_timeout","status":504}'),
     ).toEqual({ usageLimit: false });
   });
 
-  // 测试价值
-  // - 生产入口与可观察结果：extractNonSecretErrorSignals（session.ts redactEventForListeners 与
-  //   rendererEventRedaction 调用）；从 `(code 404)` 括号语法提取 `errorStatus: 404`，同时过滤 token 片段。
-  // - Bug／规则依据：makecindy/cindy#14975，Antigravity ACP 返回 `NOT_FOUND (code 404): Requested entity was not found.`
-  //   因未包含 404 且不允许 `(` 前导导致 errorStatus 丢失。
-  // - 现有覆盖缺口：现有用例仅验证 401/402/403/429/529 与空白/JSON 分隔符，未覆盖 `(code 404)`。
-  // - 最小失败输入：`ACP session/prompt failed (-32603): NOT_FOUND (code 404): Requested entity was not found.`。
-  // - tier：unit。
+  it('distinguishes the inline media budget from an account budget in the same error', () => {
+    const media = 'mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824';
+    expect(extractNonSecretErrorSignals(media)).toEqual({ usageLimit: false });
+    expect(extractNonSecretErrorSignals(media.toUpperCase())).toEqual({ usageLimit: false });
+    expect(extractNonSecretErrorSignals(`${media} | account budget exceeded`)).toEqual({ usageLimit: true });
+    expect(extractNonSecretErrorSignals(`HTTP 429: ${media}`)).toEqual({ errorStatus: 429, usageLimit: false });
+  });
+
   it('extracts parenthesized 404 status without matching token fragments', () => {
     expect(
       extractNonSecretErrorSignals(
@@ -431,7 +488,6 @@ describe('redactSensitiveTextDeep', () => {
       reason: 'principal aigw:[REDACTED] rejected',
       sibling: 'plain diagnostic text',
     });
-    // 顶层字符串本身也走同一条规则。
     expect(redactSensitiveTextDeep(SK)).toBe('[REDACTED_KEY]');
   });
 
@@ -444,8 +500,6 @@ describe('redactSensitiveTextDeep', () => {
   });
 
   it('returns non-string leaves untouched', () => {
-    // 不要用 new Date() 当样本:deep 走 Object.entries, Date 没有自有可枚举属性,
-    // 会被重建成空对象 {}。用 number / boolean / null / undefined。
     const output = redactSensitiveTextDeep({
       code: 42,
       ok: true,
@@ -482,7 +536,6 @@ describe('redactSensitiveTextDeep', () => {
 
     expect(second).toEqual(first);
     const serialized = JSON.stringify(second);
-    // 占位符不能被第二轮再吃一遍(撑成 [REDACTED]])。
     expect(serialized).not.toContain('[REDACTED]]');
     expect(serialized).not.toContain('abcdef123456');
     expect(serialized).not.toContain('hunter2');
@@ -542,14 +595,10 @@ describe('agent error envelopes shared by desktop and mobile', () => {
   });
 });
 
-// Unit regression: startup envelopes previously fell back to "reply failed".
-// The public presenter must preserve cause and trusted time across IPC wrappers.
 describe('subscription account startup guidance', () => {
   beforeEach(() => { vi.spyOn(Date, 'now').mockReturnValue(1899999999000); });
   afterEach(() => { vi.restoreAllMocks(); });
   const t = (key: string, options?: { resetAt: string }) => key + (options ? ` ${options.resetAt}` : '');
-  // Unit: reopening a saved error at/after reset must not present an expired
-  // timestamp as a future wait, regardless of which client renders it.
   it.each([-1, 0])('omits a reset timestamp %i ms from now', offset => {
     const message = `[SUBSCRIPTION_ACCOUNT_LIMITED] diagnostic\nresetAtMs=${Date.now() + offset}`;
     expect(localizeSubscriptionAccountError(message, t, 'zh-CN')).toBe('chat.subscriptionAccountError.limited');
@@ -564,7 +613,17 @@ describe('subscription account startup guidance', () => {
     'does not invent a reset time for %s', metadata => {
       expect(localizeSubscriptionAccountError(`[SUBSCRIPTION_ACCOUNT_LIMITED] diagnostic${metadata}`, t)).toBe('chat.subscriptionAccountError.limited');
     });
+  it.each(['login', 'verification', 'quota', 'cooling'] as const)('keeps the old pool fallback readable for %s', reason => {
+    const raw = 'LAZY_CREATE_FAILED: ' + pluginPoolUnavailableMessage(reason);
+    expect(raw).toMatch(/(?:^|: Error: )No subscription account is available$/);
+    expect(parseAgentErrorCode(raw)?.code).toBe('PLUGIN_ENGINE_POOL_UNAVAILABLE');
+  });
   it('keeps old ambiguous failures cause-neutral and rejects unrelated messages', () => {
+    const pool = 'LAZY_CREATE_FAILED: [PLUGIN_ENGINE_POOL_UNAVAILABLE] ';
+    expect(localizeSubscriptionAccountError(pool + 'quota\nresetAtMs=100', t)).toBe('chat.subscriptionAccountError.poolModelLimited');
+    expect(localizeSubscriptionAccountError(pool + 'login', t)).toBe('chat.subscriptionAccountError.loginRequired');
+    expect(localizeSubscriptionAccountError(pool + 'verification', t)).toBe('chat.subscriptionAccountError.poolVerification');
+    expect(localizeSubscriptionAccountError(pool + 'some upstream text', t)).toBe('chat.subscriptionAccountError.poolUnavailable');
     expect(localizeSubscriptionAccountError('LAZY_CREATE_FAILED: The task subscription account requires login or quota reset', t)).toBe('chat.subscriptionAccountError.legacy');
     expect(localizeSubscriptionAccountError('LAZY_CREATE_FAILED: No subscription account is available', t)).toBe('chat.subscriptionAccountError.poolUnavailable');
     expect(localizeSubscriptionAccountError('LAZY_CREATE_FAILED: [SUBSCRIPTION_POOL_MODEL_LIMITED] diagnostic\nresetAtMs=1900000000000\notherAccountSignedOut=true', t, 'zh-CN'))
@@ -574,10 +633,26 @@ describe('subscription account startup guidance', () => {
     expect(localizeSubscriptionAccountError('An upstream diagnostic mentions quota reset', t)).toBeNull();
     expect(localizeSubscriptionAccountError('[REMOTE_FUTURE] quota reset', t)).toBeNull();
   });
+
+  it.each(['', 'LAZY_CREATE_FAILED: ', 'REHYDRATE_FAILED: '])(
+    'localizes provider-group member blocked errors distinctly from subscription account errors (%s)',
+    prefix => {
+      expect(localizeSubscriptionAccountError(
+        `${prefix}[SUBSCRIPTION_ACCOUNT_UNAVAILABLE] The assigned provider group member is paused and no replacement is available`, t,
+      )).toBe('chat.subscriptionAccountError.providerGroupMemberPaused');
+      expect(localizeSubscriptionAccountError(
+        `${prefix}[SUBSCRIPTION_ACCOUNT_UNAVAILABLE] The assigned provider group member was removed from the group and no replacement is available`, t,
+      )).toBe('chat.subscriptionAccountError.providerGroupMemberRemoved');
+      expect(localizeSubscriptionAccountError(
+        `${prefix}[SUBSCRIPTION_ACCOUNT_UNAVAILABLE] the assigned provider group member is paused or no longer available`, t,
+      )).toBe('chat.subscriptionAccountError.providerGroupMemberUnavailable');
+      expect(localizeSubscriptionAccountError(
+        `${prefix}[SUBSCRIPTION_ACCOUNT_UNAVAILABLE] The task subscription account is unavailable`, t,
+      )).toBe('chat.subscriptionAccountError.unavailable');
+    },
+  );
 });
 
-// #10187: released hosts reject an unowned native resume before starting an
-// Agent. Presentation must offer a route change, not an endless resend (unit).
 describe('remote native resume rejection', () => {
   it.each([
     '[REMOTE_AGENT_INVALID] this conversation cannot be resumed on this computer',
@@ -621,9 +696,6 @@ describe('Gemini minute-limit retry advice', () => {
   });
 });
 
-// 测试价值：依据供应商安全拦截准确解释且不换号换模型绕过的产品要求；此前缺少跨引擎共享的精确安全拦截识别器，
-// 既漏识 JSON/流式拦截又可能误把本地插件或权限文本当成上游安全拦截；失效后果是把安全拦截当普通故障切号重发或把插件报错说成安全违规；
-// 生产入口 isProviderSafetyRefusalError / extractNonSecretErrorSignals；最小失败输入为 OpenAI/Anthropic/Gemini 安全拦截负载与本地插件伪例；tier: unit。
 describe('isProviderSafetyRefusalError', () => {
   it.each([
     ['stable reason', 'opaque error', PROVIDER_SAFETY_REFUSAL_REASON],
@@ -642,10 +714,13 @@ describe('isProviderSafetyRefusalError', () => {
       })}`,
       undefined,
     ],
+    ['Cindy API JSON safety code', 'cindy API error (400): {"error":{"code":"content_policy_violation","type":"model_not_found"}}', undefined],
+    ['Cindy API JSON safety type', 'cindy API error (404): {"error":{"code":"model_not_found","type":"content_policy_violation"}}', undefined],
     ['OpenAI JSON code', '{"error":{"type":"invalid_request_error","code":"content_policy_violation","message":"Blocked"}}', undefined],
     ['Codex stream safety_violation JSON with status suffix', '{"type":"error","error":{"code":"safety_violation","message":"Output blocked"}} (HTTP 400)', undefined],
     ['Codex flattened output stream block', "OpenAI's safety system blocked the output stream (safety_violation).", undefined],
     ['OpenAI usage policy refusal', 'Invalid prompt: your prompt was flagged as potentially violating our usage policy.', undefined],
+    ['OpenAI cybersecurity Daybreak content refusal', "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you're doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.", undefined],
     ['Anthropic content filtering policy', 'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy"}}', undefined],
     ['Anthropic Opus 5.5 safeguards flagged with reasoning_extraction', "API Error: Opus 5.5's safeguards flagged this message. This may be a false positive. Try rephrasing or starting a new session. Details: [reasoning_extraction]", undefined],
     ['Claude model_refusal_no_fallback JSON', JSON.stringify({ type: 'system', subtype: 'model_refusal_no_fallback', api_refusal_category: 'reasoning_extraction' }), undefined],

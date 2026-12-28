@@ -1,16 +1,8 @@
-/**
- * hook-control/paths 单测。
- *
- * `isPathWithin` 是工作目录映射这条安全边界的算术 —— 它决定"远端能不能驱动这个
- * 目录"。归一化细节(`sub/..`、兄弟目录前缀、Windows 大小写)错一点就是放行或
- * 误拒, 所以单独覆盖(PR #733 review 指出抽模块后丢了覆盖)。
- */
-
 import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { isPathWithin } from '../paths';
+import { availableProjectRoots, isPathWithin } from '../paths';
 
 const BASE = path.resolve('/repos/demo');
 
@@ -38,7 +30,6 @@ describe('isPathWithin', () => {
     expect(isPathWithin(BASE, '   ')).toBe(false);
     expect(isPathWithin('', BASE)).toBe(false);
     expect(isPathWithin('', '')).toBe(false);
-    // 具体证据: 拿进程 cwd 当映射根时, 空目标不能被判成"在里面"
     expect(isPathWithin(process.cwd(), '')).toBe(false);
   });
 
@@ -55,5 +46,20 @@ describe('isPathWithin', () => {
     expect(isPathWithin(posixBase, '/repos/demo/sub', 'linux')).toBe(true);
     expect(isPathWithin(posixBase, '/REPOS/DEMO/sub', 'linux')).toBe(false);
     expect(isPathWithin('/REPOS/DEMO', posixBase, 'darwin')).toBe(false);
+  });
+});
+
+describe('availableProjectRoots', () => {
+  const sub = path.join(BASE, 'sub');
+  it('归属离它最近的项目: 最近的已移除就不再借上级项目放行', () => {
+    expect(availableProjectRoots([BASE], [sub], path.join(sub, 'src'))).toEqual([]);
+    expect(availableProjectRoots([BASE], [sub], sub)).toEqual([]);
+    expect(availableProjectRoots([BASE], [sub], path.join(BASE, 'other'))).toEqual([BASE]);
+    expect(availableProjectRoots([BASE], [], sub)).toEqual([BASE]);
+  });
+
+  it('上级项目已移除, 仍保留的子项目照常可用', () => {
+    expect(availableProjectRoots([sub], [BASE], path.join(sub, 'src'))).toEqual([sub]);
+    expect(availableProjectRoots([sub], [BASE], path.join(BASE, 'other'))).toEqual([]);
   });
 });

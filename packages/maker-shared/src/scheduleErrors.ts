@@ -8,16 +8,20 @@ export type ScheduleUnsupportedReason = keyof typeof FALLBACK_MESSAGES;
 
 const UNSUPPORTED_REASONS = Object.keys(FALLBACK_MESSAGES) as ScheduleUnsupportedReason[];
 
-function unsupportedMarker(reason: ScheduleUnsupportedReason): string {
+function unsupportedMarker(reason: string): string {
   return `[SCHEDULE_UNSUPPORTED:${reason}]`;
 }
 
-/** Detail of an existing INVALID_PARAMS reply. Older clients can show the fallback text. */
-export function formatScheduleUnsupportedMessage(reason: ScheduleUnsupportedReason, detail: string = FALLBACK_MESSAGES[reason]): string {
+export function formatScheduleUnsupportedMessage(reason: ScheduleUnsupportedReason): string;
+export function formatScheduleUnsupportedMessage(reason: string, detail: string): string;
+export function formatScheduleUnsupportedMessage(reason: string, detail: string = FALLBACK_MESSAGES[reason as ScheduleUnsupportedReason]): string {
   return `${unsupportedMarker(reason)} ${detail}`;
 }
 
-/** Only interpret known markers at the start of a decoded INVALID_PARAMS reason. */
+export function scheduleUnsupportedDetail(message: string): string | undefined {
+  return /^\[SCHEDULE_UNSUPPORTED:[a-z-]+\] ([\s\S]+)$/.exec(message)?.[1];
+}
+
 export function parseScheduleUnsupportedReason(message: string): ScheduleUnsupportedReason | undefined {
   return UNSUPPORTED_REASONS.find(reason => message.startsWith(unsupportedMarker(reason) + ' '));
 }

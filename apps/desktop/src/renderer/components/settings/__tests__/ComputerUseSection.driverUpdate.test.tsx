@@ -115,8 +115,6 @@ afterEach(() => {
 });
 
 describe('ComputerUseSection driver update completion', () => {
-  // Only an active full setup may move on to the second pane after the
-  // driver reports that control was granted. A delayed grant can outlive Settings.
   it.each([false, true])('advances from control to recording only while setup is active (closed=%s)', async (closed) => {
     const { computer, getState } = installApi(true);
     getState.mockResolvedValue({ effectiveEnabled: false });
@@ -147,8 +145,6 @@ describe('ComputerUseSection driver update completion', () => {
     ]]);
   });
 
-  // The picker may still be waiting for one grant when the user wants to open
-  // the second pane. Previously the rows silently swallowed this click.
   it('opens another permission pane during a pending grant without starting a second driver request', async () => {
     const { computer } = installApi(true);
     const status = driverStatus(oldVersion, true);
@@ -174,8 +170,29 @@ describe('ComputerUseSection driver update completion', () => {
     await act(async () => granting.resolve({ ok: false, stdout: '', stderr: '', status }));
   });
 
-  // Unit: replace the brittle JSX text scan with actual platform visibility.
-  // The settings-definition migration changes t() syntax, not the permission UI.
+  it.each([false, true])('keeps session sync hints with their controls outside driver details (macOS=%s)', async (macos) => {
+    const { setEnabled } = installApi(macos);
+    render(<ComputerUseSection />);
+    await screen.findByText(`${updateKey}.available: ${newVersion}`);
+
+    const computer = screen.getByRole('switch', {
+      name: 'settings.computerUse.directControl.toggleAria',
+    });
+    const android = screen.getByRole('switch', { name: 'settings.computerUse.android.toggleAria' });
+    const hint = screen.getByText('settings.computerUse.directControl.toggleHint');
+    const androidHint = screen.getByText('settings.computerUse.android.toggleHint');
+    expect(computer.closest('section')?.contains(hint)).toBe(true);
+    expect(android.closest('section')?.contains(androidHint)).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', {
+      name: 'settings.computerUse.directControl.permissions.moreDetails',
+    }));
+    expect(screen.getByText('settings.computerUse.directControl.driverInfo')).toBeTruthy();
+    expect(screen.getByText('settings.computerUse.directControl.toggleHint')).toBe(hint);
+    expect(computer.getAttribute('aria-checked')).toBe('true');
+    expect(setEnabled).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])('shows macOS permission guidance only on macOS (%s)', async (macos) => {
     installApi(macos);
     render(<ComputerUseSection />);
@@ -184,9 +201,6 @@ describe('ComputerUseSection driver update completion', () => {
     expect(screen.queryByText('settings.computerUse.directControl.permissions.accessibilityLabel') !== null).toBe(macos);
     expect(screen.queryByText('settings.computerUse.directControl.permissions.screenRecordingLabel') !== null).toBe(macos);
   });
-  // PR #7584: independent loading makes driver updates available before opt-in
-  // resolves. The switch must only become off after the backend confirms it;
-  // earlier update tests always started with the opt-in already loaded (unit).
   it.each([false, true])(
     'preserves persisted opt-in while update disables a still-loading configuration (write fails: %s)',
     async (fails) => {
@@ -364,8 +378,6 @@ describe('ComputerUseSection driver update completion', () => {
     expect(screen.queryByRole('button', { name: `${updateKey}.action` })).toBeNull();
   });
 
-  // Background updates start in main without a click. With Settings open, the page
-  // must join that install (never start another) and say the result was automatic.
   it('joins a background update that starts while Settings is open and labels the result', async () => {
     const { computer, setEnabled } = installApi(true);
     const result = installed(true);
@@ -445,9 +457,6 @@ describe('ComputerUseSection driver update completion', () => {
     expect(toast.success).not.toHaveBeenCalled();
   });
 
-  // Opening Settings mid-install: the opening check and the first broadcast both
-  // report the same install. Each join reprobes permissions (restarting the
-  // daemon), so the page must join once. Minimal input: broadcast before the check returns.
   it('joins a running install once when the opening check also reports it', async () => {
     const { computer } = installApi();
     const opening = deferred<ComputerDriverUpdateCheck>();
@@ -469,8 +478,6 @@ describe('ComputerUseSection driver update completion', () => {
     expect(computer.updateDriver).toHaveBeenCalledExactlyOnceWith({ joinOnly: true });
   });
 
-  // A fast background install can finish before any progress reaches the page.
-  // The stale offer must go away; clicking it would fail with no update left to install.
   it('drops a stale offer when a background install finishes unseen', async () => {
     const { computer } = installApi();
     const listeners: Array<(progress: unknown) => void> = [];
@@ -486,7 +493,6 @@ describe('ComputerUseSection driver update completion', () => {
     expect(computer.updateDriver).not.toHaveBeenCalled();
   });
 
-  // Shared download progress replaced the bare 2px edge bar: speed and time left are visible.
   it('shows the shared download meter while the update downloads', async () => {
     const { computer } = installApi(true);
     const install = deferred<ComputerDriverInstallResult>();

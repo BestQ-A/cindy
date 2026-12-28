@@ -93,6 +93,11 @@ function stripDisplayOnlyGroupFields(gd: ScheduleGroupDelivery | undefined): Omi
   return rest;
 }
 
+export function sameGroupDelivery(a: ScheduleGroupDelivery | undefined, b: ScheduleGroupDelivery | undefined): boolean {
+  return JSON.stringify(canonical(stripDisplayOnlyGroupFields(a) ?? null))
+    === JSON.stringify(canonical(stripDisplayOnlyGroupFields(b) ?? null));
+}
+
 export function groupDeliveryFingerprint(schedule: Schedule, route: CanonicalGroupDeliveryRoute): string {
   const { lastFiredAt, lastFinishedAt, nextFireAt, updatedAt, scheduleRevision, status, groupDelivery, ...definition } =
     schedule;
@@ -114,7 +119,7 @@ interface Entry<T> {
 function ledger<T>(name: string, cap: number, valid: (value: unknown) => boolean) {
   return createOverrideSettingsFile<{ entries: Entry<T>[] }>({
     filePath: () => ownerScopedUserDataPath('scheduled-cindy-group-' + name + '.json'),
-    scopeKey: activeOwnerScopeKey,
+    scopeKey: () => activeOwnerScopeKey(),
     label: 'scheduled-cindy-group-' + name,
     defaults: { entries: [] },
     maxBytes: 512 * 1024,
@@ -250,7 +255,6 @@ export async function writeGroupScheduleGrant(
   cachedGrants = null;
 }
 
-/** Transfer the same grant only if it has not been changed or revoked. */
 export async function advanceGroupGrantFingerprint(
   id: string,
   expected: GroupScheduleGrant,

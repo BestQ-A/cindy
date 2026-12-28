@@ -42,7 +42,6 @@ export function formatCheckoutError(
     : t(`newChat.checkout.errors.${code}`);
 }
 
-/** Presentation state is fenced by execution computer and repository, including delayed write replies. */
 export function useCheckout(
   repo: string | null,
   deviceId: string | null | undefined,
@@ -103,6 +102,7 @@ export function useCheckout(
     };
   }, [key, dismissError, scope]);
   const serial = useRef(0);
+  const intent = useRef(0);
   const invoke = useCallback(
     async (req: CheckoutRequest): Promise<CheckoutReply> =>
       deviceId
@@ -127,25 +127,28 @@ export function useCheckout(
     },
     [key, t, update, dismissError, isCurrent],
   );
-  const refresh = useCallback(
-    async (branch?: string) => {
+  const read = useCallback(
+    async (branch: string | undefined, forAction: boolean) => {
       if (!isCurrent() || !repo || !supported || active.current) return;
       const request = ++serial.current;
+      const action = forAction ? ++intent.current : undefined;
+      const superseded = () => request !== serial.current && action !== intent.current;
       try {
         const reply = await invoke({ action: 'status', baseRepo: repo, branch });
-        if ('status' in reply && isCurrent() && request === serial.current) {
-          update({ status: reply.status, error: undefined });
+        if ('status' in reply && isCurrent() && !superseded()) {
+          if (request === serial.current) update({ status: reply.status, error: undefined });
           return reply.status;
         }
       } catch (error) {
-        if (request === serial.current) {
-          update({ status: undefined });
+        if (!superseded()) {
+          if (request === serial.current) update({ status: undefined });
           reportError(resolveCheckoutErrorCode(error));
         }
       }
     },
     [repo, supported, invoke, key, update, reportError, isCurrent],
   );
+  const refresh = useCallback((branch?: string) => read(branch, false), [read]);
   useEffect(() => {
     void refresh();
     const focus = () => {
@@ -165,8 +168,6 @@ export function useCheckout(
     let timer: ReturnType<typeof setTimeout> | undefined;
     let inFlight = false;
     let dirty = false;
-    // Fixed 250 ms merge window: token updates do not read; bursts merge once.
-    // During a slow read retain only one trailing invalidation, never overlap reads.
     const schedule = () => {
       dirty = true;
       if (disposed || inFlight || timer) return;
@@ -221,8 +222,6 @@ export function useCheckout(
       unsubscribers.push(maker?.onSessionBackgroundActivityChanged?.(onBackground('model')));
       unsubscribers.push(maker?.onSessionBackgroundWorkChanged?.(onBackground('command')));
     }
-    // Catch a known turn edge that landed while the initial status read was in flight.
-    // Unknown/unloaded sessions are not evidence; the backend remains authoritative.
     if (!deviceId) {
       const local = makerChatStore.getRunningSnapshot();
       if (
@@ -246,6 +245,7 @@ export function useCheckout(
       active.current = true;
       onBusyChange?.(true);
       ++serial.current;
+      ++intent.current;
       update({ busy: true, error: undefined });
       try {
         let reply: CheckoutReply | undefined;
@@ -258,7 +258,6 @@ export function useCheckout(
               operationId: reply.operationId,
             });
         } catch (error) {
-          // The write may already be committed. Recover its receipt, never replay it.
           for (let attempt = 0; attempt < 2 && isCurrent(); attempt++) {
             if (!('operationId' in req)) break;
             try {
@@ -272,7 +271,6 @@ export function useCheckout(
                 break;
               }
             } catch {
-              // A second read can recover a transiently lost result response.
             }
           }
           if (!reply || 'pending' in reply) throw error;
@@ -281,7 +279,6 @@ export function useCheckout(
         let error: string | undefined = reply.blocked;
         if (reply.blocked === 'changed') {
           if (req.action === 'restore') {
-            // The write preflight is authoritative; the cached saved entry may be stale.
             error =
               reply.status.current === req.expected &&
               !reply.status.stashes.some((stash) => stash.id === req.stashId)
@@ -303,13 +300,11 @@ export function useCheckout(
         return reply;
       } catch (error) {
         reportError(resolveCheckoutErrorCode(error));
-        // A lost reply is not permission to repeat checkout. Only re-read facts.
         if (isCurrent()) {
           try {
             const fresh = await invoke({ action: 'status', baseRepo: repo! });
             if ('status' in fresh) update({ status: fresh.status });
           } catch {
-            /* Keep the uncertainty visible until the computer is reachable. */
           }
         }
       } finally {
@@ -334,14 +329,12 @@ export function useCheckout(
       });
       if (!reply) return;
       if (reply.blocked && !reply.receipt) {
-        // Changed files require a fresh explicit decision, never an automatic retry.
         update({
           dialog: reply.status.files.length ? { branch, status: reply.status } : undefined,
         });
         return;
       }
       update({ dialog: undefined, receipt: reply.receipt });
-      // A new switch retires the previous undo prompt, even when this one needs no toast.
       if (undoToast.current) toast.dismiss(undoToast.current);
       undoToast.current = undefined;
       delete notices.current.undo;
@@ -394,7 +387,7 @@ export function useCheckout(
       onBusyChange?.(true);
       update({ busy: true });
       try {
-        const status = await refresh(branch);
+        const status = await read(branch, true);
         if (!status || !isCurrent()) return;
         if (status.blocked) {
           if (
@@ -416,7 +409,7 @@ export function useCheckout(
         update({ busy: false });
       }
     },
-    [refresh, key, update, performSwitch, onBusyChange, reportError, dismissError, isCurrent],
+    [read, key, update, performSwitch, onBusyChange, reportError, dismissError, isCurrent],
   );
   const undo = useCallback(
     async (expectedReceiptId?: string) => {
@@ -431,7 +424,7 @@ export function useCheckout(
         return;
       }
       if (!matches()) {
-        if (!(await refresh())) return;
+        if (!(await read(undefined, true))) return;
         if (!matches()) {
           reportError('undoUnavailable');
           return;
@@ -452,7 +445,7 @@ export function useCheckout(
         if (!reply.blocked) toast.success(t('newChat.checkout.undone'));
       }
     },
-    [repo, key, mutate, update, t, refresh, reportError, dismissError, isCurrent],
+    [repo, key, mutate, update, t, read, reportError, dismissError, isCurrent],
   );
   const restore = useCallback(
     async (stashId: string) => {
@@ -464,7 +457,7 @@ export function useCheckout(
         return;
       }
       if (!status || !status.stashes.some((stash) => stash.id === stashId)) {
-        status = await refresh();
+        status = await read(undefined, true);
         if (!status) return;
         if (!status.stashes.some((stash) => stash.id === stashId)) {
           reportError('savedMissing');
@@ -480,7 +473,7 @@ export function useCheckout(
       });
       if (reply && !reply.blocked) toast.success(t('newChat.checkout.restored'));
     },
-    [repo, key, mutate, t, refresh, reportError, dismissError, isCurrent],
+    [repo, key, mutate, t, read, reportError, dismissError, isCurrent],
   );
   actions.current = { undo, restore };
   const status = state.key === key ? state.status : undefined;

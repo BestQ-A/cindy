@@ -7,11 +7,12 @@ import { Tip } from '@/components/ui/tooltip';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { extractIpcError } from '@/utils/ipcError';
 import { toast } from '@/lib/toast';
+import { getDataOwnerGeneration } from '@/contexts/dataOwnerGeneration';
 import { refresh } from '../hooks/useSkillhub';
+import { keepIdleSkills } from '../lib/idleSkillReminder';
 import { showUninstallCleanup } from '../lib/uninstallCleanupNotifications';
 import { useSkillhubTarget } from '../SkillhubTargetContext';
 
-/** Local management for Skill details, independent of cloud ownership. */
 export function LocalSkillControls({ skill, disabled = false, onUninstalled }: {
   skill: SkillhubSkill;
   disabled?: boolean;
@@ -40,7 +41,10 @@ export function LocalSkillControls({ skill, disabled = false, onUninstalled }: {
         const result = await target.mutate(value ? 'enable' : 'disable', skill);
         if (!target.current()) return;
         if (result.phase !== 'succeeded') throw new Error('UNAVAILABLE');
-      } else await window.electronAPI.skillhub.setEnabled({ absolutePath: skill.absolutePath, skillId: skill.id, enabled: value });
+      } else {
+        await window.electronAPI.skillhub.setEnabled({ absolutePath: skill.absolutePath, skillId: skill.id, enabled: value });
+        if (value) keepIdleSkills(getDataOwnerGeneration().dataOwnerId, [skill.absolutePath]);
+      }
       await (target?.refresh ?? refresh)();
       if (target && !target.current()) return;
       toast.success(t(value ? 'skillhub.management.enabledToast' : 'skillhub.management.disabledToast', { name: skill.name }));
@@ -85,7 +89,6 @@ export function LocalSkillControls({ skill, disabled = false, onUninstalled }: {
   return (
     <div className="flex shrink-0 items-center gap-2" onClick={(event) => event.stopPropagation()}>
       <Tip text={`${target?.displayPath(skill.absolutePath) ?? skill.absolutePath}\n${t(skill.managedByPlugin ? 'skillhub.management.managedByPlugin' : 'skillhub.management.activationHint')}`}>
-        {/* Keep Tooltip's open/closed data-state off the Switch's checked/unchecked root. */}
         <span className="inline-flex">
           <Switch checked={enabled} disabled={busy || disabled || skill.managedByPlugin}
             aria-label={t('skillhub.management.enabledLabel', { name: skill.name })}

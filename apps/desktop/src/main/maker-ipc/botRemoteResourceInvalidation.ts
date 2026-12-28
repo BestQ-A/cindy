@@ -1,5 +1,5 @@
 import { BrowserWindow } from 'electron';
-import { REMOTE_RESOURCE_CHANGED_CHANNEL } from '@cindy/device-link';
+import { REMOTE_RESOURCE_CHANGED_CHANNEL, type RemoteResourceChangedPayload } from '@cindy/device-link';
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 
 import {
@@ -11,6 +11,7 @@ import {
   tapWindowBroadcast,
 } from '../device-link/broadcast-tap.js';
 import { createLogger } from '../logger.js';
+import { describeErrorChain } from '../utils/errorChain.js';
 import { getDbClient } from '../localDb/client/current.js';
 import { botDelegations, botProfiles, botSessionLinks } from '../localDb/schema.js';
 import {
@@ -26,23 +27,20 @@ const log = createLogger('maker-ipc:bot-remote-resource');
 
 const localListeners = new Set<(botId: string) => void>();
 
-/** In-process observers of the same invalidation (e.g. cloud companion sync). */
 export function onBotRemoteResourceChanged(listener: (botId: string) => void): () => void {
   localListeners.add(listener);
   return () => { localListeners.delete(listener); };
 }
 
-/**
- * Notify every controller that a host-owned teammate projection must be re-read.
- * `local: false` skips in-process observers: a read position changes no profile or
- * conversation, so it must not wake the cloud mirror and profile upload.
- */
-export function broadcastBotRemoteResourceChanged(botId: string, options: { local?: boolean } = {}): void {
+export function broadcastBotRemoteResourceChanged(botId: string, options: {
+  local?: boolean; activity?: RemoteResourceChangedPayload['activity'];
+} = {}): void {
   if (options.local !== false) for (const listener of localListeners) {
-    try { listener(botId); } catch { /* observers never block the broadcast */ }
+    try { listener(botId); } catch { }
   }
-  const payload = {
+  const payload: RemoteResourceChangedPayload = {
     collectionId: TEAMMATES_REMOTE_COLLECTION_ID,
+    ...(options.activity ? { activity: options.activity } : {}),
     resourceRefs: [{
       collectionId: TEAMMATES_REMOTE_COLLECTION_ID,
       kind: BOT_REMOTE_RESOURCE_KIND,
@@ -66,7 +64,8 @@ export function broadcastBotRemoteResourceChanged(botId: string, options: { loca
   }
 }
 
-const scheduledSessionLookups = new Set<string>();
+type SessionChange = 'message' | ((botId: string) => void) | undefined;
+const scheduledSessionLookups = new Map<string, SessionChange>();
 
 function isOwnerScopeCurrent(ownerScope: string): boolean {
   try {
@@ -76,13 +75,10 @@ function isOwnerScopeCurrent(ownerScope: string): boolean {
   }
 }
 
-/**
- * Message previews are projected from the canonical Session. Resolve ownership
- * after the persistence stack unwinds so ordinary message hot paths stay O(1).
- */
 export function scheduleBotRemoteResourceChangedForSession(
   sessionId: string,
   ownerScopeAtMutation?: string,
+  change?: SessionChange,
 ): void {
   let ownerScope: string;
   try {
@@ -91,40 +87,41 @@ export function scheduleBotRemoteResourceChangedForSession(
     return;
   }
   const key = `${ownerScope}\u0000${sessionId}`;
-  if (scheduledSessionLookups.has(key)) return;
-  scheduledSessionLookups.add(key);
+  if (scheduledSessionLookups.has(key)) {
+    if (typeof change === 'function' || scheduledSessionLookups.get(key) === 'message') scheduledSessionLookups.set(key, change);
+    return;
+  }
+  scheduledSessionLookups.set(key, change);
   queueMicrotask(() => {
+    const pending = scheduledSessionLookups.get(key);
     scheduledSessionLookups.delete(key);
     if (!isOwnerScopeCurrent(ownerScope)) return;
-    void getDbClient().drizzle
-      .select({ botId: botSessionLinks.botId, role: botSessionLinks.role, routeKey: botSessionLinks.routeKey })
-      .from(botSessionLinks)
-      .where(and(
-        eq(botSessionLinks.sessionId, sessionId),
-        inArray(botSessionLinks.role, ['canonical', 'delegation', 'group']),
-        isNull(botSessionLinks.archivedAt),
-      ))
-      .limit(1)
-      .then(([link]) => {
-        if (!link || !isOwnerScopeCurrent(ownerScope)) return;
-        if (link.role === 'group') {
-          const groupId = parseBotGroupIdFromRouteKey(link.routeKey);
-          if (groupId) broadcastBotGroupRemoteResourceChanged(groupId);
-        } else broadcastBotRemoteResourceChanged(link.botId);
-      })
-      .catch((error: unknown) => {
-        log.warn('resolve teammate Session invalidation failed', {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
+    void (async () => {
+      const [link] = await getDbClient().drizzle
+        .select({ botId: botSessionLinks.botId, role: botSessionLinks.role, routeKey: botSessionLinks.routeKey })
+        .from(botSessionLinks)
+        .where(and(
+          eq(botSessionLinks.sessionId, sessionId),
+          inArray(botSessionLinks.role, ['canonical', 'delegation', 'group']),
+          isNull(botSessionLinks.archivedAt),
+        ))
+        .limit(1);
+      if (!link || !isOwnerScopeCurrent(ownerScope)) return;
+      if (link.role === 'group') {
+        const groupId = parseBotGroupIdFromRouteKey(link.routeKey);
+        if (groupId) broadcastBotGroupRemoteResourceChanged(groupId);
+      } else {
+        const canonical = link.role === 'canonical';
+        broadcastBotRemoteResourceChanged(link.botId, canonical && pending === 'message'
+          ? { activity: { kind: 'message', sessionId } } : undefined);
+        if (canonical && typeof pending === 'function') pending(link.botId);
+      }
+    })().catch((error: unknown) => {
+      log.warn('resolve teammate Session invalidation failed', { error: describeErrorChain(error) });
+    });
   });
 }
 
-/**
- * Roster rows link only open tasks, so archiving or restoring a task changes the rows of the
- * teammates that started it (send_to_session or an old V1 background task) or took it over. Extra rows re-read harmlessly; a missed one
- * would leave the mark stale.
- */
 export function scheduleBotRemoteResourceChangedForFollowedSession(sessionId: string): void {
   let ownerScope: string;
   try {
@@ -142,7 +139,6 @@ export function scheduleBotRemoteResourceChangedForFollowedSession(sessionId: st
     const botIds = new Set(started.map((row) => row.botId));
     const root = ownerScopedUserDataPath();
     await Promise.all(bots.filter(({ id }) => !botIds.has(id)).map(async ({ id }) => {
-      // A damaged store follows nothing (readFollowedTaskIds), so there is no row to refresh.
       const records = await readTaskResponsibilities(root, id).catch(() => ({}));
       if (Object.hasOwn(records, sessionId)) botIds.add(id);
     }));

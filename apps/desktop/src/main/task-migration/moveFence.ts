@@ -2,28 +2,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { throwIpcError } from '../utils/ipcValidate';
 import { readAtomicFileSync } from '../utils/atomicWriteFile';
-// The owner context, not appSessionState: task rows read this fence, and the database layer must
-// not load the app session state with its startup side effects.
 import { activeDataOwnerId, ownerGeneration, ownerScopedPath } from '../ownerContext';
+import { invalidateSyncBatchKey, isInSyncReadBatch, readInSyncBatch } from '../readBatchScope.js';
 import type { MigrationRecord } from './journal';
 
-/**
- * Whether a task accepts input while it moves to another computer, read from the same move
- * journal the copy service writes (`task-copies/records/<lead>.json`), so every admission path
- * and the task projection agree without a second store.
- *
- * - `moving`: from packing to the target's confirmation. The task takes no new input, so what
- *   the target continues is exactly what was packed.
- * - `moved`: the target has the task. This copy stays readable and never takes input again.
- *
- * A move waiting for its turn to end is not fenced: the turn runs on, and a new message keeps the
- * task here. A move that failed before the target could have committed is not fenced either.
- */
+const MOVE_RECORDS_BATCH_KEY = Symbol('taskMoveRecords');
+type BatchRecordsSnapshot = { ok: true; value: Index | null } | { ok: false; error: unknown };
+
 export interface TaskMoveState {
   state: 'moving' | 'moved';
   deviceId: string;
   deviceName?: string;
-  /** The task on the target computer (the lead's, for an Orca Worker). */
   sessionId: string;
 }
 
@@ -31,19 +20,16 @@ interface Index {
   owner: string;
   dir: string;
   mtimeMs: number;
-  /** Lead or Worker session id → the lead's record. */
   bySession: Map<string, MigrationRecord & { kind: 'outgoing' }>;
 }
 let index: Index | null = null;
 let isRunning: (leadSessionId: string) => boolean = () => false;
 
-/** The copy service reports which moves are running in this process. */
 export function setTaskMoveRunningProbe(probe: (leadSessionId: string) => boolean): void {
   isRunning = probe;
 }
 
 function records(): Index | null {
-  // Moves are recorded under an account; without one there is nothing to fence.
   const ownerId = activeDataOwnerId();
   if (!ownerId) return null;
   const owner = `${ownerId}:${ownerGeneration()}`;
@@ -52,11 +38,8 @@ function records(): Index | null {
   try {
     mtimeMs = fs.statSync(dir).mtimeMs;
   } catch {
-    // No copy or move ever started under this account.
     return null;
   }
-  // Atomic writes rename into this directory, so its mtime changes with every saved record,
-  // including saves by another instance of the app under the same account.
   if (index && index.owner === owner && index.dir === dir && index.mtimeMs === mtimeMs)
     return index;
   const bySession = new Map<string, MigrationRecord & { kind: 'outgoing' }>();
@@ -76,7 +59,6 @@ function records(): Index | null {
   return index;
 }
 
-/** Whether a move record fences its tasks right now. */
 export function fenceOf(
   record: MigrationRecord & { kind: 'outgoing' },
   running: boolean,
@@ -84,16 +66,26 @@ export function fenceOf(
   if (record.move !== true) return null;
   if (record.stage === 'complete') return 'moved';
   if (record.waitingForTurn) return null;
-  // Packing only reads the task. Once it fails or the app stops, nothing reached the target.
   if (record.stage === 'preparing') return running ? 'moving' : null;
-  // The target may have committed: stay fenced until it confirms either way.
   if (record.stage === 'transferring') return 'moving';
   return null;
 }
 
-export function readTaskMoveState(sessionId: string): TaskMoveState | null {
-  const record = records()?.bySession.get(sessionId);
-  if (!record) return null;
+function readBatchRecordsSnapshot(): BatchRecordsSnapshot | undefined {
+  if (!isInSyncReadBatch()) return undefined;
+  return readInSyncBatch<BatchRecordsSnapshot>(MOVE_RECORDS_BATCH_KEY, () => {
+    try {
+      return { ok: true, value: records() };
+    } catch (error) {
+      return { ok: false, error };
+    }
+  });
+}
+
+function projectTaskMoveState(
+  record: MigrationRecord & { kind: 'outgoing' },
+  sessionId: string,
+): TaskMoveState | null {
   const state = fenceOf(record, isRunning(record.sessionId));
   if (!state) return null;
   const worker = record.workers?.find((member) => member.sessionId === sessionId);
@@ -105,15 +97,23 @@ export function readTaskMoveState(sessionId: string): TaskMoveState | null {
   };
 }
 
-/** Where a moved task continues, as `send_to_session` addresses a task on another computer. */
+export function readTaskMoveState(sessionId: string): TaskMoveState | null {
+  const batched = readBatchRecordsSnapshot();
+  let current: Index | null;
+  if (batched) {
+    if (!batched.ok) throw batched.error;
+    current = batched.value;
+  } else {
+    current = records();
+  }
+  const record = current?.bySession.get(sessionId);
+  return record ? projectTaskMoveState(record, sessionId) : null;
+}
+
 export function taskMoveAddress(state: Pick<TaskMoveState, 'deviceId' | 'sessionId'>): string {
   return `${state.deviceId}::${state.sessionId}`;
 }
 
-/**
- * Message carried by the coded error. Older controllers show it as is; agents read the new
- * address from it, so it names the task id to send to instead.
- */
 export function taskMoveInputMessage(state: TaskMoveState): string {
   const where = state.deviceName ? `"${state.deviceName}"` : 'another computer';
   return state.state === 'moved'
@@ -121,8 +121,18 @@ export function taskMoveInputMessage(state: TaskMoveState): string {
     : `TASK_MOVING: this task is moving to ${where} and takes no new input until the move ends. Try again in a moment.`;
 }
 
-/** The move state, or null when the journal cannot be read (it then fences nothing). */
 export function readTaskMoveStateSafely(sessionId: string): TaskMoveState | null {
+  const batched = readBatchRecordsSnapshot();
+  if (batched) {
+    if (!batched.ok) return null;
+    const record = batched.value?.bySession.get(sessionId);
+    if (!record) return null;
+    try {
+      return projectTaskMoveState(record, sessionId);
+    } catch {
+      return null;
+    }
+  }
   try {
     return readTaskMoveState(sessionId);
   } catch {
@@ -130,10 +140,6 @@ export function readTaskMoveStateSafely(sessionId: string): TaskMoveState | null
   }
 }
 
-/**
- * A sender's answer for a task that moved: where it continues (send there instead), or that it is
- * moving now (try again shortly). Null for a task that takes input here.
- */
 export function movedTaskRejection(sessionId: string):
   | {
       ok: false;
@@ -158,20 +164,18 @@ export function movedTaskRejection(sessionId: string):
   };
 }
 
-/** Every input admission path calls this before accepting a message or starting a turn. */
 export function assertTaskAcceptsInput(sessionId: string): void {
   let state: TaskMoveState | null;
   try {
     state = readTaskMoveState(sessionId);
   } catch {
-    // An unreadable journal must not lock every task; the copy service reports its own errors.
     return;
   }
   if (state) throwIpcError('PRECONDITION_FAILED', taskMoveInputMessage(state));
 }
 
-/** Test seam: forget the cached index. */
 export function resetTaskMoveFenceForTest(): void {
   index = null;
   isRunning = () => false;
+  invalidateSyncBatchKey(MOVE_RECORDS_BATCH_KEY);
 }

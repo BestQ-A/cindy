@@ -1,21 +1,15 @@
 vi.mock('@/session/TaskDrawerPresentation', () => ({ TaskDrawerPresentationProvider: ({ children }: any) => children }));
 // @vitest-environment jsdom
-// Integration regression: group -> task replaced the whole native sidebar even
-// with warm data. Existing drawer tests retained one route, never changed owner.
-// Real shared provider/publisher: keep list state, adopt only focused callbacks,
-// hide without destroying on other routes, and clear across account boundaries.
 import { act, useCallback, useContext, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { NavigationContext, NavigationProvider, NavigationRouteContext, useFocusEffect, useIsFocused, useRoute } from 'expo-router/react-navigation';
 import { SharedTaskListProvider, SharedTaskListContent } from '@/session/SharedTaskList';
 import { SessionDrawerNavigationContext } from '@/session/SessionDrawerNavigationContext';
-const state = vi.hoisted(() => ({ segments: ['companions', 'groups', '[groupId]'], persistent: true, mounts: 0, unmounts: 0 }));
+import { useRemoteSessionStoreVisibility } from '@/session/remoteSessionStore';
+const state = vi.hoisted(() => ({ segments: ['companions', 'groups', '[groupId]'], persistent: true, sidebarCollapsed: false, mounts: 0, unmounts: 0 }));
 vi.mock('react-native', () => ({ View: ({ children, pointerEvents }: any) => <div data-input={pointerEvents}>{children}</div>, StyleSheet: { hairlineWidth: 1 } }));
 vi.mock('expo-router', () => ({ useSegments: () => state.segments }));
-// Mirror expo-router/react-navigation's real IsFocusedContext + NavigationProvider contract
-// (useIsFocused reads IsFocusedContext, never NavigationContext.isFocused) so root-hosted
-// focus leaks are caught in jsdom without pulling expo-router's nested copy of React.
 vi.mock('expo-router/react-navigation', async () => {
   const React = await import('react');
   const NavigationContext = React.createContext<any>(null);
@@ -80,7 +74,7 @@ vi.mock('@/session/NativeResidentHistory', () => ({
   NativeHistorySlot: ({ surfaceId, onDock }: any) => <button data-native-slot={surfaceId} onClick={onDock}>dock</button>,
 }));
 vi.mock('@/platform/AdaptiveWindowContext', () => ({ useAdaptiveWindow: () => ({ insets: { top: 0, left: 0 } }) }));
-vi.mock('@/session/ResidentHomeList', () => ({ LocalHomeList: ({ children }: any) => children, useSessionPaneLayout: () => ({ persistent: state.persistent }) }));
+vi.mock('@/session/ResidentHomeList', () => ({ LocalHomeList: ({ children }: any) => children, useSessionPaneLayout: () => ({ persistent: state.persistent, sidebarCollapsed: state.sidebarCollapsed }) }));
 vi.mock('@/theme', () => ({ useTheme: () => ({ colors: { surface: 'white', border: 'gray' } }) }));
 vi.mock('@/theme/wallpaper', () => ({ useWallpaper: () => ({ selected: 'none' }) }));
 const groupAction = vi.fn(() => true), taskAction = vi.fn(() => true);
@@ -112,7 +106,7 @@ function Owner({ name, active = true, onDock }: { name: 'group' | 'task'; active
 }
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  state.segments = ['companions', 'groups', '[groupId]']; state.persistent = true; state.mounts = 0; state.unmounts = 0;
+  state.segments = ['companions', 'groups', '[groupId]']; state.persistent = true; state.sidebarCollapsed = false; state.mounts = 0; state.unmounts = 0;
   groupNav.isFocused = () => true; taskNav.isFocused = () => true;
   groupAction.mockClear(); taskAction.mockClear(); host = document.createElement('div'); root = createRoot(host);
 });
@@ -153,9 +147,6 @@ it('discards the retained list on account replacement', () => {
   show('second'); expect(host.querySelector('input')?.value).toBe(''); expect(state.mounts).toBe(2); expect(state.unmounts).toBe(1);
 });
 
-// Unit regression: root-hosted SharedTaskListProvider runs above <Stack> where root
-// IsFocusedContext is always true. Without scoping IsFocusedContext via NavigationProvider,
-// useIsFocused() stayed true when the drawer was closed or the owning route blurred.
 it('scopes real IsFocusedContext and useFocusEffect for inactive drawers and blurred route owners', () => {
   let ownerFocused = true;
   const listeners = { focus: new Set<() => void>(), blur: new Set<() => void>() };
@@ -191,19 +182,16 @@ it('scopes real IsFocusedContext and useFocusEffect for inactive drawers and blu
     </RootHost>,
   ));
 
-  // Drawer closed on focused task route: retained Home must NOT observe focus.
   renderDrawer(false);
   expect(observedFocused).toBe(false);
   expect(observedRouteName).toBe('sessions/[sessionId]');
   expect(events).toEqual([]);
 
-  // Opening drawer grants focus and runs focus effect.
   renderDrawer(true);
   expect(observedFocused).toBe(true);
   expect(observedRouteName).toBe('sessions/[sessionId]');
   expect(events).toEqual(['focus']);
 
-  // Blurring the owning route revokes focus reactively even while active stays true.
   act(() => {
     ownerFocused = false;
     for (const cb of [...listeners.blur]) cb();
@@ -211,7 +199,6 @@ it('scopes real IsFocusedContext and useFocusEffect for inactive drawers and blu
   expect(observedFocused).toBe(false);
   expect(events).toEqual(['focus', 'blur']);
 
-  // Refocusing the owning route restores focus without remounting the retained tree.
   act(() => {
     ownerFocused = true;
     for (const cb of [...listeners.focus]) cb();
@@ -219,10 +206,61 @@ it('scopes real IsFocusedContext and useFocusEffect for inactive drawers and blu
   expect(observedFocused).toBe(true);
   expect(events).toEqual(['focus', 'blur', 'focus']);
 
-  // Closing the drawer blurs again without remounting.
   renderDrawer(false);
   expect(observedFocused).toBe(false);
   expect(events).toEqual(['focus', 'blur', 'focus', 'blur']);
+  expect(state.mounts).toBe(1);
+  expect(state.unmounts).toBe(0);
+});
+
+it('pauses RemoteSessionStoreSubscriptionGate while the shared task list is inactive', () => {
+  const readActive: { current: (() => boolean) | null } = { current: null };
+  const resumes = vi.fn();
+  function StoreGateProbe() {
+    const { isActive, onResume } = useRemoteSessionStoreVisibility();
+    readActive.current = isActive;
+    useEffect(() => onResume(resumes), [onResume]);
+    return <div data-store-active={String(isActive())} />;
+  }
+  const renderList = (active: boolean) => act(() => root.render(
+    <RootHost>
+      <NavigationContext.Provider value={taskNav}>
+        <NavigationRouteContext.Provider value={{ key: 'task-gate', name: 'sessions/[sessionId]' }}>
+          <SharedTaskListContent width={400} height={669} active={active}>
+            <StoreGateProbe />
+          </SharedTaskListContent>
+        </NavigationRouteContext.Provider>
+      </NavigationContext.Provider>
+    </RootHost>,
+  ));
+
+  renderList(false);
+  expect(readActive.current?.()).toBe(false);
+  expect(resumes).not.toHaveBeenCalled();
+
+  renderList(true);
+  expect(readActive.current?.()).toBe(true);
+  expect(resumes).toHaveBeenCalledTimes(1);
+
+  renderList(false);
+  expect(readActive.current?.()).toBe(false);
+});
+
+it('hides the native column slot on iOS while sidebarCollapsed is true without unmounting the retained list', () => {
+  const show = () => act(() => root.render(<RootHost><Owner name="task" active={!state.sidebarCollapsed} /></RootHost>));
+  show();
+  const input = host.querySelector('input')!;
+  expect(host.querySelector('[data-native-slot]')).not.toBeNull();
+  act(() => (host.querySelector('[data-select]') as HTMLElement).click());
+  state.sidebarCollapsed = true;
+  show();
+  expect(host.querySelector('[data-native-slot]')).toBeNull();
+  expect(host.querySelector('input')).toBe(input);
+  expect(input.value).toBe('kept search');
+  state.sidebarCollapsed = false;
+  show();
+  expect(host.querySelector('[data-native-slot]')).not.toBeNull();
+  expect(host.querySelector('input')).toBe(input);
   expect(state.mounts).toBe(1);
   expect(state.unmounts).toBe(0);
 });

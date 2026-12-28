@@ -1,24 +1,11 @@
-/**
- * updateScriptMacOS — pure builder for the macOS update-apply bash script.
- *
- * Extracted from updateService.executeUpdateMacOS() so the generated script
- * (a release-critical path: exit-hang escalation, pre-swap clear-out, launch
- * verification) can be regression-tested without touching Electron. All
- * timing thresholds are parameterized for the same reason — tests compress
- * them to seconds and exercise the real generated artifact against real
- * processes (see __tests__/updateScriptMacOS.test.ts).
- */
+import path from 'node:path';
 
 import { MACOS_UPDATE_RELAUNCH_ARG } from './updateRelaunchSafety';
 
 export interface MacUpdateScriptTimings {
-  /** Seconds to wait for the old PID before escalating to SIGKILL. */
   exitKillAfterSeconds: number;
-  /** Seconds after which a PID that survived SIGKILL aborts the update. */
   exitAbortAfterSeconds: number;
-  /** Total seconds to poll for the relaunched main process. */
   verifyTimeoutSeconds: number;
-  /** Second at which `open` is retried (only if the first open failed). */
   verifyRetryAtSeconds: number;
 }
 
@@ -30,30 +17,17 @@ export const DEFAULT_MAC_UPDATE_SCRIPT_TIMINGS: MacUpdateScriptTimings = {
 };
 
 export interface MacUpdateScriptParams {
-  /** PID of the exiting app process the script must wait for. */
   pid: number;
-  /** Absolute path of the installed .app bundle to replace. */
   appPath: string;
-  /** Bundle name without .app, used in log lines. */
   appName: string;
-  /** Temp dir the zip is extracted into. */
   extractDir: string;
-  /** Downloaded update zip. */
   zipPath: string;
-  /** Update lock file the bootstrap spins on during the swap. */
   lockFilePath: string;
-  /** Where this script itself is written (self-deleted at the end). */
   scriptPath: string;
-  /** cindy-update.log path. */
   logPath: string;
   timings?: Partial<MacUpdateScriptTimings>;
 }
 
-/**
- * pgrep -f treats its pattern as an ERE — escape metacharacters so a bundle
- * path matches literally (the "." in ".app" would otherwise match any
- * character, and "()" in a path would break the expression).
- */
 export function escapeEre(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -63,27 +37,27 @@ export function buildMacOSUpdateScript(params: MacUpdateScriptParams): string {
     pid, appPath, appName, extractDir, zipPath, lockFilePath, scriptPath, logPath,
   } = params;
   const t = { ...DEFAULT_MAC_UPDATE_SCRIPT_TIMINGS, ...params.timings };
-  // Main binary only — used for launch verification ("did the app come up").
   const appBinEre = escapeEre(`${appPath}/Contents/MacOS/`);
-  // Whole bundle — used for the pre-swap clear-out. Renderer/GPU/utility
-  // helpers run from Contents/Frameworks/... Helper.app/Contents/MacOS and
-  // can briefly outlive a SIGKILL'd main process; swapping under them is
-  // just as fatal as swapping under the main binary.
   const appBundleEre = escapeEre(`${appPath}/`);
+  const swapPrefix = path.posix.join(path.posix.dirname(appPath), `.${path.posix.basename(appPath)}.cindy-update-`);
+  const incomingPath = `${swapPrefix}$$-incoming`;
+  const previousPath = `${swapPrefix}$$-previous`;
 
   return [
     '#!/bin/bash',
     `echo "[$(date)] Update script started, waiting for PID ${pid}" >> "${logPath}"`,
     `echo "[$(date)] target app=\\"${appPath}\\" appName=\\"${appName}\\"" >> "${logPath}"`,
     '',
-    // Poll until old PID exits — matches Windows :waitloop. The previous
-    // single `sleep 1` was racing against ditto when the old process took
-    // longer than a second to die.
-    //
-    // Bounded wait: process.exit(0) can hang in native teardown (observed
-    // 2026-07-06: exit logged, PID stayed alive 32h, update never applied).
-    // The JS event loop is already dead at that point so the process cannot
-    // rescue itself — this script is the only place that can escalate.
+    'keep_old_app() {',
+    `    rm -rf "${incomingPath}" "${extractDir}" 2>>"${logPath}"`,
+    `    rm -f "${lockFilePath}"`,
+    `    if [ -d "${appPath}" ]; then`,
+    `        echo "[$(date)] UPDATE NOT APPLIED — reopening the installed version" >> "${logPath}"`,
+    `        open "${appPath}" --args "${MACOS_UPDATE_RELAUNCH_ARG}" >> "${logPath}" 2>&1`,
+    '    fi',
+    '    exit 1',
+    '}',
+    '',
     'WAITED=0',
     `while kill -0 ${pid} 2>/dev/null; do`,
     '    sleep 1',
@@ -109,13 +83,9 @@ export function buildMacOSUpdateScript(params: MacUpdateScriptParams): string {
     `echo "[$(date)] ditto exit code: $DITTO_EXIT" >> "${logPath}"`,
     'if [ $DITTO_EXIT -ne 0 ]; then',
     `    echo "[$(date)] DITTO FAILED — aborting, app left intact" >> "${logPath}"`,
-    `    rm -f "${lockFilePath}"`,
-    '    exit 1',
+    '    keep_old_app',
     'fi',
     '',
-    // macOS ships BSD find, which has no GNU -maxdepth option. A shell glob
-    // keeps the search top-level, works with spaces in bundle paths, and is
-    // available in the Bash used to run this detached script.
     'NEW_APP=""',
     `for candidate in "${extractDir}"/*.app; do`,
     '    if [ -d "$candidate" ]; then',
@@ -125,20 +95,32 @@ export function buildMacOSUpdateScript(params: MacUpdateScriptParams): string {
     'done',
     'if [ -z "$NEW_APP" ]; then',
     `    echo "[$(date)] FATAL: no .app found in ${extractDir} — zip layout unexpected" >> "${logPath}"`,
-    `    rm -f "${lockFilePath}"`,
-    '    exit 1',
+    '    keep_old_app',
     'fi',
     `echo "[$(date)] new app found: $NEW_APP" >> "${logPath}"`,
     '',
-    // A fresh instance may have been launched while we waited (user reopened
-    // the app between old-PID exit and the swap). Replacing the bundle under
-    // a live process gets it SIGTRAP'd by macOS code-signing enforcement —
-    // terminate strays before touching the bundle. Anything matching here is
-    // by definition running from the bundle we are about to delete. The
-    // update lock was written above, so an instance launched after that is
-    // still spinning in bootstrap's lock wait and is pgrep-visible; the
-    // last-instant SIGKILL sweep below runs with no sleeps between it and
-    // the swap, shrinking the launch race to milliseconds.
+    `TEAM_ID=$(codesign -dv "${appPath}" 2>&1 | sed -n 's/^TeamIdentifier=//p')`,
+    'if [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then',
+    '    SIGNED_BY="=anchor apple generic and certificate leaf[subject.OU] = \\"$TEAM_ID\\""',
+    `    if ! codesign --verify --deep --strict -R "$SIGNED_BY" "$NEW_APP" >> "${logPath}" 2>&1; then`,
+    `        echo "[$(date)] SIGNATURE REJECTED — update is not signed by the installed app's developer, app left intact" >> "${logPath}"`,
+    `        rm -f "${zipPath}"`,
+    '        keep_old_app',
+    '    fi',
+    `    echo "[$(date)] signature verified for team $TEAM_ID" >> "${logPath}"`,
+    'else',
+    `    echo "[$(date)] installed app has no developer team — signature check skipped" >> "${logPath}"`,
+    'fi',
+    '',
+    `[ -d "${appPath}" ] && rm -rf "${swapPrefix}"* 2>>"${logPath}"`,
+    `echo "[$(date)] Staging new app next to the installed one" >> "${logPath}"`,
+    `if [ -e "${incomingPath}" ] || [ -e "${previousPath}" ] || ! mv "$NEW_APP" "${incomingPath}" 2>>"${logPath}"; then`,
+    `    echo "[$(date)] STAGING FAILED — installed app left intact" >> "${logPath}"`,
+    '    keep_old_app',
+    'fi',
+    `/usr/bin/xattr -cr "${incomingPath}" 2>>"${logPath}"`,
+    `echo "[$(date)] xattr cleared" >> "${logPath}"`,
+    '',
     `STRAY_PIDS=$(pgrep -f "${appBundleEre}")`,
     'if [ -n "$STRAY_PIDS" ]; then',
     `    echo "[$(date)] instance(s) launched during update ($STRAY_PIDS) — terminating before swap" >> "${logPath}"`,
@@ -154,20 +136,25 @@ export function buildMacOSUpdateScript(params: MacUpdateScriptParams): string {
     '    kill -9 $STRAY_PIDS 2>/dev/null',
     'fi',
     '',
-    `echo "[$(date)] Removing old app: ${appPath}" >> "${logPath}"`,
-    `rm -rf "${appPath}" 2>>"${logPath}"`,
+    `echo "[$(date)] Setting old app aside: ${appPath}" >> "${logPath}"`,
+    `if [ -e "${appPath}" ] && ! mv "${appPath}" "${previousPath}" 2>>"${logPath}"; then`,
+    `    echo "[$(date)] SWAP FAILED — could not set the installed app aside" >> "${logPath}"`,
+    '    keep_old_app',
+    'fi',
     `echo "[$(date)] Moving new app into place" >> "${logPath}"`,
-    `mv "$NEW_APP" "${appPath}" 2>>"${logPath}"`,
+    `mv "${incomingPath}" "${appPath}" 2>>"${logPath}"`,
     'MV_EXIT=$?',
     `echo "[$(date)] mv exit code: $MV_EXIT" >> "${logPath}"`,
     `if [ $MV_EXIT -ne 0 ] || [ ! -d "${appPath}" ]; then`,
-    `    echo "[$(date)] FATAL: APP MISSING at \\"${appPath}\\" after mv — bundle is in a bad state, dock icon will be dead" >> "${logPath}"`,
-    `    rm -f "${lockFilePath}"`,
-    '    exit 1',
+    `    echo "[$(date)] SWAP FAILED — restoring the previous app" >> "${logPath}"`,
+    `    if [ -d "${previousPath}" ]; then`,
+    `        rm -rf "${appPath}" 2>>"${logPath}"`,
+    `        mv "${previousPath}" "${appPath}" 2>>"${logPath}"`,
+    '    fi',
+    `    [ -d "${appPath}" ] || echo "[$(date)] FATAL: APP MISSING at \\"${appPath}\\"; previous copy kept at \\"${previousPath}\\"" >> "${logPath}"`,
+    '    keep_old_app',
     'fi',
-    '',
-    `/usr/bin/xattr -cr "${appPath}" 2>>"${logPath}"`,
-    `echo "[$(date)] xattr cleared" >> "${logPath}"`,
+    `rm -rf "${previousPath}" 2>>"${logPath}"`,
     '',
     `rm -f "${lockFilePath}"`,
     '',
@@ -176,21 +163,12 @@ export function buildMacOSUpdateScript(params: MacUpdateScriptParams): string {
     'OPEN_EXIT=$?',
     `echo "[$(date)] open exit code: $OPEN_EXIT" >> "${logPath}"`,
     '',
-    // open(1) returns immediately; verify the new main process actually came up
-    // (Gatekeeper / quarantine / signature failure would otherwise fail
-    // silently, mirroring the Windows tasklist check). First launch of a
-    // freshly-installed bundle goes through a Gatekeeper deep scan that can
-    // take well over 3s, so poll and retry open once halfway instead of a
-    // single fixed-delay check (which false-negatived).
     'VERIFIED=0',
     `for i in $(seq 1 ${t.verifyTimeoutSeconds}); do`,
     `    if pgrep -f "${appBinEre}" >/dev/null 2>&1; then`,
     '        VERIFIED=1',
     '        break',
     '    fi',
-    // Retry open only if the first one actually failed — an unconditional
-    // second open while the first launch is still in its Gatekeeper scan
-    // could race two instances against each other.
     `    if [ "$i" -eq ${t.verifyRetryAtSeconds} ] && [ "$OPEN_EXIT" -ne 0 ]; then`,
     `        echo "[$(date)] initial open failed (exit $OPEN_EXIT), still not up after ${t.verifyRetryAtSeconds}s — retrying open" >> "${logPath}"`,
     `        open "${appPath}" --args "${MACOS_UPDATE_RELAUNCH_ARG}" >> "${logPath}" 2>&1`,

@@ -44,7 +44,6 @@ const ready: MakeDoctorReport = {
 };
 const continueButton = () => screen.getByRole('button', { name: 'cindyMake.upstream.personal' });
 const clickOutside = () => {
-  // Dialog defers dismissal until the click following a primary pointer press.
   fireEvent.pointerDown(document.body, { button: 0, pointerType: 'mouse' });
   fireEvent.pointerUp(document.body, { button: 0, pointerType: 'mouse' });
   fireEvent.click(document.body);
@@ -62,8 +61,9 @@ function open(sessionId?: string) {
         request="  Keep my request  "
         sessionId={sessionId}
         createOptions={{ agentKind: 'codex', model: 'selected' }}
-        onOpenChange={(next) => {
-          close(next);
+        onOpenChange={(next, result) => {
+          if (result) close(next, result);
+          else close(next);
           setOpen(next);
         }}
       />
@@ -101,7 +101,7 @@ afterEach(() => {
 
 describe('Make preflight confirmation boundary', () => {
   it('names the created task after the first four characters of its worktree run', async () => {
-    open();
+    const view = open();
     await finishChecks();
     act(() => h.publish!({ ...ready, runId: 'f428ca8b-242b-43c6-b2e5-e54bdd915f62' }));
     fireEvent.click(continueButton());
@@ -113,6 +113,16 @@ describe('Make preflight confirmation boundary', () => {
         }),
       ),
     );
+    await waitFor(() => expect(view.close).toHaveBeenCalledExactlyOnceWith(false, 'created'));
+  });
+
+  it('reports creation even if refreshing the session fails', async () => {
+    h.prepend.mockImplementationOnce(() => { throw new Error('refresh failed'); });
+    const view = open();
+    await finishChecks();
+    fireEvent.click(continueButton());
+    await waitFor(() => expect(view.close).toHaveBeenCalledExactlyOnceWith(false, 'created'));
+    expect(h.create).toHaveBeenCalledTimes(1);
   });
 
   it('starts checks once under StrictMode without cancelling them on the rehearsal mount', async () => {
@@ -216,7 +226,6 @@ describe('Make preflight confirmation boundary', () => {
     { stage: 'ready', report: { ...ready, upstream: { status: 'found', items: [] } } },
     { stage: 'incomplete', report: { ...ready, status: 'failed' } },
     { stage: 'incomplete', report: { ...ready, status: 'cancelled' } },
-    // A failed official lookup does not block making the change.
     { stage: 'ready', report: { ...ready, upstream: { status: 'failed', items: [] } } },
     {
       stage: 'incomplete',
@@ -268,7 +277,6 @@ describe('Make preflight confirmation boundary', () => {
   it('confirms clicking outside the dialog and cannot dismiss confirmation through its overlay', async () => {
     const view = open();
     await waitFor(() => expect(h.start).toHaveBeenCalledOnce());
-    // Radix installs its document pointer listener on the next timer tick.
     await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
     clickOutside();
     expect(screen.getByRole('alertdialog')).toBeTruthy();
@@ -345,11 +353,12 @@ describe('Make preflight confirmation boundary', () => {
           done = resolve;
         }),
     );
-    open();
+    const view = open();
     await finishChecks();
     fireEvent.click(continueButton());
     setDataOwnerGeneration('other', 2);
     await act(async () => done('old-task'));
+    expect(view.close).not.toHaveBeenCalled();
     expect(h.prepend).not.toHaveBeenCalled();
     expect(h.navigate).not.toHaveBeenCalled();
   });

@@ -11,8 +11,6 @@ import {
 
 const themeState = vi.hoisted(() => ({ mode: "light" as "light" | "dark" }));
 
-// User request 2026-10-29. Unit: no existing test renders the real mobile provider
-// mark. The regression is source-host identity combined with theme color.
 vi.mock("expo-image", () => ({
   Image: ({ source, onError }: { source: { uri: string }; onError: () => void }) =>
     createElement("img", { src: source.uri, alt: "", onError }),
@@ -46,12 +44,8 @@ vi.mock("@/session/RemoteSourceMark", () => ({
     createElement("div", { "data-remote": true }, children),
 }));
 
-// Static artwork assertions use React’s server renderer.
 const firstPath = (markup: string) => markup.match(/<path d="([^"]+)"/)?.[1];
 
-// Unit: expo-image ignores color-scheme queries in uploaded SVGs. The existing
-// artwork tests cover built-in palettes only. Even one dark query used to reach
-// the decoder unchanged, so inspect the SVG passed by the real provider mark.
 it("resolves exact color-scheme blocks in place when the App theme changes", () => {
   const base = ".mark{fill:red}";
   const dark = '.mark{fill:cyan}/* } */.other{font-family:"}"}';
@@ -88,7 +82,6 @@ it("resolves exact color-scheme blocks in place when the App theme changes", () 
   }
 });
 
-// Unit: provider ID alone cannot distinguish personal and XD organization.
 it("uses the original XD paths with the supplied theme color and keeps the remote badge", () => {
   const xd = render(
     <MobileProviderMark
@@ -145,8 +138,32 @@ it("preserves explicit model brands instead of overriding them with the organiza
   expect(firstPath(fallback)).toBe(firstPath(cindy));
 });
 
-// Unit: the real Mobile mark must switch palette and keep distinct SVG paint
-// servers when multiple providers are visible; prior tests covered monochrome only.
+it("keeps model brand marks over an uploaded provider PNG and uses the PNG only as fallback", () => {
+  const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAH0lEQVR4nO3BAQEAAACCIP+vbkhAAQAAAAAAAAAALwYkMAAB5ewAXAAAAABJRU5ErkJggg==";
+  const openai = render(
+    <MobileProviderMark providerId="byok-test" name="Relay Studio" logoKind="openai" />,
+  );
+  for (const icon of ["gpt", "codex", "openai"]) {
+    const branded = render(
+      <MobileModelIconMark providerId="byok-test" name="Relay Studio" icon={icon} customIcon={png} />,
+    );
+    expect(branded).not.toContain("<img");
+    expect(firstPath(branded)).toBeTruthy();
+    expect(firstPath(branded)).toBe(firstPath(openai));
+  }
+  for (const icon of [undefined, "unknown-brand"]) {
+    const fallback = render(
+      <MobileModelIconMark providerId="byok-test" name="Relay Studio" icon={icon} customIcon={png} />,
+    );
+    expect(fallback).toContain(`<img src="${png}"`);
+    expect(firstPath(fallback)).toBeUndefined();
+  }
+  const provider = render(
+    <MobileProviderMark providerId="byok-test" name="Relay Studio" customIcon={png} />,
+  );
+  expect(provider).toContain(`<img src="${png}"`);
+});
+
 it("renders independent spectrum marks and follows the active light/dark theme", () => {
   const pair = <>
     <MobileProviderMark name="Enterprise" providerId="byok-test" logoKind="openai-spectrum" remote />
@@ -166,8 +183,6 @@ it("renders independent spectrum marks and follows the active light/dark theme",
   themeState.mode = "light";
 });
 
-// Unit: the real picker mark needs to replace a failed native image with the
-// existing brand, retaining the remote indicator and resetting for a new image.
 it("falls back to the same remote spectrum mark when expo-image reports an error", () => {
   const container = document.createElement("div");
   const root = createRoot(container);
@@ -196,7 +211,6 @@ it("falls back to the same remote spectrum mark when expo-image reports an error
   }
 });
 
-// 2026-12-01：Cindy AI 厂商二级菜单补齐小米、Meta、阶跃星辰图标（与桌面共享 PROVIDER_LOGO_PATHS）。
 it("renders vector SVG marks for Xiaomi MiMo, Meta, and StepFun brands", () => {
   for (const [logoKind, name] of [
     ["xiaomimimo", "Xiaomi"],
@@ -211,8 +225,6 @@ it("renders vector SVG marks for Xiaomi MiMo, Meta, and StepFun brands", () => {
   }
 });
 
-// 2026-12-05：智能路由图标与桌面统一。桌面 ProviderMark 对没有品牌图的合并路由用 Sparkles(描边 2.2)，
-// 不显示首字母；手机端同一条目也要用同一个星光图标，有品牌的合并路由仍显示品牌。
 it("uses the desktop Sparkles mark for unbranded smart routes instead of a monogram", () => {
   const route = render(<MobileProviderMark providerId="sroute:mix" name="混合路由" remote />);
   expect(route).toContain('data-lucide="Sparkles"');

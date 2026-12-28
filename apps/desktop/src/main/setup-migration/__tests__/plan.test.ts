@@ -29,7 +29,6 @@ describe('buildSetupPlan', () => {
     ]);
     const gmail = plan.plugins[0];
     expect(gmail.consent?.ghostId).toBe('gmail');
-    // The version this computer will install, not the source's.
     expect(gmail.version).toBe('2.0.0');
     expect(plan.checklist.map((item) => item.kind)).toContain('plugin-manual');
   });
@@ -56,8 +55,6 @@ describe('buildSetupPlan', () => {
   });
 
   it('compares on/off with the copy in the source namespace when this computer has several', () => {
-    // Root and organization copies of one plugin can coexist (#6878). The copy in the source
-    // namespace is the same plugin: copy its on/off state, never install yet another copy.
     const plan = buildSetupPlan(
       planInputs({
         snapshot: snapshot({ plugins: [plugin({ ghostId: 'mivo', namespace: 'xd', enabled: false })] }),
@@ -122,7 +119,6 @@ describe('buildSetupPlan', () => {
             { id: 'openrouter', name: 'OpenRouter', auth: 'apiKey', config: { id: 'openrouter', runtimes: { codex: { baseUrl: 'https://openrouter.ai/api/v1' } } } },
             { id: 'ollama', name: 'My Ollama', auth: 'none', config: { id: 'ollama', runtimes: { pi: { baseUrl: 'http://127.0.0.1:11434/v1' } } } },
             { id: 'existing', name: 'Existing', auth: 'oauth', config: { id: 'existing', runtimes: {} } },
-            // The source dropped a query-string key from its address; the address is entered again.
             { id: 'gateway', name: 'Gateway', auth: 'none', urlSecretsRemoved: true, config: { id: 'gateway', runtimes: { codex: { baseUrl: 'https://gw.example.com/v1' } } } },
           ],
           mcpServers: [
@@ -196,7 +192,6 @@ describe('buildSetupPlan', () => {
       ['ssh:db', 'present'],
     ]);
     expect(current.checklist.some((item) => item.kind === 'ssh')).toBe(false);
-    // An older computer only reports a count: the servers stay a checklist item.
     const older = buildSetupPlan(
       planInputs({ snapshot: snapshot({ sshHosts: hosts, hints: { builtinKeys: [], imChannels: [], sshHostCount: 2 } }) }),
     );
@@ -205,8 +200,6 @@ describe('buildSetupPlan', () => {
     expect(older.checklist.map((item) => item.id)).toContain('ssh');
   });
 
-  // PR #6473: two setup-ready plugins without user keys inflated the review count.
-  // Existing plan cases did not distinguish OAuth readiness from saved user keys (unit).
   it('counts saved plugin keys, including incomplete setup, but not setup readiness', () => {
     const plugins = [
       plugin({ ghostId: 'oauth', setupReady: true, hasUserSecrets: false }),
@@ -361,6 +354,40 @@ describe('optimization regressions: loopback MCP, same-platform settings, plugin
       label: 'handwritten',
       ref: 'handwritten',
     });
+  });
+
+  it('marks same-name skills from a different source as kept while reflecting matching-source toggles and coexisting settings', () => {
+    const plan = buildSetupPlan(
+      planInputs({
+        snapshot: snapshot({
+          transfer: 2,
+          skills: [
+            { name: 'same-on', version: '1.0.0', catalogScope: 'market', origin: 'installed', enabled: true },
+            { name: 'same-off', version: '1.0.0', catalogScope: 'market', origin: 'installed', enabled: true },
+            { name: 'conflict-market', version: '1.0.0', catalogScope: 'market', origin: 'installed', enabled: true },
+            { name: 'conflict-local', version: null, catalogScope: null, origin: null, enabled: true },
+          ],
+          settings: [{ id: 'collaboration', values: { workerSoftLimit: 3 } }],
+        }),
+        localSkills: new Map([
+          ['same-on', { enabled: true }],
+          ['same-off', { enabled: false }],
+          ['conflict-market', { conflict: true }],
+          ['conflict-local', { conflict: true }],
+        ]),
+        settings: [{ id: 'collaboration', customized: {} }],
+      }),
+    );
+    expect(plan.skills.map((item) => [item.name, item.state, item.localTransfer ?? null])).toEqual([
+      ['same-on', 'present', null],
+      ['same-off', 'ready', null],
+      ['conflict-market', 'kept', null],
+      ['conflict-local', 'kept', null],
+    ]);
+    expect(plan.settings).toEqual([
+      { key: 'settings:collaboration', id: 'collaboration', changeCount: 1, keptCount: 0, state: 'ready' },
+    ]);
+    expect(plan.checklist.some((item) => item.kind === 'skill-manual')).toBe(false);
   });
 
   it('accepts newly added portable renderer prefs while still dropping hardware/display ids', () => {

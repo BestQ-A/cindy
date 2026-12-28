@@ -1,17 +1,4 @@
-// 使用 Side-by-Side 安装的 TypeScript 7 原生 Go 编译器（typescript-7/bin/tsc）执行
-// typecheck，并统一管理两项资源保护：
-//   1. Go 内存软上限（GOMEMLIMIT）与非 CI 本地并发核数（GOMAXPROCS），避免单个 Go
-//      编译器吃满全核或内存无界膨胀；
-//   2. 本机跨 worktree 并发槽位锁（os.tmpdir()/cindy-typecheck-locks），防止多个并行
-//      Agent 会话同时拉起 6~10 个 typecheck 把本机内存打满换页（CI 上默认关闭）。
-//
-// 环境变量覆写：
-//   - CINDY_TYPECHECK_CONCURRENCY: 本机并发槽位数（0 = 禁用锁；默认 ≥48 GiB 内存为 2，否则 1）
-//   - CINDY_TYPECHECK_MAX_PROCS:   本机非 CI 时的 GOMAXPROCS（默认向下取整半核，至少 2；用户显式设 GOMAXPROCS 时优先）
-//   - CINDY_TYPECHECK_MEM_LIMIT_MB: 覆盖 --mem-limit-mb 指定的 GOMEMLIMIT（用户显式设 GOMEMLIMIT 时优先）
-//
-// CLI 用法：
-//   node scripts/run-ts7-typecheck.mjs [--mem-limit-mb <MB>] [--label <名称>] [-- <tsc 参数...>]
+import { acquireLocalWorkBudget, isWorkBudgetCI } from './shared/local-work-budget.mjs';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -24,9 +11,7 @@ const DEFAULT_POLL_MS = 250;
 const HIGH_MEM_THRESHOLD_BYTES = 48 * 1024 ** 3;
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
-export function isCiEnv(env = process.env) {
-  return env.CI === 'true' || env.GITHUB_ACTIONS === 'true';
-}
+export const isCiEnv = isWorkBudgetCI;
 
 function parseNonNegativeInt(raw) {
   if (raw === undefined || raw === '') return null;
@@ -42,6 +27,77 @@ export function resolveLocalConcurrency(env = process.env, totalMemBytes = os.to
   return totalMemBytes >= HIGH_MEM_THRESHOLD_BYTES ? 2 : 1;
 }
 
+const CGROUP_MEMORY_LIMIT_PATHS = [
+  '/sys/fs/cgroup/memory.max',
+  '/sys/fs/cgroup/memory/memory.limit_in_bytes',
+];
+const CGROUP_RESERVE_DEFAULT_MB = 4096;
+const CGROUP_BUDGET_MIN_MB = 2048;
+
+function readSelfCgroupRelativePaths(readFile = fs.readFileSync) {
+  const paths = [];
+  try {
+    for (const line of readFile('/proc/self/cgroup', 'utf8').split('\n')) {
+      const v2 = /^0::(.+)$/.exec(line);
+      if (v2) {
+        paths.push(v2[1]);
+        continue;
+      }
+      const v1 = /^\d+:([^:]*):(.+)$/.exec(line);
+      if (v1 && v1[1].split(',').includes('memory')) paths.push(v1[2]);
+    }
+  } catch {
+  }
+  return [...new Set(paths)];
+}
+
+export function readCgroupMemoryLimitBytes(readFile = fs.readFileSync) {
+  const relatives = readSelfCgroupRelativePaths(readFile);
+  const candidates = [];
+  for (const relative of relatives) {
+    let current = relative;
+    while (true) {
+      const base = current.replace(/\/+$/, '');
+      candidates.push(`/sys/fs/cgroup${base}/memory.max`);
+      candidates.push(`/sys/fs/cgroup/memory${base}/memory.limit_in_bytes`);
+      const parent = current.replace(/[^/]+\/?$/, '');
+      if (parent === current || parent === '/') break;
+      current = parent;
+    }
+  }
+  candidates.push(...CGROUP_MEMORY_LIMIT_PATHS);
+  let minLimitBytes = null;
+  for (const filePath of candidates) {
+    try {
+      const bytes = Number(readFile(filePath, 'utf8').trim());
+      if (Number.isFinite(bytes) && bytes > 0 && bytes < 2 ** 59) {
+        minLimitBytes = minLimitBytes === null ? bytes : Math.min(minLimitBytes, bytes);
+      }
+    } catch {
+    }
+  }
+  return minLimitBytes;
+}
+
+export function resolveEffectiveMemBytes(
+  totalMemBytes = os.totalmem(),
+  cgroupBytes = readCgroupMemoryLimitBytes(),
+) {
+  if (cgroupBytes === null) return totalMemBytes;
+  return Math.max(0, Math.min(totalMemBytes, cgroupBytes));
+}
+
+export function capGoMemLimitMb(limitMb, env = process.env, hostMemBytes = null) {
+  if (!limitMb || limitMb <= 0) return limitMb;
+  if (env.CINDY_TYPECHECK_IGNORE_CGROUP === '1') return limitMb;
+  if (!Number.isFinite(hostMemBytes) || hostMemBytes === null || hostMemBytes <= 0) return limitMb;
+  const reserveRaw = parseNonNegativeInt(env.CINDY_TYPECHECK_RESERVE_MB);
+  const reserveMb = reserveRaw !== null && reserveRaw > 0 ? reserveRaw : CGROUP_RESERVE_DEFAULT_MB;
+  const budgetMb = Math.floor(hostMemBytes / (1024 * 1024)) - reserveMb;
+  if (!Number.isFinite(budgetMb)) return limitMb;
+  return Math.min(limitMb, Math.max(CGROUP_BUDGET_MIN_MB, budgetMb));
+}
+
 export function resolveGoMaxProcs(env = process.env, cores = os.availableParallelism()) {
   if (isCiEnv(env)) return undefined;
   if (env.GOMAXPROCS) return undefined;
@@ -50,21 +106,21 @@ export function resolveGoMaxProcs(env = process.env, cores = os.availableParalle
   return String(Math.max(2, Math.floor(cores / 2)));
 }
 
-export function resolveGoMemLimit(env = process.env, limitMb) {
+export function resolveGoMemLimit(env = process.env, limitMb, hostMemBytes = null) {
   if (env.GOMEMLIMIT) return undefined;
   const explicit = parseNonNegativeInt(env.CINDY_TYPECHECK_MEM_LIMIT_MB);
-  const effectiveMb = explicit !== null && explicit > 0 ? explicit : limitMb;
+  const requestedMb = explicit !== null && explicit > 0 ? explicit : limitMb;
+  const effectiveMb = capGoMemLimitMb(requestedMb, env, hostMemBytes);
   if (!effectiveMb || effectiveMb <= 0) return undefined;
   return `${effectiveMb}MiB`;
 }
 
 export function buildTs7Env(
   baseEnv = process.env,
-  { limitMb, cores = os.availableParallelism() } = {},
+  { limitMb, cores = os.availableParallelism(), hostMemBytes = null } = {},
 ) {
-  // 继承来的 NODE_OPTIONS（CI 全局 8192）对 Go 二进制无意义，反而可能干扰 Node shim 启动。
   const env = { ...baseEnv, NODE_OPTIONS: '' };
-  const memLimit = resolveGoMemLimit(baseEnv, limitMb);
+  const memLimit = resolveGoMemLimit(baseEnv, limitMb, hostMemBytes);
   if (memLimit) env.GOMEMLIMIT = memLimit;
   const maxProcs = resolveGoMaxProcs(baseEnv, cores);
   if (maxProcs) env.GOMAXPROCS = maxProcs;
@@ -85,7 +141,6 @@ export function defaultIsPidAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    // EPERM 说明进程存在但当前用户无权限发信号；ESRCH 说明进程已退出。
     return err?.code === 'EPERM';
   }
 }
@@ -179,7 +234,7 @@ export function acquireConcurrencySlot({
   }
 }
 
-export function runTs7Typecheck({
+export async function runTs7Typecheck({
   cwd = process.cwd(),
   tscArgs = [],
   limitMb,
@@ -189,14 +244,25 @@ export function runTs7Typecheck({
   lockOptions = {},
 } = {}) {
   const tsc = resolveTs7Bin();
-  const childEnv = buildTs7Env(env, { limitMb });
-  const maxSlots = lockOptions.maxSlots ?? resolveLocalConcurrency(env);
+  const hostMemBytes = isCiEnv(env) ? null : resolveEffectiveMemBytes();
+  const childEnv = buildTs7Env(env, { limitMb, hostMemBytes });
+  const maxSlots = lockOptions.maxSlots ?? resolveLocalConcurrency(env, hostMemBytes ?? undefined);
   const slot = acquireConcurrencySlot({ ...lockOptions, maxSlots, label });
 
   const cleanup = () => slot.release();
   process.once('exit', cleanup);
 
+  let budget;
   try {
+    if (maxSlots > 0 && !tscArgs.some(arg => ['--watch', '-w'].includes(arg))) {
+      budget = await acquireLocalWorkBudget({
+        label: 'typecheck',
+        requested: parseNonNegativeInt(childEnv.GOMAXPROCS) || 1,
+        env,
+        onWait: () => console.error('[typecheck] 正在等待本机其他测试或编译释放并发额度…'),
+      });
+      if (!env.GOMAXPROCS && !env.CINDY_TYPECHECK_MAX_PROCS) childEnv.GOMAXPROCS = String(budget.workers);
+    }
     const run = spawnSync(process.execPath, [tsc, ...tscArgs], {
       cwd,
       encoding: 'utf8',
@@ -209,6 +275,7 @@ export function runTs7Typecheck({
   } finally {
     process.off('exit', cleanup);
     slot.release();
+    await budget?.release();
   }
 }
 
@@ -247,9 +314,9 @@ export function parseCliArgs(argv) {
   return { limitMb, label, tscArgs };
 }
 
-function main() {
+async function main() {
   const { limitMb, label, tscArgs } = parseCliArgs(process.argv.slice(2));
-  const run = runTs7Typecheck({ cwd: process.cwd(), tscArgs, limitMb, label });
+  const run = await runTs7Typecheck({ cwd: process.cwd(), tscArgs, limitMb, label });
   if (run.signal) {
     console.error(`[run-ts7-typecheck] ${label}: tsc 被信号 ${run.signal} 终止（OOM 时为 SIGKILL / SIGABRT）`);
     return 1;
@@ -258,5 +325,5 @@ function main() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  process.exitCode = main();
+  process.exitCode = await main();
 }

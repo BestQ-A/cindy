@@ -10,7 +10,6 @@ const GUARDED_TOOLTIP_ROOTS = [
   'components/sidebar',
   'components/title-bar',
   'features/cc-agent/sidebar',
-  // Organization plugin publishing (#12495, MagicLizi review): new surfaces start guarded.
   'features/plugin/audience',
   'features/plugin/team',
   'features/right-sidebar',
@@ -126,8 +125,6 @@ function expressionHasPersistentText(expression: ts.Expression): boolean {
   }
   if (ts.isJsxSelfClosingElement(expression)) return false;
 
-  // A dynamic value rendered as a child is persistent visible content (for example
-  // `{label}`). Icon components instead arrive as JSX elements and take the branches above.
   return true;
 }
 
@@ -270,7 +267,7 @@ describe('icon-only button tooltip coverage', () => {
     expect(chromeButton).toContain('aria-hidden={rest.disabled ? true : undefined}');
     expect(chromeButton).not.toContain('<button type="button" title=');
     expect(sidebarButton).toContain("import { Tip } from '@/components/ui/tooltip';");
-    expect(sidebarButton).toContain('<Tip text={title ?? label} side="right">');
+    expect(sidebarButton).toContain('<Tip text={title ?? label} side="right" controlledOpen={panelOpen ? false : undefined}>');
     expect(sidebarButton).toContain('role="button"');
     expect(sidebarButton).toContain('aria-disabled="true"');
     expect(sidebarButton).toContain('tabIndex={0}');
@@ -320,7 +317,7 @@ describe('icon-only button tooltip coverage', () => {
     expect(source).toContain('<Tip text={moreLabel} side="right">');
     expect(source).toContain("text={t('sidebar.user.downloadMobile')}");
     expect(source).toMatch(
-      /text=\{\s*isFlameReopen\s*\? t\('sidebar\.user\.reopenUpdateBanner'\)\s*: t\('sidebar\.user\.viewReleaseNotes'\)\s*\}/,
+      /text=\{\s*isFlameReopen\s*\?\s*t\(\s*isDownloadingBannerDismissed\s*\?\s*'sidebar\.user\.reopenDownloadingBanner'\s*:\s*'sidebar\.user\.reopenUpdateBanner',?\s*\)\s*:\s*t\('sidebar\.user\.viewReleaseNotes'\)\s*\}/,
     );
   });
 
@@ -368,8 +365,6 @@ describe('icon-only button tooltip coverage', () => {
     const automation = rendererSource('features/cc-agent/sidebar/AutomationSessionGroupItem.tsx');
     const sessionItem = rendererSource('features/cc-agent/sidebar/SessionItem.tsx');
 
-    // 共享 Tip 默认在 tooltip 层(10011),高于所有弹窗;弹窗里的 Tip 不再手动抬层级
-    // (DESIGN.md §6 层级刻度)。
     expect(rendererSource('components/ui/tooltip.tsx')).toContain("'z-tooltip select-none");
     expect(mobileDownload).toContain("text={t('sidebar.mobileDownload.close')}");
     expect(sessionExport).toMatch(/sessionShare\.export\.(?:hide|show)Password/);

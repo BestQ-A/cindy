@@ -17,7 +17,6 @@ export function isRemoteTaskSuggestionId(
   );
 }
 
-/** Count sessions before project, pinned and automation rows are collapsed. */
 export function countHomeSuggestionSessions(
   home: Pick<MobileHomePresentation, "pinned" | "chats" | "projects">,
   searchResults?: readonly RemoteSessionListItem[],
@@ -28,10 +27,15 @@ export function countHomeSuggestionSessions(
       0,
     );
   if (searchResults) return countItems(searchResults);
+  const repeatedPinned = [
+    ...home.chats,
+    ...home.projects.flatMap((project) => project.sessions),
+  ].filter((item) => item.session.pinnedAt).length;
   return (
     countItems(home.pinned) +
     countItems(home.chats) +
-    home.projects.reduce((count, project) => count + project.sessionCount, 0)
+    home.projects.reduce((count, project) => count + project.sessionCount, 0) -
+    repeatedPinned
   );
 }
 

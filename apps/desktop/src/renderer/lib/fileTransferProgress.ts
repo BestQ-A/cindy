@@ -8,7 +8,6 @@ export type FileTransferProgress = {
   phase?: 'pack' | 'upload' | 'download' | 'extract';
 };
 
-/** One sampler per transfer, shared by toasts and previews. No synthetic progress. */
 export function createFileTransferProgressValues() {
   let sample: { time: number; bytes: number; phase: string; speed: number | null } | undefined;
   let lastReceived = 0;
@@ -24,7 +23,6 @@ export function createFileTransferProgressValues() {
     }
     lastReceived = received;
     return {
-      // Until bytes arrive, an unavailable peer may be preparing an OSS fallback.
       preparing: phase === 'download' && received === 0,
       percent: e.total > 0 ? Math.min(100, Math.floor((received / e.total) * 100)) : undefined,
       received: formatBytes(received),
@@ -47,7 +45,6 @@ export function createFileTransferProgressText(): (e: FileTransferProgress) => s
   };
 }
 
-/** Subscribe before starting IPC. Paths alone cannot distinguish devices or concurrent reads. */
 export function observeFileTransferProgress(onProgress: (event: FileTransferProgress) => void) {
   const requestId = crypto.randomUUID();
   let disposed = false;
@@ -69,19 +66,28 @@ export function observeFileTransferProgressText(onProgress: (text: string) => vo
   return observeFileTransferProgress((e) => onProgress(format(e)));
 }
 
-/**
- * Same delayed, persistent loading toast for open/reveal/copy and explicit downloads.
- * Its Cancel button aborts the chatFetch / chatDownload started with `requestId`;
- * callers check `cancelled` and skip the follow-up action and failure toast.
- */
-export function createFileTransferToast(absPath: string) {
+export interface FileTransferObserver {
+  onStart(cancel: () => void): void;
+  onProgress(event: FileTransferProgress): void;
+}
+
+export function createFileTransferToast(absPath: string, observer?: FileTransferObserver) {
   let cancelled = false;
   let disposed = false;
   let text = i18n.t('chat.remoteFile.fetching');
-  const progress = observeFileTransferProgressText((next) => {
-    text = next;
+  const format = createFileTransferProgressText();
+  const progress = observeFileTransferProgress((event) => {
+    text = format(event);
     updateFileTransferToast(progress.requestId, text);
+    observer?.onProgress(event);
   });
+  const cancel = () => {
+    if (cancelled || disposed) return;
+    cancelled = true;
+    progress.dispose();
+    removeFileTransferToast(progress.requestId);
+    void window.electronAPI.fileBrowser.chatCancel(progress.requestId).catch(() => {});
+  };
   const delayed = setTimeout(() => {
     addFileTransferToast({
       id: progress.requestId,
@@ -93,16 +99,14 @@ export function createFileTransferToast(absPath: string) {
       exiting: false,
       action: {
         label: i18n.t('chat.remoteFile.cancelTransfer'),
-        onClick: () => {
-          if (cancelled || disposed) return;
-          cancelled = true;
-          progress.dispose();
-          removeFileTransferToast(progress.requestId);
-          void window.electronAPI.fileBrowser.chatCancel(progress.requestId).catch(() => {});
-        },
+        onClick: cancel,
       },
     });
   }, 600);
+  observer?.onStart(() => {
+    clearTimeout(delayed);
+    cancel();
+  });
   return {
     requestId: progress.requestId,
     get cancelled() {

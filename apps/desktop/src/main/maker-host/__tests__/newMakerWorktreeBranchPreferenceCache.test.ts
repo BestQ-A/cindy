@@ -80,8 +80,6 @@ describe('newMakerWorktreeBranchPreferenceCache', () => {
       sourceBranch: 'feature/persisted',
     });
 
-    // Simulate the lazy electron-store instance being rebuilt after Desktop
-    // main-process restart while the on-disk backing data remains.
     _setNewMakerWorktreeBranchPreferenceStoreForTest(null);
 
     expect(getNewMakerWorktreeBranchPreference('/tmp/repo-a')).toEqual(first);
@@ -92,5 +90,24 @@ describe('newMakerWorktreeBranchPreferenceCache', () => {
       sourceBranch: 'feature/next',
       revision: 2,
     });
+  });
+
+  it('keeps trailing-space POSIX repositories distinct from their trimmed sibling', () => {
+    const plain = applyNewMakerWorktreeBranchPreference({
+      baseRepo: '/tmp/repo',
+      sourceBranch: 'main',
+    });
+    const trailing = applyNewMakerWorktreeBranchPreference({
+      baseRepo: '/tmp/repo ',
+      sourceBranch: 'release/space',
+    });
+
+    expect(trailing).toEqual({
+      baseRepo: path.resolve('/tmp/repo '),
+      sourceBranch: 'release/space',
+      revision: 1,
+    });
+    expect(getNewMakerWorktreeBranchPreference('/tmp/repo')).toEqual(plain);
+    expect(getNewMakerWorktreeBranchPreference('/tmp/repo ')).toEqual(trailing);
   });
 });

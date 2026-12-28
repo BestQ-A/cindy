@@ -23,7 +23,6 @@ import {
   type MobileSessionReferenceContext,
 } from '@/session/sessionReferences';
 
-// 文案已 i18n 化;固定 zh-CN 让字面量断言与语言环境解耦(全局 mock 默认 en-US)。
 beforeAll(async () => {
   await i18n.changeLanguage('zh-CN');
 });
@@ -230,13 +229,26 @@ describe('mobile session-reference links', () => {
     );
   });
 
-  // Unit through send preparation: preserve the entire guest link when a different device lists the same ID.
   it('sends the copied guest link intact for a fresh progress read without fetching same-account history', async () => {
     const peer = sharedTaskHostPeer('shared-task', "host (QA)");
     const text = buildMobileSessionDeepLink('task.1', { deviceId: peer });
     const invoke = vi.fn();
     expect(await prepareMobileQueuedSessionReferences({ text }, invoke, () => 'other-device', 'mine')).toEqual({ text });
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('keeps a bare link on its own device beside an explicit link with the same session id (explicit first: %s)', async (explicitFirst) => {
+    const bare = 'cindy://session/same-id';
+    const explicit = `${bare}?device=other`;
+    const text = (explicitFirst ? [explicit, bare] : [bare, explicit]).join('\n');
+    const invoke = vi.fn();
+    expect(extractMobileSessionReferences(text, () => undefined)).toEqual([{ sessionId: 'same-id' }]);
+    await expect(
+      prepareMobileQueuedSessionReferences({ text }, asInvoke(invoke), () => undefined, 'target'),
+    ).resolves.toEqual({ text });
+    await expect(
+      prepareMobileQueuedSessionReferences({ text }, asInvoke(invoke), () => 'known', 'target'),
+    ).resolves.toEqual({ text, sessionRefDevices: { 'same-id': 'known' } });
   });
 
   it('skips capability probe and history reads for plain session links and inlined message chips while preserving remote device origins', async () => {
@@ -248,7 +260,6 @@ describe('mobile session-reference links', () => {
     await expect(
       prepareMobileQueuedSessionReferences({ text: plainText }, asInvoke(invoke), () => 'dev-source', 'target'),
     ).resolves.toEqual({ text: plainText, sessionRefDevices: expectedDevices });
-    // Plain links already belonging to the target device itself omit sessionRefDevices.
     await expect(
       prepareMobileQueuedSessionReferences({ text: 'cindy://session/local-on-target' }, asInvoke(invoke), () => 'target', 'target'),
     ).resolves.toEqual({ text: 'cindy://session/local-on-target' });
@@ -386,6 +397,30 @@ describe('mobile session-reference links', () => {
       '[session-references] trusted history unavailable; preserving raw link text',
       expect.objectContaining({ phase: 'source-resolution', code: 'SESSION_REFERENCE_OFFLINE' }),
     );
+  });
+
+  it.each([
+    ['a'.repeat(127) + '🍊后续', 'a'.repeat(127)],
+    ['中'.repeat(127) + '𠮷后续', '中'.repeat(127)],
+    ['a'.repeat(126) + '🍊后续', 'a'.repeat(126) + '🍊'],
+    ['中'.repeat(127) + '字尾', '中'.repeat(127) + '字'],
+    ['  已核对 🍊  ', '已核对 🍊'],
+    ['   ', undefined],
+  ])('keeps anchored task reference titles within the UTF-16 limit without splitting a character (%#)', async (title, expected) => {
+    const invoke = asInvoke(async (_deviceId, channel) => {
+      if (channel === DL_SESSION_REFERENCE_CAPABILITY_CHANNEL) return { supported: true, version: 1 };
+      if (channel === 'local-db:sessions:get') return { id: 'source', title };
+      if (channel === 'local-db:messages:around-client-id') return [message('source', '1', 'anchor', '正文')];
+      throw new Error(`unexpected channel ${channel}`);
+    });
+    const prepared = await prepareMobileQueuedSessionReferences<{
+      text: string;
+      trustedSessionReferenceContexts?: MobileSessionReferenceContext[];
+    }>({ text: 'cindy://session/source?message=anchor' }, invoke, () => 'source-device', 'target-device');
+    const contexts = prepared.trustedSessionReferenceContexts;
+    expect(contexts).toHaveLength(1);
+    expect(contexts?.[0]?.title).toBe(expected);
+    expect(contexts?.[0]?.messages[0]?.content).toBe('正文');
   });
 
   it('probes a new target before resolving a raw anchor message without fetching neighbors', async () => {

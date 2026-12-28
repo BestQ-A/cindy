@@ -1,20 +1,13 @@
-/**
- * newMakerGenericCreatePreservesDraft.test.ts
- * ---------------------------------------------------------------------------
- * 回归(2026-07):通用「新建」入口不得清空 newMakerDraft。
- *
- * 背景:草稿页(/cc-agent/new)的「对话或选择项目」选择由 newMakerDraft store
- * 持久化。此前展开态 SidebarTopNav.handleNew 与折叠态 CCAgentSidebarUpper.handleNewCCS
- * 都会先重置 newMakerDraft
- * 再 navigate,导致用户选好项目后切到别的会话、再点「新建」回来时选择被重置为默认。
- * 通用入口通过导航请求继承当前任务电脑；同机保留项目，跨机由草稿页集中迁移。
- *
- * 静态扫描风格(renderer 测试环境无 jsdom),与 sidebarUpperSingleButton.test.ts 一致。
- */
-
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+import {
+  consumeNewMakerDialogueTargetRequest,
+  isSameNewMakerDevice,
+  shouldPrefillDefaultNewTaskWorkingDir,
+} from '@/features/cc-agent/lib/newMakerRouteState';
 
 const topNavSource = readFileSync(
   resolve(__dirname, '..', 'components', 'sidebar', 'SidebarTopNav.tsx'),
@@ -31,7 +24,6 @@ const draftRouteSource = readFileSync(
   'utf8',
 );
 
-/** 抽出某个 handler 的实现体(从 `const <name> =` 到该 handler 结束的 `}, [` / `};`)。 */
 function extractHandlerBlock(source: string, name: string): string {
   const re = new RegExp(`const ${name}\\s*=\\s*[\\s\\S]*?(?:\\}, \\[|\\};)`);
   const match = source.match(re);
@@ -39,7 +31,67 @@ function extractHandlerBlock(source: string, name: string): string {
   return match![0];
 }
 
+function runDialogueTargetEffect(keepSelectedModel: boolean) {
+  const source = ts.createSourceFile('route.tsx', draftRouteSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let effect: ts.Expression | undefined;
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.getText(source) === 'useLayoutEffect' &&
+      node.arguments[0]?.getText(source).includes('handledDialogueTargetRequestRef.current = ')
+    ) {
+      effect = node.arguments[0];
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  if (!effect) throw new Error('dialogue target effect missing');
+  const code = ts.transpileModule(`(${effect.getText(source)})`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const dialogueTargetRequest = {
+    requestId: 'request-1',
+    deviceId: null,
+    deviceName: null,
+    preserveWorkspaceIfSameDevice: true,
+    ...(keepSelectedModel ? { keepSelectedModel } : {}),
+  };
+  const selection = { projectModel: null as string | null, temporaryModel: 'other-computer' as string | null };
+  const applyDraftTarget = vi.fn(() => { selection.projectModel = 'remembered-model'; });
+  const run = runInNewContext(code, {
+    dialogueTargetRequest,
+    handledDialogueTargetRequestRef: { current: null },
+    modePickerSelectionSeqRef: { current: 0 },
+    pendingImportRef: { current: null },
+    alternateModel: { agentDevice: { deviceId: 'desk-2', name: 'Office Mac' } },
+    setAlternateModel: () => { selection.temporaryModel = null; },
+    clearPendingLocalWorkdirModelRestore: () => { selection.projectModel = null; },
+    getDraft: () => ({ workingDir: null, deviceLinkDeviceId: null, remoteHostId: null }),
+    getDefaultNewTaskWorkingDir: () => '/project',
+    visibleWorkingDir: (dir: string) => dir,
+    dataOwnerId: 'owner-a',
+    location: { pathname: '/cc-agent/new', search: '', hash: '', state: { workspacePrompt: 'generic', dialogueTargetRequest } },
+    navigate: vi.fn(),
+    patchCollab: vi.fn(),
+    applyDraftTarget,
+    isSameNewMakerDevice,
+    shouldPrefillDefaultNewTaskWorkingDir,
+    consumeNewMakerDialogueTargetRequest,
+  }) as () => void;
+  run();
+  expect(applyDraftTarget).toHaveBeenCalledOnce();
+  return selection;
+}
+
 describe('通用「新建」保留 newMakerDraft 选择', () => {
+  it('从额度面板选好来源后,默认项目记住的模型和其他电脑的临时模型不再盖过它', () => {
+    expect(runDialogueTargetEffect(true)).toEqual({ projectModel: null, temporaryModel: null });
+    expect(runDialogueTargetEffect(false)).toEqual({
+      projectModel: 'remembered-model',
+      temporaryModel: 'other-computer',
+    });
+  });
+
   it('草稿保留与目标迁移共用包含 SSH 身份的同机判据', () => {
     expect(draftRouteSource).toContain(
       'const sameDevice = isSameNewMakerDevice(dialogueTargetRequest.deviceId, currentDraft)',
@@ -59,7 +111,6 @@ describe('通用「新建」保留 newMakerDraft 选择', () => {
     const block = extractHandlerBlock(topNavSource, 'handleNew');
     expect(block).toMatch(/navigate\(['`]\/cc-agent\/new['`]/);
     expect(block).not.toContain('workingDir: null');
-    // 通用入口不再需要 patchDraft/patchNewMakerDraft,连 value import 都应移除。
     expect(topNavSource).not.toContain("from '@/state/newMakerDraft'");
   });
 
@@ -73,21 +124,14 @@ describe('通用「新建」保留 newMakerDraft 选择', () => {
 
   it('显式「新建对话」入口仍清空 workingDir,但由创建页集中迁移目标', () => {
     const block = extractHandlerBlock(sidebarUpperSource, 'handleCreateDialogue');
-    // 2026-08-12 起 handler 接受可选的显式设备目标(按设备分组时对话组给出所属设备);
-    // 未给时仍按当前机器作用域推断,route state 由统一的 target 变量组装。
     expect(block).toContain('state: makeDialogueNewMakerRouteState(target)');
     expect(block).toContain('target = selectedDialogueDeviceResolution.target;');
     expect(block).toContain("selectedDialogueDeviceResolution.status === 'pending'");
     expect(block).not.toContain('resetDraftWorkspaceTargets');
-    // The local default is restricted to generic requests; dialogue still passes null.
     expect(draftRouteSource).toContain("workspacePrompt === 'generic'");
     expect(draftRouteSource).toContain('workingDir: defaultDir,');
   });
 
-  // 保留与清空的分界(2026-07-25 用户定稿):workingDir / 文本 / 模型是便利性
-  // 记忆,通用「新建」保留;extraDirs 是单次授权范围,每次进入草稿页必须从空开始
-  //(否则旧目录会无感知地带进新会话)。清空由 NewMakerDraftRoute mount 效果承担,
-  // 通用入口依旧不 patch store(前两条断言不受影响)。
   it('NewMakerDraftRoute mount 时清空 extraDirs(引用目录不跨草稿保留)', () => {
     expect(draftRouteSource).toContain(
       'if (getDraft().extraDirs.length > 0 || getDraft().writableDirs.length > 0) {',

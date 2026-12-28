@@ -1,12 +1,13 @@
-import { Facet, RangeSetBuilder, StateField, type ChangeSpec } from '@codemirror/state';
+import { Facet, RangeSetBuilder, StateField, type ChangeSpec, type Text as CodeMirrorText } from '@codemirror/state';
 import { redo, undo } from '@codemirror/commands';
-import { Decoration, EditorView, WidgetType } from '@codemirror/view';
+import { Decoration, EditorView, ViewPlugin, WidgetType } from '@codemirror/view';
 
 import {
   docSearchRangesField,
   selectDocSearchRangesWithin,
   type DocSearchRange,
 } from './docSearchRanges';
+import { computeFenceLineRoles } from './markdownFenceLines';
 
 export type TableMenuLabels = Record<TableAction, string>;
 
@@ -25,6 +26,18 @@ export const tableMenuLabelsFacet = Facet.define<TableMenuLabels, TableMenuLabel
 });
 
 const tableMenuCleanup = new WeakMap<HTMLElement, () => void>();
+const tableFocusOutCleanup = new WeakMap<HTMLElement, () => void>();
+const tableResizeCleanup = new WeakMap<HTMLElement, () => void>();
+const closingTableViews = new WeakSet<EditorView>();
+
+const tableViewLifecycle = ViewPlugin.define((view) => {
+  closingTableViews.delete(view);
+  return {
+    destroy() {
+      closingTableViews.add(view);
+    },
+  };
+});
 
 export interface MarkdownTableCell {
   text: string;
@@ -64,18 +77,14 @@ export const markdownTableDecorationField = StateField.define({
     return buildMarkdownTableDecorations(state.doc, readDocSearchRanges(state));
   },
   update(value, transaction) {
-    // 搜索命中集合变了也要重建:widget 靠 eq 相同被复用,再由 updateDOM 就地
-    // 补画高亮(见 MarkdownTableWidget.updateDOM 的说明)。引用比较即可 ——
-    // setDocSearchRangesEffect 每次派发新数组,doc 变化时 field 自身也会返回新数组。
     const nextRanges = readDocSearchRanges(transaction.state);
     const prevRanges = readDocSearchRanges(transaction.startState);
     if (!transaction.docChanged && nextRanges === prevRanges) return value;
     return buildMarkdownTableDecorations(transaction.state.doc, nextRanges);
   },
-  provide: (field) => EditorView.decorations.from(field),
+  provide: (field) => [EditorView.decorations.from(field), tableViewLifecycle],
 });
 
-/** 读取共享命中集合;未注册 docSearchRangesField 的宿主返回空数组。 */
 function readDocSearchRanges(state: EditorView['state']): DocSearchRange[] {
   return state.field(docSearchRangesField, false) ?? [];
 }
@@ -85,29 +94,12 @@ function buildMarkdownTableDecorations(
   searchRanges: DocSearchRange[],
 ) {
   const builder = new RangeSetBuilder<Decoration>();
-  let line = doc.line(1);
-  while (line.number <= doc.lines) {
-    const block = findMarkdownTableAtLineInDoc(doc, line.number);
-    if (block) {
-      const widget = new MarkdownTableWidget(
-        block,
-        selectDocSearchRangesWithin(searchRanges, block.from, block.to),
-      );
-      builder.add(
-        block.from,
-        block.to,
-        Decoration.replace({
-          block: true,
-          widget,
-        }),
-      );
-      line = doc.lineAt(block.to);
-      if (line.to >= doc.length) break;
-      line = doc.line(line.number + 1);
-      continue;
-    }
-    if (line.to >= doc.length) break;
-    line = doc.line(line.number + 1);
+  for (const block of markdownTableIndex(doc).blocks) {
+    const widget = new MarkdownTableWidget(
+      block,
+      selectDocSearchRangesWithin(searchRanges, block.from, block.to),
+    );
+    builder.add(block.from, block.to, Decoration.replace({ block: true, widget }));
   }
   return builder.finish();
 }
@@ -119,43 +111,50 @@ export function findMarkdownTableAtLine(
   return findMarkdownTableAtLineInDoc(view.state.doc, lineNumber);
 }
 
-// 导出给搜索可见性口径用:PlaintextEditor 收集 conceal 区间时要与实际渲染
-// 用完全相同的表格判定(而不是 `isMarkdownTableSourceLine` 那种行形状近似)。
 export function findMarkdownTableAtLineInDoc(
   doc: EditorView['state']['doc'],
   lineNumber: number,
 ): MarkdownTableBlock | null {
-  if (lineNumber < 1 || lineNumber > doc.lines) return null;
+  return markdownTableIndex(doc).byLine.get(lineNumber) ?? null;
+}
 
-  let start = lineNumber;
-  while (start > 1 && isPotentialTableRow(doc.line(start - 1).text)) {
-    start--;
-  }
+interface MarkdownTableIndex {
+  blocks: MarkdownTableBlock[];
+  byLine: Map<number, MarkdownTableBlock>;
+}
 
-  let end = lineNumber;
-  while (end < doc.lines && isPotentialTableRow(doc.line(end + 1).text)) {
-    end++;
-  }
+const tableIndexes = new WeakMap<CodeMirrorText, MarkdownTableIndex>();
 
-  for (let headerLine = start; headerLine < end; headerLine++) {
-    const separatorLine = headerLine + 1;
-    if (!isMarkdownTableSeparator(doc.line(separatorLine).text)) continue;
+function markdownTableIndex(doc: CodeMirrorText): MarkdownTableIndex {
+  const cached = tableIndexes.get(doc);
+  if (cached) return cached;
 
-    let blockEnd = separatorLine;
-    while (blockEnd < doc.lines && isPotentialTableRow(doc.line(blockEnd + 1).text)) {
-      blockEnd++;
+  const fences = computeFenceLineRoles(doc);
+  const blocks: MarkdownTableBlock[] = [];
+  const byLine = new Map<number, MarkdownTableBlock>();
+  for (let header = 1; header < doc.lines; header++) {
+    if (fences.has(header) || fences.has(header + 1)) continue;
+    const line = doc.line(header);
+    if (!isPotentialTableRow(line.text) || !isMarkdownTableSeparator(doc.line(header + 1).text)) continue;
+    if (splitMarkdownTableRowWithRanges(line.text, line.from).length < 2) continue;
+
+    let end = header + 1;
+    while (end < doc.lines && !fences.has(end + 1) && isPotentialTableRow(doc.line(end + 1).text)) {
+      end++;
     }
-    if (lineNumber < headerLine || lineNumber > blockEnd) continue;
-
-    const from = doc.line(headerLine).from;
-    const to = doc.line(blockEnd).to;
+    const from = line.from;
+    const to = doc.line(end).to;
     const text = doc.sliceString(from, to);
     const model = parseMarkdownTable(text);
-    if (!model) return null;
-    return { from, to, text, model };
+    if (!model) continue;
+    const block = { from, to, text, model };
+    blocks.push(block);
+    for (let number = header; number <= end; number++) byLine.set(number, block);
+    header = end;
   }
-
-  return null;
+  const index = { blocks, byLine };
+  tableIndexes.set(doc, index);
+  return index;
 }
 
 function isPotentialTableRow(text: string): boolean {
@@ -167,19 +166,9 @@ function isMarkdownTableSeparator(text: unknown): boolean {
   if (typeof text !== 'string') return false;
   const cells = splitMarkdownTableRow(text).map((cell) => cell.trim());
   if (cells.length < 2) return false;
-  return cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+  return cells.every((cell) => /^:?-+:?$/.test(cell));
 }
 
-/**
- * 表格里"看得见但不是单元格文字"的区间:分隔行 `| --- | --- |`、单元格之间
- * 的竖线、行首行尾空白,以及单元格内部的 inline 标记字符(渲染时被换成
- * `<strong>` / `<code>` / `<br>`,星号与反引号本身不显示)。搜索命中落在这些
- * 区间时既没有可见文字、也不该计入命中数(否则搜索条会报一个用户永远看不到
- * 的高亮)。
- *
- * markdown 表格是 block replace widget,这些区间由本函数按 doc 坐标提供,
- * 调用方(PlaintextEditor.findAll)据此过滤命中集合。
- */
 export function collectMarkdownTableHiddenRanges(
   doc: EditorView['state']['doc'],
   blocks: MarkdownTableBlock[] = collectMarkdownTableBlocks(doc),
@@ -191,31 +180,10 @@ export function collectMarkdownTableHiddenRanges(
   return out;
 }
 
-/**
- * 一次性线性扫描出全文的表格块。搜索可见性口径有多个消费者(表格结构字符、
- * conceal 行判定),共用这一份结果 —— 逐行各自调 `findMarkdownTableAtLineInDoc`
- * 会让每行都重扫整段,大文档上变成平方级(每次输入都跑一遍)。
- *
- * 块内行整段跳过,所以每个候选行只被探测一次。
- */
 export function collectMarkdownTableBlocks(
   doc: EditorView['state']['doc'],
 ): MarkdownTableBlock[] {
-  const blocks: MarkdownTableBlock[] = [];
-  let line = doc.line(1);
-  while (line.number <= doc.lines) {
-    const block = findMarkdownTableAtLineInDoc(doc, line.number);
-    if (block) {
-      blocks.push(block);
-      const blockEndLine = doc.lineAt(block.to).number;
-      if (blockEndLine >= doc.lines) break;
-      line = doc.line(blockEndLine + 1);
-      continue;
-    }
-    if (line.to >= doc.length) break;
-    line = doc.line(line.number + 1);
-  }
-  return blocks;
+  return markdownTableIndex(doc).blocks.slice();
 }
 
 function complementOfCellTextRanges(
@@ -224,15 +192,12 @@ function complementOfCellTextRanges(
 ): Array<{ from: number; to: number }> {
   const visible: Array<{ from: number; to: number }> = [];
   const hidden: Array<{ from: number; to: number }> = [];
-  // 渲染模型会把超出列数的 cell 截掉(normalizeCells),那些文字没有对应单元格
-  // 可高亮 —— 宽度超出的行必须整段算隐藏,否则搜索条会报点不到的高亮。
   const renderedColumns = getColumnCount(block.model);
   const firstLine = doc.lineAt(block.from).number;
   const lastLine = doc.lineAt(block.to).number;
   for (let number = firstLine; number <= lastLine; number++) {
+    if (number === firstLine + 1) continue;
     const line = doc.line(number);
-    // 分隔行渲染成表格边框,`---` / `:` 不对应任何可见文字 → 整行算隐藏。
-    if (isMarkdownTableSeparator(line.text)) continue;
     const cells = splitMarkdownTableRowWithRanges(line.text, line.from);
     for (let index = 0; index < cells.length; index++) {
       const cell = cells[index];
@@ -248,7 +213,6 @@ function complementOfCellTextRanges(
     }
   }
   visible.sort((a, b) => a.from - b.from);
-  // 补集(块级结构字符)+ 单元格内部的 inline 标记字符,最后合并去重。
   const out: Array<{ from: number; to: number }> = [...hidden];
   let cursor = block.from;
   for (const span of visible) {
@@ -259,11 +223,6 @@ function complementOfCellTextRanges(
   return mergeRanges(out);
 }
 
-/**
- * 单元格内联标记的一个 token。`contentStart/contentEnd` 是标记内部的可见内容
- * 区间(strong 的两个 `**`、code 的两个反引号、`<br>` 整段),`start/end` 是整段
- * 范围。渲染与搜索可见性都从这里取,避免两套正则各自演化。
- */
 type InlineMarkdownToken = {
   kind: 'strong' | 'code' | 'break';
   start: number;
@@ -272,21 +231,33 @@ type InlineMarkdownToken = {
   contentEnd: number;
 };
 
-const INLINE_MARKDOWN_RE = /(\*\*([^*\n]+)\*\*|`([^`\n]+)`|<br\s*\/?>)/gi;
-
 function matchInlineMarkdownTokens(source: string): InlineMarkdownToken[] {
   const tokens: InlineMarkdownToken[] = [];
-  for (const match of source.matchAll(INLINE_MARKDOWN_RE)) {
-    const start = match.index ?? 0;
+  const pattern = /(\*\*([^*\n]+)\*\*|`([^`\n]+)`|<br\s*\/?>)/gi;
+  let literalStrongClose = -1;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(source))) {
+    const start = match.index;
     const end = start + match[0].length;
+    const isStrong = match[2] != null;
+    const escaped = isInlineMarkdownEscaped(source, start);
+    const canClose = isStrong && !/\s/.test(source.charAt(end - 3));
+    if (escaped && start !== literalStrongClose && canClose) literalStrongClose = end - 2;
+    const invalidStrong = isStrong && (
+      start === literalStrongClose || /\s/.test(source.charAt(start + 2)) ||
+      !canClose || isInlineMarkdownEscaped(source, end - 2)
+    );
+    if (escaped || invalidStrong) {
+      pattern.lastIndex = start + (isStrong ? 2 : 1);
+      continue;
+    }
     if (match[0].toLowerCase().startsWith('<br')) {
-      // `<br>` 整段变成换行,自身不显示。
       tokens.push({ kind: 'break', start, end, contentStart: start, contentEnd: end });
       continue;
     }
-    const markerLength = match[2] != null ? 2 : 1;
+    const markerLength = isStrong ? 2 : 1;
     tokens.push({
-      kind: match[2] != null ? 'strong' : 'code',
+      kind: isStrong ? 'strong' : 'code',
       start,
       end,
       contentStart: start + markerLength,
@@ -296,16 +267,16 @@ function matchInlineMarkdownTokens(source: string): InlineMarkdownToken[] {
   return tokens;
 }
 
-/**
- * 单元格内部的"被标记吃掉"字符:`**x**` 的两个星号、`` `c` `` 的反引号、
- * `<br>` 整段 —— 渲染时它们变成 `<strong>` / `<code>` / 换行,屏幕上不显示。
- *
- * 用与 `buildRenderedCellSegments` 同一份 token 解析(不另写正则、不靠渲染
- * 偏移映射反推),所以标记规则变了这里自动跟着变。
- *
- * 口径前提:按"未 reveal"计算。reveal 只发生在单元格正在编辑时(光标附近
- * 标记显形),而搜索时焦点在搜索框,不存在 reveal。
- */
+function isInlineMarkdownEscaped(source: string, index: number): boolean {
+  let backslashes = 0;
+  for (let cursor = index - 1; cursor >= 0 && source[cursor] === '\\'; cursor--) backslashes++;
+  return hasOddBackslashCount(backslashes);
+}
+
+function hasOddBackslashCount(count: number): boolean {
+  return count % 2 === 1;
+}
+
 function collectCellInlineMarkerRanges(
   cell: { text: string; contentFrom: number; contentTo: number },
 ): Array<{ from: number; to: number }> {
@@ -558,15 +529,12 @@ function padCell(text: string, width: number): string {
 }
 
 function escapeTableCell(text: string): string {
-  return text.replace(/(?<!\\)\|/g, '\\|');
+  return text.replace(/\|/g, (pipe, index: number) =>
+    isInlineMarkdownEscaped(text, index) ? pipe : `\\${pipe}`,
+  );
 }
 
 class MarkdownTableWidget extends WidgetType {
-  /**
-   * @param highlights 落在这张表格源码区间内的搜索命中(doc 坐标)。表格是
-   *   block replace widget,落在同一区间的 `cm-doc-search-match` mark 装饰
-   *   不会被 CodeMirror 渲染,所以高亮由 widget 自己在单元格 DOM 里画。
-   */
   constructor(
     private readonly block: MarkdownTableBlock,
     private readonly highlights: DocSearchRange[] = [],
@@ -574,12 +542,6 @@ class MarkdownTableWidget extends WidgetType {
     super();
   }
 
-  /**
-   * CodeMirror 复用 widget 的 DOM 时(hits 变了但表格本身没变)走这里就地补
-   * 高亮,而不是整表重建 —— 重建会打断正在编辑的单元格(焦点丢失、未提交
-   * 的输入回滚)。返回 true 表示 DOM 已经自行更新到新状态;表格源码变了就
-   * 返回 false,交回 CodeMirror 整表重建(那时连单元格文本一起刷新)。
-   */
   updateDOM(dom: HTMLElement, view: EditorView, from: WidgetType): boolean {
     const previous = from instanceof MarkdownTableWidget ? from : null;
     if (!previous) return false;
@@ -620,11 +582,25 @@ class MarkdownTableWidget extends WidgetType {
       renderTableCells(rootOrSelf(cell), cell);
       openTableContextMenu(wrapper, cell, event.clientX, event.clientY);
     });
-    wrapper.addEventListener('focusout', (event) => {
+    const onFocusOut = (event: FocusEvent) => {
       const nextTarget = event.relatedTarget;
       if (nextTarget instanceof Node && wrapper.contains(nextTarget)) return;
       this.commitTable(view, wrapper);
       renderTableCells(wrapper, null);
+    };
+    wrapper.addEventListener('focusout', onFocusOut);
+    tableFocusOutCleanup.set(wrapper, () => {
+      wrapper.removeEventListener('focusout', onFocusOut);
+      if (
+        closingTableViews.has(view) &&
+        view.state.field(markdownTableDecorationField, false) &&
+        wrapper.contains(view.root.activeElement)
+      ) {
+        const doc = view.state.doc;
+        wrapper.addEventListener('focusout', () => {
+          if (wrapper.isConnected && view.state.doc === doc) this.commitTable(view, wrapper);
+        }, { once: true });
+      }
     });
 
     const table = document.createElement('table');
@@ -666,6 +642,9 @@ class MarkdownTableWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
+    tableResizeCleanup.get(dom)?.();
+    tableFocusOutCleanup.get(dom)?.();
+    tableFocusOutCleanup.delete(dom);
     closeTableMenus(dom);
   }
 
@@ -673,9 +652,6 @@ class MarkdownTableWidget extends WidgetType {
     return (
       this.block.text === other.block.text &&
       this.block.from === other.block.from &&
-      // hits 参与比较是刻意的:eq 相等时 CodeMirror 直接复用旧 DOM 且**不会**调
-      // updateDOM,高亮会停在旧值上。让它不相等,CodeMirror 才会退到
-      // updateDOM 的原地更新路径(DOM 仍然复用,不打断单元格编辑)。
       sameSearchRanges(this.highlights, other.highlights)
     );
   }
@@ -846,8 +822,9 @@ class MarkdownTableWidget extends WidgetType {
   ): void {
     event.preventDefault();
     event.stopPropagation();
-    this.commitTable(view, root, { preserveFocus: true });
+    tableResizeCleanup.get(root)?.();
 
+    const initialDoc = view.state.doc;
     const startX = event.clientX;
     const charPx = estimateCharacterWidth(root);
     const resizeStepPx = Math.max(1, charPx * 0.25);
@@ -857,7 +834,19 @@ class MarkdownTableWidget extends WidgetType {
     let nextWidths = [...startWidths];
     applyColumnWidths(root, startWidths);
 
+    const cleanup = () => {
+      document.removeEventListener('pointermove', onPointerMove, true);
+      document.removeEventListener('pointerup', onPointerUp, true);
+      document.removeEventListener('pointercancel', onPointerCancel, true);
+      window.removeEventListener('blur', onPointerCancel);
+      tableResizeCleanup.delete(root);
+    };
+
     const onPointerMove = (moveEvent: PointerEvent) => {
+      if (view.state.doc !== initialDoc) {
+        onPointerCancel();
+        return;
+      }
       moveEvent.preventDefault();
       const deltaChars = Math.round((moveEvent.clientX - startX) / resizeStepPx);
       nextWidths = [...startWidths];
@@ -865,10 +854,18 @@ class MarkdownTableWidget extends WidgetType {
       applyColumnWidths(root, nextWidths);
     };
 
+    const onPointerCancel = () => {
+      cleanup();
+      applyColumnWidths(root, startWidths);
+    };
+
     const onPointerUp = (upEvent: PointerEvent) => {
-      document.removeEventListener('pointermove', onPointerMove, true);
-      document.removeEventListener('pointerup', onPointerUp, true);
       upEvent.preventDefault();
+      if (view.state.doc !== initialDoc || root.querySelector('[data-composing]')) {
+        onPointerCancel();
+        return;
+      }
+      cleanup();
       const nextModel = readTableModelFromDom(root, this.block.model);
       const serialized = serializeMarkdownTable(nextModel, nextWidths);
       if (serialized === this.block.text) return;
@@ -880,8 +877,11 @@ class MarkdownTableWidget extends WidgetType {
       focusRebuiltTableCell(view, tableIndex, 0, columnIndex);
     };
 
+    tableResizeCleanup.set(root, cleanup);
     document.addEventListener('pointermove', onPointerMove, true);
     document.addEventListener('pointerup', onPointerUp, true);
+    document.addEventListener('pointercancel', onPointerCancel, true);
+    window.addEventListener('blur', onPointerCancel);
   }
 
   private applyTableAction(view: EditorView, root: HTMLElement, action: TableAction): void {
@@ -1112,8 +1112,7 @@ function mutateTableModel(
   };
 
   if (action === 'add-row-above' || action === 'add-row-below') {
-    const base = rowIndex <= 0 ? 0 : Math.min(rowIndex - 1, next.rows.length);
-    const insertAt = action === 'add-row-above' ? base : base + 1;
+    const insertAt = Math.max(0, action === 'add-row-above' ? rowIndex - 1 : rowIndex);
     next.rows.splice(insertAt, 0, createEmptyTableRow(columnCount));
     return next;
   }
@@ -1310,7 +1309,6 @@ function rootOrSelf(cell: HTMLTableCellElement): Element {
 function renderTableCells(root: Element, active: HTMLTableCellElement | null): void {
   for (const cell of root.querySelectorAll<HTMLTableCellElement>('th, td')) {
     if (cell === active) continue;
-    // 单元格离开编辑态后重绘,顺带把 dataset 里记着的搜索高亮恢复回来。
     renderInlineMarkdown(
       cell,
       cell.dataset.sourceText ?? '',
@@ -1340,7 +1338,6 @@ function isComposingTableCell(cell: HTMLTableCellElement): boolean {
   return cell.dataset.composing === 'true';
 }
 
-/** 单元格渲染后的一个片段。renderedFrom/renderedTo 是它在"渲染文本"里的坐标。 */
 type RenderedCellSegment =
   | { kind: 'text' | 'strong' | 'code'; text: string; renderedFrom: number; renderedTo: number }
   | { kind: 'break'; renderedFrom: number; renderedTo: number };
@@ -1365,12 +1362,6 @@ function renderInlineMarkdown(
   if (handle) cell.appendChild(handle);
 }
 
-/**
- * 把 cell 源码切成渲染片段(纯文本 / strong / code / 换行)。坐标推进规则
- * 必须与 `sourceOffsetToRenderedOffset` 一致(标记本身不占渲染长度,`<br>`
- * 占 1),否则高亮会错位。内联标记的切分与搜索可见性口径共用
- * `matchInlineMarkdownTokens`。
- */
 function buildRenderedCellSegments(
   source: string,
   revealRanges: Array<{ from: number; to: number }>,
@@ -1403,11 +1394,6 @@ function buildRenderedCellSegments(
   return segments;
 }
 
-/**
- * 按渲染坐标把片段写进 cell,命中部分包一层 `.cm-doc-search-match`(active
- * 命中再叠 `.cm-doc-search-active`)。class 与 CodeMirror 正文里的 mark
- * decoration 完全一致,所以一套 CSS 同时管住正文与表格单元格。
- */
 function appendRenderedCellSegment(
   cell: HTMLTableCellElement,
   segment: RenderedCellSegment,
@@ -1460,13 +1446,6 @@ function sameSearchRanges(a: DocSearchRange[], b: DocSearchRange[]): boolean {
   );
 }
 
-/**
- * 落在某个单元格里的命中 → 渲染坐标下的高亮区间。
- *
- * `MarkdownTableCell.sourceFrom/sourceTo` 是**表格块内**的相对偏移(见
- * commitTable 里 `block.from + sourceFrom` 的用法),要先加回 blockFrom 才是
- * doc 坐标。单元格文本是 trim 过的,这段区间正好对应 trim 后的内容。
- */
 function computeCellSearchRanges(
   model: MarkdownTableCell,
   highlights: DocSearchRange[],
@@ -1489,7 +1468,6 @@ function computeCellSearchRanges(
   return out;
 }
 
-/** 就地刷新整张表格 widget 的高亮(搜索命中变化时走 MarkdownTableWidget.updateDOM)。 */
 function applyTableSearchHighlights(
   root: HTMLElement,
   block: MarkdownTableBlock,
@@ -1505,18 +1483,12 @@ function applyTableSearchHighlights(
         : block.model.rows[rowIndex - 1]?.[columnIndex];
     if (!modelCell) continue;
     const ranges = computeCellSearchRanges(modelCell, highlights, block.from);
-    // dataset 一定要先写:编辑中的 cell 只暂缓重绘,不能暂缓"新高亮是多少"。
-    // 否则失焦后 renderTableCells 会拿旧区间重画,搜索条是新查询、单元格却回到
-    // 上一轮的高亮(project-search 跳转不聚焦搜索框,这条路径是真实存在的)。
     cell.dataset.searchHighlights = serializeSearchRanges(ranges);
-    // 正在编辑 / 输入法组合中的单元格不重绘:重绘会打断用户输入与光标。
-    // 高亮在 focusout 后由 renderTableCells 补回。
     if (isComposingTableCell(cell) || document.activeElement === cell) continue;
     renderInlineMarkdown(cell, cell.dataset.sourceText ?? '', [], ranges);
   }
 }
 
-/** 高亮区间存 dataset:与 reveal-ranges 同风格,cell 重绘时不必回查 model。 */
 function serializeSearchRanges(ranges: DocSearchRange[]): string {
   return ranges
     .map((range) => `${range.from}:${range.to}${range.active ? ':a' : ''}`)
@@ -1761,11 +1733,8 @@ export function renderedOffsetToSourceOffset(
 ): number {
   let sourcePos = 0;
   let rendered = 0;
-  const pattern = /(\*\*([^*\n]+)\*\*|`([^`\n]+)`|<br\s*\/?>)/gi;
-
-  for (const match of source.matchAll(pattern)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
+  for (const token of matchInlineMarkdownTokens(source)) {
+    const { start, end } = token;
     if (start > sourcePos) {
       const textLength = start - sourcePos;
       if (renderedOffset <= rendered + textLength) {
@@ -1774,7 +1743,7 @@ export function renderedOffsetToSourceOffset(
       rendered += textLength;
     }
 
-    if (match[0].toLowerCase().startsWith('<br')) {
+    if (token.kind === 'break') {
       if (renderedOffset <= rendered) return start;
       if (renderedOffset <= rendered + 1) return end;
       rendered += 1;
@@ -1792,8 +1761,8 @@ export function renderedOffsetToSourceOffset(
       continue;
     }
 
-    const contentFrom = match[2] != null ? start + 2 : start + 1;
-    const contentLength = match[2]?.length ?? match[3]?.length ?? 0;
+    const contentFrom = token.contentStart;
+    const contentLength = token.contentEnd - token.contentStart;
     if (renderedOffset <= rendered + contentLength) {
       return contentFrom + Math.max(0, renderedOffset - rendered);
     }
@@ -1814,17 +1783,14 @@ export function sourceOffsetToRenderedOffset(
 ): number {
   let sourcePos = 0;
   let rendered = 0;
-  const pattern = /(\*\*([^*\n]+)\*\*|`([^`\n]+)`|<br\s*\/?>)/gi;
-
-  for (const match of source.matchAll(pattern)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
+  for (const token of matchInlineMarkdownTokens(source)) {
+    const { start, end } = token;
     if (start > sourcePos) {
       if (sourceOffset <= start) return rendered + Math.max(0, sourceOffset - sourcePos);
       rendered += start - sourcePos;
     }
 
-    if (match[0].toLowerCase().startsWith('<br')) {
+    if (token.kind === 'break') {
       if (sourceOffset <= start) return rendered;
       if (sourceOffset <= end) return rendered + 1;
       rendered += 1;
@@ -1839,8 +1805,8 @@ export function sourceOffsetToRenderedOffset(
       continue;
     }
 
-    const contentFrom = match[2] != null ? start + 2 : start + 1;
-    const contentTo = match[2] != null ? end - 2 : end - 1;
+    const contentFrom = token.contentStart;
+    const contentTo = token.contentEnd;
     if (sourceOffset <= contentFrom) return rendered;
     if (sourceOffset <= contentTo) return rendered + sourceOffset - contentFrom;
     rendered += contentTo - contentFrom;

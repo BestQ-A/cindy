@@ -2,11 +2,12 @@ import { normalizeProviderRequest } from '@cindy/model-compat';
 import { createHash } from 'node:crypto';
 import type { Effort, ProviderModelRecord } from '@cindy/model-providers';
 import { reconcileOutboundReasoningEffort } from './outbound-reasoning-effort.js';
-import { createPiProviderFetch, nativeBridgeApiKey, NATIVE_BRIDGE_SESSION_HEADER } from './pi-provider-transport.js';
+import { createPiProviderFetch, lunaChatToolPayload, nativeBridgeApiKey, NATIVE_BRIDGE_SESSION_HEADER } from './pi-provider-transport.js';
 import {
   createResponsesHandler,
   LocalUnsupportedFeatureError,
   type ResponsesBridgeHandler,
+  type ResponsesBridgeDiagnostic,
 } from '@cindy/anthropic-responses-bridge';
 import {
   type ChatBridgeCapabilities,
@@ -19,16 +20,11 @@ import {
   translateResponsesRequestWithContext,
 } from '@cindy/responses-chat-bridge';
 
-/** Reasoning blobs are private to a connection, not to a shared upstream URL. */
 export function claudeProviderReasoningNamespace(url: string, providerId?: string): string {
   const material = providerId ? `${providerId}\0${url}` : url;
   return `cindy-provider-${createHash('sha256').update(material).digest('hex')}/`;
 }
 
-/**
- * 读错误正文用于判定,带上限:上游可能回超长正文,而这里只为识别一句措辞。
- * 判定句在正文前部(外层 error.message 里),截断不影响命中。
- */
 const SYSTEM_ORDER_PROBE_LIMIT = 8 * 1024;
 
 async function readBoundedErrorText(response: Response): Promise<string> {
@@ -51,7 +47,12 @@ async function readBoundedErrorText(response: Response): Promise<string> {
   }
 }
 
-/** Reuse the two existing translators without opening another server or forwarding client credentials. */
+function omitDefaultChatOutputBudget(payload: unknown): unknown {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  return Object.fromEntries(Object.entries(payload).filter(([key]) =>
+    key !== 'max_tokens' && key !== 'max_completion_tokens'));
+}
+
 export function createClaudeProviderBridge(options: {
   url: string;
   protocol: 'openai-chat' | 'openai-responses';
@@ -61,14 +62,20 @@ export function createClaudeProviderBridge(options: {
   capabilities?: ChatBridgeCapabilities;
   model?: ProviderModelRecord;
   providerId?: string;
-  /** Preset the connection derives from; lets the native route keep its provider-specific headers after edits. */
   catalogPresetId?: string;
   copilotOAuth?: boolean;
   nativeUpstream?: string;
   fetchImpl: typeof fetch;
+  onDiagnostic?: (diagnostic: ResponsesBridgeDiagnostic) => void;
 }): ResponsesBridgeHandler {
-  const nativeFetch = options.model ? createPiProviderFetch({ row: {
-    ...options.model, supportsFastMode: options.supportsFastMode ?? options.model.supportsFastMode,
+  const customChatOutputBudget = options.model !== undefined
+    && options.protocol === 'openai-chat'
+    && options.model.execution.pi.api === 'openai-completions'
+    && options.model.maxOutput === undefined;
+  const createNativeFetch = (maxOutput?: number, omitDefaultOutputTokens = false) => options.model ? createPiProviderFetch({ row: {
+    ...options.model,
+    ...(maxOutput !== undefined ? { maxOutput } : {}),
+    supportsFastMode: options.supportsFastMode ?? options.model.supportsFastMode,
   },
     providerId: options.providerId ?? 'custom',
     catalogPresetId: options.catalogPresetId,
@@ -77,8 +84,10 @@ export function createClaudeProviderBridge(options: {
     apiKey: nativeBridgeApiKey(options.headers),
     headers: Object.fromEntries(Object.entries(options.headers).filter(([name]) =>
       !['authorization', 'x-api-key', 'anthropic-version', 'anthropic-beta'].includes(name.toLowerCase()))),
+    ...(omitDefaultOutputTokens ? { onPayload: omitDefaultChatOutputBudget } : {}),
     fetchImpl: options.fetchImpl,
   }) : undefined;
+  const nativeFetch = createNativeFetch();
   const upstreamFetch: typeof fetch = async (_url, init) => {
     const responses = JSON.parse(String(init?.body)) as ResponsesRequest;
     if (responses.reasoning) {
@@ -87,7 +96,19 @@ export function createClaudeProviderBridge(options: {
       else delete responses.reasoning.effort;
       init = { ...init, body: JSON.stringify(responses) };
     }
-    if (nativeFetch) return nativeFetch(_url, init);
+    let effectiveNativeFetch = nativeFetch;
+    if (customChatOutputBudget && options.model) {
+      const requestedOutputTokens = typeof responses.max_output_tokens === 'number'
+        && Number.isSafeInteger(responses.max_output_tokens) && responses.max_output_tokens > 0
+        ? responses.max_output_tokens : undefined;
+      effectiveNativeFetch = createNativeFetch(
+        requestedOutputTokens !== undefined
+          ? Math.min(requestedOutputTokens, options.model.contextWindow ?? requestedOutputTokens)
+          : undefined,
+        requestedOutputTokens === undefined,
+      );
+    }
+    if (effectiveNativeFetch) return effectiveNativeFetch(_url, init);
     if (options.protocol === 'openai-responses') return options.fetchImpl(options.url, init);
     let translated: ReturnType<typeof translateResponsesRequestWithContext>;
     try {
@@ -102,24 +123,19 @@ export function createClaudeProviderBridge(options: {
         : error.message;
       throw new LocalUnsupportedFeatureError(error.feature, message);
     }
-    const send = (request: typeof translated.request): Promise<Response> => options.fetchImpl(options.url, {
-      ...init,
-      body: JSON.stringify(normalizeProviderRequest(request, { harness: 'claude-code', protocol: 'openai-chat', upstreamBase: options.url, model: responses.model }, { reasoningEffortAlreadyMapped: true })),
-    });
+    const send = (request: typeof translated.request): Promise<Response> => {
+      const normalized = normalizeProviderRequest(request, { harness: 'claude-code', protocol: 'openai-chat', upstreamBase: options.url, model: responses.model }, { reasoningEffortAlreadyMapped: true });
+      const body = lunaChatToolPayload(normalized, { api: 'openai-completions', id: responses.model });
+      return options.fetchImpl(options.url, { ...init, body: JSON.stringify(body) });
+    };
     let upstream = await send(translated.request);
-    // Claude Code 的 mid-conversation-system 会把 system 消息投到 user 轮次之后;
-    // 只接受开头 system 的上游(Google 的 OpenAI 兼容层、Qwen 模板运行器)会整轮 400,
-    // 且下一轮原样复现 → 会话卡死。这里与 responses-chat-bridge 的 handler 同口径重试一次:
-    // 只并到开头、只限本次请求内,显式策略与原生 developer 语义仍然优先。
     if (!upstream.ok && options.capabilities?.systemMessagePolicy === undefined
       && options.capabilities?.developerRole !== 'developer') {
-      // clone:不重试时错误正文要原样留给调用方(handler 读它做上游错误上报与呈现)。
       const rejection = classifySystemOrderError(upstream.status, await readBoundedErrorText(upstream.clone()));
       if (rejection && shouldRetrySystemNormalization(rejection, translated.request.messages)) {
         const coalesced = coalesceLeadingSystemMessages(translated.request.messages);
         if (coalesced !== translated.request.messages) {
           translated.request.messages = coalesced;
-          // 首个响应被丢弃 → 立刻释放它的 body,别让废弃的连接/缓冲挂到本轮结束。
           void upstream.body?.cancel().catch(() => undefined);
           upstream = await send(translated.request);
         }
@@ -182,9 +198,6 @@ export function createClaudeProviderBridge(options: {
   return createResponsesHandler({
     providers: [{
       prefix: '', reasoningNamespace: claudeProviderReasoningNamespace(options.url, options.providerId), upstreamBase: options.url, wireProtocol: 'openai-responses',
-      // The native branch rebuilds the SDK request from its own headers and never forwards
-      // `init.headers`, so the per-request session carrier only travels into
-      // createPiProviderFetch (#5325). Pass-through protocols must not receive it.
       buildHeaders: async ({ sessionId }) => ({
         ...Object.fromEntries(Object.entries(options.headers).filter(([name]) =>
           !['x-api-key', 'anthropic-version', 'anthropic-beta'].includes(name.toLowerCase()))),
@@ -197,5 +210,6 @@ export function createClaudeProviderBridge(options: {
       ...(options.supportsFastMode ? { fastServiceTier: 'priority' } : {}),
     }],
     fetchImpl: upstreamFetch,
+    onDiagnostic: options.onDiagnostic,
   });
 }

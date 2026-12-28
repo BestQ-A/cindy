@@ -1,18 +1,21 @@
 // @vitest-environment jsdom
 
-/**
- * 头像行火焰与 UpdateBanner 折叠火焰互斥:rail 的 UserInfoSection 不渲染火焰,
- * 展开态才在 banner 被藏起时用这颗涂黑入口。钉住 Greptile 说的「busy 时两颗火焰」。
- */
-
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UpdateBanner } from '@/components/sidebar/UpdateBanner';
+import { checkForUpdateWithToast } from '@/lib/checkForUpdateWithToast';
 import {
   deferUpdateBannerBecauseBusy,
+  dismissUpdateBanner,
+  getUpdateBannerDismissState,
+  isUpdateBannerPinnedFor,
   resetUpdateBannerDismissStoreForTests,
 } from '@/hooks/useUpdateBannerDismiss';
 import type { RawReleaseNotes } from '../../shared/releaseNotesContent';
+
+vi.mock('@/lib/toast', () => ({
+  toast: { info: vi.fn(), success: vi.fn(), warning: vi.fn(), error: vi.fn() },
+}));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -33,10 +36,30 @@ vi.mock('@/contexts/AuthContext', () => ({
   }),
 }));
 
-const updateStatus = vi.hoisted(() => ({ version: '1.2.3' }));
+const updateStatus = vi.hoisted(() => ({
+  status: 'ready',
+  version: '1.2.3',
+  downloadingVersion: undefined as string | undefined,
+  download: undefined as
+    | {
+        phase: string;
+        loaded: number;
+        total: number | null;
+        percent: number | null;
+        speedBps: number;
+        etaSeconds: number | null;
+      }
+    | undefined,
+}));
 
 vi.mock('@/hooks/useUpdateStatus', () => ({
-  useUpdateStatus: () => ({ status: 'ready', version: updateStatus.version, errorCode: null }),
+  useUpdateStatus: () => ({
+    status: updateStatus.status,
+    version: updateStatus.version,
+    downloadingVersion: updateStatus.downloadingVersion,
+    download: updateStatus.download,
+    errorCode: null,
+  }),
 }));
 
 vi.mock('@/hooks/useLocale', () => ({
@@ -65,7 +88,10 @@ import { UserInfoSection } from '@/components/sidebar/UserInfoSection';
 
 beforeEach(() => {
   resetUpdateBannerDismissStoreForTests();
+  updateStatus.status = 'ready';
   updateStatus.version = '1.2.3';
+  updateStatus.downloadingVersion = undefined;
+  updateStatus.download = undefined;
   deferUpdateBannerBecauseBusy('ready', updateStatus.version);
   Object.defineProperty(window, 'electronAPI', {
     configurable: true,
@@ -81,13 +107,6 @@ beforeEach(() => {
 
 afterEach(cleanup);
 
-/**
- * 生产入口：真实火焰按钮 → dismiss store → UpdateBanner → release-notes 缓存 → IPC。
- * Bug：公告首次 404 后，关闭提示再点火焰不会重试，公告恢复后仍没有入口。
- * 现有覆盖只检查火焰是否显示，未覆盖重新展开及公告缓存；最小输入为 null → 有效公告。
- * tier: unit，公告读取只在 IPC 边界用内存替身；另覆盖成功缓存及未完成请求，避免重复联网。
- * 单文件实测：vitest run src/renderer/__tests__/userInfoSectionUpdateFlame.test.tsx，1.55 秒。
- */
 describe('UserInfoSection reopens update notes', () => {
   beforeEach(() => resetUpdateBannerDismissStoreForTests());
 
@@ -182,5 +201,126 @@ describe('UserInfoSection update flame vs rail', () => {
 
     expect(screen.getByText('1.0.0')).toBeTruthy();
     expect(screen.queryByText('cindyMake.versions.personal')).toBeNull();
+  });
+});
+
+describe('UserInfoSection update flame during downloads', () => {
+  it('does not offer to reopen the banner for an unrevealed background download after an older dismissal', () => {
+    resetUpdateBannerDismissStoreForTests();
+    dismissUpdateBanner('ready', '1.2.3');
+    updateStatus.status = 'downloading';
+    updateStatus.version = '2.0.0';
+    updateStatus.downloadingVersion = '2.0.0';
+    render(<UserInfoSection isCollapsed={false} onOpenUpdateNotice={() => {}} />);
+
+    expect(screen.queryByRole('button', { name: 'sidebar.user.reopenUpdateBanner' })).toBeNull();
+    expect(
+      screen.queryByRole('button', { name: 'sidebar.user.reopenDownloadingBanner' }),
+    ).toBeNull();
+    expect(screen.getByRole('button', { name: 'sidebar.user.viewReleaseNotes' })).toBeTruthy();
+  });
+
+  it('labels the reopen flame as downloading after the revealed download banner is dismissed and reopens it', async () => {
+    resetUpdateBannerDismissStoreForTests();
+    updateStatus.status = 'downloading';
+    updateStatus.version = '1.2.4';
+    updateStatus.downloadingVersion = '1.2.4';
+    updateStatus.download = {
+      phase: 'downloading',
+      loaded: 42,
+      total: 100,
+      percent: 42,
+      speedBps: 10,
+      etaSeconds: 8,
+    };
+    window.electronAPI.checkForUpdate = vi.fn().mockResolvedValue({ result: 'downloading' });
+    render(
+      <>
+        <UpdateBanner isCollapsed={false} />
+        <UserInfoSection isCollapsed={false} onOpenUpdateNotice={vi.fn()} />
+      </>,
+    );
+    expect(screen.queryByRole('progressbar')).toBeNull();
+
+    await act(async () => { await checkForUpdateWithToast((key) => key); });
+    expect(await screen.findByRole('progressbar')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'update.banner.dismissAria' }));
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'sidebar.user.reopenUpdateBanner' })).toBeNull();
+    const flame = screen.getByRole('button', { name: 'sidebar.user.reopenDownloadingBanner' });
+    expect(getUpdateBannerDismissState().dismissed).toBe(true);
+    expect(getUpdateBannerDismissState().reason).toBe('user');
+
+    fireEvent.click(flame);
+    expect(await screen.findByRole('progressbar')).toBeTruthy();
+    expect(getUpdateBannerDismissState().dismissed).toBe(false);
+    expect(isUpdateBannerPinnedFor('1.2.4')).toBe(true);
+  });
+
+  it('clears the downloading reopen flame after an error so a same-version background retry stays quiet and a manual retry reopens cleanly', async () => {
+    resetUpdateBannerDismissStoreForTests();
+    updateStatus.status = 'downloading';
+    updateStatus.version = '1.2.4';
+    updateStatus.downloadingVersion = '1.2.4';
+    updateStatus.download = {
+      phase: 'downloading',
+      loaded: 42,
+      total: 100,
+      percent: 42,
+      speedBps: 10,
+      etaSeconds: 8,
+    };
+    window.electronAPI.checkForUpdate = vi.fn().mockResolvedValue({ result: 'downloading' });
+    const renderTree = () => (
+      <>
+        <UpdateBanner isCollapsed={false} />
+        <UserInfoSection isCollapsed={false} onOpenUpdateNotice={vi.fn()} />
+      </>
+    );
+    const { rerender } = render(renderTree());
+
+    await act(async () => { await checkForUpdateWithToast((key) => key); });
+    expect(await screen.findByRole('progressbar')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'update.banner.dismissAria' }));
+    expect(screen.getByRole('button', { name: 'sidebar.user.reopenDownloadingBanner' })).toBeTruthy();
+
+    updateStatus.status = 'error';
+    updateStatus.version = undefined as unknown as string;
+    updateStatus.downloadingVersion = undefined;
+    updateStatus.download = undefined;
+    rerender(renderTree());
+    await act(async () => { await Promise.resolve(); });
+
+    updateStatus.status = 'downloading';
+    updateStatus.version = '1.2.4';
+    updateStatus.downloadingVersion = '1.2.4';
+    updateStatus.download = {
+      phase: 'downloading',
+      loaded: 15,
+      total: 100,
+      percent: 15,
+      speedBps: 10,
+      etaSeconds: 9,
+    };
+    rerender(renderTree());
+    await act(async () => { await Promise.resolve(); });
+
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(
+      screen.queryByRole('button', { name: 'sidebar.user.reopenDownloadingBanner' }),
+    ).toBeNull();
+    expect(screen.getByRole('button', { name: 'sidebar.user.viewReleaseNotes' })).toBeTruthy();
+
+    await act(async () => { await checkForUpdateWithToast((key) => key); });
+    expect(await screen.findByRole('progressbar')).toBeTruthy();
+    expect(isUpdateBannerPinnedFor('1.2.4')).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'update.banner.dismissAria' }));
+    const flame = screen.getByRole('button', { name: 'sidebar.user.reopenDownloadingBanner' });
+    fireEvent.click(flame);
+    expect(await screen.findByRole('progressbar')).toBeTruthy();
+    expect(isUpdateBannerPinnedFor('1.2.4')).toBe(true);
   });
 });

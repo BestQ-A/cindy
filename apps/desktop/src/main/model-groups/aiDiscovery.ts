@@ -1,11 +1,11 @@
-/**
- * 给 AI 模型发现接口（list_available_models、schedule_list_models、跨电脑 readModels）投影智能路由摘要：
- * - 自定义路由（!route.parent）与按供应商合并路由（!!route.parent）明确分离，让调用方把自定义路由置顶在可用模型同层最前；
- * - 只列未隐藏的路由（!route.hidden），绝不把已隐藏或退化的内部展开项塞给 AI；
- * - models 仅返回去重后的模型短显示名，绝不夹带供应商名、邮箱、账号槽位或设备名。
- */
 import { compactModelDisplayName, isModelSelectableForNewRoute, type AgentKind, type ProviderView } from '@cindy/model-providers';
-import { PLUGIN_ENGINE_DEFAULT_MODEL, type PluginEngineView } from '../../shared/pluginEngines.js';
+import {
+  PLUGIN_ENGINE_DEFAULT_MODEL,
+  pluginEngineHostProviderIdFromProviderId,
+  pluginEngineKeyFromProviderId,
+  resolveHostRoutedPluginProviderModel,
+  type PluginEngineView,
+} from '../../shared/pluginEngines.js';
 import { isPluginEngineModelRouteAvailable } from '../cindy-brain/ghostModelPicker.js';
 
 import {
@@ -56,11 +56,8 @@ export interface AiModelGroupDiscoveryResult {
 }
 
 export interface AiModelGroupDiscoveryOptions {
-  /** 本机已加载的供应商目录：用于解析模型短显示名与粗略判断本机候选是否可用。 */
   providers?: readonly ProviderView[];
-  /** 本机开放的插件执行引擎：用于解析 ACP 候选的显示名与可用性。 */
   pluginEngines?: readonly PluginEngineView[];
-  /** 可选额外可用性回调（true = 可用，false = 不可用，undefined = 未知）。 */
   isCandidateAvailable?: (candidate: ModelGroupCandidate) => boolean | undefined;
 }
 
@@ -70,7 +67,7 @@ function toCatalogAgent(kind: Exclude<ModelGroupAgentKind, 'acp'>): AgentKind {
   return kind === 'cc' ? 'claude-code' : kind;
 }
 
-function resolveModelLabel(
+export function resolveModelLabel(
   candidate: ModelGroupCandidate,
   config: ModelGroupsConfig,
   options?: AiModelGroupDiscoveryOptions,
@@ -84,9 +81,24 @@ function resolveModelLabel(
     }
   }
   if (candidate.agentKind === 'acp') {
+    const hostProviderId = !candidate.agentDeviceId ? pluginEngineHostProviderIdFromProviderId(candidate.providerId) : null;
+    const key = pluginEngineKeyFromProviderId(candidate.providerId);
     const engine = !candidate.agentDeviceId
-      ? options?.pluginEngines?.find((item) => item.providerId === candidate.providerId)
+      ? options?.pluginEngines?.find((item) => item.providerId === candidate.providerId || (key !== null && item.key === key))
       : undefined;
+    if (hostProviderId && options?.providers?.length) {
+      const provider = options.providers.find((item) => item.id === hostProviderId);
+      const resolved = engine && provider ? resolveHostRoutedPluginProviderModel(engine, provider, candidate.model) : null;
+      if (resolved?.model?.name) {
+        return compactModelDisplayName(resolved.model.name) ?? resolved.model.name;
+      }
+      if (provider) {
+        for (const agent of ['codex', 'pi', 'claude-code'] as const) {
+          const matched = provider.models?.[agent]?.find((item) => item.id === candidate.model);
+          if (matched?.name) return compactModelDisplayName(matched.name) ?? matched.name;
+        }
+      }
+    }
     if (candidate.model && candidate.model !== PLUGIN_ENGINE_DEFAULT_MODEL) {
       const matched = engine?.models.find((m) => m.id === candidate.model);
       const raw = matched?.displayName ?? candidate.model;
@@ -105,7 +117,7 @@ function resolveModelLabel(
   return compactModelDisplayName(candidate.model) ?? (candidate.model.trim() || null);
 }
 
-function isLocalCandidateUsable(
+export function isLocalCandidateUsable(
   candidate: ModelGroupCandidate,
   options?: AiModelGroupDiscoveryOptions,
 ): boolean | undefined {
@@ -116,9 +128,10 @@ function isLocalCandidateUsable(
   if (candidate.agentDeviceId) return undefined;
   if (candidate.agentKind === 'acp') {
     if (!options?.pluginEngines) return undefined;
+    if (pluginEngineHostProviderIdFromProviderId(candidate.providerId) && !options?.providers) return undefined;
     return isPluginEngineModelRouteAvailable({
       agentKind: 'acp', providerId: candidate.providerId, model: candidate.model, effort: '', fastMode: false,
-    }, options.pluginEngines);
+    }, options.pluginEngines, options.providers);
   }
   if (!options?.providers) return undefined;
   const provider = options.providers.find((item) => item.id === candidate.providerId);
@@ -186,6 +199,25 @@ function summarizeCustomRoute(
   };
 }
 
+export function localPluginModelTargets(
+  config: ModelGroupsConfig,
+  routes: readonly ModelGroupRoute[] = config.routes.filter((route) => !route.hidden),
+): Array<{ providerId: string; model: string; requireEfforts: false }> {
+  const targets = new Map<string, { providerId: string; model: string; requireEfforts: false }>();
+  for (const route of routes) {
+    const candidates = route.parent ? route.candidates : expandMergedSources(route, config).candidates;
+    for (const candidate of candidates) {
+      if (candidate.off || candidate.agentKind !== 'acp' || candidate.agentDeviceId) continue;
+      if (pluginEngineHostProviderIdFromProviderId(candidate.providerId)) continue;
+      const key = `${candidate.providerId}\u0000${candidate.model}`;
+      if (!targets.has(key)) {
+        targets.set(key, { providerId: candidate.providerId, model: candidate.model, requireEfforts: false });
+      }
+    }
+  }
+  return [...targets.values()];
+}
+
 export function buildAiModelGroupDiscovery(
   config: ModelGroupsConfig,
   options?: AiModelGroupDiscoveryOptions,
@@ -199,7 +231,7 @@ export function buildAiModelGroupDiscovery(
       continue;
     }
     const sources = route.candidates.filter((candidate) => !candidate.off).length;
-    if (sources <= 0) continue;
+    if (sources <= 0 || route.candidates.every(candidate => candidate.off || isLocalCandidateUsable(candidate, options) === false)) continue;
     mergedProviderRoutes.push({
       id: route.id,
       name: route.name,

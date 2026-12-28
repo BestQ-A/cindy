@@ -149,7 +149,6 @@ describe('ClaudeCodeAgent.refreshLocalModels(主动读取订阅模型清单)', (
     await expect(agent.refreshLocalModels()).resolves.toBe(false);
     expect(listener).not.toHaveBeenCalled();
     expect(q.close).toHaveBeenCalledTimes(1);
-    // Unit #11880: hosts need the original failure to classify it; legacy callers keep false.
     await expect(agent.refreshLocalModels({ throwOnError: true })).rejects.toBe(failure);
     expect(q.close).toHaveBeenCalledTimes(2);
   });

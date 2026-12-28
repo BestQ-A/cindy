@@ -1,9 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { HistoryMessageSource, HistoryViewSnapshot, HistoryWorkSummary } from '@cindy/maker-shared/message-window';
+import { earlierHistoryAfter } from '@cindy/maker-shared/message-window';
 import { historyAfter } from '../historyAfter';
 
-// Unit regression: real side-chat UI showed copied parent rows through the history projection,
-// even with an empty filtered raw transcript. Cover both prose and deferred tool groups.
 describe('fork history display boundary', () => {
   const row = (id: string, time: number): HistoryMessageSource => ({ id, clientId: id, role: 'assistant', content: id, createdAt: new Date(time).toISOString() });
   const old = row('parent-answer', 99);
@@ -23,6 +22,24 @@ describe('fork history display boundary', () => {
     expect(visible.nextCursor).toBeNull();
     expect(source.items).toHaveLength(2);
     expect(source.details.get(summary.key)?.messages).toEqual([old]);
+  });
+
+  it('applies the same boundary to earlier windows kept above missing pages', () => {
+    const latest = { ...source, items: [{ type: 'messages' as const, key: 'later', messages: [row('newest', 200)] }] };
+    const window = (messages: HistoryMessageSource[]) =>
+      ({ items: [{ type: 'messages' as const, key: 'earlier', messages }], hasMore: true, nextCursor: 'before' });
+    const partly = historyAfter({ ...latest, earlier: { windows: [window([old, current])], loading: true } }, 100)!;
+    expect(partly.earlier?.windows).toEqual([
+      { items: [{ type: 'messages', key: 'earlier', messages: [current] }], hasMore: false, nextCursor: null },
+    ]);
+    expect(partly).toMatchObject({ hasMore: true, nextCursor: 'older' });
+    const inherited = historyAfter({ ...latest, earlier: { windows: [window([old])], loading: true } }, 100)!;
+    expect(inherited.earlier).toBeUndefined();
+
+    const cleared = { ...latest, earlier: { windows: [window([old]), window([current])], loading: false } };
+    expect(earlierHistoryAfter(cleared, 100).earlier?.windows).toEqual([cleared.earlier.windows[1]]);
+    expect(earlierHistoryAfter(cleared, 101)).toMatchObject({ items: latest.items, earlier: undefined });
+    expect(earlierHistoryAfter(cleared, null)).toBe(cleared);
   });
 
   it('keeps pagination when all loaded messages belong to the child, and leaves ordinary tasks unchanged', () => {

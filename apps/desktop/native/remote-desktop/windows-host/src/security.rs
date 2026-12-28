@@ -19,19 +19,10 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The OS error number of the call that just failed.
 fn last_os() -> i32 {
     unsafe { GetLastError() as i32 }
 }
 
-/// Proves the staged directory still holds what the service may run: the two
-/// executables, the record naming the installation they serve, the directory
-/// itself and every directory up to Program Files.
-///
-/// Only this directory is checked. The installation that Cindy itself runs
-/// from is deliberately outside the boundary — it is writable by the account
-/// that installed Cindy, which is why the service runs from a copy rather than
-/// from there.
 pub fn protected_staging(staged: &Path) -> Staged<Vec<Handle>> {
     let root = crate::naming::program_files()?;
     if !staged.starts_with(&root) || staged == root {
@@ -47,8 +38,6 @@ pub fn protected_staging(staged: &Path) -> Staged<Vec<Handle>> {
     verify_protected(paths)
 }
 
-/// Adds every directory between `from` and the Program Files root: a writable
-/// parent would let an attacker replace the whole subtree.
 pub fn ancestors(paths: &mut Vec<PathBuf>, from: &Path, root: &Path) {
     let mut directory = from.parent();
     while let Some(path) = directory {
@@ -60,12 +49,8 @@ pub fn ancestors(paths: &mut Vec<PathBuf>, from: &Path, root: &Path) {
     }
 }
 
-/// Proves every path is owned by, and writable only by, SYSTEM, Administrators
-/// or TrustedInstaller. The returned handles deny deletion for as long as the
-/// caller holds them, so the files cannot be swapped after being checked.
 pub fn verify_protected(paths: Vec<PathBuf>) -> Staged<Vec<Handle>> {
     let mut trusted_installer = ptr::null_mut();
-    // Exact Windows servicing identity, not all service SIDs.
     if unsafe {
         ConvertStringSidToSidW(
             wide("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464").as_ptr(),
@@ -134,8 +119,6 @@ pub fn verify_protected(paths: Vec<PathBuf>) -> Staged<Vec<Handle>> {
                 || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
                 || EqualSid(sid, trusted_installer.0) != 0
         };
-        // Separate codes: an untrusted owner and a stray writable ACE need
-        // different answers from whoever reads the log.
         let mut failed = (!trusted(owner)).then_some(Step::ProtectedOwner);
         let mut safe = failed.is_none();
         if safe {
@@ -237,9 +220,6 @@ pub fn authorize_client(pid: u32, install: &Path, development: bool) -> Result<(
     Ok((client, session))
 }
 
-/// Whether two files hold exactly the same bytes. Used to confirm that the
-/// elevated process asking the service to register a Cindy process is running
-/// the very same helper build the service itself was started from.
 pub fn same_contents(a: &Path, b: &Path) -> Result<bool> {
     let (a, b) = (std::fs::read(a)?, std::fs::read(b)?);
     Ok(a == b)
