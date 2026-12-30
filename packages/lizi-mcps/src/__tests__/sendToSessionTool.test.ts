@@ -67,8 +67,20 @@ describe('send_to_session tool', () => {
       expect(parse(await registry.call('send_to_session', { message: 'blocked', receipt_status: 'blocked', target_session_id: target })).ok).toBe(true);
     }
     expect(sendToSession).toHaveBeenCalledTimes(2);
+    expect(sendToSession).toHaveBeenLastCalledWith(expect.objectContaining({ targetSessionId: UUID, receiptStatus: 'blocked' }));
     expect(parse(await registry.call('send_to_session', { message: 'x', receipt_status: 'maybe', target_session_id: UUID })).ok).toBe(false);
     expect(sendToSession).toHaveBeenCalledTimes(2);
+  });
+
+  it('documents notify_on_complete as a reply-aware Fallback Watchdog with anti-ping-pong defaults', () => {
+    const { registry } = setup();
+    const def = registry.get('send_to_session');
+    expect(def?.description).toContain('Fallback Watchdog');
+    expect(def?.description).toContain('自动静默');
+    const notifyDesc = (def?.inputShape.notify_on_complete as { description?: string } | undefined)?.description ?? '';
+    expect(notifyDesc).toContain('Fallback Watchdog');
+    expect(notifyDesc).toContain('自动静默');
+    expect(notifyDesc).toContain('receipt_status');
   });
   it('tells the child when its reply brought the dispatcher back from the archive', async () => {
     const result = { ok: true as const, targetSessionId: UUID, agentKind: 'codex' as const, wakeKind: 'queued' as const,

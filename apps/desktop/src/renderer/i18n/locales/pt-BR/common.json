@@ -22013,7 +22013,14 @@
         "generic": "Não foi possível iniciar uma nova tarefa. Tente novamente."
       },
       "groupSentNamed": "Enviado do grupo “{{name}}”",
-      "groupSent": "Enviado de um grupo"
+      "groupSent": "Enviado de um grupo",
+      "handoffCallback": {
+        "label": "Aviso de transferência",
+        "statusCompleted": "Concluído",
+        "statusError": "Erro de execução",
+        "statusUnverified": "A verificar",
+        "statusUnknown": "Aviso do sistema"
+      }
     },
     "threadContext": {
       "cindyFrom": "Cindy · de {{platform}}",

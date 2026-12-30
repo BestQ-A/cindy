@@ -21652,7 +21652,14 @@
         "generic": "不能另开差事，请再试"
       },
       "groupSentNamed": "自群议「{{name}}」所遣",
-      "groupSent": "自群议所遣"
+      "groupSent": "自群议所遣",
+      "handoffCallback": {
+        "label": "交接备忘",
+        "statusCompleted": "已毕",
+        "statusError": "行止有异",
+        "statusUnverified": "待核验",
+        "statusUnknown": "系统示警"
+      }
     },
     "threadContext": {
       "cindyFrom": "Cindy · 自 {{platform}} 来",

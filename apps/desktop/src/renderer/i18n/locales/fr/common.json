@@ -22013,7 +22013,14 @@
         "generic": "Impossible de démarrer une nouvelle tâche. Réessayez."
       },
       "groupSentNamed": "Envoyé depuis le groupe « {{name}} »",
-      "groupSent": "Envoyé depuis un groupe"
+      "groupSent": "Envoyé depuis un groupe",
+      "handoffCallback": {
+        "label": "Avis de relais",
+        "statusCompleted": "Terminé",
+        "statusError": "Erreur d’exécution",
+        "statusUnverified": "À vérifier",
+        "statusUnknown": "Avis système"
+      }
     },
     "threadContext": {
       "cindyFrom": "Cindy · depuis {{platform}}",

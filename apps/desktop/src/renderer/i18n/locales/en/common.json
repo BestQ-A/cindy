@@ -21800,7 +21800,14 @@
         "generic": "Couldn't start a new session. Try again."
       },
       "groupSentNamed": "Sent from group “{{name}}”",
-      "groupSent": "Sent from a group"
+      "groupSent": "Sent from a group",
+      "handoffCallback": {
+        "label": "Handoff notice",
+        "statusCompleted": "Completed",
+        "statusError": "Error",
+        "statusUnverified": "Needs verification",
+        "statusUnknown": "System notice"
+      }
     },
     "threadContext": {
       "cindyFrom": "Cindy · from {{platform}}",

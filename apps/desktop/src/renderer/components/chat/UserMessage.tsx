@@ -128,6 +128,8 @@ import {
 import { MessageSourceLabels } from './MessageSourceLabels';
 import { AutomationRequestOpen, AutomationRequestPill } from './AutomationOriginBadge';
 import { BotTaskLetterOpen, BotTaskLetterPill } from './BotStartedTasks';
+import { HandoffCallbackEventBar } from './HandoffCallbackEventBar';
+import { parseHandoffCallbackNotice } from './handoffCallbackNotice';
 import { OrcaMessageHeading } from './OrcaMessageHeading';
 import { UserAgentMessage } from './UserAgentMessage';
 import { UserMessageUrlLink } from './UserMessageUrlLink';
@@ -796,6 +798,7 @@ export function UserMessage({
   const [orcaExpanded, setOrcaExpanded] = useState(false);
   const [letterExpanded, setLetterExpanded] = useState(false);
   const [automationExpanded, setAutomationExpanded] = useState(false);
+  const [handoffCallbackExpanded, setHandoffCallbackExpanded] = useState(false);
   const [longMessageExpanded, setLongMessageExpanded] = useState(false);
   const [pastedTextPreview, setPastedTextPreview] = useState<string | null>(null);
   const activeFileChipRef = useRef<HTMLElement | null>(null);
@@ -811,6 +814,10 @@ export function UserMessage({
     [orcaSourceDirection, automationOrigin],
   );
   const displayContent = resolveUserDisplayText({ content, hookSource, automationOrigin }, orcaCommunication);
+  const parsedHandoffCallback = useMemo(
+    () => (!orcaCommunication && !hookSource ? parseHandoffCallbackNotice(displayContent) : null),
+    [displayContent, hookSource, orcaCommunication],
+  );
   const forwardedDraftBody = !hookSource && !orcaCommunication
     && automationOrigin?.kind === 'session' && displayContent !== content ? content : undefined;
   const groupContext = useMemo(
@@ -906,6 +913,7 @@ export function UserMessage({
   const collapseMeasureEnabled =
     !orcaCommunication &&
     !hookSource &&
+    !parsedHandoffCallback &&
     mayExceedVisualLineThreshold(collapseMeasureBody, collapseThreshold);
   const { mirrorRef: collapseMirrorRef, shouldCollapse: shouldCollapseLongMessage } =
     useUserMessageAutoCollapse(collapseMeasureBody, collapseMeasureEnabled, collapseThreshold);
@@ -1080,8 +1088,10 @@ export function UserMessage({
     if (readUserMessageEditDraft(sessionId, messageClientId) === undefined) setEditing(false);
   }, [editing, editSendBlockedReason, sessionId, messageClientId]);
 
+  const handoffCallback = !editing ? parsedHandoffCallback : null;
+  const isHandoffCallback = handoffCallback !== null;
   const botLetter =
-    simplifiedBotConversation && !editing && !orcaCommunication && !hookSource
+    simplifiedBotConversation && !editing && !orcaCommunication && !hookSource && !isHandoffCallback
     && automationOrigin?.kind === 'session' && !automationOrigin.orca;
   const pluginBodyOptions: Parameters<typeof renderPluginUiBody>[0] = pluginUi.messageBody ? {
     position: 'message.body',
@@ -1093,18 +1103,18 @@ export function UserMessage({
     context: () => ({ message: { clientId: messageClientId, role: 'user', content } }),
   } : undefined;
   const collapsedAutomationRequest =
-    isScheduledAutomation && !editing && !orcaCommunication && !hookSource && !botLetter;
+    isScheduledAutomation && !editing && !orcaCommunication && !hookSource && !isHandoffCallback && !botLetter;
   const letterPreview = botLetter
     ? (displayContent.split('\n').find((line) => line.trim()) ?? '').trim()
     : '';
   const showAutomationPluginBody = collapsedAutomationRequest && automationExpanded && !!pluginBodyOptions;
   const automationBodyClass = 'chat-content-text w-full select-text whitespace-pre-wrap text-12 leading-[1.55] text-[var(--text-secondary)] [overflow-wrap:anywhere]';
   const attachmentsInBubble =
-    simplifiedBotConversation && !editing && !orcaCommunication && !hookSource && !botLetter && !collapsedAutomationRequest && (hasImages || hasFileChips);
-  const bubbleActions = simplifiedBotConversation && !editing && !orcaCommunication && !hookSource && !botLetter && !collapsedAutomationRequest
+    simplifiedBotConversation && !editing && !orcaCommunication && !hookSource && !isHandoffCallback && !botLetter && !collapsedAutomationRequest && (hasImages || hasFileChips);
+  const bubbleActions = simplifiedBotConversation && !editing && !orcaCommunication && !hookSource && !isHandoffCallback && !botLetter && !collapsedAutomationRequest
     && Boolean(inlineQuoteCount > 0 || displayBubbleBody.trim() || ghostChipDisplay || attachmentsInBubble);
   const dmThread = useBotDmThreadForMessage(
-    simplifiedBotConversation && !sharedGuest && !isBlocked && !isPendingPersist && !automationOrigin && !orcaCommunication && !hookSource ? sessionId : undefined,
+    simplifiedBotConversation && !sharedGuest && !isBlocked && !isPendingPersist && !automationOrigin && !orcaCommunication && !hookSource && !isHandoffCallback ? sessionId : undefined,
     messageClientId,
   );
 
@@ -1114,8 +1124,8 @@ export function UserMessage({
       createdAt={createdAt}
       copyText={copyText}
       copyLinkText={messageDeepLink}
-      align={hookSource || botLetter || collapsedAutomationRequest ? 'left' : 'right'}
-      messageRole={collapsedAutomationRequest ? 'user' : undefined}
+      align={hookSource || botLetter || collapsedAutomationRequest || isHandoffCallback ? 'left' : 'right'}
+      messageRole={collapsedAutomationRequest || isHandoffCallback ? 'user' : undefined}
       simplifiedBotConversation={simplifiedBotConversation}
       companionFooter={bubbleActions}
       replyAction={dmThread && bubbleActions ? {
@@ -1158,7 +1168,7 @@ export function UserMessage({
       ? (
           <UserImageStrip
             tileHeight={imageTileHeight}
-            align={hookSource || botLetter || collapsedAutomationRequest || attachmentsInBubble ? 'start' : 'end'}
+            align={hookSource || botLetter || collapsedAutomationRequest || isHandoffCallback || attachmentsInBubble ? 'start' : 'end'}
           >
             {images.map((img, idx) => {
               const isUrlMode = 'url' in img;
@@ -1187,7 +1197,7 @@ export function UserMessage({
       <div
         className={cn(
           'flex flex-wrap items-end gap-1.5',
-          hookSource || botLetter || collapsedAutomationRequest || attachmentsInBubble ? 'justify-start' : 'justify-end',
+          hookSource || botLetter || collapsedAutomationRequest || isHandoffCallback || attachmentsInBubble ? 'justify-start' : 'justify-end',
         )}
       >
         {pendingAttachmentNames?.map((name, idx) => (
@@ -1223,11 +1233,11 @@ export function UserMessage({
         && !(dispatchRoute?.selected && messageDispatchRouteMismatch(dispatchRoute)) ? '' : undefined}
       className={cn(
         'flex w-full',
-        orcaCommunication || hookSource || botLetter || collapsedAutomationRequest ? 'justify-start' : 'justify-end',
+        orcaCommunication || hookSource || botLetter || collapsedAutomationRequest || isHandoffCallback ? 'justify-start' : 'justify-end',
         'group/message',
         simplifiedBotConversation && 'chat-bubble-layout',
-        (botLetter || collapsedAutomationRequest) && 'group/letter',
-        (botLetter || (collapsedAutomationRequest && simplifiedBotConversation)) && 'pl-[38px]',
+        (botLetter || collapsedAutomationRequest || isHandoffCallback) && 'group/letter',
+        (botLetter || ((collapsedAutomationRequest || isHandoffCallback) && simplifiedBotConversation)) && 'pl-[38px]',
         collapsedAutomationRequest && !automationExpanded && simplifiedBotConversation && '-mb-1.5',
       )}
     >
@@ -1235,9 +1245,9 @@ export function UserMessage({
       <div
         className={cn(
           'flex min-w-0 flex-col gap-2',
-          botLetter || (collapsedAutomationRequest && simplifiedBotConversation) || (simplifiedBotConversation && hookSource)
+          botLetter || ((collapsedAutomationRequest || isHandoffCallback) && simplifiedBotConversation) || (simplifiedBotConversation && hookSource)
             ? cn(CHAT_BUBBLE_COLUMN_CLASS, 'w-full items-start')
-            : collapsedAutomationRequest
+            : collapsedAutomationRequest || isHandoffCallback
             ? 'w-full min-w-0 items-start'
             : orcaSender
             ? 'w-full min-w-0 items-start'
@@ -1340,6 +1350,23 @@ export function UserMessage({
               )}
             </div>
             {historyNotice}
+          </>
+        ) : handoffCallback ? (
+          <>
+            <HandoffCallbackEventBar
+              notice={handoffCallback}
+              expanded={handoffCallbackExpanded}
+              onExpandedChange={setHandoffCallbackExpanded}
+              pendingActions={pendingActions}
+            />
+            {imageAttachmentNodes}
+            {fileAttachmentNodes}
+            {historyNotice}
+            {handoffCallbackExpanded && !pendingActions && (
+              <div className="opacity-0 transition-opacity group-hover/letter:opacity-100 focus-within:opacity-100 motion-reduce:transition-none">
+                {messageActions}
+              </div>
+            )}
           </>
         ) : botLetter ? (
           <>

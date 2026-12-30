@@ -22,7 +22,10 @@ function fixture() {
   const report = vi.fn();
   const noteRemote = vi.fn(async (_child: string) => {});
   const captureRemote = vi.fn((_caller: string) => noteRemote);
+  const registerHandoffWatch = vi.fn();
   const dependencies = {
+    registerHandoffWatch,
+    HOST_HANDOFF_CALLBACK_MARKER: '[HOST_HANDOFF_CALLBACK]',
     guardSharedTaskDispatch: (_dispatcherOf: unknown, sendToSession: unknown) => sendToSession,
     tryGetOrcaCollabService: () => ({ sendToSession: send }),
     captureBotCreatedTaskResponsibility: capture,
@@ -42,7 +45,7 @@ function fixture() {
   };
   const call = new Function(...Object.keys(dependencies), wired)(...Object.values(dependencies)) as
     (params: { targetSessionId?: string; dispatcherSessionId: string; message: string; workingDir?: string; device?: string }) => Promise<Record<string, unknown>>;
-  return { call, record, capture, send, report, captureRemote, noteRemote, begin, finish };
+  return { call, registerHandoffWatch, record, capture, send, report, captureRemote, noteRemote, begin, finish };
 }
 
 it('records only a successful fresh creation, using the original caller and the returned ID', async () => {
@@ -120,4 +123,26 @@ it.each(['ordinary-caller', 'remote-target', 'worker-target', 'owner-switch', 'v
   } else if (recorder) await recorder(reason === 'verified-remote' ? 'device::new-task' : 'new-task');
   if (reason === 'verified-remote') expect(save).toHaveBeenCalledWith('/synthetic-owner-home', 'creator', 'device::new-task', true, expect.any(Function), { created: true });
   else expect(save).not.toHaveBeenCalled();
+});
+
+it.each(['provisioning', 'created', 'queued'])('connects the local %s result to the right watch', async wakeKind => {
+  const f = fixture();
+  const result = { ok: true, wakeKind, targetSessionId: 'local-task', queuedMessageId: 'qA' };
+  f.send.mockResolvedValueOnce(result);
+  await f.call({ dispatcherSessionId: 'sender', message: 'check' });
+  expect(f.send).toHaveBeenCalledOnce();
+  expect(f.registerHandoffWatch).toHaveBeenCalledExactlyOnceWith({
+    dispatcherSessionId: 'sender', targetSessionId: 'local-task', dispatchSummary: 'check', targetTitle: undefined,
+    ...(wakeKind === 'provisioning' ? { provisioningInputClientId: 'qA' } : {}),
+  });
+});
+
+it('marks a provisioning response without an input id as uncorrelated', async () => {
+  const f = fixture();
+  f.send.mockResolvedValueOnce({ ok: true, wakeKind: 'provisioning', targetSessionId: 'local-task' });
+  await f.call({ dispatcherSessionId: 'sender', message: 'check' });
+  expect(f.registerHandoffWatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    provisioningInputClientId: null,
+  }));
+  expect(f.send).toHaveBeenCalledOnce();
 });

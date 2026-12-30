@@ -21661,7 +21661,14 @@
         "generic": "无法开启新任务，请重试"
       },
       "groupSentNamed": "从群聊「{{name}}」发送",
-      "groupSent": "从群聊发送"
+      "groupSent": "从群聊发送",
+      "handoffCallback": {
+        "label": "派单兜底提醒",
+        "statusCompleted": "已完成",
+        "statusError": "执行异常",
+        "statusUnverified": "结果待核验",
+        "statusUnknown": "系统提醒"
+      }
     },
     "threadContext": {
       "cindyFrom": "Cindy · 来自 {{platform}}",

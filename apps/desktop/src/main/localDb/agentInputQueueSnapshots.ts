@@ -858,3 +858,59 @@ export async function hasAnyPersistedSessionMessage(sessionId: string): Promise<
     .limit(1);
   return rows.length > 0;
 }
+
+export function classifyQueueSnapshot(entries: unknown): 'empty' | 'pending' | 'unknown' {
+  if (!Array.isArray(entries)) return 'unknown';
+  const items = new Map<string, AgentInputQueueSnapshotItem>();
+  const markers = new Set<string>();
+  let paused = false;
+  let stopped = false;
+  for (const value of entries) {
+    if (isOrcaReportStopSnapshotMarker(value)) {
+      if (stopped) return 'unknown';
+      stopped = true;
+      continue;
+    }
+    if (isQueueUserPausedSnapshotMarker(value)) {
+      if (paused) return 'unknown';
+      paused = true;
+      continue;
+    }
+    const item = readSnapshotItem(value);
+    if (item) {
+      if (items.has(item.clientId)) return 'unknown';
+      items.set(item.clientId, item);
+      continue;
+    }
+    if (!value || typeof value !== 'object' || typeof value.clientId !== 'string') return 'unknown';
+    const parent = items.get(value.clientId);
+    if (!parent || typeof value.type !== 'string') return 'unknown';
+    const key = JSON.stringify([value.clientId, value.type]);
+    if (markers.has(key)) return 'unknown';
+    markers.add(key);
+    const size = Object.keys(value).length;
+    switch (value.type) {
+      case 'queue-edit-pending':
+        if (size !== 4 || value.version !== 1 || parent.unsentGeneration || !isQueueEditConfirmation(value.confirmation)) {
+          return 'unknown';
+        }
+        break;
+      case ATTACHMENT_RECEIPTS_TYPE:
+        if (size !== 3 || !Array.isArray(value.receipts) || !value.receipts.length
+          || readAttachmentReceipts(value.receipts).length !== value.receipts.length) return 'unknown';
+        break;
+      case ACCEPTED_REPLAY_TYPE:
+        if (size !== 2 || parent.unsentGeneration) return 'unknown';
+        break;
+      case LOCAL_TASK_ACTION_AUTH_TYPE:
+        if (size !== 4 || value.version !== 1 || parent.unsentGeneration || !isPersistedLocalTaskActionAuth(value.auth)) {
+          return 'unknown';
+        }
+        break;
+      default:
+        return 'unknown';
+    }
+  }
+  if (items.size) return 'pending';
+  return paused ? 'unknown' : 'empty';
+}

@@ -52,8 +52,9 @@ export type SendToSessionCallback = (params: {
   fast?: boolean | 'ultrafast';
   modelGroup?: string;
   agentDeviceId?: string | null;
-  /** 本机投递默认 true：目标会话本轮完成后自动向 dispatcherSessionId 回传结果摘要。 */
+  /** 本机投递默认开启兜底看门狗（Fallback Watchdog）：若下游本轮已通过 send_to_session 向派单方回信且正常结束则自动静默；仅在未回信或执行异常/中断时回传 [HOST_HANDOFF_CALLBACK]；回信场景默认 false（防乒乓）除非显式传 true。 */
   notifyOnComplete?: boolean;
+  receiptStatus?: "done" | "failed" | "blocked";
   silent?: boolean;
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -254,7 +255,7 @@ const describeSendToSession = (supportsRemote: boolean, supportsShared: boolean)
   "",
   "【use_worktree(仅 create 模式)】use_worktree=true 时,host 会先从**新 session 的 workingDir**(即 working_dir 覆盖后的目录;未覆盖时为选中或继承的项目目录)解析出 base git 仓库,为新 session 预建一个正规 session worktree(<baseRepo>/.cindy-worktrees/<自动名> + cindy/<自动名> 分支,UI 有徽标,session 关闭时自动 stash 未提交改动后回收),新 session 的 workingDir 即该 worktree 路径,返回里带 worktree_path，项目归属保持不变，包括不绑项目的任务。历史 xdt/<自动名> 分支仍可恢复与回收。大型或 Multibox 仓库创建耗时较长时,host 会先建任务并将首条消息入队,立即返回 wake_kind=provisioning、worktree_status=provisioning、worktree_path=null 与 target_session_id,后台建好 worktree 后自动在其中启动首轮(无需重发或重复新建;可用 get_task_digest 查看准备进展,失败时任务保持阻断不降级到 base 仓库)。适用:新 session 要改代码 / checkout 分支,不能污染当前工作树时(如 PR 修复跟进)。workingDir 不是 git 仓库 / git 未装 / 同步预检或创建失败 → 返 WORKTREE_UNAVAILABLE(不静默降级);调用方可视情况去掉该参数重试(新 session 将直接使用 working_dir 或默认执行目录)。jump 模式忽略此参数。",
   "【base_ref(仅 create + use_worktree=true)】worktree 从哪里切出。省略时:本机创建且当前任务自己在 worktree 里、没换 working_dir → 跟随它当前检出的分支；其余情况" + (supportsRemote ? "(含在另一台电脑上创建)" : "") + " → 刚拉取的远端默认分支。项目的工作分支不是默认分支时(例如长期在 release/2.x 上开发)要显式传 base_ref，否则新任务从默认分支起步、还得自己再切一次分支。写法与 create_task_worktree 的 base_ref 相同:远端分支写 \"origin/release/2.x\"(创建前先向远端拉取这一条分支，另一台电脑刚 push 的提交也能拿到)，本地分支写 \"release/2.x\"(按任务所在电脑上现有的状态，不联网)，也可以是提交 SHA。引用解析不了 → WORKTREE_UNAVAILABLE，不回退默认分支；没传 use_worktree=true → INVALID_ARGS" + (supportsRemote ? "；远程创建时目标电脑版本不支持 → REMOTE_UNSUPPORTED" : "") + "；以上情况都不创建任务。回执的 worktree_base_ref 是实际切出的基线；远端分支没能拉取时仍用任务所在电脑上已有的副本创建，并返回 worktree_base_fetched=false 与 worktree_warning，要转告用户。jump 模式忽略此参数。",
-  "当前 dispatcher session 不会被本工具关闭或改写,消息投递成功后立即返回。本机投递默认开启自动完成回执（notify_on_complete=true）：目标会话本轮结束或异常时，宿主会自动向当前会话回传 [HOST_HANDOFF_CALLBACK] 结果摘要；等待下游完成时优先依赖此宿主回调（或持久化的 cindy_scheduler），不要依赖易失的内置定时轮询。",
+  "当前 dispatcher session 不会被本工具关闭或改写,消息投递成功后立即返回。本机投递默认开启兜底看门狗（notify_on_complete 默认 true，Fallback Watchdog）：若下游本轮已通过 send_to_session 向当前派单会话回信并正常结束，看门狗自动静默不重复唤醒；仅在下游未回信便结束，或发生执行异常/中断（即使此前发过阶段性回信）时，宿主才向当前会话回传一条 [HOST_HANDOFF_CALLBACK] 兜底提醒。当本次调用属于回信（带 receipt_status 或命中反向活跃监听）时默认关闭（防乒乓），除非显式传 notify_on_complete=true。等待下游完成时优先依赖下游回信与宿主兜底回调（或持久化的 cindy_scheduler），不要依赖易失的内置定时轮询。",
   "【等待回复】若发完消息后需要等目标任务回报结果，请直接结束本轮，不要在同一轮里用 sleep + get_chat_history 循环轮询：当前轮未结束时，对方回传的消息会被排在队列里无法投递；结束本轮后，对方回复会自动唤醒本任务。确需定时复查时改用 cindy_scheduler。",
   "",
   "【典型场景】首次处理外部业务对象时，选择已有项目并传 project_path 新建任务，保存返回的 id；再次处理时传 target_session_id 回到原任务。",
@@ -585,7 +586,7 @@ export function registerSendToSessionTool(
         .boolean()
         .optional()
         .describe(
-          "本机投递默认 true：目标会话本轮执行完成或异常结束时，Cindy 宿主自动向当前派单会话回传一条 [HOST_HANDOFF_CALLBACK] 结果摘要，无需轮询或依赖临时计时器。传 false 可关闭自动回执。",
+          "本机投递默认 true（兜底看门狗 / Fallback Watchdog）：若目标会话本轮已通过 send_to_session 向当前派单会话回信且正常结束，看门狗自动静默、不发送二次回调；仅在目标未向派单方回信便结束，或执行异常/中断（即便曾发送过阶段性回信）时，Cindy 宿主才向当前派单会话回传一条 [HOST_HANDOFF_CALLBACK] 兜底提醒，无需轮询或依赖临时计时器。若本次调用本身是回信（传了 receipt_status 或命中反向活跃监听），未显式传 true 时默认 false 以避免乒乓回调；显式传 false 可关闭兜底提醒。",
         ),
       silent: z
         .boolean()
@@ -746,6 +747,7 @@ export function registerSendToSessionTool(
         ...(localTargetId === undefined && model_group !== undefined ? { modelGroup: model_group } : {}),
         ...(localTargetId === undefined ? toHostAgentDeviceId(provider_device_id ?? agent_device_id) : {}),
         ...(notify_on_complete !== undefined ? { notifyOnComplete: notify_on_complete } : {}),
+        ...(receipt_status !== undefined ? { receiptStatus: receipt_status } : {}),
         ...(silent === true ? { silent: true } : {}),
         ...(localTargetId === undefined && idempotency_key !== undefined ? { idempotencyKey: idempotency_key } : {}),
         ...(effectiveSignal ? { signal: effectiveSignal } : {}),

@@ -21747,7 +21747,14 @@
         "generic": "Tidak dapat memulai tugas baru. Coba lagi."
       },
       "groupSentNamed": "Dikirim dari grup “{{name}}”",
-      "groupSent": "Dikirim dari grup"
+      "groupSent": "Dikirim dari grup",
+      "handoffCallback": {
+        "label": "Pemberitahuan serah terima",
+        "statusCompleted": "Selesai",
+        "statusError": "Kesalahan eksekusi",
+        "statusUnverified": "Perlu verifikasi",
+        "statusUnknown": "Pemberitahuan sistem"
+      }
     },
     "threadContext": {
       "cindyFrom": "Cindy · dari {{platform}}",

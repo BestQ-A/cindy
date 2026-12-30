@@ -21765,7 +21765,14 @@
         "generic": "Neue Aufgabe konnte nicht gestartet werden. Versuch es erneut."
       },
       "groupSentNamed": "Aus der Gruppe „{{name}}“ gesendet",
-      "groupSent": "Aus einer Gruppe gesendet"
+      "groupSent": "Aus einer Gruppe gesendet",
+      "handoffCallback": {
+        "label": "Übergabehinweis",
+        "statusCompleted": "Abgeschlossen",
+        "statusError": "Ausführungsfehler",
+        "statusUnverified": "Prüfung erforderlich",
+        "statusUnknown": "Systemhinweis"
+      }
     },
     "threadContext": {
       "cindyFrom": "Cindy · von {{platform}}",

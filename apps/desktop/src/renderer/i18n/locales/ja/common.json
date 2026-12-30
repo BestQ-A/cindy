@@ -21661,7 +21661,14 @@
         "generic": "新しいタスクを始められませんでした。再試行してください"
       },
       "groupSentNamed": "グループ「{{name}}」から送信",
-      "groupSent": "グループから送信"
+      "groupSent": "グループから送信",
+      "handoffCallback": {
+        "label": "引き継ぎ通知",
+        "statusCompleted": "完了",
+        "statusError": "実行エラー",
+        "statusUnverified": "結果要確認",
+        "statusUnknown": "システム通知"
+      }
     },
     "threadContext": {
       "cindyFrom": "Cindy · {{platform}} から",

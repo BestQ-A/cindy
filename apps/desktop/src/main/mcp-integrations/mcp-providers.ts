@@ -241,6 +241,8 @@ import { createCanonicalSessionActivityBatchReader } from '../maker-ipc/sessionA
 import { createTaskToolCallAuthorizer } from '../maker-ipc/taskToolCallAuthorizer.js';
 import {
   HOST_HANDOFF_CALLBACK_MARKER,
+  hasActiveHandoffWatch,
+  recordHandoffReply,
   registerHandoffWatch,
 } from '../maker-ipc/sessionHandoffWatch.js';
 import { computeGoalNextActions, type GoalRecord } from '../../shared/goalBoard.js';
@@ -271,6 +273,7 @@ import {
   captureTaskActionSyncGuard,
   captureTaskActionGuard,
   isTaskActionAdmittedByReceiptRoute,
+  readTaskActionDispatchReceipt,
   TaskActionAuthorizationError,
   taskActionRevocationCode,
 } from '../maker-ipc/taskActionAuthorization.js';
@@ -3570,6 +3573,32 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
               const moved = movedTo ? { movedTo: movedReceipt(movedTo) } : {};
               if (!outcome.ok) return { ...outcome, ...moved };
               if (outcome.wakeKind === 'created') return { ok: false, errorCode: 'DELIVERY_UNKNOWN', message: 'Unexpected creation receipt for an existing task.', ...moved };
+              const hasCallbackMarker = typeof HOST_HANDOFF_CALLBACK_MARKER !== 'string' || message.includes(HOST_HANDOFF_CALLBACK_MARKER);
+              if (dispatcherSessionId && !hasCallbackMarker && typeof recordHandoffReply === 'function') {
+                const qualifiedTarget = `${deviceId}::${sessionId}`;
+                try {
+                  recordHandoffReply({
+                    fromSessionId: dispatcherSessionId,
+                    toSessionId: qualifiedTarget,
+                    message,
+                  });
+                  if (moved.movedTo?.targetSessionId && moved.movedTo.targetSessionId !== qualifiedTarget) {
+                    recordHandoffReply({
+                      fromSessionId: dispatcherSessionId,
+                      toSessionId: moved.movedTo.targetSessionId,
+                      message,
+                    });
+                  }
+                } catch (replyErr) {
+                  if (typeof createLogger === 'function') {
+                    createLogger('mcp/cindy_helper').warn('recordHandoffReply failed', {
+                      fromSessionId: dispatcherSessionId,
+                      toSessionId: moved.movedTo?.targetSessionId ?? qualifiedTarget,
+                      error: replyErr instanceof Error ? replyErr.message : String(replyErr),
+                    });
+                  }
+                }
+              }
               await reportGroupTaskResumed(dispatcherSessionId, movedTo ?? { deviceId, sessionId },
                 outcome.targetTitle || normalizeAutoTitle(message), silent);
               return { ...outcome, wakeKind: outcome.wakeKind, ...moved };
@@ -3611,6 +3640,7 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
         fast,
         agentDeviceId,
         notifyOnComplete,
+        receiptStatus,
         silent,
         signal,
         onLocalSessionAllocationChanged,
@@ -3709,6 +3739,69 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
           const receipt = movedReceipt(result.movedTo);
           if (result.wakeKind === 'created')
             return { ok: false, errorCode: 'DELIVERY_UNKNOWN', message: 'Unexpected creation receipt for an existing task.', movedTo: receipt };
+          const hasMovedCallbackMarker = typeof HOST_HANDOFF_CALLBACK_MARKER !== 'string' || message.includes(HOST_HANDOFF_CALLBACK_MARKER);
+          let matchedMovedReverseWatch = false;
+          if (dispatcherSessionId && !hasMovedCallbackMarker && typeof recordHandoffReply === 'function') {
+            try {
+              if (targetSessionId && targetSessionId !== dispatcherSessionId) {
+                matchedMovedReverseWatch = recordHandoffReply({
+                  fromSessionId: dispatcherSessionId,
+                  toSessionId: targetSessionId,
+                  message,
+                }) > 0 || matchedMovedReverseWatch;
+              }
+              if (receipt.targetSessionId && receipt.targetSessionId !== targetSessionId && receipt.targetSessionId !== dispatcherSessionId) {
+                matchedMovedReverseWatch = recordHandoffReply({
+                  fromSessionId: dispatcherSessionId,
+                  toSessionId: receipt.targetSessionId,
+                  message,
+                }) > 0 || matchedMovedReverseWatch;
+              }
+            } catch (replyErr) {
+              if (typeof createLogger === 'function') {
+                createLogger('mcp/cindy_helper').warn('recordHandoffReply failed', {
+                  fromSessionId: dispatcherSessionId,
+                  toSessionId: receipt.targetSessionId,
+                  error: replyErr instanceof Error ? replyErr.message : String(replyErr),
+                });
+              }
+            }
+          }
+          if (
+            result.movedTo.deviceId === getDeviceId()
+            && dispatcherSessionId
+            && !hasMovedCallbackMarker
+            && typeof registerHandoffWatch === 'function'
+          ) {
+            const hasExplicitReceiptStatus = receiptStatus !== undefined
+              || (typeof readTaskActionDispatchReceipt === 'function'
+                && (readTaskActionDispatchReceipt(receipt.targetSessionId, dispatcherSessionId)?.status !== undefined
+                  || (targetSessionId ? readTaskActionDispatchReceipt(targetSessionId, dispatcherSessionId)?.status !== undefined : false)));
+            const hasReverseWatch = matchedMovedReverseWatch
+              || (typeof hasActiveHandoffWatch === 'function'
+                && (hasActiveHandoffWatch({ targetSessionId: dispatcherSessionId, dispatcherSessionId: receipt.targetSessionId })
+                  || (targetSessionId ? hasActiveHandoffWatch({ targetSessionId: dispatcherSessionId, dispatcherSessionId: targetSessionId }) : false)));
+            const shouldRegisterWatch = notifyOnComplete === true
+              || (notifyOnComplete !== false && !hasExplicitReceiptStatus && !hasReverseWatch);
+            if (shouldRegisterWatch) {
+              try {
+                registerHandoffWatch({
+                  targetSessionId: receipt.targetSessionId,
+                  dispatcherSessionId,
+                  targetTitle: result.targetTitle,
+                  dispatchSummary: message,
+                });
+              } catch (watchErr) {
+                if (typeof createLogger === 'function') {
+                  createLogger('mcp/cindy_helper').warn('registerHandoffWatch failed', {
+                    targetSessionId: receipt.targetSessionId,
+                    dispatcherSessionId,
+                    error: watchErr instanceof Error ? watchErr.message : String(watchErr),
+                  });
+                }
+              }
+            }
+          }
           await reportGroupTaskResumed(dispatcherSessionId, result.movedTo, result.targetTitle || normalizeAutoTitle(message), silent);
           return {
             ok: true,
@@ -3771,28 +3864,65 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
           }, true, recordCreation ? (childId) => {
             finishCreation = beginTeammateTaskCreation(childId);
           } : undefined);
+          const hasCallbackMarker = typeof HOST_HANDOFF_CALLBACK_MARKER !== 'string' || message.includes(HOST_HANDOFF_CALLBACK_MARKER);
+          let matchedReverseWatch = false;
           if (
             result.ok
             && dispatcherSessionId
-            && notifyOnComplete !== false
-            && typeof registerHandoffWatch === 'function'
-            && typeof HOST_HANDOFF_CALLBACK_MARKER === 'string'
-            && !message.includes(HOST_HANDOFF_CALLBACK_MARKER)
+            && result.targetSessionId !== dispatcherSessionId
+            && !hasCallbackMarker
+            && typeof recordHandoffReply === 'function'
           ) {
             try {
-              registerHandoffWatch({
-                targetSessionId: result.targetSessionId,
-                dispatcherSessionId,
-                targetTitle: result.targetTitle,
-                dispatchSummary: message,
-              });
-            } catch (watchErr) {
+              matchedReverseWatch = recordHandoffReply({
+                fromSessionId: dispatcherSessionId,
+                toSessionId: result.targetSessionId,
+                message,
+              }) > 0;
+            } catch (replyErr) {
               if (typeof createLogger === 'function') {
-                createLogger('mcp/cindy_helper').warn('registerHandoffWatch failed', {
+                createLogger('mcp/cindy_helper').warn('recordHandoffReply failed', {
+                  fromSessionId: dispatcherSessionId,
+                  toSessionId: result.targetSessionId,
+                  error: replyErr instanceof Error ? replyErr.message : String(replyErr),
+                });
+              }
+            }
+          }
+          if (
+            result.ok
+            && dispatcherSessionId
+            && typeof registerHandoffWatch === 'function'
+            && !hasCallbackMarker
+          ) {
+            const hasExplicitReceiptStatus = receiptStatus !== undefined
+              || (typeof readTaskActionDispatchReceipt === 'function'
+                && readTaskActionDispatchReceipt(result.targetSessionId, dispatcherSessionId)?.status !== undefined);
+            const hasReverseWatch = matchedReverseWatch
+              || (typeof hasActiveHandoffWatch === 'function'
+                && hasActiveHandoffWatch({
+                  targetSessionId: dispatcherSessionId,
+                  dispatcherSessionId: result.targetSessionId,
+                }));
+            const shouldRegisterWatch = notifyOnComplete === true
+              || (notifyOnComplete !== false && !hasExplicitReceiptStatus && !hasReverseWatch);
+            if (shouldRegisterWatch) {
+              try {
+                registerHandoffWatch({
                   targetSessionId: result.targetSessionId,
                   dispatcherSessionId,
-                  error: watchErr instanceof Error ? watchErr.message : String(watchErr),
+                  targetTitle: result.targetTitle,
+                  dispatchSummary: message,
+                  ...(result.wakeKind === 'provisioning' ? { provisioningInputClientId: result.queuedMessageId ?? null } : {}),
                 });
+              } catch (watchErr) {
+                if (typeof createLogger === 'function') {
+                  createLogger('mcp/cindy_helper').warn('registerHandoffWatch failed', {
+                    targetSessionId: result.targetSessionId,
+                    dispatcherSessionId,
+                    error: watchErr instanceof Error ? watchErr.message : String(watchErr),
+                  });
+                }
               }
             }
           }

@@ -21660,7 +21660,14 @@
         "generic": "無法開啟新任務，請重試"
       },
       "groupSentNamed": "從群聊「{{name}}」傳送",
-      "groupSent": "從群聊傳送"
+      "groupSent": "從群聊傳送",
+      "handoffCallback": {
+        "label": "派單兜底提醒",
+        "statusCompleted": "已完成",
+        "statusError": "執行異常",
+        "statusUnverified": "結果待核驗",
+        "statusUnknown": "系統提醒"
+      }
     },
     "threadContext": {
       "cindyFrom": "Cindy · 來自 {{platform}}",
