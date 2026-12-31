@@ -15396,6 +15396,7 @@
       "moreActions": "Tindakan lain untuk {{name}}",
       "viewIcons": "Ikon",
       "viewCompact": "Daftar ringkas",
+      "viewWall": "Dinding sematan",
       "showCollapsedTeammateAvatars": "Tampilkan avatar saat diciutkan",
       "sectionExpand": "Bentangkan Rekan",
       "showLess": "Ciutkan",
@@ -17687,6 +17688,30 @@
         "failed": "Gagal menyalin konfigurasi “{{name}}” ke {{device}}.",
         "partialRemoteCreate": "“{{createdName}}” dibuat di “{{device}}”, tetapi penerapan pengaturannya gagal. Konfirmasi di bawah untuk mencoba pembaruan lagi."
       }
+    },
+    "wall": {
+      "overview": "Ringkasan",
+      "awaiting": "Menunggu",
+      "working": "Bekerja",
+      "allBots": "Bot",
+      "frequent": "Disematkan",
+      "recentSection": "Terbaru",
+      "groupsSection": "Grup",
+      "groupsCount": "{{count}}",
+      "shortcuts": "Tombol",
+      "shortcutsTitle": "Tampilkan tombol pintas 1-9 (Alt+1-9)",
+      "organize": "Atur",
+      "waitingOnYou": "Menunggumu",
+      "needsAttention": "Perlu perhatian",
+      "expandAll": "Tampilkan semua {{count}} rekan",
+      "collapseAll": "Ciutkan",
+      "emptyAwaiting": "Tidak ada rekan yang menunggu",
+      "emptyWorking": "Tidak ada rekan yang bekerja",
+      "footerAwaiting": "{{count}} menunggu",
+      "footerWorking": "{{count}} sibuk",
+      "footerDone": "{{count}} selesai",
+      "folderEmpty": "Tidak ada rekan di grup ini",
+      "nextAwaiting": "Rekan berikutnya yang menunggu"
     },
     "hierarchy": {
       "menuTrigger": "Display options",

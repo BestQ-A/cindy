@@ -15606,6 +15606,7 @@
       "moreActions": "Plus d'actions pour {{name}}",
       "viewIcons": "Avatars",
       "viewCompact": "Liste compacte",
+      "viewWall": "Mur épinglé",
       "showCollapsedTeammateAvatars": "Afficher les avatars en mode réduit",
       "sectionExpand": "Développer les amis",
       "showLess": "Afficher moins",
@@ -17930,6 +17931,30 @@
         "failed": "Impossible de copier la configuration de « {{name}} » vers {{device}}.",
         "partialRemoteCreate": "« {{createdName}} » a été créé sur « {{device}} », mais l’application des paramètres a échoué. Confirmez ci-dessous pour réessayer la mise à jour."
       }
+    },
+    "wall": {
+      "overview": "Aperçu",
+      "awaiting": "En attente",
+      "working": "En cours",
+      "allBots": "Bots",
+      "frequent": "Épinglés",
+      "recentSection": "Récents",
+      "groupsSection": "Groupes",
+      "groupsCount": "{{count}}",
+      "shortcuts": "Touches",
+      "shortcutsTitle": "Afficher les touches d’accès rapide 1-9 (Alt+1-9)",
+      "organize": "Organiser",
+      "waitingOnYou": "En attente",
+      "needsAttention": "Action requise",
+      "expandAll": "Afficher les {{count}} amis",
+      "collapseAll": "Afficher moins",
+      "emptyAwaiting": "Aucun ami en attente",
+      "emptyWorking": "Aucun ami actif",
+      "footerAwaiting": "{{count}} en attente",
+      "footerWorking": "{{count}} occupés",
+      "footerDone": "{{count}} terminés",
+      "folderEmpty": "Aucun ami dans ce groupe",
+      "nextAwaiting": "Ami en attente suivant"
     },
     "hierarchy": {
       "menuTrigger": "Options d'affichage",

@@ -15446,6 +15446,7 @@
       "moreActions": "Weitere Aktionen für {{name}}",
       "viewIcons": "Avatare",
       "viewCompact": "Kompakte Liste",
+      "viewWall": "Pinnwand",
       "showCollapsedTeammateAvatars": "Avatare im eingeklappten Zustand anzeigen",
       "sectionExpand": "Freunde ausklappen",
       "showLess": "Weniger anzeigen",
@@ -17741,6 +17742,30 @@
         "failed": "Konfiguration von „{{name}}“ konnte nicht auf {{device}} kopiert werden.",
         "partialRemoteCreate": "„{{createdName}}“ wurde auf „{{device}}“ erstellt, aber die Einstellungen konnten nicht angewendet werden. Bestätige unten, um die Aktualisierung erneut zu versuchen."
       }
+    },
+    "wall": {
+      "overview": "Übersicht",
+      "awaiting": "Wartend",
+      "working": "In Arbeit",
+      "allBots": "Bots",
+      "frequent": "Fixiert",
+      "recentSection": "Zuletzt",
+      "groupsSection": "Gruppen",
+      "groupsCount": "{{count}}",
+      "shortcuts": "Tasten",
+      "shortcutsTitle": "Schnellwahl-Tasten 1-9 anzeigen (Alt+1-9)",
+      "organize": "Ordnen",
+      "waitingOnYou": "Wartet auf dich",
+      "needsAttention": "Erfordert Aufmerksamkeit",
+      "expandAll": "Alle {{count}} Begleiter anzeigen",
+      "collapseAll": "Weniger anzeigen",
+      "emptyAwaiting": "Keine wartenden Begleiter",
+      "emptyWorking": "Keine aktiven Begleiter",
+      "footerAwaiting": "{{count}} wartend",
+      "footerWorking": "{{count}} aktiv",
+      "footerDone": "{{count}} fertig",
+      "folderEmpty": "Keine Begleiter in dieser Gruppe",
+      "nextAwaiting": "Nächster wartender Begleiter"
     },
     "hierarchy": {
       "menuTrigger": "Anzeigeoptionen",

@@ -7,6 +7,7 @@ import {
   readCollapsedTeammateAvatars,
   readCollapsedTeammateAvatarsPreference,
   readHiddenRemoteBotKeys,
+  readLastTeammatesListMode,
   readPinnedBotGroups,
   readTeammatesCollapsedComputers,
   readTeammatesCollapsedFolders,
@@ -14,6 +15,7 @@ import {
   readTeammatesGroupByComputer,
   readTeammatesSectionCollapsed,
   readTeammatesViewMode,
+  readTeammatesWallShortcuts,
   writeCollapsedTeammateAvatars,
   writeHiddenRemoteBotKeys,
   writePinnedBotGroups,
@@ -23,6 +25,7 @@ import {
   writeTeammatesGroupByComputer,
   writeTeammatesSectionCollapsed,
   writeTeammatesViewMode,
+  writeTeammatesWallShortcuts,
 } from '../teammatesSectionPrefs';
 beforeEach(() => localStorage.clear());
 
@@ -109,6 +112,45 @@ it('stores icon mode independently from collapse and other accounts', () => {
   expect(readTeammatesViewMode('owner-b')).toBe('list');
   writeTeammatesSectionCollapsed('owner-a', false);
   expect(readTeammatesViewMode('owner-a')).toBe('icons');
+});
+
+it('supports wall view mode and remembers wall, compact, or list when switching to icons', () => {
+  expect(readLastTeammatesListMode('owner-a')).toBe('list');
+
+  writeTeammatesViewMode('owner-a', 'wall');
+  expect(readTeammatesViewMode('owner-a')).toBe('wall');
+  expect(readTeammatesViewMode('owner-b')).toBe('list');
+
+  writeTeammatesViewMode('owner-a', 'icons');
+  expect(readTeammatesViewMode('owner-a')).toBe('icons');
+  expect(readLastTeammatesListMode('owner-a')).toBe('wall');
+
+  writeTeammatesViewMode('owner-a', 'compact');
+  writeTeammatesViewMode('owner-a', 'icons');
+  expect(readLastTeammatesListMode('owner-a')).toBe('compact');
+
+  writeTeammatesViewMode('owner-a', 'list');
+  writeTeammatesViewMode('owner-a', 'icons');
+  expect(readLastTeammatesListMode('owner-a')).toBe('list');
+
+  localStorage.setItem('sidebar.teammatesLastList.v1.owner.owner-b', 'icons');
+  expect(readLastTeammatesListMode('owner-b')).toBe('list');
+});
+
+it('persists wall shortcuts flag per owner with false default', () => {
+  expect(readTeammatesWallShortcuts('owner-a')).toBe(false);
+  writeTeammatesWallShortcuts('owner-a', true);
+  expect(readTeammatesWallShortcuts('owner-a')).toBe(true);
+  expect(readTeammatesWallShortcuts('owner-b')).toBe(false);
+
+  writeTeammatesWallShortcuts('owner-a', false);
+  expect(readTeammatesWallShortcuts('owner-a')).toBe(false);
+
+  writeTeammatesWallShortcuts(null, true);
+  expect(readTeammatesWallShortcuts(null)).toBe(false);
+
+  localStorage.setItem('sidebar.teammatesWallShortcuts.v1.owner.owner-b', 'yes');
+  expect(readTeammatesWallShortcuts('owner-b')).toBe(false);
 });
 
 it('defaults collapsed avatars off and stores the explicit choice independently per account', () => {

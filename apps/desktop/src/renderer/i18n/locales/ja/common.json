@@ -15343,6 +15343,7 @@
       "moreActions": "{{name}} のその他の操作",
       "viewIcons": "アバター",
       "viewCompact": "コンパクトリスト",
+      "viewWall": "コマンドウォール",
       "showCollapsedTeammateAvatars": "折りたたみ時にアバターを表示",
       "sectionExpand": "仲間を展開",
       "showLess": "折りたたむ",
@@ -17625,6 +17626,30 @@
         "failed": "「{{name}}」の設定を {{device}} にコピーできませんでした。再試行してください。",
         "partialRemoteCreate": "「{{device}}」に「{{createdName}}」を作成しましたが、設定の適用に失敗しました。下で確定して更新を再試行してください。"
       }
+    },
+    "wall": {
+      "overview": "概要",
+      "awaiting": "待機中",
+      "working": "作業中",
+      "allBots": "仲間",
+      "frequent": "よく使う",
+      "recentSection": "最近",
+      "groupsSection": "グループ",
+      "groupsCount": "{{count}}",
+      "shortcuts": "キー",
+      "shortcutsTitle": "1-9 クイック切替バッジを表示 (Alt+1-9)",
+      "organize": "整理",
+      "waitingOnYou": "確認待ち",
+      "needsAttention": "要確認",
+      "expandAll": "すべての仲間 {{count}} 人を表示",
+      "collapseAll": "折りたたむ",
+      "emptyAwaiting": "確認待ちの仲間はいません",
+      "emptyWorking": "作業中の仲間はいません",
+      "footerAwaiting": "{{count}} 待機",
+      "footerWorking": "{{count}} 作業中",
+      "footerDone": "{{count}} 完了",
+      "folderEmpty": "このグループに仲間はいません",
+      "nextAwaiting": "次の待機中の仲間へ"
     },
     "hierarchy": {
       "menuTrigger": "表示設定",

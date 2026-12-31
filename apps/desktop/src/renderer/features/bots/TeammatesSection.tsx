@@ -42,6 +42,7 @@ import { resetBotGlanceToOverview, useActiveBotGlanceTaskId } from '@/features/r
 import {
   Check,
   CircleUserRound,
+  LayoutGrid,
   LayoutList,
   List,
   AlertTriangle,
@@ -171,6 +172,8 @@ import {
   pruneHiddenRemoteBotKeys,
 } from './botRosterDisplay';
 import { botOpenRoute } from './botNavigation';
+import { TeammatesWallView, type WallEntryVisual } from './TeammatesWallView';
+import type { TeammateWallItem } from './teammatesWallModel';
 import {
   isCollapsedTeammateAvatarsStorageEvent,
   isHiddenRemoteBotsStorageEvent,
@@ -188,6 +191,7 @@ import {
   readTeammatesSectionCollapsed,
   readLastTeammatesListMode,
   readTeammatesViewMode,
+  readTeammatesWallShortcuts,
   type TeammatesViewMode,
   unpinBotGroup,
   writeCollapsedTeammateAvatars,
@@ -200,6 +204,7 @@ import {
   writeTeammatesGroupByComputer,
   writeTeammatesSectionCollapsed,
   writeTeammatesViewMode,
+  writeTeammatesWallShortcuts,
 } from './teammatesSectionPrefs';
 import {
   BotModelSelectionRequiredError,
@@ -237,6 +242,7 @@ const PIN_DIVIDER_EXTRA_PX = 9;
 const CHAT_PREVIEW_LIMIT = 5;
 const localActivityAt = (bot: BotProfile) => withLatestTopicMessage(bot).lastMessageAt ?? bot.createdAt;
 const TEAMMATE_VIEWS = [
+  { mode: 'wall', label: 'bots.list.viewWall', Icon: LayoutGrid },
   { mode: 'icons', label: 'bots.list.viewIcons', Icon: CircleUserRound },
   { mode: 'list', label: 'ccAgent.sidebar.viewStyleListWide', Icon: LayoutList },
   { mode: 'compact', label: 'bots.list.viewCompact', Icon: List },
@@ -449,10 +455,13 @@ export function TeammatesSection({ railCollapsed = false, onNestedTaskKeys, inbo
   const [compactDensity, setCompactDensity] = useState(() =>
     readTeammatesCompactDensity(dataOwnerId),
   );
-  const compactTreeNow = useVisibleNow(30_000, !collapsed && compactDensity);
+  const [wallShortcuts, setWallShortcuts] = useState(() =>
+    readTeammatesWallShortcuts(dataOwnerId),
+  );
   const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
   const [keepSelectedChat, setKeepSelectedChat] = useState(true);
   const [viewMode, setViewMode] = useState(() => readTeammatesViewMode(dataOwnerId));
+  const compactTreeNow = useVisibleNow(30_000, !collapsed && (compactDensity || viewMode === 'wall'));
   const [collapsedAvatarsState, setCollapsedAvatarsState] = useState<{ ownerId: string | null; enabled: boolean }>(() => ({
     ownerId: dataOwnerId,
     enabled: readCollapsedTeammateAvatars(dataOwnerId),
@@ -510,6 +519,7 @@ export function TeammatesSection({ railCollapsed = false, onNestedTaskKeys, inbo
     setCollapsedComputers(readTeammatesCollapsedComputers(dataOwnerId));
     setGroupByComputer(readTeammatesGroupByComputer(dataOwnerId));
     setCompactDensity(readTeammatesCompactDensity(dataOwnerId));
+    setWallShortcuts(readTeammatesWallShortcuts(dataOwnerId));
     setEditingFolderId(null);
     setViewMode(readTeammatesViewMode(dataOwnerId));
     setCollapsedAvatarsState({ ownerId: dataOwnerId, enabled: readCollapsedTeammateAvatars(dataOwnerId) });
@@ -1325,6 +1335,14 @@ export function TeammatesSection({ railCollapsed = false, onNestedTaskKeys, inbo
   const handleCompactDensityChange = (compact: boolean) => {
     setCompactDensity(compact);
     writeTeammatesCompactDensity(dataOwnerId, compact);
+  };
+
+  const handleToggleWallShortcuts = () => {
+    setWallShortcuts((prev) => {
+      const next = !prev;
+      writeTeammatesWallShortcuts(dataOwnerId, next);
+      return next;
+    });
   };
 
   const handleToggleFolder = (folderId: string) => {
@@ -2602,6 +2620,324 @@ export function TeammatesSection({ railCollapsed = false, onNestedTaskKeys, inbo
   const keepHeaderActionsVisible =
     hasFolders || groupByComputer || compactDensity || visibleChats.length > CHAT_PREVIEW_LIMIT;
 
+  const wallData = (() => {
+    if (collapsed || viewMode !== 'wall') return null;
+    const items: TeammateWallItem[] = [];
+    const visualByKey = new Map<string, WallEntryVisual>();
+    const entryByKey = new Map<string, (typeof visibleChats)[number]>();
+    const seenWallItemKeys = new Set<string>();
+
+    for (const entry of visibleChats) {
+      if (entry.kind === 'group') {
+        const key = `group:${entry.group.id}`;
+        const itemKey = groupHierarchyItemKey(entry.group.id);
+        const groupUnread = botGroupUnreadCount(entry.group);
+        const unreadFlag = groupUnread > 0 || isBotGroupUnread(entry.group);
+        const groupSummary = nestedTasksByGroup.get(entry.group.id);
+        const status = mergeTeammateTaskStatus(
+          groupTeammateStatus(entry.group, bots, islandActivity, unreadFlag),
+          groupSummary,
+          'group',
+        );
+        const activityAt = botGroupActivityAt(entry.group);
+        const lastMessagePreview = entry.group.lastMessage?.preview?.trim() ?? '';
+        seenWallItemKeys.add(itemKey);
+        entryByKey.set(key, entry);
+        visualByKey.set(key, { kind: 'group', group: entry.group });
+        items.push({
+          key,
+          itemKey,
+          kind: 'group',
+          deviceId: null,
+          name: entry.group.name,
+          pinned: entry.pinned,
+          status,
+          typing: false,
+          unreadCount: unreadFlag ? (groupUnread || 1) : 0,
+          awaitingCount: groupSummary?.awaitingCount ?? 0,
+          mentioned: unreadFlag && entry.group.serverUnread?.mentioned === true,
+          activityAt,
+          timestamp: formatBotListTimestamp(activityAt, compactTreeNow, t),
+          subtitle: lastMessagePreview || t('bots.groupChat.sidebar.empty'),
+          selected: entry.group.id === selectedGroupId,
+          online: true,
+        });
+        continue;
+      }
+
+      if (entry.kind === 'cindy') {
+        if (!currentCindy) continue;
+        const bot = currentCindy.bot;
+        const local = 'deviceId' in bot ? null : bot;
+        const key = 'cindy-devices';
+        const isCloudRemoteCindy = 'deviceId' in bot && isCloudCompanionRemote(cloud, bot);
+        const canonicalCindyKey = botHierarchyItemKey(bot.id);
+        const itemKey =
+          'deviceId' in bot && (!isCloudRemoteCindy || seenWallItemKeys.has(canonicalCindyKey))
+            ? botHierarchyItemKey(bot.id, bot.deviceId)
+            : canonicalCindyKey;
+        const activity = local ? botRunningActivity(local) : undefined;
+        const remoteRunning = 'deviceId' in bot && bot.online
+          && Boolean(bot.generation || bot.teammateActivity?.phase === 'running');
+        const otherRunning = cindyStatus === 'running' && !activity && !remoteRunning
+          ? cindyOptions.some((option) => option.key !== currentCindy.key && statusForBot(option.bot) === 'running')
+          : false;
+        const cindySummary = nestedTasksByPartner.get('cindy-devices');
+        const cOwnStatus = cindyStatus === 'done' || cindyStatus === 'unread' ? statusForBot(bot) : cindyStatus;
+        const taskStatusOptions = { taskDoneAck: taskDoneAckForBot(bot) };
+        const status = mergeTeammateTaskStatus(cOwnStatus, cindySummary, 'bot', taskStatusOptions);
+        const latestLocal = local ? withLatestTopicMessage(local) : null;
+        const cindySessionId = local ? canonicalBotSessionId(local) : ('deviceId' in bot ? bot.sessionId : null);
+        const selected = Boolean(routeCindy);
+        const activityAt = local
+          ? botListTimestampAt({ lastMessageAt: latestLocal?.lastMessageAt, working: Boolean(activity) }, compactTreeNow) ?? 0
+          : 'activityAt' in bot ? bot.activityAt : 0;
+        seenWallItemKeys.add(itemKey);
+        entryByKey.set(key, entry);
+        visualByKey.set(key, {
+          kind: 'bot',
+          bot,
+          avatarProps: avatarPropsForBot(bot, {
+            livePriority: selected ? 'high' : 'normal',
+            sidebarPresenceKey: companionPresenceKey(bot.id, 'deviceId' in bot ? bot.deviceId : undefined),
+            liveState: resolveCompanionCatState({
+              status: companionCatTaskStatus(cOwnStatus, cindySummary, taskStatusOptions),
+              hasPendingChoice: bot.hasPendingChoice,
+              activity: activity ?? ('deviceId' in bot ? bot.teammateActivity : undefined),
+              workingPhase: activity?.workingPhase ?? ('deviceId' in bot ? bot.generation?.phase : undefined),
+              online: !('deviceId' in bot) || bot.online,
+              voiceActive: isCompanionVoiceActive(voiceActiveIds, cindySessionId, bot.id),
+              typingActive: isCompanionTypingActive(typingActiveIds, cindySessionId),
+            }),
+          }),
+        });
+        items.push({
+          key,
+          itemKey,
+          kind: 'cindy',
+          botId: bot.id,
+          deviceId: 'deviceId' in bot ? bot.deviceId : null,
+          name: bot.name,
+          pinned: entry.pinned,
+          status,
+          typing: Boolean(activity || remoteRunning || otherRunning),
+          unreadCount: local ? (unreadByBotId[local.id] ?? 0) : 0,
+          awaitingCount: cindySummary?.awaitingCount ?? 0,
+          mentioned: false,
+          activityAt,
+          timestamp: formatBotListTimestamp(activityAt, compactTreeNow, t),
+          subtitle: status === 'awaiting'
+            ? t('bots.avatarStatus.awaiting')
+            : botListSubtitleText(latestLocal ?? bot, t('bots.list.startChat')),
+          selected,
+          online: 'deviceId' in bot ? bot.online : true,
+        });
+        continue;
+      }
+
+      const bot = entry.bot;
+      if ('deviceId' in bot) {
+        const key = remoteBotKey(bot);
+        const isCloudRemote = isCloudCompanionRemote(cloud, bot);
+        const canonicalKey = botHierarchyItemKey(bot.id);
+        const itemKey =
+          isCloudRemote && canonicalKey && !seenWallItemKeys.has(canonicalKey)
+            ? canonicalKey
+            : botHierarchyItemKey(bot.id, bot.deviceId);
+        const baseStatus = statusForBot(bot);
+        const remoteSummary = nestedTasksByPartner.get(key);
+        const taskStatusOptions = { taskDoneAck: taskDoneAckForBot(bot) };
+        const status = mergeTeammateTaskStatus(baseStatus, remoteSummary, 'bot', taskStatusOptions);
+        const selected = bot.id === botId && bot.deviceId === deviceId;
+        const showRunning = baseStatus !== 'awaiting' && bot.online
+          && Boolean(bot.generation || bot.teammateActivity?.phase === 'running');
+        seenWallItemKeys.add(itemKey);
+        entryByKey.set(key, entry);
+        visualByKey.set(key, {
+          kind: 'bot',
+          bot,
+          avatarProps: avatarPropsForBot(bot, {
+            livePriority: selected ? 'high' : 'normal',
+            sidebarPresenceKey: companionPresenceKey(bot.id, bot.deviceId),
+            liveState: resolveCompanionCatState({
+              status: companionCatTaskStatus(baseStatus, remoteSummary, taskStatusOptions),
+              hasPendingChoice: bot.hasPendingChoice,
+              activity: bot.teammateActivity,
+              workingPhase: bot.generation?.phase,
+              online: bot.online,
+              voiceActive: isCompanionVoiceActive(voiceActiveIds, bot.sessionId, bot.id),
+              typingActive: isCompanionTypingActive(typingActiveIds, bot.sessionId),
+            }),
+          }),
+        });
+        items.push({
+          key,
+          itemKey,
+          kind: 'bot',
+          botId: bot.id,
+          deviceId: bot.deviceId,
+          name: bot.name,
+          pinned: entry.pinned,
+          status,
+          typing: showRunning,
+          unreadCount: isRemoteBotUnread(bot) ? 1 : 0,
+          awaitingCount: remoteSummary?.awaitingCount ?? 0,
+          mentioned: false,
+          activityAt: bot.activityAt,
+          timestamp: formatBotListTimestamp(bot.activityAt, compactTreeNow, t),
+          subtitle: baseStatus === 'awaiting'
+            ? t('bots.avatarStatus.awaiting')
+            : botListSubtitleText(bot, t('bots.list.startChat')),
+          selected,
+          online: bot.online,
+        });
+        continue;
+      }
+
+      const key = `local:${bot.id}`;
+      const itemKey = botHierarchyItemKey(bot.id);
+      const latestChat = withLatestTopicMessage(bot);
+      const activity = botRunningActivity(bot);
+      const typing = Boolean(activity);
+      const baseStatus = statusForBot(bot);
+      const localSummary = nestedTasksByPartner.get(key);
+      const taskStatusOptions = { taskDoneAck: taskDoneAckForBot(bot) };
+      const status = mergeTeammateTaskStatus(baseStatus, localSummary, 'bot', taskStatusOptions);
+      const selected = !deviceId && bot.id === botId;
+      const localName = botRosterLabel(bot, bots);
+      const activityAt = botListTimestampAt({ lastMessageAt: latestChat.lastMessageAt, working: typing }, compactTreeNow) ?? 0;
+      seenWallItemKeys.add(itemKey);
+      entryByKey.set(key, entry);
+      visualByKey.set(key, {
+        kind: 'bot',
+        bot,
+        avatarProps: avatarPropsForBot(bot, {
+          livePriority: selected ? 'high' : 'normal',
+          sidebarPresenceKey: companionPresenceKey(bot.id),
+          liveState: resolveCompanionCatState({
+            status: companionCatTaskStatus(baseStatus, localSummary, taskStatusOptions),
+            hasPendingChoice: bot.hasPendingChoice,
+            activity,
+            voiceActive: isCompanionVoiceActive(voiceActiveIds, canonicalBotSessionId(bot), bot.id),
+            typingActive: isCompanionTypingActive(typingActiveIds, canonicalBotSessionId(bot)),
+          }),
+        }),
+      });
+      items.push({
+        key,
+        itemKey,
+        kind: 'bot',
+        botId: bot.id,
+        deviceId: null,
+        name: localName,
+        pinned: entry.pinned,
+        status,
+        typing,
+        unreadCount: unreadByBotId[bot.id] ?? 0,
+        awaitingCount: localSummary?.awaitingCount ?? 0,
+        mentioned: false,
+        activityAt,
+        timestamp: formatBotListTimestamp(activityAt, compactTreeNow, t),
+        subtitle: baseStatus === 'awaiting'
+          ? t('bots.avatarStatus.awaiting')
+          : botListSubtitleText(latestChat, t('bots.list.startChat')),
+        selected,
+        online: true,
+      });
+    }
+
+    const isEntrySelected = (entry: (typeof visibleChats)[number]) =>
+      entry.kind === 'group'
+        ? entry.group.id === selectedGroupId
+        : entry.kind === 'cindy'
+          ? Boolean(routeCindy)
+          : 'deviceId' in entry.bot
+            ? entry.bot.id === botId && entry.bot.deviceId === deviceId
+            : !deviceId && entry.bot.id === botId;
+
+    const openEntryNewWindow = (key: string, entry: (typeof visibleChats)[number]) => {
+      const route = chatRoute(entry);
+      if (!route) return;
+      if (entry.kind === 'group') {
+        void openTargetInNewWindow(route);
+      } else {
+        const targetBot = entry.kind === 'cindy' ? currentCindy?.bot : entry.bot;
+        openPartnerInNewWindow(route, targetBot, key);
+      }
+    };
+
+    return {
+      items,
+      visualByKey,
+      onOpen: (key: string, event?: MouseEvent<HTMLButtonElement>) => {
+        const entry = entryByKey.get(key);
+        if (!entry) return;
+        if (event && isSidebarNewWindowActivation(event)) {
+          event.preventDefault();
+          openEntryNewWindow(key, entry);
+          return;
+        }
+        if (entry.kind === 'group') {
+          openGroupRow(entry.group.id);
+          return;
+        }
+        const targetBot = entry.kind === 'cindy' ? currentCindy?.bot : entry.bot;
+        if (!targetBot) return;
+        if ('deviceId' in targetBot) {
+          const route = chatRoute(entry);
+          if (!route) return;
+          resetPartnerGlanceToOverview(targetBot.sessionId ?? null);
+          navigate(acknowledgedPartnerRoute(route, targetBot, key));
+          return;
+        }
+        openLocalBot(targetBot);
+      },
+      onAuxOpen: (key: string) => {
+        const entry = entryByKey.get(key);
+        if (!entry) return;
+        openEntryNewWindow(key, entry);
+      },
+      onContextMenu: (key: string, origin: HTMLButtonElement, x: number, y: number) => {
+        const entry = entryByKey.get(key);
+        if (!entry) return;
+        if (entry.kind === 'group') {
+          openContextMenu('group', entry.group.id, origin, x, y);
+        } else {
+          const targetBot = entry.kind === 'cindy' ? currentCindy?.bot : entry.bot;
+          if (!targetBot) return;
+          if ('deviceId' in targetBot) {
+            openContextMenu('remote', remoteBotKey(targetBot), origin, x, y);
+          } else {
+            openContextMenu('bot', targetBot.id, origin, x, y);
+          }
+        }
+      },
+      onPreloadIntent: (key: string) => {
+        const entry = entryByKey.get(key);
+        if (!entry) return;
+        preloadEntryIntent(entry, isEntrySelected(entry));
+      },
+      onPrefetchPointerDown: (key: string, event: PointerEvent<HTMLButtonElement>) => {
+        const entry = entryByKey.get(key);
+        if (!entry) return;
+        prefetchEntryOnPointerDown(event, entry, isEntrySelected(entry));
+      },
+      getDragProps: (key: string) => {
+        const entry = entryByKey.get(key);
+        if (!entry) return {};
+        const label =
+          entry.kind === 'group'
+            ? entry.group.name
+            : entry.kind === 'cindy'
+              ? currentCindy?.bot.name ?? ''
+              : 'deviceId' in entry.bot
+                ? entry.bot.name
+                : botRosterLabel(entry.bot, bots);
+        return companionDragProps(chatRoute(entry), label);
+      },
+    };
+  })();
+
   const latestAutoSeedInputsRef = useRef({
     organizeEntries,
     treeEntries,
@@ -3141,7 +3477,7 @@ export function TeammatesSection({ railCollapsed = false, onNestedTaskKeys, inbo
       <SectionCollapse collapsed={showIconStrip || (collapsed && attentionChats.length === 0)}>
       <div className="flex flex-col pt-1 pr-0 pl-3">
 
-      {!collapsed && showGroupingBar && visibleChats.length > 0 ? (
+      {!collapsed && viewMode !== 'wall' && showGroupingBar && visibleChats.length > 0 ? (
         <div
           data-testid="teammates-grouping-bar"
           className="mb-1 flex flex-wrap items-center gap-1 pr-2 pl-2.5"
@@ -3238,7 +3574,24 @@ export function TeammatesSection({ railCollapsed = false, onNestedTaskKeys, inbo
           ) : null
         ) : (
           <>
-            {!collapsed && useHierarchyView ? (
+            {!collapsed && viewMode === 'wall' && wallData ? (
+              <TeammatesWallView
+                items={wallData.items}
+                visualByKey={wallData.visualByKey}
+                hierarchyConfig={hierarchyConfig}
+                localDeviceId={self?.deviceId ?? null}
+                showShortcuts={wallShortcuts}
+                onToggleShortcuts={handleToggleWallShortcuts}
+                onSmartOrganize={() => void handleQuickSmartOrganize()}
+                onOpen={wallData.onOpen}
+                onAuxOpen={wallData.onAuxOpen}
+                onContextMenu={wallData.onContextMenu}
+                onPreloadIntent={wallData.onPreloadIntent}
+                onPrefetchPointerDown={wallData.onPrefetchPointerDown}
+                getDragProps={wallData.getDragProps}
+                avatarComponent={TeammateAvatar}
+              />
+            ) : !collapsed && useHierarchyView ? (
               <div className="flex flex-col gap-0.5">
                 <TeammatesHierarchyTree
                   entries={treeEntries}

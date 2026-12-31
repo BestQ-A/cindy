@@ -15606,6 +15606,7 @@
       "moreActions": "Otras acciones para {{name}}",
       "viewIcons": "Avatares",
       "viewCompact": "Lista compacta",
+      "viewWall": "Muro fijado",
       "showCollapsedTeammateAvatars": "Mostrar avatares al contraer",
       "sectionExpand": "Expandir amigos",
       "showLess": "Mostrar menos",
@@ -17930,6 +17931,30 @@
         "failed": "No se pudo copiar la configuración de «{{name}}» a {{device}}.",
         "partialRemoteCreate": "Se creó «{{createdName}}» en «{{device}}», pero falló la aplicación de su configuración. Confirma abajo para reintentar la actualización."
       }
+    },
+    "wall": {
+      "overview": "Resumen",
+      "awaiting": "En espera",
+      "working": "Trabajando",
+      "allBots": "Bots",
+      "frequent": "Fijados",
+      "recentSection": "Recientes",
+      "groupsSection": "Grupos",
+      "groupsCount": "{{count}}",
+      "shortcuts": "Teclas",
+      "shortcutsTitle": "Mostrar teclas de salto rápido 1-9 (Alt+1-9)",
+      "organize": "Organizar",
+      "waitingOnYou": "Esperándote",
+      "needsAttention": "Necesita atención",
+      "expandAll": "Mostrar los {{count}} amigos",
+      "collapseAll": "Mostrar menos",
+      "emptyAwaiting": "No hay amigos esperando",
+      "emptyWorking": "No hay amigos trabajando",
+      "footerAwaiting": "{{count}} en espera",
+      "footerWorking": "{{count}} ocupados",
+      "footerDone": "{{count}} listos",
+      "folderEmpty": "Sin amigos en este grupo",
+      "nextAwaiting": "Siguiente amigo en espera"
     },
     "hierarchy": {
       "menuTrigger": "Opciones de visualización",

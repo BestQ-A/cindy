@@ -93,17 +93,19 @@ export function writeTeammatesCompactDensity(ownerId: string | null, compact: bo
   writeOwnerFlag(COMPACT_DENSITY_KEY, ownerId, compact);
 }
 
-export type TeammatesViewMode = 'icons' | 'list' | 'compact';
+export type TeammatesViewMode = 'wall' | 'icons' | 'list' | 'compact';
 const VIEW_KEY = 'sidebar.teammatesView.v1';
 const LAST_LIST_KEY = 'sidebar.teammatesLastList.v1';
+const WALL_SHORTCUTS_KEY = 'sidebar.teammatesWallShortcuts.v1';
 
-export function readLastTeammatesListMode(ownerId: string | null): 'compact' | 'list' {
-  return readSidebarOwnerStorage(LAST_LIST_KEY, ownerId) === 'compact' ? 'compact' : 'list';
+export function readLastTeammatesListMode(ownerId: string | null): 'wall' | 'compact' | 'list' {
+  const mode = readSidebarOwnerStorage(LAST_LIST_KEY, ownerId);
+  return mode === 'wall' || mode === 'compact' ? mode : 'list';
 }
 
 export function readTeammatesViewMode(ownerId: string | null): TeammatesViewMode {
   const mode = readSidebarOwnerStorage(VIEW_KEY, ownerId);
-  return mode === 'icons' || mode === 'compact' ? mode : 'list';
+  return mode === 'wall' || mode === 'icons' || mode === 'compact' ? mode : 'list';
 }
 
 export function writeTeammatesViewMode(ownerId: string | null, mode: TeammatesViewMode): void {
@@ -112,6 +114,16 @@ export function writeTeammatesViewMode(ownerId: string | null, mode: TeammatesVi
     if (previous !== 'icons') writeSidebarOwnerStorage(LAST_LIST_KEY, ownerId, previous);
   }
   writeSidebarOwnerStorage(VIEW_KEY, ownerId, mode);
+}
+
+/** Reads whether teammates wall keyboard shortcuts are enabled for the current data owner. */
+export function readTeammatesWallShortcuts(ownerId: string | null): boolean {
+  return readOwnerFlag(WALL_SHORTCUTS_KEY, ownerId);
+}
+
+/** Persists whether teammates wall keyboard shortcuts are enabled for the current data owner. */
+export function writeTeammatesWallShortcuts(ownerId: string | null, enabled: boolean): void {
+  writeOwnerFlag(WALL_SHORTCUTS_KEY, ownerId, enabled);
 }
 
 const COLLAPSED_AVATARS_KEY = 'sidebar.teammatesCollapsedAvatars.v1';

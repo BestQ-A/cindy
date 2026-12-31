@@ -15445,6 +15445,7 @@
       "moreActions": "More actions for {{name}}",
       "viewIcons": "Avatars",
       "viewCompact": "Compact list",
+      "viewWall": "Command Wall",
       "showCollapsedTeammateAvatars": "Show avatars when collapsed",
       "sectionExpand": "Expand buddies",
       "showLess": "Show less",
@@ -17740,6 +17741,30 @@
         "failed": "Could not copy “{{name}}” configuration to {{device}}. Try again.",
         "partialRemoteCreate": "Created “{{createdName}}” on “{{device}}”, but applying its settings failed. Confirm below to retry updating it."
       }
+    },
+    "wall": {
+      "overview": "Overview",
+      "awaiting": "Waiting",
+      "working": "Working",
+      "allBots": "Bots",
+      "frequent": "Pinned",
+      "recentSection": "Recent",
+      "groupsSection": "Groups",
+      "groupsCount": "{{count}}",
+      "shortcuts": "Keys",
+      "shortcutsTitle": "Show 1-9 quick jump keys (Alt+1-9)",
+      "organize": "Organize",
+      "waitingOnYou": "Waiting for you",
+      "needsAttention": "Needs attention",
+      "expandAll": "Show all {{count}} buddies",
+      "collapseAll": "Show less",
+      "emptyAwaiting": "No buddies waiting",
+      "emptyWorking": "No buddies working",
+      "footerAwaiting": "{{count}} waiting",
+      "footerWorking": "{{count}} busy",
+      "footerDone": "{{count}} done",
+      "folderEmpty": "No buddies in this group",
+      "nextAwaiting": "Next waiting buddy"
     },
     "hierarchy": {
       "menuTrigger": "Display options",

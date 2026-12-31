@@ -15343,6 +15343,7 @@
       "moreActions": "{{name}} 的更多操作",
       "viewIcons": "头像",
       "viewCompact": "紧凑列表",
+      "viewWall": "常用墙",
       "showCollapsedTeammateAvatars": "收起时显示头像",
       "sectionExpand": "展开伙伴",
       "showLess": "收起",
@@ -17625,6 +17626,30 @@
         "failed": "未能将「{{name}}」的配置复制到「{{device}}」，请重试。",
         "partialRemoteCreate": "已在「{{device}}」创建「{{createdName}}」，但写入配置失败。确认下方选项后可继续更新该伙伴。"
       }
+    },
+    "wall": {
+      "overview": "总览",
+      "awaiting": "等我",
+      "working": "工作中",
+      "allBots": "伙伴",
+      "frequent": "常用",
+      "recentSection": "最近对话",
+      "groupsSection": "分组",
+      "groupsCount": "{{count}} 个",
+      "shortcuts": "按键",
+      "shortcutsTitle": "显示 1-9 快捷切换角标 (Alt+1~9)",
+      "organize": "整理",
+      "waitingOnYou": "正在等你",
+      "needsAttention": "需要关注",
+      "expandAll": "展开全部 {{count}} 个伙伴",
+      "collapseAll": "收起列表",
+      "emptyAwaiting": "暂无等你处理的伙伴",
+      "emptyWorking": "暂无工作中的伙伴",
+      "footerAwaiting": "{{count}} 个等我",
+      "footerWorking": "{{count}} 在忙",
+      "footerDone": "{{count}} 刚完",
+      "folderEmpty": "该分组暂无伙伴",
+      "nextAwaiting": "查看下一位等待中的伙伴"
     },
     "hierarchy": {
       "menuTrigger": "显示设置",

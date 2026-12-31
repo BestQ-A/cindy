@@ -15343,6 +15343,7 @@
       "moreActions": "{{name}} 之余事",
       "viewIcons": "头像",
       "viewCompact": "密列",
+      "viewWall": "常用墙",
       "showCollapsedTeammateAvatars": "收时示头像",
       "sectionExpand": "展同伴",
       "showLess": "收",
@@ -17625,6 +17626,30 @@
         "failed": "未能录「{{name}}」之置至「{{device}}」，请再试。",
         "partialRemoteCreate": "已于「{{device}}」立「{{createdName}}」，然写设未竟。确下项可续更之。"
       }
+    },
+    "wall": {
+      "overview": "总览",
+      "awaiting": "待君",
+      "working": "方劳作",
+      "allBots": "同伴",
+      "frequent": "常用",
+      "recentSection": "近谈",
+      "groupsSection": "分组",
+      "groupsCount": "{{count}} 枚",
+      "shortcuts": "键标",
+      "shortcutsTitle": "显 1-9 捷径角标 (Alt+1~9)",
+      "organize": "归理",
+      "waitingOnYou": "方候君",
+      "needsAttention": "须留意",
+      "expandAll": "尽展全数 {{count}} 同伴",
+      "collapseAll": "收起",
+      "emptyAwaiting": "暂无候君之同伴",
+      "emptyWorking": "暂无方劳作之同伴",
+      "footerAwaiting": "{{count}} 待君",
+      "footerWorking": "{{count}} 方忙",
+      "footerDone": "{{count}} 刚毕",
+      "folderEmpty": "此分组暂无同伴",
+      "nextAwaiting": "观次位待候之同伴"
     },
     "hierarchy": {
       "menuTrigger": "显示规制",
