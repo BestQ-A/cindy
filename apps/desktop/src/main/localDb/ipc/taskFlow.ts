@@ -95,6 +95,8 @@ const PLAN_AND_HANDOFF_TOOL_NEEDLES = [
   'TaskGet',
 ] as const;
 
+const TOOL_USE_ID_BATCH_SIZE = 400;
+
 const ACTIVE_TURN_STALE_MS = 30 * 60 * 1000;
 
 function sanitizeLabel(raw: string | null | undefined, fallback = '', max = 96): string {
@@ -381,11 +383,11 @@ export async function collectLocalTaskFlowSnapshot(
     }
   }
 
-  // Targeted SQL query on relevant tool_use / tool_result messages
+  // Targeted 2-step SQL query on relevant tool_use -> matching tool_result messages
   const toolLikeFilters = PLAN_AND_HANDOFF_TOOL_NEEDLES.map((needle) =>
     like(messages.content, `%${needle}%`),
   );
-  const relevantMessages =
+  const toolUseRows =
     boundedSessionIds.length > 0
       ? await db
           .select()
@@ -394,13 +396,59 @@ export async function collectLocalTaskFlowSnapshot(
             and(
               inArray(messages.sessionId, boundedSessionIds),
               isNull(messages.rewindAt),
-              or(
-                and(inArray(messages.role, ['tool_use']), or(...toolLikeFilters)),
-                inArray(messages.role, ['tool_result']),
-              ),
+              eq(messages.role, 'tool_use'),
+              or(...toolLikeFilters),
             ),
           )
       : [];
+
+  const matchedToolUseIdSet = new Set<string>();
+  for (const row of toolUseRows) {
+    if (row.role !== 'tool_use') continue;
+    const toolUseId =
+      (typeof row.toolUseId === 'string' && row.toolUseId.trim() ? row.toolUseId.trim() : undefined) ??
+      readStringField(tryJsonParse(row.content), ['toolUseId', 'id']);
+    if (toolUseId) matchedToolUseIdSet.add(toolUseId);
+  }
+  const matchedToolUseIds = [...matchedToolUseIdSet];
+
+  const toolResultRows: Array<typeof toolUseRows[number]> = [];
+  if (boundedSessionIds.length > 0 && matchedToolUseIds.length > 0) {
+    for (let i = 0; i < matchedToolUseIds.length; i += TOOL_USE_ID_BATCH_SIZE) {
+      const batch = matchedToolUseIds.slice(i, i + TOOL_USE_ID_BATCH_SIZE);
+      const batchRows = await db
+        .select()
+        .from(messages)
+        .where(
+          and(
+            inArray(messages.sessionId, boundedSessionIds),
+            isNull(messages.rewindAt),
+            eq(messages.role, 'tool_result'),
+            inArray(messages.toolUseId, batch),
+          ),
+        );
+      toolResultRows.push(...batchRows);
+    }
+  }
+
+  const relevantMessagesById = new Map<string, typeof toolUseRows[number]>();
+  for (const row of toolUseRows) {
+    if (row.role !== 'tool_use') continue;
+    if (!relevantMessagesById.has(row.id)) {
+      relevantMessagesById.set(row.id, row);
+    }
+  }
+  for (const row of toolResultRows) {
+    if (row.role !== 'tool_result') continue;
+    const toolUseId =
+      (typeof row.toolUseId === 'string' && row.toolUseId.trim() ? row.toolUseId.trim() : undefined) ??
+      readStringField(tryJsonParse(row.content), ['toolUseId', 'id']);
+    if (!toolUseId || !matchedToolUseIdSet.has(toolUseId)) continue;
+    if (!relevantMessagesById.has(row.id)) {
+      relevantMessagesById.set(row.id, row);
+    }
+  }
+  const relevantMessages = [...relevantMessagesById.values()];
 
   // Group relevant messages per session in chronological order
   const msgsBySession = new Map<string, Array<typeof relevantMessages[number]>>();

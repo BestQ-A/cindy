@@ -8,6 +8,12 @@ import type { RemoteDaemonSettings } from '../protocol.js';
 
 type StoredEdge = Parameters<RevocableEdgeCredentialStore['write']>[0];
 
+export const VALID_STANDBY_SERVICES = ['cindy', 'cindycn', 'cindyprivacy', 'cindyprivacycn'] as const;
+
+export function isValidStandbyServiceName(serviceName: unknown): serviceName is (typeof VALID_STANDBY_SERVICES)[number] {
+  return typeof serviceName === 'string' && (VALID_STANDBY_SERVICES as readonly string[]).includes(serviceName);
+}
+
 export interface RecoveryGrant {
   id: string;
   scope: string;
@@ -37,7 +43,7 @@ export function readGrant(root: string): RecoveryGrant | null {
     const grant = JSON.parse(fs.readFileSync(grantPath(root), 'utf8'));
     if (typeof grant.id === 'string' && /^[0-9a-f-]{36}$/.test(grant.id) &&
         typeof grant.scope === 'string' && /^[0-9a-f]{64}$/.test(grant.scope) &&
-        path.isAbsolute(grant.installDir) && ['cindy', 'cindycn'].includes(grant.serviceName)) return grant;
+        path.isAbsolute(grant.installDir) && isValidStandbyServiceName(grant.serviceName)) return grant;
   } catch {}
   return null;
 }

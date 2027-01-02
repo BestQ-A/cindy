@@ -19,7 +19,7 @@ import { resolveBotCanonicalSession } from '../maker-ipc/botCanonicalSessionRegi
 import { botProfileDir, readBotProfileFolder, writeBotProfileFolder } from '../maker-ipc/botProfileFolder.js';
 import { readBotProjectMode } from '../../shared/botProjectMode.js';
 import { readCompanionCloudSync, type CompanionCloudSyncSetting } from '../../shared/companionCloudSync.js';
-import { applyBotSkillFilesForBot, deleteBotSkillForBot, listBotSkillFilesForBot, listBotSkillSourcesForBot, readBotSkillFilesForBot, readBotSkillSourceForBot, saveBotSkillSourceForBot } from '../maker-ipc/botSkillService.js';
+import { applyBotSkillFilesForBot, deleteBotSkillForBot, listBotSkillSnapshotsForBot, listBotSkillSourcesForBot, readBotSkillFilesForBot, readBotSkillSourceForBot, saveBotSkillSourceForBot } from '../maker-ipc/botSkillService.js';
 import { mergeCompanionWorkbench, readCompanionWorkbench } from '../maker-ipc/botLinkedProjectStoreCore.js';
 import { assertCompanionIdentity, type CompanionMaterializeHost } from './materialize.js';
 import { applyProjectAutomations, applyProjectCarryover, applyProjectRules, mergeProjectRules, readProjectValues } from './project.js';
@@ -188,10 +188,9 @@ async function readMemoriesAndSkills(values: CompanionPreferenceValue[], userDat
   for (const { filename, content } of await readTeammateMemories(await teammateMemoryDirs(userDataDir, botId, projectMode))) {
     values.push({ key: `${COMPANION_MEMORY_PREFIX}${filename}`, value: { filename, content } });
   }
-  for (const skill of await listBotSkillSourcesForBot(botId)) {
+  for (const skill of await listBotSkillSnapshotsForBot(botId, { readProjectMode: async () => projectMode })) {
     values.push(skillSourceValue(skill));
-    const files = await listBotSkillFilesForBot(botId, skill.slug, skill.enabled);
-    if (files.length) values.push({ key: `${COMPANION_SKILL_FILES_PREFIX}${skill.slug}`, value: null, localFiles: files });
+    if (skill.files.length) values.push({ key: `${COMPANION_SKILL_FILES_PREFIX}${skill.slug}`, value: null, localFiles: skill.files });
   }
 }
 

@@ -1,4 +1,8 @@
+import Database from 'better-sqlite3';
+import { getTableConfig, type SQLiteTable } from 'drizzle-orm/sqlite-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createDrizzleProxy } from '../../client/drizzleProxy';
+import type { DbTransport } from '../../client/DbTransport';
 
 const harness = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -58,6 +62,7 @@ vi.mock('../../client/current', () => ({
 }));
 
 import {
+  agentInputQueueSnapshots,
   botDelegations,
   botGroupPlans,
   botGroupPlanSteps,
@@ -572,5 +577,359 @@ describe('collectLocalTaskFlowSnapshot', () => {
       limitSessions: 42,
     });
     expect(merged.nodes.some((n) => n.sessionId === 'remote-only')).toBe(true);
+  });
+
+  describe('2-step targeted tool_result SQL query (real better-sqlite3 + drizzle)', () => {
+    const TASK_FLOW_TABLES: readonly SQLiteTable[] = [
+      sessions,
+      botProfiles,
+      botSessionLinks,
+      botDelegations,
+      botGroupPlans,
+      botGroupPlanSteps,
+      orcaTeams,
+      orcaWorkers,
+      subagentRuns,
+      messages,
+      agentInputQueueSnapshots,
+    ];
+
+    function createInMemoryTaskFlowDb() {
+      const sqlite = new Database(':memory:');
+      for (const table of TASK_FLOW_TABLES) {
+        const cfg = getTableConfig(table);
+        const colDefs = cfg.columns.map((col) => `"${col.name}" ${col.getSQLType()}`).join(', ');
+        sqlite.exec(`CREATE TABLE "${cfg.name}" (${colDefs})`);
+      }
+
+      const executedQueries: Array<{ sql: string; params: unknown[]; rows: unknown[][] }> = [];
+      const transport: Pick<DbTransport, 'send'> = {
+        async send<R>(_op: string, args: unknown): Promise<R> {
+          const { sql, params } = args as { sql: string; params: unknown[] };
+          const rows = sqlite.prepare(sql).raw().all(...params) as unknown[][];
+          executedQueries.push({ sql, params: [...params], rows });
+          return rows as R;
+        },
+      };
+
+      const drizzleDb = createDrizzleProxy(transport);
+      return { sqlite, drizzleDb, executedQueries };
+    }
+
+    it('fetches only matching send_to_session and TaskCreate tool_result rows and skips unrelated Bash/Read tool_results', async () => {
+      const { sqlite, drizzleDb, executedQueries } = createInMemoryTaskFlowDb();
+      try {
+        const t0 = 1_700_001_000_000;
+        const insertSession = sqlite.prepare(`
+          INSERT INTO sessions (
+            id, title, status, source, fast_mode,
+            active_turn_started_at, last_turn_ended_at, last_activity_at,
+            user_send_at, created_at, updated_at
+          ) VALUES (?, ?, 'active', 'desktop', 0, ?, ?, ?, ?, ?, ?)
+        `);
+        insertSession.run('s-main', '主调度会话', null, t0 + 5000, t0 + 5000, t0, t0, t0 + 5000);
+        insertSession.run('s-plan', '计划执行会话', null, t0 + 5000, t0 + 5000, t0, t0, t0 + 5000);
+
+        const insertMessage = sqlite.prepare(`
+          INSERT INTO messages (
+            id, client_id, session_id, role, content, tool_use_id, created_at, rewind_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+        `);
+        // Matching send_to_session tool_use + tool_result
+        insertMessage.run(
+          'm-send-use',
+          'm-send-use',
+          's-main',
+          'tool_use',
+          JSON.stringify({
+            toolName: 'send_to_session',
+            toolUseId: 'tu-send-1',
+            input: { target_session_id: 'dev-remote::remote-s2', wake_kind: 'created' },
+          }),
+          'tu-send-1',
+          t0 + 100,
+        );
+        insertMessage.run(
+          'm-send-res',
+          'm-send-res',
+          's-main',
+          'tool_result',
+          JSON.stringify({
+            ok: true,
+            target_session_id: 'dev-remote::remote-s2',
+            wake_kind: 'created',
+            target_title: '远端校验任务',
+          }),
+          'tu-send-1',
+          t0 + 120,
+        );
+        // Matching TaskCreate tool_use + tool_result
+        insertMessage.run(
+          'm-task-use',
+          'm-task-use',
+          's-plan',
+          'tool_use',
+          JSON.stringify({
+            toolName: 'TaskCreate',
+            toolUseId: 'tu-task-1',
+            input: { subject: '核对采集日志' },
+          }),
+          'tu-task-1',
+          t0 + 200,
+        );
+        insertMessage.run(
+          'm-task-res',
+          'm-task-res',
+          's-plan',
+          'tool_result',
+          'Task #1 created successfully: 核对采集日志',
+          'tu-task-1',
+          t0 + 220,
+        );
+        // Unrelated Bash & Read tool_use + large tool_result rows + orphan tool_result
+        insertMessage.run(
+          'm-bash-use',
+          'm-bash-use',
+          's-main',
+          'tool_use',
+          JSON.stringify({ toolName: 'Bash', toolUseId: 'tu-bash-1', input: { command: 'ls -la' } }),
+          'tu-bash-1',
+          t0 + 300,
+        );
+        insertMessage.run(
+          'm-bash-res',
+          'm-bash-res',
+          's-main',
+          'tool_result',
+          'UNRELATED_BASH_OUTPUT_' + 'x'.repeat(2048),
+          'tu-bash-1',
+          t0 + 320,
+        );
+        insertMessage.run(
+          'm-read-use',
+          'm-read-use',
+          's-plan',
+          'tool_use',
+          JSON.stringify({ toolName: 'Read', toolUseId: 'tu-read-1', input: { path: '/etc/hosts' } }),
+          'tu-read-1',
+          t0 + 400,
+        );
+        insertMessage.run(
+          'm-read-res',
+          'm-read-res',
+          's-plan',
+          'tool_result',
+          'UNRELATED_READ_OUTPUT_' + 'y'.repeat(2048),
+          'tu-read-1',
+          t0 + 420,
+        );
+        insertMessage.run(
+          'm-orphan-res',
+          'm-orphan-res',
+          's-plan',
+          'tool_result',
+          'UNRELATED_ORPHAN_OUTPUT',
+          'tu-orphan-1',
+          t0 + 450,
+        );
+
+        const snapshot = await collectLocalTaskFlowSnapshot(
+          { includeScheduled: false },
+          {
+            db: drizzleDb as never,
+            selfDeviceId: 'dev-local',
+            selfDeviceName: 'Local-PC',
+            readHierarchy: () => createEmptyBotHierarchyConfig(),
+            readResponsibilities: async () => [],
+            nowMs: () => t0 + 10_000,
+          },
+        );
+
+        // Matching send_to_session edge & placeholder node produced properly
+        expect(
+          snapshot.edges.some(
+            (e) =>
+              e.kind === 'created_task' &&
+              e.from === 'session:dev-local:s-main' &&
+              e.to === 'session:dev-remote:remote-s2' &&
+              e.isCrossDevice === true,
+          ),
+        ).toBe(true);
+        const remoteNode = snapshot.nodes.find((n) => n.sessionId === 'remote-s2');
+        expect(remoteNode).toMatchObject({
+          title: '远端校验任务',
+          isCrossDevice: true,
+          isPlaceholder: true,
+        });
+
+        // Matching TaskCreate step produced properly
+        const planNode = snapshot.nodes.find((n) => n.sessionId === 's-plan');
+        expect(planNode?.internalSteps).toHaveLength(1);
+        expect(planNode?.internalSteps?.[0]).toMatchObject({
+          stepId: '1',
+          content: '核对采集日志',
+        });
+
+        // Verify SQL queries against `messages`: tool_result query is targeted by tool_use_id
+        const toolResultQueries = executedQueries.filter(
+          (q) => q.sql.includes('"messages"') && q.params.includes('tool_result'),
+        );
+        expect(toolResultQueries).toHaveLength(1);
+        expect(toolResultQueries[0]!.sql).toContain('"messages"."tool_use_id" in');
+        expect(toolResultQueries[0]!.params).toEqual(
+          expect.arrayContaining(['tool_result', 'tu-send-1', 'tu-task-1']),
+        );
+        expect(toolResultQueries[0]!.params).not.toContain('tu-bash-1');
+        expect(toolResultQueries[0]!.params).not.toContain('tu-read-1');
+        expect(toolResultQueries[0]!.params).not.toContain('tu-orphan-1');
+
+        // Only the 2 matching tool_result rows were returned by SQLite; unrelated rows were never fetched
+        expect(toolResultQueries[0]!.rows).toHaveLength(2);
+        const returnedText = JSON.stringify(toolResultQueries[0]!.rows);
+        expect(returnedText).toContain('m-send-res');
+        expect(returnedText).toContain('m-task-res');
+        expect(returnedText).not.toContain('m-bash-res');
+        expect(returnedText).not.toContain('m-read-res');
+        expect(returnedText).not.toContain('m-orphan-res');
+      } finally {
+        sqlite.close();
+      }
+    });
+
+    it('executes zero tool_result queries when there are no matching plan/handoff tool_use rows', async () => {
+      const { sqlite, drizzleDb, executedQueries } = createInMemoryTaskFlowDb();
+      try {
+        const t0 = 1_700_002_000_000;
+        sqlite
+          .prepare(
+            `INSERT INTO sessions (
+              id, title, status, source, fast_mode,
+              last_turn_ended_at, last_activity_at, user_send_at, created_at, updated_at
+            ) VALUES ('s-plain', '普通排查会话', 'active', 'desktop', 0, ?, ?, ?, ?, ?)`,
+          )
+          .run(t0 + 2000, t0 + 2000, t0, t0, t0 + 2000);
+
+        const insertMessage = sqlite.prepare(`
+          INSERT INTO messages (
+            id, client_id, session_id, role, content, tool_use_id, created_at, rewind_at
+          ) VALUES (?, ?, 's-plain', ?, ?, ?, ?, NULL)
+        `);
+        insertMessage.run(
+          'm-b1',
+          'm-b1',
+          'tool_use',
+          JSON.stringify({ toolName: 'Bash', toolUseId: 'tu-only-bash', input: { command: 'pwd' } }),
+          'tu-only-bash',
+          t0 + 100,
+        );
+        insertMessage.run(
+          'm-b2',
+          'm-b2',
+          'tool_result',
+          'MASSIVE_BASH_OUTPUT',
+          'tu-only-bash',
+          t0 + 120,
+        );
+
+        const snapshot = await collectLocalTaskFlowSnapshot(
+          { includeScheduled: false },
+          {
+            db: drizzleDb as never,
+            selfDeviceId: 'dev-local',
+            selfDeviceName: 'Local-PC',
+            readHierarchy: () => createEmptyBotHierarchyConfig(),
+            readResponsibilities: async () => [],
+            nowMs: () => t0 + 5000,
+          },
+        );
+
+        expect(snapshot.nodes.some((n) => n.sessionId === 's-plain')).toBe(true);
+        const toolResultQueries = executedQueries.filter(
+          (q) => q.sql.includes('"messages"') && q.params.includes('tool_result'),
+        );
+        expect(toolResultQueries).toHaveLength(0);
+      } finally {
+        sqlite.close();
+      }
+    });
+
+    it('batches tool_result queries in chunks of 400 tool_use_ids', async () => {
+      const { sqlite, drizzleDb, executedQueries } = createInMemoryTaskFlowDb();
+      try {
+        const t0 = 1_700_003_000_000;
+        sqlite
+          .prepare(
+            `INSERT INTO sessions (
+              id, title, status, source, fast_mode,
+              last_turn_ended_at, last_activity_at, user_send_at, created_at, updated_at
+            ) VALUES ('s-many', '批量步骤会话', 'active', 'desktop', 0, ?, ?, ?, ?, ?)`,
+          )
+          .run(t0 + 5000, t0 + 5000, t0, t0, t0 + 5000);
+
+        const insertMessage = sqlite.prepare(`
+          INSERT INTO messages (
+            id, client_id, session_id, role, content, tool_use_id, created_at, rewind_at
+          ) VALUES (?, ?, 's-many', ?, ?, ?, ?, NULL)
+        `);
+        const total = 405;
+        sqlite.transaction(() => {
+          for (let i = 1; i <= total; i++) {
+            const tuId = `tu-batch-${i}`;
+            insertMessage.run(
+              `mu-${i}`,
+              `mu-${i}`,
+              'tool_use',
+              JSON.stringify({
+                toolName: 'TaskCreate',
+                toolUseId: tuId,
+                input: { subject: `步骤 ${i}` },
+              }),
+              tuId,
+              t0 + i * 2,
+            );
+            insertMessage.run(
+              `mr-${i}`,
+              `mr-${i}`,
+              'tool_result',
+              `Task #${i} created successfully: 步骤 ${i}`,
+              tuId,
+              t0 + i * 2 + 1,
+            );
+          }
+          insertMessage.run(
+            'mr-unrelated',
+            'mr-unrelated',
+            'tool_result',
+            'UNRELATED_RESULT',
+            'tu-unrelated',
+            t0 + 10_000,
+          );
+        })();
+
+        const snapshot = await collectLocalTaskFlowSnapshot(
+          { includeScheduled: false },
+          {
+            db: drizzleDb as never,
+            selfDeviceId: 'dev-local',
+            selfDeviceName: 'Local-PC',
+            readHierarchy: () => createEmptyBotHierarchyConfig(),
+            readResponsibilities: async () => [],
+            nowMs: () => t0 + 20_000,
+          },
+        );
+
+        const node = snapshot.nodes.find((n) => n.sessionId === 's-many');
+        expect(node?.internalSteps).toHaveLength(total);
+
+        const toolResultQueries = executedQueries.filter(
+          (q) => q.sql.includes('"messages"') && q.params.includes('tool_result'),
+        );
+        expect(toolResultQueries).toHaveLength(2);
+        expect(toolResultQueries[0]!.rows).toHaveLength(400);
+        expect(toolResultQueries[1]!.rows).toHaveLength(5);
+      } finally {
+        sqlite.close();
+      }
+    });
   });
 });

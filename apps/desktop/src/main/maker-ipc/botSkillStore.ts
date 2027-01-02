@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { createBotSkillFrontmatterReader, isFrontmatterBlock } from './botSkillFrontmatter.js';
 import { invalidateBotSkillRuntime } from './botSkillRuntimeCache.js';
 import { recordBotSkillTouch } from './botSkillMigrationState.js';
-import { applySkillFolderFiles, listSkillFolderFiles, type BotSkillFile, type LocalBotSkillFile } from './botSkillFiles.js';
+import { applySkillFolderFiles, invalidateSkillFileCache, listSkillFolderFiles, type BotSkillFile, type LocalBotSkillFile } from './botSkillFiles.js';
 import { teammateFolderName } from '@cindy/maker-shared/teammate-project';
 export { unescapeFrontmatterValue } from './botSkillFrontmatter.js';
 
@@ -72,6 +72,29 @@ export function botSkillRootDir(userDataDir: string, botId: string): string {
 
 const projectSkillDirs = new Map<string, string>();
 
+const SKILL_SOURCE_CACHE_MAX_ENTRIES = 16384;
+const skillSourceCache = new Map<string, { slug: string; size: number; mtimeMs: number; source: string }>();
+
+function normalizeCachePath(value: string): string {
+  const normalized = path.normalize(value);
+  const trimmed = normalized.length > 1 && normalized.endsWith(path.sep) && !/^[A-Za-z]:\\$/.test(normalized)
+    ? normalized.slice(0, -1)
+    : normalized;
+  return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+}
+
+function evictSkillSourceCache(dirPrefix: string): void {
+  if (!dirPrefix) return;
+  const prefix = normalizeCachePath(dirPrefix);
+  const prefixWithSep = prefix.endsWith(path.sep) ? prefix : `${prefix}${path.sep}`;
+  for (const key of skillSourceCache.keys()) {
+    const normalizedKey = normalizeCachePath(key);
+    if (normalizedKey === prefix || normalizedKey.startsWith(prefixWithSep)) {
+      skillSourceCache.delete(key);
+    }
+  }
+}
+
 export function setBotProjectSkillsDir(userDataDir: string, botId: string, enabled: boolean): void {
   const root = botSkillRootDir(userDataDir, botId);
   const next = enabled ? path.join(root, 'workspace', '.agents', 'skills') : undefined;
@@ -80,13 +103,23 @@ export function setBotProjectSkillsDir(userDataDir: string, botId: string, enabl
   if (next) projectSkillDirs.set(root, next);
   else projectSkillDirs.delete(root);
   invalidateBotSkillCaches(root);
-  if (previous) invalidateBotSkillRuntime(path.dirname(previous));
+  if (previous) {
+    invalidateBotSkillRuntime(path.dirname(previous));
+    evictSkillSourceCache(previous);
+    invalidateSkillFileCache(previous);
+  }
 }
 
 function invalidateBotSkillCaches(root: string): void {
   invalidateBotSkillRuntime(root);
+  evictSkillSourceCache(root);
+  invalidateSkillFileCache(root);
   const project = projectSkillDirs.get(root);
-  if (project) invalidateBotSkillRuntime(path.dirname(project));
+  if (project) {
+    invalidateBotSkillRuntime(path.dirname(project));
+    evictSkillSourceCache(project);
+    invalidateSkillFileCache(project);
+  }
 }
 
 export function botSkillsDir(userDataDir: string, botId: string): string {
@@ -210,11 +243,15 @@ export function parseBotSkillFile(source: string): {
   };
 }
 
-export async function readCompatibleBotSkillSource(filePath: string, slug: string, persist = true): Promise<string> {
+async function readCompatibleBotSkillSourceWithStatus(
+  filePath: string,
+  slug: string,
+  persist = true,
+): Promise<{ source: string; migrated: boolean }> {
   const source = await fs.readFile(filePath, 'utf8');
   const normalized = source.replace(/\r\n/g, '\n');
   const match = /^---\n([\s\S]*?)\n---\n?/.exec(normalized);
-  if (!match) return source;
+  if (!match) return { source, migrated: false };
   const lines = match[1].split('\n');
   const keys = lines.map((line) => line.slice(0, line.indexOf(':')).trim());
   if (
@@ -222,7 +259,7 @@ export async function readCompatibleBotSkillSource(filePath: string, slug: strin
     keys.length !== 3 ||
     !['name', 'description', 'updatedAt'].every((key) => keys.includes(key))
   ) {
-    return source;
+    return { source, migrated: false };
   }
   const parsed = parseBotSkillFile(source);
   const migrated = renderBotSkillFile({
@@ -235,8 +272,13 @@ export async function readCompatibleBotSkillSource(filePath: string, slug: strin
   if (persist) {
     await fs.writeFile(filePath, migrated, 'utf8');
     invalidateBotSkillCaches(path.dirname(path.dirname(path.dirname(filePath))));
+    return { source: migrated, migrated: true };
   }
-  return migrated;
+  return { source: migrated, migrated: false };
+}
+
+export async function readCompatibleBotSkillSource(filePath: string, slug: string, persist = true): Promise<string> {
+  return (await readCompatibleBotSkillSourceWithStatus(filePath, slug, persist)).source;
 }
 
 function renderPluginManifest(botId: string): string {
@@ -557,17 +599,22 @@ export async function saveBotSkill(
 ): Promise<{ record: BotSkillRecord; created: boolean }> {
   return withBotSkillWrite(botSkillRootDir(userDataDir, botId), () => writeBotSkill(userDataDir, botId, input));
 }
-async function strictSkillFilePath(skillDir: string): Promise<string | null> {
+async function strictSkillFileStat(skillDir: string): Promise<{ filePath: string; size: number; mtimeMs: number } | null> {
   for (const candidate of ['SKILL.md', 'skill.md']) {
     const filePath = path.join(skillDir, candidate);
     try {
-      if ((await fs.stat(filePath)).isFile()) return filePath;
+      const stat = await fs.stat(filePath);
+      if (stat.isFile()) return { filePath, size: stat.size, mtimeMs: stat.mtimeMs };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
       if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
     }
   }
   return null;
+}
+
+async function strictSkillFilePath(skillDir: string): Promise<string | null> {
+  return (await strictSkillFileStat(skillDir))?.filePath ?? null;
 }
 
 export async function readBotSkillSource(userDataDir: string, botId: string, slug: string): Promise<string | null> {
@@ -585,9 +632,39 @@ export async function listBotSkillSources(userDataDir: string, botId: string): P
       throw error;
     });
     for (const entry of entries.filter(item => item.isDirectory() && !item.name.startsWith('.')).sort((a, b) => a.name.localeCompare(b.name))) {
-      const filePath = await strictSkillFilePath(path.join(dir, entry.name));
-      if (!filePath) continue;
-      out.push({ slug: entry.name, source: await readCompatibleBotSkillSource(filePath, entry.name), enabled });
+      const stat = await strictSkillFileStat(path.join(dir, entry.name));
+      if (!stat) continue;
+      const known = skillSourceCache.get(stat.filePath);
+      let source: string;
+      if (known && known.slug === entry.name && known.size === stat.size && known.mtimeMs === stat.mtimeMs) {
+        skillSourceCache.delete(stat.filePath);
+        skillSourceCache.set(stat.filePath, known);
+        source = known.source;
+      } else {
+        const result = await readCompatibleBotSkillSourceWithStatus(stat.filePath, entry.name, true);
+        source = result.source;
+        let cacheSize = stat.size;
+        let cacheMtimeMs = stat.mtimeMs;
+        let shouldCache = true;
+        if (result.migrated) {
+          const updated = await fs.stat(stat.filePath).catch(() => null);
+          if (updated?.isFile()) {
+            cacheSize = updated.size;
+            cacheMtimeMs = updated.mtimeMs;
+          } else {
+            shouldCache = false;
+          }
+        }
+        if (shouldCache) {
+          skillSourceCache.delete(stat.filePath);
+          skillSourceCache.set(stat.filePath, { slug: entry.name, size: cacheSize, mtimeMs: cacheMtimeMs, source });
+          if (skillSourceCache.size > SKILL_SOURCE_CACHE_MAX_ENTRIES) {
+            const oldest = skillSourceCache.keys().next();
+            if (!oldest.done) skillSourceCache.delete(oldest.value);
+          }
+        }
+      }
+      out.push({ slug: entry.name, source, enabled });
     }
   }
   return out;

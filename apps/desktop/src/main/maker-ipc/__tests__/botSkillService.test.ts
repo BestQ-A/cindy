@@ -27,10 +27,12 @@ vi.mock('../botWorkspaceRuntime.js', () => ({
 import {
   collectBotOwnSkillMounts,
   deleteBotSkillForBot,
+  listBotSkillSnapshotsForBot,
   listBotSkillsForBot,
   listBotSkillsForSession,
   readBotSkillForBot,
   saveBotSkillForSession,
+  saveBotSkillSourceForBot,
 } from '../botSkillService';
 
 let suiteRoot = '';
@@ -265,5 +267,38 @@ describe('设置页与会话挂载读的是同一份磁盘事实', () => {
   it('returns nothing to mount for a Bot that never learned anything', async () => {
     const mounts = await collectBotOwnSkillMounts('bot-fresh', { userDataDir });
     expect(mounts.skills).toEqual([]);
+  });
+
+  it('lists all skill sources and auxiliary files via listBotSkillSnapshotsForBot with at most one readProjectMode call', async () => {
+    const botId = 'bot-snapshots';
+    const alphaSource = '---\nname: "alpha"\ndescription: "Alpha"\n---\n\nAlpha steps\n';
+    const betaSource = '---\nname: "beta"\ndescription: "Beta"\n---\n\nBeta steps\n';
+    const disabledSource = '---\nname: "gamma"\ndescription: "Gamma"\n---\n\nGamma steps\n';
+    await saveBotSkillSourceForBot(botId, 'alpha', alphaSource, { enabled: true }, { userDataDir });
+    await saveBotSkillSourceForBot(botId, 'beta', betaSource, { enabled: true }, { userDataDir });
+    await saveBotSkillSourceForBot(botId, 'gamma', disabledSource, { enabled: false }, { userDataDir });
+
+    const botRoot = path.join(userDataDir, 'bots', botId);
+    await fs.mkdir(path.join(botRoot, 'skills', 'alpha', 'scripts'), { recursive: true });
+    await fs.writeFile(path.join(botRoot, 'skills', 'alpha', 'scripts', 'run.sh'), '#!/bin/sh\necho ok\n');
+    await fs.writeFile(path.join(botRoot, 'skills', 'beta', 'notes.txt'), 'beta notes');
+    await fs.writeFile(path.join(botRoot, 'disabled-skills', 'gamma', 'ref.md'), 'disabled ref');
+
+    const readProjectMode = vi.fn(async () => false);
+    const snapshots = await listBotSkillSnapshotsForBot(botId, { userDataDir, readProjectMode });
+
+    expect(readProjectMode).toHaveBeenCalledTimes(1);
+    expect(readProjectMode).toHaveBeenCalledWith(botId);
+    expect(snapshots).toHaveLength(3);
+    expect(snapshots.map(s => ({
+      slug: s.slug,
+      enabled: s.enabled,
+      source: s.source,
+      filePaths: s.files.map(f => f.path),
+    }))).toEqual([
+      { slug: 'alpha', enabled: true, source: alphaSource, filePaths: ['scripts/run.sh'] },
+      { slug: 'beta', enabled: true, source: betaSource, filePaths: ['notes.txt'] },
+      { slug: 'gamma', enabled: false, source: disabledSource, filePaths: ['ref.md'] },
+    ]);
   });
 });

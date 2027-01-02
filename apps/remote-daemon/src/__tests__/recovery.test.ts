@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { expect, it, vi } from 'vitest';
-import { createRecoveryStore, forgetGrant, grantPath, readGrantedSettings } from '../credentials/recovery.js';
+import {
+  VALID_STANDBY_SERVICES, createRecoveryStore, forgetGrant, grantPath, isValidStandbyServiceName, readGrant, readGrantedSettings,
+} from '../credentials/recovery.js';
 
 const spawn = vi.hoisted(() => vi.fn());
 vi.mock('node:child_process', () => ({ spawn }));
@@ -86,6 +88,33 @@ it('binds encrypted recovery to one grant, current device permissions and the cl
     forgetGrant(root, grant);
     expect(fs.existsSync(file)).toBe(false);
     await expect(store().write(config)).rejects.toThrow('REVOKED');
+  } finally {
+    fs.rmSync(profile, { recursive: true, force: true });
+  }
+});
+
+it('accepts privacy brand service names in readGrant and rejects unknown names', () => {
+  expect(VALID_STANDBY_SERVICES).toEqual(['cindy', 'cindycn', 'cindyprivacy', 'cindyprivacycn']);
+  for (const serviceName of ['cindy', 'cindycn', 'cindyprivacy', 'cindyprivacycn']) {
+    expect(isValidStandbyServiceName(serviceName)).toBe(true);
+  }
+  for (const invalid of ['evil', '', 'cindyprivacy-extra', null, undefined, 42]) {
+    expect(isValidStandbyServiceName(invalid)).toBe(false);
+  }
+
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-grant-services-'));
+  const root = path.join(profile, 'service');
+  try {
+    fs.mkdirSync(path.dirname(grantPath(root)), { recursive: true });
+    for (const serviceName of ['cindyprivacy', 'cindyprivacycn']) {
+      const grant = { id: randomUUID(), scope: 'b'.repeat(64), installDir: profile, serviceName };
+      fs.writeFileSync(grantPath(root), JSON.stringify(grant));
+      expect(readGrant(root)).toEqual(grant);
+    }
+
+    const invalidGrant = { id: randomUUID(), scope: 'b'.repeat(64), installDir: profile, serviceName: 'evil' };
+    fs.writeFileSync(grantPath(root), JSON.stringify(invalidGrant));
+    expect(readGrant(root)).toBeNull();
   } finally {
     fs.rmSync(profile, { recursive: true, force: true });
   }

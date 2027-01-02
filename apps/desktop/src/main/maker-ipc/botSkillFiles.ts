@@ -24,35 +24,67 @@ export function isSkillFilePath(value: string): boolean {
   return parts.every((part, index) => part !== '..' && travels(part, index < parts.length - 1));
 }
 
-const HASH_CACHE_MAX_FILES = 4096;
-const hashes = new Map<string, { size: number; mtimeMs: number; sha256: string }>();
+export const HASH_CACHE_MAX_FILES = 32768;
+const hashes = new Map<string, { size: number; mtimeMs: number; mode: number; sha256: string; executable: boolean }>();
 
-async function fileHash(file: string, size: number, mtimeMs: number): Promise<string> {
+function normalizeCachePath(value: string): string {
+  const normalized = path.normalize(value);
+  const trimmed = normalized.length > 1 && normalized.endsWith(path.sep) && !/^[A-Za-z]:\\$/.test(normalized)
+    ? normalized.slice(0, -1)
+    : normalized;
+  return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+}
+
+export function invalidateSkillFileCache(dirPrefix: string): void {
+  if (!dirPrefix) return;
+  const prefix = normalizeCachePath(dirPrefix);
+  const prefixWithSep = prefix.endsWith(path.sep) ? prefix : `${prefix}${path.sep}`;
+  for (const key of hashes.keys()) {
+    const normalizedKey = normalizeCachePath(key);
+    if (normalizedKey === prefix || normalizedKey.startsWith(prefixWithSep)) {
+      hashes.delete(key);
+    }
+  }
+}
+
+async function fileMeta(
+  file: string,
+  size: number,
+  mtimeMs: number,
+  mode: number,
+): Promise<{ sha256: string; executable: boolean }> {
   const known = hashes.get(file);
-  if (known?.size === size && known.mtimeMs === mtimeMs) {
+  if (known && known.size === size && known.mtimeMs === mtimeMs && known.mode === mode) {
     hashes.delete(file);
     hashes.set(file, known);
-    return known.sha256;
+    return { sha256: known.sha256, executable: known.executable };
   }
+  const isWin32 = process.platform === 'win32';
+  let firstByte = -1;
+  let secondByte = -1;
   const hash = createHash('sha256');
-  for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
+  for await (const chunk of createReadStream(file)) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    if (isWin32 && secondByte === -1 && buf.length > 0) {
+      let idx = 0;
+      if (firstByte === -1) {
+        firstByte = buf[idx++]!;
+      }
+      if (secondByte === -1 && idx < buf.length) {
+        secondByte = buf[idx]!;
+      }
+    }
+    hash.update(buf);
+  }
   const sha256 = hash.digest('hex');
+  const executable = isWin32 ? (firstByte === 0x23 && secondByte === 0x21) : (mode & 0o111) !== 0;
   hashes.delete(file);
-  hashes.set(file, { size, mtimeMs, sha256 });
+  hashes.set(file, { size, mtimeMs, mode, sha256, executable });
   if (hashes.size > HASH_CACHE_MAX_FILES) {
     const oldest = hashes.keys().next();
     if (!oldest.done) hashes.delete(oldest.value);
   }
-  return sha256;
-}
-
-async function isExecutable(file: string, mode: number): Promise<boolean> {
-  if (process.platform !== 'win32') return (mode & 0o111) !== 0;
-  const handle = await fs.open(file, 'r');
-  try {
-    const { buffer, bytesRead } = await handle.read(Buffer.alloc(2), 0, 2, 0);
-    return bytesRead === 2 && buffer.toString('latin1') === '#!';
-  } finally { await handle.close(); }
+  return { sha256, executable };
 }
 
 export async function listSkillFolderFiles(skillDir: string): Promise<LocalBotSkillFile[]> {
@@ -69,8 +101,9 @@ export async function listSkillFolderFiles(skillDir: string): Promise<LocalBotSk
         if (travels(entry.name, true)) await walk(absolutePath, relative);
       } else if (entry.isFile() && travels(entry.name, false) && isSkillFilePath(relative)) {
         const stat = await fs.stat(absolutePath);
-        files.push({ path: relative, size: stat.size, sha256: await fileHash(absolutePath, stat.size, stat.mtimeMs),
-          ...(await isExecutable(absolutePath, stat.mode) ? { executable: true as const } : {}), absolutePath });
+        const { sha256, executable } = await fileMeta(absolutePath, stat.size, stat.mtimeMs, stat.mode);
+        files.push({ path: relative, size: stat.size, sha256,
+          ...(executable ? { executable: true as const } : {}), absolutePath });
       }
     }
   };

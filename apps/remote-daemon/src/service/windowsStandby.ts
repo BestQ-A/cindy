@@ -2,12 +2,12 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { RecoveryGrant } from '../credentials/recovery.js';
+import { isValidStandbyServiceName, type RecoveryGrant } from '../credentials/recovery.js';
 
 const execFileAsync = promisify(execFile);
 
 async function readTask(serviceName: string) {
-  if (!['cindy', 'cindycn'].includes(serviceName)) throw new Error('INVALID_STANDBY_SERVICE');
+  if (!isValidStandbyServiceName(serviceName)) throw new Error('INVALID_STANDBY_SERVICE');
   const script = String.raw`$ErrorActionPreference = 'Stop'
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()

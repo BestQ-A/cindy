@@ -4,10 +4,18 @@ import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { rememberWindowsStandby, windowsStandbyRemoved } from '../service/windowsStandby.js';
 
+const execFileMock = vi.hoisted(() => {
+  const fn = vi.fn();
+  (fn as unknown as Record<symbol, unknown>)[Symbol.for('nodejs.util.promisify.custom')] = fn;
+  return fn;
+});
+vi.mock('node:child_process', () => ({ execFile: execFileMock }));
+
 let root: string;
 const grant = { id: 'current', serviceName: 'cindycn', scope: 'owner', installDir: 'app' };
 
 beforeEach(() => {
+  execFileMock.mockReset();
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'windows-standby-'));
   fs.mkdirSync(path.join(root, 'state'));
 });
@@ -41,4 +49,24 @@ it('does not touch task state on other platforms', async () => {
   expect(await windowsStandbyRemoved(root, grant, 'linux', query)).toBe(false);
   expect(query).not.toHaveBeenCalled();
   expect(fs.readdirSync(path.join(root, 'state'))).toEqual([]);
+});
+
+it('accepts privacy brand service names and rejects invalid service names in default task query', async () => {
+  for (const serviceName of ['cindyprivacy', 'cindyprivacycn']) {
+    execFileMock.mockResolvedValueOnce({ stdout: 'enabled\r\n', stderr: '' });
+    expect(await windowsStandbyRemoved(root, { ...grant, serviceName }, 'win32')).toBe(false);
+    expect(execFileMock).toHaveBeenLastCalledWith(
+      'powershell.exe',
+      expect.arrayContaining([expect.stringContaining(`GetTask('${serviceName}-remote-daemon')`)]),
+      expect.objectContaining({ windowsHide: true }),
+    );
+
+    execFileMock.mockResolvedValueOnce({ stdout: 'disabled\r\n', stderr: '' });
+    expect(await windowsStandbyRemoved(root, { ...grant, serviceName }, 'win32')).toBe(true);
+  }
+
+  execFileMock.mockClear();
+  await expect(windowsStandbyRemoved(root, { ...grant, serviceName: 'evil' }, 'win32'))
+    .rejects.toThrow('INVALID_STANDBY_SERVICE');
+  expect(execFileMock).not.toHaveBeenCalled();
 });

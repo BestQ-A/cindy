@@ -292,6 +292,23 @@ export async function listBotSkillSourcesForBot(botId: string, deps: BotSkillSer
   return sources;
 }
 
+export async function listBotSkillSnapshotsForBot(
+  botId: string,
+  deps: BotSkillServiceDeps = {},
+): Promise<Array<{ slug: string; source: string; enabled: boolean; files: LocalBotSkillFile[] }>> {
+  const boundary = captureOwnerBoundary(deps);
+  const home = await skillHomeOf(deps, botId, boundary);
+  const sources = await listBotSkillSources(home, botId);
+  assertOwnerBoundary(deps, boundary);
+  const snapshots: Array<{ slug: string; source: string; enabled: boolean; files: LocalBotSkillFile[] }> = [];
+  for (const skill of sources) {
+    const files = await listBotSkillFiles(home, botId, skill.slug, skill.enabled);
+    assertOwnerBoundary(deps, boundary);
+    snapshots.push({ ...skill, files });
+  }
+  return snapshots;
+}
+
 export async function saveBotSkillSourceForBot(botId: string, slug: string, source: string,
   options: { enabled?: boolean; expectedUpdatedAt?: string } = {}, deps: BotSkillServiceDeps = {}): Promise<void> {
   const boundary = captureOwnerBoundary(deps);

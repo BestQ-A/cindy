@@ -164,7 +164,7 @@ export function startDesktopStandby(options: {
         if (!authorized() || !client.isDesktopStandby || client !== getActiveRemoteDaemonBridge()) return;
         if (next.mode === 'agent-net' && next.desktopTurn) client.syncEdgeConfig(next);
       }
-    }).catch(() => log.warn('could not synchronize remote desktop service'));
+    }).catch((error) => log.warn('could not synchronize remote desktop service', { error: error instanceof Error ? error.message : String(error) }));
   };
   let wasEnabled = options.settings().remoteDesktopEnabled;
   const off = options.onChange(() => {

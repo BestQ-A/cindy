@@ -9,9 +9,9 @@ import { markDeviceRemoved, readGrant, stopRequestPath } from '../../../../../re
 import { consumeDesktopStop, startDesktopStandby } from '../standby.js';
 
 const hooks = vi.hoisted(() => ({
-  migrate: vi.fn(), busy: false, matches: false, taskRemoved: vi.fn(), attach: vi.fn(), uninstall: vi.fn(), revoke: vi.fn(), send: vi.fn(), attached: false,
+  migrate: vi.fn(), busy: false, matches: false, taskRemoved: vi.fn(), attach: vi.fn(), uninstall: vi.fn(), revoke: vi.fn(), send: vi.fn(), warn: vi.fn(), attached: false,
 }));
-vi.mock('../../logger.js', () => ({ createLogger: () => ({ warn: vi.fn() }) }));
+vi.mock('../../logger.js', () => ({ createLogger: () => ({ warn: hooks.warn }) }));
 vi.mock('../../../../../remote-daemon/src/service/serviceManager.js', () => ({
   uninstallPlatformService: hooks.uninstall, runServiceCommand: vi.fn(),
 }));
@@ -235,6 +235,68 @@ it('checks macOS permissions once after an idle migration and skips repeated che
     hooks.busy = false;
     hooks.attached = false;
     vi.unstubAllGlobals();
+    vi.useRealTimers();
+    fs.rmSync(profile, { recursive: true, force: true });
+  }
+});
+
+it('synchronizes privacy brand service names without EEXIST warn loops and logs error details on failure', async () => {
+  for (const serviceName of ['cindyprivacy', 'cindyprivacycn']) {
+    const profile = fs.mkdtempSync(path.join(os.tmpdir(), `standby-${serviceName}-`));
+    const root = path.join(profile, 'remote-desktop-service');
+    vi.clearAllMocks();
+    hooks.attached = false;
+    hooks.taskRemoved.mockResolvedValue(false);
+    hooks.attach.mockImplementation(async () => { hooks.attached = true; return true; });
+    vi.useFakeTimers();
+    const options: Parameters<typeof startDesktopStandby>[0] = {
+      profile, installDir: profile, serviceName, scope: () => 'owner',
+      settings: () => ({ remoteControlEnabled: true, remoteDesktopEnabled: true, revokedControllers: [] }),
+      config: async () => ({ mode: 'delegated-relay', deviceName: 'test', wsUrl: 'wss://test.invalid', accessToken: 'temporary' }),
+      loadIce: async () => ({ kind: 'stun' }), onActivity: vi.fn(),
+      onChange: () => () => {},
+    };
+    let stop = startDesktopStandby(options);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const firstGrant = readGrant(root);
+      expect(firstGrant?.serviceName).toBe(serviceName);
+      expect(hooks.attach).toHaveBeenCalledWith(expect.objectContaining({ serviceName, desktopStandby: true, registerService: true }));
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(hooks.warn).not.toHaveBeenCalled();
+
+      // Simulate restart with existing grant.json on disk: must reuse grant instead of hitting EEXIST
+      stop();
+      hooks.attached = false;
+      stop = startDesktopStandby(options);
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(readGrant(root)).toEqual(firstGrant);
+      expect(hooks.warn).not.toHaveBeenCalled();
+    } finally {
+      stop();
+      hooks.attached = false;
+      vi.useRealTimers();
+      fs.rmSync(profile, { recursive: true, force: true });
+    }
+  }
+
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'standby-warn-detail-'));
+  vi.clearAllMocks();
+  hooks.attached = false;
+  hooks.attach.mockRejectedValueOnce(new Error('boom-sync-failure'));
+  vi.useFakeTimers();
+  const stop = startDesktopStandby({
+    profile, installDir: profile, serviceName: 'cindyprivacycn', scope: () => 'owner',
+    settings: () => ({ remoteControlEnabled: true, remoteDesktopEnabled: true, revokedControllers: [] }),
+    config: async () => null, loadIce: async () => ({ kind: 'stun' }), onActivity: vi.fn(),
+    onChange: () => () => {},
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(hooks.warn).toHaveBeenCalledWith('could not synchronize remote desktop service', { error: 'boom-sync-failure' });
+  } finally {
+    stop();
+    hooks.attached = false;
     vi.useRealTimers();
     fs.rmSync(profile, { recursive: true, force: true });
   }
